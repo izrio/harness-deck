@@ -454,6 +454,88 @@ describe('HarnessHostRuntime 本地文件操作安全边界', () => {
     expect(actions).toHaveLength(0);
     expect(posted.length).toBeGreaterThan(0);
   });
+
+  it('工作区路径本身位于符号链接目录下（如 macOS /var -> /private/var）时仍允许正常上传与删除', async () => {
+    const realParent = await mkdtemp(join(tmpdir(), 'halo-ws-real-'));
+    const linkParent = await mkdtemp(join(tmpdir(), 'halo-ws-link-'));
+    const symlinkWorkspace = join(linkParent, 'linked-ws');
+    await symlink(realParent, symlinkWorkspace);
+    cleanups.push(async () => {
+      await rm(linkParent, { recursive: true, force: true });
+      await rm(realParent, { recursive: true, force: true });
+    });
+
+    let resolveNextAction: ((msg: HostToWebview) => void) | undefined;
+    const waitNext = () =>
+      new Promise<HostToWebview>((resolve) => {
+        resolveNextAction = resolve;
+      });
+
+    const platform: HostPlatform = {
+      hostKind: 'vscode',
+      extensionVersion: '0.20.0',
+      storageRoot: symlinkWorkspace,
+      globalState: new MemoryKVStore(),
+      workspaceState: new MemoryKVStore(),
+      settings: {
+        get: <T>(_key: string, fallback: T): T => fallback,
+        update: async () => undefined,
+        getHttpProxy: () => undefined,
+        onDidChange: () => () => undefined,
+      },
+      secrets: new MemorySecretStore(),
+      workbench: noWorkbench,
+      envLanguage: () => 'zh-cn',
+      isWorkspaceTrusted: () => true,
+      onDidGrantWorkspaceTrust: () => () => undefined,
+      isWindowFocused: () => true,
+      workspaceFolders: () => [{ name: 'ws', path: symlinkWorkspace }],
+      postToWebview: (msg) => {
+        if (msg.type === 'remoteFileActionDone' || msg.type === 'toast') {
+          resolveNextAction?.(msg);
+          resolveNextAction = undefined;
+        }
+      },
+      isWebviewVisible: () => true,
+      focusChatView: async () => undefined,
+      openWorkbenchPanel: () => undefined,
+      log: () => undefined,
+      runtimeLog: () => undefined,
+      showLogs: () => undefined,
+      openHostSettings: () => undefined,
+      onStatusUpdate: () => undefined,
+      openExternal: async () => true,
+      resolveExternalOrigin: async (o) => o,
+      writeClipboard: async () => undefined,
+      showMessage: async () => undefined,
+      pickQuickItem: async () => undefined,
+      withCancellableProgress: async (_title, task) => task(() => undefined),
+      pickOpenDialog: async () => [],
+      openProjectWindow: async () => undefined,
+      runInTerminal: async () => undefined,
+    };
+
+    const runtime = createHarnessHostRuntime(platform, { remoteBindHost: '127.0.0.1' });
+    cleanups.push(() => runtime.dispose());
+
+    const pUploaded = waitNext();
+    runtime.handleWebviewMessage({
+      type: 'uploadLocalFiles',
+      payload: { files: [{ name: 'mac-demo.txt', dataBase64: Buffer.from('from-symlink-ws').toString('base64') }] },
+    });
+    const uploadedMsg = await pUploaded;
+    expect(uploadedMsg.type).toBe('remoteFileActionDone');
+    expect(await readFile(join(symlinkWorkspace, 'mac-demo.txt'), 'utf8')).toBe('from-symlink-ws');
+
+    const pDeleted = waitNext();
+    runtime.handleWebviewMessage({
+      type: 'deleteLocalFile',
+      payload: { path: 'mac-demo.txt', kind: 'file' },
+    });
+    const deletedMsg = await pDeleted;
+    expect(deletedMsg.type).toBe('remoteFileActionDone');
+    await expect(readFile(join(realParent, 'mac-demo.txt'), 'utf8')).rejects.toThrow();
+  });
 });
 
 describe('GoogleStorageAuth 一键浏览器 OAuth PKCE 回环与 gcloud ADC 探测', () => {

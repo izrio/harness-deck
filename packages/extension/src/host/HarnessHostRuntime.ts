@@ -3787,12 +3787,17 @@ export function createHarnessHostRuntime(
     rawPath: string,
     allowRoot = false,
   ): Promise<string | undefined> => {
-    const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(workspacePath, rawPath);
-    const lexicalRel = relative(workspacePath, candidate);
-    if (lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) return undefined;
-    if (!allowRoot && !lexicalRel) return undefined;
+    const resolvedWorkspace = resolve(workspacePath);
+    const realRoot = await realpath(resolvedWorkspace).catch(() => resolvedWorkspace);
+    const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(resolvedWorkspace, rawPath);
+    const isLexicallyInside = (root: string): boolean => {
+      const rel = relative(root, candidate);
+      if (rel.startsWith('..') || isAbsolute(rel)) return false;
+      return allowRoot || rel.length > 0;
+    };
+    // 允许调用方传入基于原始 workspacePath 或规范化 realRoot 的路径（兼容 macOS /var -> /private/var 等软链工作区）
+    if (!isLexicallyInside(resolvedWorkspace) && !isLexicallyInside(realRoot)) return undefined;
 
-    const realRoot = await realpath(workspacePath).catch(() => resolve(workspacePath));
     // 沿祖先向上寻找最近真实存在的目录，再把剩余相对段拼回去检查
     const pendingSegments: string[] = [];
     let probe = candidate;
@@ -6264,12 +6269,19 @@ export function createHarnessHostRuntime(
               filesToWrite.push({ name: basename(src), bytes: await readFile(src) });
             }
           }
-          await mkdir(safeBaseDir, { recursive: true });
+          const targets: { readonly dest: string; readonly bytes: Buffer }[] = [];
           for (const item of filesToWrite) {
             const safeName = basename(item.name);
             const safeDest = await resolveRealPathInsideWorkspace(resolve(safeBaseDir, safeName), false);
-            if (!safeDest) continue;
-            await writeFile(safeDest, item.bytes);
+            if (!safeDest) {
+              post({ type: 'toast', payload: { level: 'error', text: t('storage.uploadFailed', 'EACCES') } });
+              return;
+            }
+            targets.push({ dest: safeDest, bytes: item.bytes });
+          }
+          await mkdir(safeBaseDir, { recursive: true });
+          for (const target of targets) {
+            await writeFile(target.dest, target.bytes);
           }
           post({
             type: 'remoteFileActionDone',
