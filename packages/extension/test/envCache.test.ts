@@ -183,4 +183,49 @@ describe('BackendEnvCache 与可执行文件缓存校验', () => {
     };
     expect(parseBackendEnvCache(explicitPath, 'linux', { isWsl: true })).toEqual(explicitPath);
   });
+
+  it('自动丢弃旧版缓存中误检为 ZCode 桌面端的自动探测记录', () => {
+    const staleZcodeDesktop: PersistedBackendEnvCache = {
+      schemaVersion: 1,
+      platform: 'win32',
+      updatedAt: 123456,
+      nodeEnv: { checked: true, hasNode: true, hasNpm: true },
+      availability: { zcode: true },
+      installedVersions: {},
+      availableVersions: {},
+      executables: {
+        zcode: {
+          commandSpec: 'zcode::',
+          command: 'C:\\Users\\dev\\AppData\\Local\\Programs\\ZCode\\resources\\glm\\zcode.cjs',
+        },
+      },
+    };
+    expect(parseBackendEnvCache(staleZcodeDesktop, 'win32')).toBeUndefined();
+
+    // 自定义目录安装的 ZCode 桌面端旧缓存（无 version）同样失效
+    const staleCustomDesktop: PersistedBackendEnvCache = {
+      ...staleZcodeDesktop,
+      executables: {
+        zcode: {
+          commandSpec: 'zcode::',
+          command: 'D:\\Tools\\ZCode\\ZCode.exe',
+        },
+      },
+    };
+    expect(parseBackendEnvCache(staleCustomDesktop, 'win32')).toBeUndefined();
+
+    // 正常的 CLI 缓存记录保留
+    const validZcodeCli: PersistedBackendEnvCache = {
+      ...staleZcodeDesktop,
+      installedVersions: { zcode: '0.5.1' },
+      executables: {
+        zcode: {
+          commandSpec: 'zcode::',
+          command: 'C:\\Users\\dev\\AppData\\Roaming\\npm\\zcode.cmd',
+          version: '0.5.1',
+        },
+      },
+    };
+    expect(parseBackendEnvCache(validZcodeCli, 'win32')).toEqual(validZcodeCli);
+  });
 });

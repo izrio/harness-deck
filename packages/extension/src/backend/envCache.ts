@@ -5,6 +5,7 @@
 import { isAbsolute } from 'node:path';
 import type { NodeEnvState } from '@harness-deck/shared';
 import { isWslWindowsPath } from '../runtime/wsl.ts';
+import { isZcodeDesktopAppPath } from '../zcode/locate.ts';
 import type { BackendProfile } from './types.ts';
 
 export const BACKEND_ENV_CACHE_KEY = 'harnessDeck.backendEnvCache';
@@ -138,6 +139,10 @@ export function parseBackendEnvCache(
       const rec = v as Record<string, unknown>;
       if (typeof rec.commandSpec !== 'string' || typeof rec.command !== 'string' || !rec.command) continue;
       if (inWsl && isAutoDetectedCommandSpec(rec.commandSpec) && isWslWindowsPath(rec.command, options?.wslMountRoots)) {
+        return undefined;
+      }
+      // 旧版缓存可能自动探测了 ZCode 桌面端应用本体（含自定义安装目录）或内置 resources/glm/zcode.cjs（无版本且无法启动），失效以触发重检
+      if (rec.commandSpec === 'zcode::' && (isZcodeDesktopAppPath(rec.command) || !(typeof rec.version === 'string' && rec.version))) {
         return undefined;
       }
       executables[k] = {

@@ -11,12 +11,14 @@
  * 3. L1 API Key 隔离（DeepSeek dsh）：
  *    每个官方账号的 API Key 存在 SecretStorage 中，通过环境变量 `DEEPSEEK_API_KEY` 注入。
  */
+import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { AccountConfig, AccountRegion } from '@harness-deck/shared';
 import type { SecretStore } from '../host/HostPlatform.ts';
 import { parseEpochMs, rec, type Rec } from '../quota/util.ts';
+import { isWslEnvironment } from '../runtime/wsl.ts';
 import {
   accountApiKeySecretKey,
   accountCookieSecretKey,
@@ -33,6 +35,134 @@ export interface AccountLaunchPatch {
 
 const ANTIGRAVITY_PRIMARY_REL = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token');
 const ANTIGRAVITY_FALLBACK_REL = join('.gemini', 'jetski-standalone-oauth-token');
+const ZCODE_SECRET_MIN_BYTES = 32;
+const ZCODE_SECRET_MAX_BYTES = 4096;
+
+/**
+ * 解析 ZCode v2 共享凭据文件路径（与 `zcode-app-cli` 保持一致）：
+ * 1. `ZCODE_CLI_CREDENTIALS_FILE`
+ * 2. `<ZCODE_DATA_BASE_DIR | desktop setting.json dataBaseDir | HOME>/.zcode/v2/credentials.json`
+ */
+export async function resolveZcodeCredentialsPath(
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<string> {
+  const explicitFile = env?.ZCODE_CLI_CREDENTIALS_FILE?.trim();
+  if (explicitFile) return resolve(explicitFile);
+  const userHome = resolveUserHome(env);
+  let baseDir = env?.ZCODE_DATA_BASE_DIR?.trim();
+  if (!baseDir) {
+    try {
+      const raw = await readFile(join(userHome, '.zcode', 'v2', 'setting.json'), 'utf8');
+      const parsed = rec(JSON.parse(raw));
+      if (typeof parsed?.dataBaseDir === 'string' && parsed.dataBaseDir.trim()) {
+        baseDir = parsed.dataBaseDir.trim();
+      }
+    } catch {
+      // ignore missing or unreadable desktop setting.json
+    }
+  }
+  return join(baseDir ? resolve(baseDir) : userHome, '.zcode', 'v2', 'credentials.json');
+}
+
+/**
+ * 判断当前 Linux 环境是否缺少可用的系统凭据仓库（Secret Service）：
+ * 覆盖无头服务器、Remote-SSH、Docker/DevContainer、Codespaces、WSL 与无 D-Bus 会话总线的环境。
+ */
+export function isHeadlessLinuxCredentialEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform = process.platform,
+  procVersion?: string,
+): boolean {
+  if (platform !== 'linux') return false;
+  if (!env.DBUS_SESSION_BUS_ADDRESS?.trim()) return true;
+  if (!env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
+  if (isWslEnvironment(env, procVersion)) return true;
+  if (
+    env.SSH_CONNECTION?.trim() ||
+    env.SSH_CLIENT?.trim() ||
+    env.SSH_TTY?.trim() ||
+    env.REMOTE_CONTAINERS?.trim() ||
+    env.CODESPACES?.trim() ||
+    env.VSCODE_REMOTE_CONTAINERS_SESSION?.trim()
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function isValidZcodeSecretFile(filePath: string): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return false;
+    const raw = await readFile(filePath, 'utf8');
+    const bytes = Buffer.byteLength(raw, 'utf8');
+    return bytes >= ZCODE_SECRET_MIN_BYTES && bytes <= ZCODE_SECRET_MAX_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 为无头 Linux 环境下的 ZCode 准备受管凭据加密密钥文件（`<v2Dir>/credential-secret`，0600 权限、32 字节 base64url）：
+ * - 若用户已显式配置 `ZCODE_CREDENTIAL_SECRET` 或 `ZCODE_CREDENTIAL_SECRET_FILE`，直接尊重用户配置（避免同时设置两个受管密钥源而报错）；
+ * - 若现有凭据已绑定系统钥匙串（`credential-source === "os"` 或 `credentials.json` 含 `enc:v2:os:`），绝不强行切到受管密钥文件；
+ * - 若同目录 `credential-secret` 已存在且有效，直接复用其路径；
+ * - 否则仅在无头 Linux 环境下原子创建（`wx` + `0600`），避免并发覆写已有密钥；路径与 ZCode 内置同目录回退一致，终端单独运行 `zcode` 也能解密。
+ */
+export async function ensureZcodeManagedSecretFile(params: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly procVersion?: string;
+}): Promise<string | undefined> {
+  const { env, platform = process.platform, procVersion } = params;
+  if (env.ZCODE_CREDENTIAL_SECRET?.trim() || env.ZCODE_CREDENTIAL_SECRET_FILE?.trim()) {
+    return undefined;
+  }
+
+  const credentialsPath = await resolveZcodeCredentialsPath(env);
+  const v2Dir = dirname(credentialsPath);
+
+  const sourceMarker = await readFile(join(v2Dir, 'credential-source'), 'utf8').catch(() => undefined);
+  if (sourceMarker?.trim() === 'os') {
+    return undefined;
+  }
+  const existingCredentials = await readFile(credentialsPath, 'utf8').catch(() => undefined);
+  if (existingCredentials?.includes('enc:v2:os:')) {
+    return undefined;
+  }
+
+  const secretPath = join(v2Dir, 'credential-secret');
+  const existingInfo = await stat(secretPath).catch(() => undefined);
+  if (existingInfo) {
+    if (!existingInfo.isFile()) return undefined;
+    if (platform !== 'win32' && (existingInfo.mode & 0o077) !== 0) {
+      await chmod(secretPath, 0o600).catch(() => undefined);
+    }
+    return (await isValidZcodeSecretFile(secretPath)) ? secretPath : undefined;
+  }
+
+  if (!isHeadlessLinuxCredentialEnv(env, platform, procVersion)) {
+    return undefined;
+  }
+
+  await mkdir(v2Dir, { recursive: true, mode: 0o700 });
+  if (platform !== 'win32') {
+    await chmod(v2Dir, 0o700).catch(() => undefined);
+  }
+
+  const secret = randomBytes(ZCODE_SECRET_MIN_BYTES).toString('base64url');
+  try {
+    await writeFile(secretPath, secret, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    if (platform !== 'win32') {
+      await chmod(secretPath, 0o600).catch(() => undefined);
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EEXIST') return undefined;
+  }
+
+  return (await isValidZcodeSecretFile(secretPath)) ? secretPath : undefined;
+}
 
 export function resolveUserHome(env?: Readonly<Record<string, string | undefined>>): string {
   return env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir();
@@ -468,8 +598,10 @@ export async function prepareAccountLaunchPatch(params: {
   /** 若为 true，且底层为 antigravity，执行凭据槽位激活。 */
   readonly activateSlot?: boolean;
   readonly previousAccountId?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly procVersion?: string;
 }): Promise<AccountLaunchPatch> {
-  const { backendId, accountId, account, storageRoot, baseEnv, secrets, activateSlot, previousAccountId } = params;
+  const { backendId, accountId, account, storageRoot, baseEnv, secrets, activateSlot, previousAccountId, platform, procVersion } = params;
   const nextEnv: Record<string, string | undefined> = { ...baseEnv };
   const userHome = resolveUserHome(baseEnv);
   const isSystem = isSystemAccountId(accountId);
@@ -631,6 +763,19 @@ export async function prepareAccountLaunchPatch(params: {
     return { env: nextEnv };
   }
 
+  // 8. ZCode: 无头 Linux 自动准备受管凭据密钥文件（ZCODE_CREDENTIAL_SECRET_FILE）
+  if (normalizedBackend === 'zcode') {
+    const secretFile = await ensureZcodeManagedSecretFile({
+      env: nextEnv,
+      ...(platform ? { platform } : {}),
+      ...(procVersion !== undefined ? { procVersion } : {}),
+    });
+    if (secretFile) {
+      nextEnv.ZCODE_CREDENTIAL_SECRET_FILE = secretFile;
+    }
+    return { env: nextEnv };
+  }
+
   return { env: nextEnv };
 }
 
@@ -723,6 +868,15 @@ export async function clearAccountCredentials(params: {
 
   if (normalizedBackend === 'dsh') {
     await secrets.delete(accountApiKeySecretKey(accountId));
+    return;
+  }
+
+  if (normalizedBackend === 'zcode') {
+    const credentialsPath = await resolveZcodeCredentialsPath(baseEnv);
+    await Promise.all([
+      tryUnlink(credentialsPath),
+      tryUnlink(join(userHome, '.zcode', 'auth.json')),
+    ]);
   }
 }
 

@@ -194,7 +194,15 @@ export class AccountAuthFlowManager {
     backendId: string,
     acpCommand: string | undefined,
     env: Readonly<Record<string, string | undefined>>,
-  ): Promise<{ readonly command: string; readonly display: string } | undefined> {
+  ): Promise<
+    | {
+        readonly command: string;
+        readonly display: string;
+        readonly args?: readonly string[];
+        readonly extraEnv?: Readonly<Record<string, string>>;
+      }
+    | undefined
+  > {
     const normalized = backendId.toLowerCase();
     if (normalized === 'claude') {
       const configured = this.deps.settingsGet<string>('claude.path', '');
@@ -225,7 +233,12 @@ export class AccountAuthFlowManager {
         fallbackNodePath: process.execPath,
       });
       if (loc.kind !== 'found') return undefined;
-      return { command: loc.command, display: 'zcode' };
+      return {
+        command: loc.command,
+        display: 'zcode',
+        ...(loc.scriptArgs.length > 0 ? { args: loc.scriptArgs } : {}),
+        ...(Object.keys(loc.extraEnv).length > 0 ? { extraEnv: loc.extraEnv } : {}),
+      };
     }
     const targetCmd = acpCommand?.trim() || (normalized === 'antigravity' ? 'agy' : normalized === 'opencode' ? 'opencode' : '');
     if (!targetCmd) return undefined;
@@ -519,27 +532,39 @@ export class AccountAuthFlowManager {
       'CODEBUDDY_INTERNET_ENVIRONMENT',
       'XDG_CONFIG_HOME',
       'XDG_DATA_HOME',
+      'ZCODE_CREDENTIAL_SECRET_FILE',
     ]) {
       const val = patch.env[key];
       if (val && val !== baseEnv[key]) {
         isolatedEnv[key] = val;
       }
     }
+    if (resolved?.extraEnv) {
+      for (const [k, v] of Object.entries(resolved.extraEnv)) {
+        if (v && v !== baseEnv[k]) {
+          isolatedEnv[k] = v;
+        }
+      }
+    }
 
     const bin = resolved?.command ? shellQuote(resolved.command) : (acpCommand?.trim() || normalized);
+    const binWithArgs =
+      resolved?.args && resolved.args.length > 0
+        ? `${bin} ${resolved.args.map((arg) => shellQuote(arg)).join(' ')}`
+        : bin;
     let cliCommand: string;
     if (normalized === 'claude') {
-      cliCommand = `${bin}`;
+      cliCommand = `${binWithArgs}`;
     } else if (normalized === 'opencode') {
-      cliCommand = `${bin} auth login`;
+      cliCommand = `${binWithArgs} auth login`;
     } else if (normalized === 'pi') {
-      cliCommand = `${bin}`;
+      cliCommand = `${binWithArgs}`;
     } else if (normalized === 'codebuddy') {
-      cliCommand = `${bin}`;
+      cliCommand = `${binWithArgs}`;
     } else if (normalized === 'zcode') {
-      cliCommand = `${bin}`;
+      cliCommand = `${binWithArgs}`;
     } else {
-      cliCommand = bin;
+      cliCommand = binWithArgs;
     }
 
     const envPrefix = buildTerminalEnvPrefix(isolatedEnv);

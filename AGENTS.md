@@ -108,12 +108,38 @@
   - `packages/webview-ui/src/components/ui/*` 中由 `shadcn` CLI 生成的官方基础控件内部自带的 `lucide-react` 图标导入（构建期同样静态内联离线可用）。
   - 品牌标志与数据可视化/专属动效图形（如 `HarnessDeckLogo.tsx`、`BackendLogo.tsx`、`ContextRing.tsx` 及 `beautifului` 专属环形加载动效）。
 
+## 多环境运行与网络兼容规范（强制支持 WSL2）
+
+Halo 必须将以下运行环境全部视为一等公民，任何涉及网络请求、浏览器拉起、OAuth 回调、子进程执行、文件系统或工具探测的功能开发都必须同步兼容：
+
+- **VS Code 本地**（Windows / macOS / Linux，Electron 宿主）
+- **VS Code Remote-WSL**（**WSL2 NAT 与 Mirrored 两种网络模式**，纯 Node.js Linux 宿主 + Windows 宿主机浏览器/代理）
+- **VS Code Remote-SSH**（远端 Linux 纯 Node.js 宿主）
+- **JetBrains Sidecar**（纯 Node.js 宿主）与 **桌面端（Electron）**
+
+### 强制约束
+
+1. **所有外网 HTTP / HTTPS / WebSocket 请求必须经由统一代理封装**
+   - 必须通过 `packages/extension/src/providers/proxyFetch.ts` 导出的 `createProxyAwareFetch(() => platform.settings.getHttpProxy())` 与 `createProxyAwareWebSocket(() => platform.settings.getHttpProxy())` 发起外部网络请求（含 OAuth 换取 Token、云存储、模型代理、在线市场、IM 机器人、额度查询等）。
+   - **禁止**在宿主业务代码中直接调用裸全局 `fetch(...)`、`http.request`、`https.request` 或 `new WebSocket(...)` 访问外部地址（本地回环 `127.0.0.1` 通信与测试除外）。
+   - 代理实现必须同时支持 `http://`、`https://` 与 `socks5://` / `socks5h://`（读 `http.proxy` 与 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`），且对代理握手设置独立建连超时（不影响流式响应与大文件传输）。
+2. **WSL2 网络与代理容错要求**
+   - 纯 Node 宿主（WSL2 / Sidecar）不继承浏览器或 Windows 系统代理：`createProxyAwareFetch` / `createProxyAwareWebSocket` 在 WSL2 下未显式配置代理时，自动只读探测 Windows 宿主机系统代理（`HKCU\...\Internet Settings`，带短缓存与超时），并遵守 `NO_PROXY` 与 Windows `ProxyOverride`。
+   - WSL2 NAT 模式下遇到 `127.0.0.1` / `localhost` 回环代理不可达时，自动改试 Windows 宿主机网关 IP（`detectWslHostIp`）；代理仍不可达时自动回退纯 IPv4 直连（`family: 4`）以规避 WSL2 IPv6 黑洞。
+   - 会访问外网的子进程（CLI、`gcloud`、`npm` 等）必须通过 `processEnvWithProxy(...)` 注入代理环境变量。
+3. **OAuth 本地回调与可读网络报错**
+   - OAuth 本地回环回调服务必须绑定 `127.0.0.1` 随机端口（依赖 WSL2 `localhostForwarding` 承接 Windows 浏览器回调），并对换取 Token / 拉取用户信息等请求显式设置超时（`AbortSignal.timeout`）。
+   - 所有向用户展示（回调 HTML、Toast、弹窗）的网络异常**必须**经由 `describeFetchError(err)` 展开底层 `cause` / `AggregateError`（禁止直接展示裸 `fetch failed`），并在需要时给出代理与 WSL2 排查提示。
+4. **WSL2 路径与工具探测隔离**
+   - 在 WSL2 下自动探测 Node/npm 与各类智能体 CLI 时，必须通过 `packages/extension/src/runtime/wsl.ts`（`isWslEnvironment` / `isWslWindowsPath`）排除 `/mnt/<盘符>` 等 Windows 挂载路径，避免误启动 Windows 二进制或 `.node` 扩展。
+   - 调用 Windows 宿主机辅助工具（如 `reg.exe`、`ipconfig.exe`、`netsh.exe`）时，必须显式关闭 `stdin: 'ignore'`、设置短超时并调用 `timer.unref?.()`，失败静默降级，绝不阻塞主流程。
+
 ## 改动自检清单（每个面都改到）
 
-项目同时运行在 VS Code 与 JetBrains，界面、宿主与底层分属不同进程。改完一处不代表功能完成；提交前逐项确认，不适用的写「不适用」：
+项目同时运行在 VS Code（含 Remote-WSL / Remote-SSH）、JetBrains 与桌面端，界面、宿主与底层分属不同进程。改完一处不代表功能完成；提交前逐项确认，不适用的写「不适用」：
 
 1. **入口**：对话、命令面板、设置页、编辑器右键菜单、状态栏。从对话能触发的功能，通常也要能从命令或设置到达。
-2. **客户端**：VS Code Webview、JetBrains JCEF、宿主公共层（`packages/extension/src/host`、`packages/shared`）。至少确认两端都能加载新快照。
+2. **客户端与运行环境**：VS Code 本地、**VS Code Remote-WSL（WSL2 NAT / Mirrored）**、JetBrains JCEF、桌面端与宿主公共层（`packages/extension/src/host`、`packages/shared`）。至少确认各端加载新快照正常，外网请求走 `createProxyAwareFetch` / `createProxyAwareWebSocket` 且 WSL2 下网络、路径与进程探测无回退。
 3. **底层**：该功能在 dsh / Claude / Pi / ZCode / ACP 上分别是「支持 / 降级 / 不支持」；把结论写进 `packages/shared/src/capabilities.ts`，不要在组件里按 `kind` 判断。
 4. **契约**：`packages/shared/src/bridge.ts` 的消息与 `viewModel.ts` 的快照类型要同时改；Webview 与宿主不能只改一边。
 5. **反向状态**：新增入口必须同时有退出、撤销或查看方式（例如新增 worktree 会话要有清理入口）。

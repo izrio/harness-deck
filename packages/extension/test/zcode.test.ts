@@ -8,7 +8,7 @@ import { setLocale } from '../src/i18n.ts';
 import { prepareZcodeProviderRuntime } from '../src/providers/ProviderRuntime.ts';
 import { ZcodeConnection, ZcodeError, type ZcodeLink } from '../src/zcode/connection.ts';
 import { defaultRuntimePreferences, extractZcodeSessionId } from '../src/zcode/interactions.ts';
-import { locateZcode } from '../src/zcode/locate.ts';
+import { isZcodeDesktopAppPath, locateZcode } from '../src/zcode/locate.ts';
 import { ZcodeSessionProjection } from '../src/zcode/projection.ts';
 import { ZcodeController } from '../src/zcode/ZcodeController.ts';
 import { ZCODE_PROFILE, npmPackageFor } from '../src/backend/profiles.ts';
@@ -52,7 +52,7 @@ describe('ZCode 运行时查找（locateZcode）', () => {
     if (process.platform !== 'win32') await chmod(zcodeBin, 0o755);
 
     const byPath = await locateZcode({
-      env: { PATH: binDir },
+      env: { PATH: binDir, HOME: dir },
       platform: process.platform,
     });
     expect(byPath).toEqual({
@@ -65,6 +65,95 @@ describe('ZCode 运行时查找（locateZcode）', () => {
     });
 
     expect(npmPackageFor('zcode')).toBe('zcode-app-cli');
+  });
+
+  it('仅安装 ZCode 桌面端时不误判为已安装，且 PATH 中存在桌面端 GUI 可执行文件时跳过并继续查找 CLI', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hd-zcode-desktop-'));
+    tempDirs.push(dir);
+
+    // 1. 模拟仅安装了 ZCode 桌面端（带 resources/app.asar 与 resources/glm/zcode.cjs），未安装 zcode-app-cli
+    const desktopDir = join(dir, 'ZCodeDesktop');
+    await mkdir(join(desktopDir, 'resources', 'glm'), { recursive: true });
+    await writeFile(join(desktopDir, 'resources', 'app.asar'), 'asar', 'utf8');
+    await writeFile(join(desktopDir, 'resources', 'glm', 'zcode.cjs'), 'module.exports = {};\n', 'utf8');
+    const desktopBin = join(desktopDir, process.platform === 'win32' ? 'zcode.exe' : 'zcode');
+    await writeFile(desktopBin, '#!/bin/sh\nexit 0\n', 'utf8');
+    if (process.platform !== 'win32') await chmod(desktopBin, 0o755);
+
+    // 模拟 Linux 默认桌面端目录（HOME/.local/share/zcode/resources/glm/zcode.cjs）
+    await mkdir(join(dir, '.local', 'share', 'zcode', 'resources', 'glm'), { recursive: true });
+    await writeFile(join(dir, '.local', 'share', 'zcode', 'resources', 'glm', 'zcode.cjs'), 'module.exports = {};\n', 'utf8');
+
+    const desktopOnly = await locateZcode({
+      env: { PATH: desktopDir, HOME: dir, LOCALAPPDATA: dir },
+      platform: process.platform,
+    });
+    expect(desktopOnly).toEqual({ kind: 'notFound', configuredPathInvalid: false });
+
+    // 2. 当 PATH 中桌面端在前、CLI 在后时，跳过桌面端并命中真正的 CLI
+    const cliDir = join(dir, 'npm-bin');
+    await mkdir(cliDir, { recursive: true });
+    const cliBin = join(cliDir, process.platform === 'win32' ? 'zcode.cmd' : 'zcode');
+    await writeFile(cliBin, '#!/bin/sh\necho 1.2.3\n', 'utf8');
+    if (process.platform !== 'win32') await chmod(cliBin, 0o755);
+
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const mixed = await locateZcode({
+      env: { PATH: `${desktopDir}${sep}${cliDir}`, HOME: dir, LOCALAPPDATA: dir },
+      platform: process.platform,
+    });
+    expect(mixed).toEqual({
+      kind: 'found',
+      command: cliBin,
+      scriptArgs: [],
+      extraEnv: {},
+      targetPath: cliBin,
+      source: 'path',
+    });
+
+    // 3. 未打包 asar 的 Electron 桌面端（resources/app/package.json）同样被跳过
+    const unpackedDesktopDir = join(dir, 'UnpackedZCode');
+    await mkdir(join(unpackedDesktopDir, 'resources', 'app'), { recursive: true });
+    await writeFile(join(unpackedDesktopDir, 'resources', 'app', 'package.json'), '{"name":"zcode"}', 'utf8');
+    const unpackedBin = join(unpackedDesktopDir, process.platform === 'win32' ? 'zcode.exe' : 'zcode');
+    await writeFile(unpackedBin, '#!/bin/sh\nexit 0\n', 'utf8');
+    if (process.platform !== 'win32') await chmod(unpackedBin, 0o755);
+    const unpackedOnly = await locateZcode({
+      env: { PATH: unpackedDesktopDir, HOME: dir },
+      platform: process.platform,
+    });
+    expect(unpackedOnly).toEqual({ kind: 'notFound', configuredPathInvalid: false });
+
+    // 4. 跨平台 Windows PATH（分号分隔）可正确拆分目录并跳过桌面端命中 CLI
+    const winDesktopDir = join(dir, 'WinDesktop');
+    await mkdir(join(winDesktopDir, 'resources'), { recursive: true });
+    await writeFile(join(winDesktopDir, 'resources', 'app.asar'), 'asar', 'utf8');
+    await writeFile(join(winDesktopDir, 'zcode.exe'), 'gui', 'utf8');
+    const winCliDir = join(dir, 'WinCli');
+    await mkdir(winCliDir, { recursive: true });
+    const winCliBin = join(winCliDir, 'zcode.cmd');
+    await writeFile(winCliBin, '@echo off\r\n', 'utf8');
+    const winLocated = await locateZcode({
+      env: { PATH: `${winDesktopDir};${winCliDir}`, PATHEXT: '.EXE;.CMD', USERPROFILE: dir },
+      platform: 'win32',
+    });
+    expect(winLocated).toEqual({
+      kind: 'found',
+      command: winCliBin,
+      scriptArgs: [],
+      extraEnv: {},
+      targetPath: winCliBin,
+      source: 'path',
+    });
+
+    // 5. 纯路径判定覆盖 macOS / Windows（含 Program Files (x86)）/ Linux 桌面端路径，不误伤 CLI 路径
+    expect(isZcodeDesktopAppPath('/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs')).toBe(true);
+    expect(isZcodeDesktopAppPath('C:\\Users\\dev\\AppData\\Local\\Programs\\ZCode\\resources\\glm\\zcode.cjs')).toBe(true);
+    expect(isZcodeDesktopAppPath('C:\\Users\\dev\\AppData\\Local\\Programs\\ZCode\\ZCode.exe')).toBe(true);
+    expect(isZcodeDesktopAppPath('C:\\Program Files (x86)\\ZCode\\ZCode.exe')).toBe(true);
+    expect(isZcodeDesktopAppPath('/opt/ZCode/zcode')).toBe(true);
+    expect(isZcodeDesktopAppPath('/usr/local/bin/zcode')).toBe(false);
+    expect(isZcodeDesktopAppPath('C:\\Users\\dev\\AppData\\Roaming\\npm\\zcode.cmd')).toBe(false);
   });
 });
 

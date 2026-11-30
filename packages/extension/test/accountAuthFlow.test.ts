@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'vitest';
 import type { AccountLoginProgress } from '@harness-deck/shared';
 import { AccountAuthFlowManager, detectAuthCodePrompt, type AccountLoginHostDeps } from '../src/accounts/AccountAuthFlow.ts';
-import { accountSlotSecretKey } from '../src/accounts/AccountStore.ts';
+import { accountSlotSecretKey, systemAccountId } from '../src/accounts/AccountStore.ts';
 import type { SecretStore } from '../src/host/HostPlatform.ts';
 
 function memorySecrets(): SecretStore & { readonly map: Map<string, string> } {
@@ -172,4 +172,56 @@ describe('AccountAuthFlowManager', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform !== 'linux')(
+    'passes ZCODE_CREDENTIAL_SECRET_FILE to terminal login on headless Linux and detects v2 credentials',
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), 'hd-auth-zcode-'));
+      try {
+        const fakeBin = join(root, 'fake-zcode');
+        await writeFile(fakeBin, '#!/bin/sh\nexit 0\n', 'utf8');
+        await chmod(fakeBin, 0o755);
+
+        const terminalCalls: Array<{
+          readonly commands: readonly string[];
+          readonly env?: Readonly<Record<string, string>>;
+        }> = [];
+        const progress: (AccountLoginProgress | undefined)[] = [];
+        const baseDeps = makeDeps(root, memorySecrets(), progress);
+        const flow = new AccountAuthFlowManager({
+          ...baseDeps,
+          processEnv: () => ({ HOME: root, PATH: process.env.PATH }),
+          settingsGet: <T>(key: string, def: T) => (key === 'zcode.path' ? (fakeBin as T) : def),
+          runInTerminal: async (opts) => {
+            terminalCalls.push({ commands: opts.commands, ...(opts.env ? { env: opts.env } : {}) });
+          },
+        });
+
+        await flow.startLogin({
+          backendId: 'zcode',
+          backendName: 'ZCode',
+          accountId: systemAccountId('zcode'),
+        });
+
+        const expectedSecretFile = join(root, '.zcode', 'v2', 'credential-secret');
+        assert.equal(terminalCalls.length, 1);
+        assert.equal(terminalCalls[0]?.env?.ZCODE_CREDENTIAL_SECRET_FILE, expectedSecretFile);
+        assert.match(terminalCalls[0]?.commands[0] ?? '', /ZCODE_CREDENTIAL_SECRET_FILE=/u);
+        assert.equal(flow.progress?.phase, 'waiting-terminal');
+
+        // 模拟 ZCode 登录写入 v2/credentials.json，轮询应自动判定成功
+        await mkdir(join(root, '.zcode', 'v2'), { recursive: true });
+        await writeFile(
+          join(root, '.zcode', 'v2', 'credentials.json'),
+          JSON.stringify({ 'oauth:zai:access_token': 'enc:v2:env:0123456789abcdef01234567:cipher' }),
+          'utf8',
+        );
+        await waitForProgress(flow, (p) => p?.phase === 'succeeded');
+        assert.equal(flow.progress?.phase, 'succeeded');
+        flow.dispose();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

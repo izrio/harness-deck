@@ -16,6 +16,7 @@ import {
 } from '../src/storage/RemoteStorageClient.ts';
 import { RemoteStorageStore } from '../src/storage/RemoteStorageStore.ts';
 import {
+  formatGoogleAuthNetworkError,
   probeGcloudAuth,
   startGoogleLoopbackOAuth,
 } from '../src/storage/GoogleStorageAuth.ts';
@@ -617,5 +618,50 @@ describe('GoogleStorageAuth 一键浏览器 OAuth PKCE 回环与 gcloud ADC 探�
       checkGcloud: async () => true,
     });
     expect(probe).toEqual({ gcloudAvailable: true, adcReady: true, adcPath: adcFile });
+  });
+
+  it('换取 Token 触发 fetch failed 时展开底层 cause 并附带 WSL2 / 代理排查提示', async () => {
+    let openedUrl = '';
+    const failingFetch: FetchLike = async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect ETIMEDOUT 142.250.72.10:443'), { code: 'ETIMEDOUT' }),
+      });
+    };
+
+    const handle = await startGoogleLoopbackOAuth({
+      kind: 'google-drive',
+      clientId: 'demo-client.apps.googleusercontent.com',
+      isWsl: true,
+      openExternal: async (url) => {
+        openedUrl = url;
+        return true;
+      },
+      fetchImpl: failingFetch,
+    });
+    cleanups.push(() => handle.cancel());
+
+    const authParsed = new URL(openedUrl);
+    const redirectUri = authParsed.searchParams.get('redirect_uri')!;
+    const state = authParsed.searchParams.get('state')!;
+
+    const rejectPromise = handle.promise.catch((err: unknown) => err);
+    const cbRes = await fetch(`${redirectUri}?code=auth_code_fail&state=${encodeURIComponent(state)}`);
+    expect(cbRes.status).toBe(200);
+    const html = await cbRes.text();
+    expect(html).toContain('Halo · 授权未完成');
+    expect(html).toContain('ETIMEDOUT');
+    expect(html).toContain('WSL2');
+
+    const rejected = await rejectPromise;
+    expect(rejected).toBeInstanceOf(Error);
+    expect((rejected as Error).message).toContain('ETIMEDOUT');
+    expect((rejected as Error).message).toContain('WSL2');
+
+    const nonWslMsg = formatGoogleAuthNetworkError(
+      new TypeError('fetch failed', { cause: Object.assign(new Error('ECONNRESET'), { code: 'ECONNRESET' }) }),
+      false,
+    );
+    expect(nonWslMsg).toContain('ECONNRESET');
+    expect(nonWslMsg).toContain('http.proxy');
   });
 });

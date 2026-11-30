@@ -53,6 +53,98 @@ const VENDOR_CARDS: readonly {
   { kind: 'webdav', titleKey: 'storage.kind.webdav', descKey: 'storage.card.webdavDesc' },
 ];
 
+const GOOGLE_CREDENTIALS_URL = 'https://console.cloud.google.com/apis/credentials';
+const GOOGLE_DRIVE_API_URL = 'https://console.cloud.google.com/apis/library/drive.googleapis.com';
+const GOOGLE_GCS_API_URL = 'https://console.cloud.google.com/apis/library/storage-json.googleapis.com';
+
+/** 解析 Google Cloud Console 下载的 OAuth 客户端 JSON，提取 client_id 与 client_secret。 */
+function parseGoogleOAuthClientJson(raw: string): { clientId: string; clientSecret?: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      installed?: { client_id?: unknown; client_secret?: unknown };
+      web?: { client_id?: unknown; client_secret?: unknown };
+      client_id?: unknown;
+      client_secret?: unknown;
+    };
+    const cfg = parsed.installed ?? parsed.web ?? parsed;
+    if (!cfg || typeof cfg !== 'object') return null;
+    if (typeof cfg.client_id !== 'string' || !cfg.client_id.trim()) return null;
+    const clientSecret =
+      typeof cfg.client_secret === 'string' && cfg.client_secret.trim() ? cfg.client_secret.trim() : undefined;
+    return { clientId: cfg.client_id.trim(), ...(clientSecret ? { clientSecret } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+function GoogleOAuthGuidePopover({ kind }: { readonly kind: 'google-drive' | 'google-cloud-storage' }) {
+  const t = useT();
+  const steps = t(kind === 'google-drive' ? 'storage.auth.oauthGuideStepsGdrive' : 'storage.auth.oauthGuideStepsGcs')
+    .split('\n')
+    .filter(Boolean);
+  const apiUrl = kind === 'google-drive' ? GOOGLE_DRIVE_API_URL : GOOGLE_GCS_API_URL;
+  const apiLabel = t(kind === 'google-drive' ? 'storage.auth.enableDriveApi' : 'storage.auth.enableGcsApi');
+
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="remote-storage-oauth-help-toggle"
+          className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-accent-ink transition-colors hover:underline"
+        >
+          <QuestionIcon className="size-3 shrink-0" />
+          <span>{t('storage.auth.howToGet')}</span>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        sideOffset={6}
+        className="w-84 max-w-[calc(100vw-2rem)] p-3.5"
+        data-testid="remote-storage-oauth-help-popover"
+      >
+        <div className="flex flex-col gap-2.5">
+          <div className="text-[12.5px] leading-4 font-semibold text-ink">{t('storage.auth.oauthGuideTitle')}</div>
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-[11.5px] leading-relaxed text-ink-2">
+            {steps.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ol>
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-testid="remote-storage-open-credentials-btn"
+              onClick={() => postToHost({ type: 'openExternal', payload: { url: GOOGLE_CREDENTIALS_URL } })}
+              className="gap-1"
+            >
+              <span>{t('storage.auth.openCredentialsConsole')}</span>
+              <ExternalLinkIcon className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-testid="remote-storage-open-api-btn"
+              onClick={() => postToHost({ type: 'openExternal', payload: { url: apiUrl } })}
+              className="gap-1"
+            >
+              <span>{apiLabel}</span>
+              <ExternalLinkIcon className="size-3" />
+            </Button>
+          </div>
+          <p className="m-0 border-t border-line pt-2 text-[11px] leading-relaxed text-ink-3">
+            {t('storage.auth.oauthGuideNote')}
+          </p>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function RemoteStorageDialog({
   open,
   onOpenChange,
@@ -128,6 +220,54 @@ export function RemoteStorageDialog({
   const isAuthorizing = auth?.status === 'authorizing';
   const hasSavedClientId = Boolean(remoteStorages.googleOAuthConfigured || oauthClientId.trim());
   const canUseGcloud = Boolean(remoteStorages.gcloudAvailable || remoteStorages.gcloudAdcReady);
+
+  const handleOAuthClientIdChange = (raw: string): void => {
+    const parsed = parseGoogleOAuthClientJson(raw);
+    if (parsed) {
+      setOauthClientId(parsed.clientId);
+      if (parsed.clientSecret) {
+        setOauthClientSecret(parsed.clientSecret);
+      }
+      return;
+    }
+    setOauthClientId(raw);
+  };
+
+  const renderOAuthClientFields = (googleKind: 'google-drive' | 'google-cloud-storage') => (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center justify-between gap-2">
+          <Label htmlFor="rs-oauth-client-id" className="text-[11.5px] text-ink-2">
+            {t('storage.auth.clientIdLabel')}
+          </Label>
+          <GoogleOAuthGuidePopover kind={googleKind} />
+        </div>
+        <Input
+          id="rs-oauth-client-id"
+          size="sm"
+          data-testid="remote-storage-oauth-client-id"
+          value={oauthClientId}
+          onChange={(e) => handleOAuthClientIdChange(e.target.value)}
+          placeholder="xxxx.apps.googleusercontent.com"
+        />
+      </div>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor="rs-oauth-client-secret" className="text-[11.5px] text-ink-2">
+          {t('storage.auth.clientSecretLabel')}
+        </Label>
+        <Input
+          id="rs-oauth-client-secret"
+          type="password"
+          size="sm"
+          data-testid="remote-storage-oauth-client-secret"
+          value={oauthClientSecret}
+          onChange={(e) => setOauthClientSecret(e.target.value)}
+          placeholder={t('storage.auth.clientSecretPlaceholder')}
+        />
+      </div>
+      <p className="m-0 text-[11px] leading-relaxed text-ink-3">{t('storage.auth.clientIdHint')}</p>
+    </div>
+  );
 
   const startGoogleAuth = (method: 'oauth' | 'gcloud'): void => {
     if (!kind || !isGoogle) return;
@@ -378,36 +518,7 @@ export function RemoteStorageDialog({
                     {/* OAuth Client ID 浏览器直连授权 */}
                     {hasSavedClientId || !canUseGcloud ? (
                       <div className="flex flex-col gap-2.5">
-                        {!remoteStorages.googleOAuthConfigured || showOAuthConfig ? (
-                          <div className="flex flex-col gap-2">
-                            <div className="flex flex-col gap-1">
-                              <Label htmlFor="rs-oauth-client-id" className="text-[11.5px] text-ink-2">
-                                {t('storage.auth.clientIdLabel')}
-                              </Label>
-                              <Input
-                                id="rs-oauth-client-id"
-                                size="sm"
-                                data-testid="remote-storage-oauth-client-id"
-                                value={oauthClientId}
-                                onChange={(e) => setOauthClientId(e.target.value)}
-                                placeholder="xxxx.apps.googleusercontent.com"
-                              />
-                            </div>
-                            <div className="flex flex-col gap-1">
-                              <Label htmlFor="rs-oauth-client-secret" className="text-[11.5px] text-ink-2">
-                                {t('storage.auth.clientSecretLabel')}
-                              </Label>
-                              <Input
-                                id="rs-oauth-client-secret"
-                                type="password"
-                                size="sm"
-                                value={oauthClientSecret}
-                                onChange={(e) => setOauthClientSecret(e.target.value)}
-                                placeholder={t('storage.dialog.optionalPlaceholder')}
-                              />
-                            </div>
-                          </div>
-                        ) : null}
+                        {!remoteStorages.googleOAuthConfigured || showOAuthConfig ? renderOAuthClientFields(kind) : null}
 
                         <Button
                           type="button"
@@ -444,14 +555,8 @@ export function RemoteStorageDialog({
                     )}
 
                     {showOAuthConfig && canUseGcloud && !hasSavedClientId ? (
-                      <div className="flex flex-col gap-2 border-t border-line/60 pt-2.5">
-                        <Input
-                          size="sm"
-                          data-testid="remote-storage-oauth-client-id"
-                          value={oauthClientId}
-                          onChange={(e) => setOauthClientId(e.target.value)}
-                          placeholder="xxxx.apps.googleusercontent.com"
-                        />
+                      <div className="flex flex-col gap-2.5 border-t border-line/60 pt-2.5">
+                        {renderOAuthClientFields(kind)}
                         <Button
                           type="button"
                           variant="outline"

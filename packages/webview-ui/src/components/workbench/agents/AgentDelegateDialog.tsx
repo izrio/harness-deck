@@ -17,7 +17,7 @@ import {
 } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useT } from '@/i18n';
-import { activeAtToken, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
+import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
 import { useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
 import { Completion, type CompletionItem } from '../../Completion.tsx';
@@ -28,10 +28,7 @@ const SEARCH_DELAY_MS = 60;
 let nextDelegateSearchId = 600_000;
 
 function fileTriggerAt(text: string, caret: number): { readonly token: ActiveAtToken; readonly start: number } | undefined {
-  const before = text.slice(0, caret);
-  const line = before.slice(before.lastIndexOf('\n') + 1);
-  const token = activeAtToken(line);
-  return token ? { token, start: caret - token.prefix.length } : undefined;
+  return extractFileTrigger(text, caret);
 }
 
 function formatPickedMention(path: string): string {
@@ -201,6 +198,7 @@ export function AgentDelegateDialog({
                 data-testid={`agent-delegate-input-${agent.id}`}
                 rows={6}
                 value={prompt}
+                spellCheck={prompt.length < 4_000}
                 placeholder={t('wb.agents.delegatePromptPlaceholder')}
                 aria-label={t('wb.agents.delegatePromptPlaceholder')}
                 aria-autocomplete="list"

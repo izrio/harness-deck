@@ -1,6 +1,6 @@
 /**
  * ZCode 原生底层生命周期管理：
- * 查找本机 `zcode` 命令或 ZCode 桌面端内置的 `zcode.cjs`，以 `app-server --stdio` 模式启动进程，
+ * 查找本机 `zcode` CLI 运行时（显式配置时也支持 `.cjs`/`.js` 脚本），以 `app-server --stdio` 模式启动进程，
  * 接管 NDJSON 双向通信并挂载 `ZcodeController`。
  */
 import type { RuntimeStatus } from '@harness-deck/shared';

@@ -119,6 +119,62 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
   });
 
+  it('Google Drive 授权表单提供「如何获取？」指引浮窗并支持粘贴 OAuth 客户端 JSON 自动填入', () => {
+    render(<WorkbenchRightPanel />);
+    act(() => {
+      setRightPanelOpen(true);
+      setRightPanelTab('files');
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          remoteStorages: { items: [] },
+        }),
+      });
+    });
+    vscode.posted.length = 0;
+
+    fireEvent.click(screen.getByTestId('right-panel-files-add-storage'));
+    fireEvent.click(screen.getByTestId('remote-storage-card-google-drive'));
+
+    // 点击「如何获取？」打开获取步骤指引，并可快捷跳转 Google Cloud Console 凭据页
+    fireEvent.click(screen.getByTestId('remote-storage-oauth-help-toggle'));
+    expect(screen.getByTestId('remote-storage-oauth-help-popover')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('remote-storage-open-credentials-btn'));
+    expect(vscode.posted.at(-1)).toEqual({
+      type: 'openExternal',
+      payload: { url: 'https://console.cloud.google.com/apis/credentials' },
+    });
+
+    // 粘贴 Google Cloud Console 下载的客户端 JSON 时自动提取 client_id 与 client_secret
+    fireEvent.change(screen.getByTestId('remote-storage-oauth-client-id'), {
+      target: {
+        value: JSON.stringify({
+          installed: {
+            client_id: '12345.apps.googleusercontent.com',
+            client_secret: 'GOCSPX-demo-secret',
+          },
+        }),
+      },
+    });
+    expect((screen.getByTestId('remote-storage-oauth-client-id') as HTMLInputElement).value).toBe(
+      '12345.apps.googleusercontent.com',
+    );
+    expect((screen.getByTestId('remote-storage-oauth-client-secret') as HTMLInputElement).value).toBe(
+      'GOCSPX-demo-secret',
+    );
+
+    fireEvent.click(screen.getByTestId('remote-storage-oauth-btn'));
+    expect(vscode.posted.at(-1)).toEqual({
+      type: 'startRemoteStorageOAuth',
+      payload: {
+        kind: 'google-drive',
+        method: 'oauth',
+        clientId: '12345.apps.googleusercontent.com',
+        clientSecret: 'GOCSPX-demo-secret',
+      },
+    });
+  });
+
   it('远端文件列表支持预览、下载、删除与面包屑展示', () => {
     render(<WorkbenchRightPanel />);
     act(() => {

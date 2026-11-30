@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.20.1
+
+### 中文
+
+- **Google OAuth 与 WSL2 网络代理全面增强**：修复 Node 22 下 HTTPS 经 HTTP CONNECT 代理隧道失效（改用单套接字自定义 `Agent` 复用隧道），新增零依赖 SOCKS5（`socks5://` / `socks5h://`）代理隧道与 WSL2 自动只读探测 Windows 宿主机系统代理（支持 NAT / Mirrored、`NO_PROXY` / `ProxyOverride`、回环代理网关回退与 IPv4 回退），修复 `URLSearchParams` 请求体、IPv6 主机方括号与隧道交接异常守卫；Google Drive / GCS OAuth 回调与报错展示底层 `cause` 详情及代理/WSL2 排查提示。
+- **输入框大文本粘贴防卡死**：粘贴超过 12,000 字符或 200 行文本自动折叠为轻量附件胶囊（兼容图文混合粘贴、拦截纯空白大粘贴、标签页独立隔离，并在发送失败还原 `restoreDraft` 与编辑重发时保持折叠不灌回输入框）；草稿持久化加入长度上限与防抖落盘（卸载自动冲刷），大文本跳过 `height: auto` 全量重排并关闭拼写检查，有界化 `@` 文件提及扫描，优化消息气泡与弹窗大文本渲染性能。
+- **ZCode 桌面端误检隔离与无头登录修复**：移除自动回退 ZCode 桌面端 `resources/glm/zcode.cjs`，自动探测跳过 ZCode Electron 桌面客户端本体（覆盖 macOS / Windows 含 `Program Files (x86)` / Linux 与未打包目录），自动失效旧版桌面端缓存并修复跨平台 PATH 分隔符；兼容 ZCode v2 凭据及无头 Linux `ZCODE_CREDENTIAL_SECRET_FILE` 隔离登录检测。
+- **本地文件校验与界面细节修复**：支持工作区根目录含符号链接时的本地文件安全校验，优化远端存储 OAuth JSON 解析防御与工作区标签栏视觉样式。
+
+### English
+
+- **Google OAuth & WSL2 Proxy Reliability**: Fixed Node 22 HTTPS-over-HTTP CONNECT tunneling via single-socket custom `Agent` reuse, added zero-dependency SOCKS5 (`socks5://` / `socks5h://`) tunneling and automatic read-only Windows host proxy detection in WSL2 (supporting NAT/Mirrored modes, `NO_PROXY` / `ProxyOverride`, gateway IP fallback, and IPv4 fallback), and fixed `URLSearchParams` bodies, IPv6 host brackets, and tunnel handoff error guards; expanded Google Drive / GCS OAuth errors with `describeFetchError` details and WSL2/proxy troubleshooting hints.
+- **Large-Paste Freeze Prevention**: Automatically fold pastes over 12,000 chars or 200 lines into lightweight attachment chips (handling mixed image+text pastes, blocking giant whitespace pastes, preserving per-tab state, and folding large `restoreDraft` / edit-resend payloads); added capped debounced draft persistence with unmount flush, skipped `height: auto` reflows and spellcheck on large inputs, bounded `@` mention scanning, and hardened large-text rendering in user bubbles and dialogs.
+- **ZCode Desktop Exclusion & v2 Headless Auth**: Stopped auto-falling back to ZCode Desktop's bundled `resources/glm/zcode.cjs`, skipped ZCode Electron GUI binaries during PATH discovery across macOS, Windows (including `Program Files (x86)`), Linux, and unpacked layouts, invalidated stale ZCode Desktop environment cache entries, fixed cross-platform PATH splitting, and added ZCode v2 credential / headless Linux `ZCODE_CREDENTIAL_SECRET_FILE` auth isolation support.
+- **Workspace Symlink & UI Fixes**: Allowed symlinked workspace roots during local file security checks, hardened Google OAuth JSON parsing, and refined workspace tab styling.
+
 ## 0.20.0
 
 ### 中文

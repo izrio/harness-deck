@@ -475,6 +475,49 @@ export function postToHost(message: WebviewToHost): void {
   supervisor?.sendMessage(stamped);
 }
 
+/** 单条草稿持久化上限（字符数），防止大文本通过 vscode.setState 同步序列化阻塞 VS Code IPC。 */
+export const MAX_PERSISTED_DRAFT_CHARS = 32_768;
+const MAX_PERSISTED_DRAFT_TABS = 10;
+
+function sanitizePersistedState(state: PersistedState): PersistedState {
+  let draft = state.draft;
+  if (typeof draft === 'string' && draft.length > MAX_PERSISTED_DRAFT_CHARS) {
+    draft = undefined;
+  }
+
+  let drafts = state.drafts;
+  if (drafts) {
+    const entries = Object.entries(drafts);
+    let dirty = entries.length > MAX_PERSISTED_DRAFT_TABS;
+    if (!dirty) {
+      for (const [, value] of entries) {
+        if (typeof value !== 'string' || value.length > MAX_PERSISTED_DRAFT_CHARS) {
+          dirty = true;
+          break;
+        }
+      }
+    }
+    if (dirty) {
+      const nextDrafts: Record<string, string> = {};
+      for (const [key, value] of entries.slice(-MAX_PERSISTED_DRAFT_TABS)) {
+        if (typeof value === 'string' && value.length <= MAX_PERSISTED_DRAFT_CHARS) {
+          nextDrafts[key] = value;
+        }
+      }
+      drafts = nextDrafts;
+    }
+  }
+
+  if (draft === state.draft && drafts === state.drafts) {
+    return state;
+  }
+  return {
+    ...state,
+    draft,
+    ...(drafts !== undefined ? { drafts } : {}),
+  };
+}
+
 export function loadState(): PersistedState {
   const api = getVsCodeApi();
   if (api) {
@@ -489,13 +532,14 @@ export function loadState(): PersistedState {
 }
 
 export function saveState(patch: Partial<PersistedState>): void {
+  const next = sanitizePersistedState({ ...loadState(), ...patch });
   const api = getVsCodeApi();
   if (api) {
-    api.setState({ ...loadState(), ...patch });
+    api.setState(next);
     return;
   }
   try {
-    window.localStorage.setItem(MOBILE_STATE_KEY, JSON.stringify({ ...loadState(), ...patch }));
+    window.localStorage.setItem(MOBILE_STATE_KEY, JSON.stringify(next));
   } catch {
     // ignore storage errors
   }

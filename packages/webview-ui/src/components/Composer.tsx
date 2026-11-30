@@ -7,13 +7,13 @@ import type { CommandView, PromptImage } from '@harness-deck/shared';
 import { IMAGE_MEDIA_TYPES, MAX_IMAGES, type ImageMediaType } from '@harness-deck/shared/limits';
 import { registerLocalImage, showToast, useView } from '../store.ts';
 import { ImageThumb } from './Images.tsx';
-import { activeAtToken, formatFileMention, type ActiveAtToken } from '../mentions.ts';
-import { loadState, postToHost, saveState } from '../vscode.ts';
+import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../mentions.ts';
+import { loadState, MAX_PERSISTED_DRAFT_CHARS, postToHost, saveState } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
 import { Completion, type CompletionItem } from './Completion.tsx';
 import { ContextChips } from './ContextChips.tsx';
 import { ContextRing } from './ContextRing.tsx';
-import { AgentIcon, ArrowUpIcon, CloseIcon, PaperclipIcon, PlanIcon, StopIcon } from './icons.tsx';
+import { AgentIcon, ArrowUpIcon, CloseIcon, FileIcon, PaperclipIcon, PlanIcon, StopIcon } from './icons.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import { PermissionPicker } from './PermissionPicker.tsx';
 import { StatusDock } from './StatusDock.tsx';
@@ -21,6 +21,76 @@ import { ComposerFooter } from './ComposerFooter.tsx';
 import { useT } from '../i18n.ts';
 
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+/** 粘贴超过此字符数或行数时折叠为轻量附件胶囊，避免巨量文本塞入 textarea 导致 Chromium 排版与拼写检查卡死。 */
+export const LARGE_PASTE_CHAR_THRESHOLD = 12_000;
+export const LARGE_PASTE_LINE_THRESHOLD = 200;
+const DRAFT_SAVE_DEBOUNCE_MS = 250;
+const SPELLCHECK_MAX_CHARS = 4_000;
+
+interface PastedTextAttachment {
+  readonly id: string;
+  readonly text: string;
+  readonly lineCount: number;
+  readonly charCount: number;
+  readonly preview: string;
+}
+
+let pastedTextCounter = 0;
+const nextPastedTextId = () => `paste-${Date.now().toString(36)}-${(++pastedTextCounter).toString(36)}`;
+
+function countLinesFast(text: string): number {
+  let lines = 1;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) {
+    lines++;
+  }
+  return lines;
+}
+
+function isLargeText(text: string): boolean {
+  if (text.length >= LARGE_PASTE_CHAR_THRESHOLD) return true;
+  let lines = 1;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) {
+    lines++;
+    if (lines >= LARGE_PASTE_LINE_THRESHOLD) return true;
+  }
+  return false;
+}
+
+function shouldFoldLargePaste(text: string): boolean {
+  return isLargeText(text) && /\S/u.test(text);
+}
+
+function formatPastedSize(charCount: number): string {
+  if (charCount >= 1_000_000) return `${(charCount / 1_000_000).toFixed(1)} MB`;
+  if (charCount >= 1_000) return `${(charCount / 1_000).toFixed(1)} KB`;
+  return `${charCount} B`;
+}
+
+function buildPastedAttachment(raw: string): PastedTextAttachment {
+  const snippet = raw.slice(0, 160).replace(/\s+/gu, ' ').trim();
+  return {
+    id: nextPastedTextId(),
+    text: raw,
+    lineCount: countLinesFast(raw),
+    charCount: raw.length,
+    preview: raw.length > 160 ? `${snippet}…` : snippet,
+  };
+}
+
+/** 快速判断文本是否必然超过最大可视高度，命中时直接设 maxHeight 避免 height:auto 触发全量重排。 */
+function exceedsMaxHeightFast(text: string, maxHeightPx: number): boolean {
+  const approxMaxLines = Math.ceil(maxHeightPx / 18) + 2;
+  if (text.length >= Math.max(approxMaxLines * 200, 4_000)) return true;
+  let newlines = 0;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) {
+    newlines++;
+    if (newlines >= approxMaxLines) return true;
+  }
+  return false;
+}
 
 let imageCounter = 0;
 const nextImageId = () => `${Date.now().toString(36)}-${(++imageCounter).toString(36)}`;
@@ -60,12 +130,14 @@ export function matchCommands<T extends { readonly name: string }>(commands: rea
 }
 
 function triggerAt(text: string, caret: number): Trigger | undefined {
-  const before = text.slice(0, caret);
-  const command = /^\/(\S*)$/u.exec(before);
-  if (command) return { kind: 'command', query: command[1] ?? '' };
-  const line = before.slice(before.lastIndexOf('\n') + 1);
-  const token = activeAtToken(line);
-  return token ? { kind: 'file', token, start: caret - token.prefix.length } : undefined;
+  if (caret <= 0 || !text) return undefined;
+  const clampedCaret = Math.min(caret, text.length);
+  if (clampedCaret <= 256 && text.charCodeAt(0) === 47 /* '/' */) {
+    const command = /^\/(\S*)$/u.exec(text.slice(0, clampedCaret));
+    if (command) return { kind: 'command', query: command[1] ?? '' };
+  }
+  const file = extractFileTrigger(text, clampedCaret);
+  return file ? { kind: 'file', token: file.token, start: file.start } : undefined;
 }
 
 let nextRequestId = 0;
@@ -95,6 +167,9 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const tabKey = useView((s) => s.tabs.active);
   const [images, setImages] = useState<PromptImage[]>([]);
   const imageStash = useRef(new Map<string, PromptImage[]>());
+  const [pastedTexts, setPastedTexts] = useState<PastedTextAttachment[]>([]);
+  const pastedTextStash = useRef(new Map<string, PastedTextAttachment[]>());
+  const draftStash = useRef(new Map<string, string>());
   const [text, setText] = useState(() => loadState().draft ?? '');
   const draftOwner = useRef(tabKey);
   const [caret, setCaret] = useState(0);
@@ -107,20 +182,65 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const imageInputRef = useRef<HTMLInputElement>(null);
   const [inputHeight, setInputHeight] = useState<number | undefined>(() => loadState().inputHeight);
 
+  const latestTextRef = useRef(text);
+  latestTextRef.current = text;
+  const draftSavePendingRef = useRef(false);
+
   useEffect(() => {
-    saveState({ draft: text });
+    // 超过上限的大草稿不写入 vscode.setState，避免同步跨进程序列化拖死 VS Code；小草稿防抖保存
+    if (text.length > MAX_PERSISTED_DRAFT_CHARS) {
+      draftSavePendingRef.current = false;
+      saveState({ draft: undefined });
+      return;
+    }
+    if (!text) {
+      draftSavePendingRef.current = false;
+      saveState({ draft: '' });
+      return;
+    }
+    draftSavePendingRef.current = true;
+    const timer = setTimeout(() => {
+      draftSavePendingRef.current = false;
+      saveState({ draft: text });
+    }, DRAFT_SAVE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
   }, [text]);
+
+  useEffect(() => {
+    return () => {
+      if (!draftSavePendingRef.current) return;
+      draftSavePendingRef.current = false;
+      const latest = latestTextRef.current;
+      if (latest.length <= MAX_PERSISTED_DRAFT_CHARS) {
+        saveState({ draft: latest });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const previous = draftOwner.current;
     draftOwner.current = tabKey;
     if (!previous || previous === tabKey) return;
-    const { [tabKey]: next = '', ...rest } = loadState().drafts ?? {};
-    saveState({ drafts: text.trim() ? { ...rest, [previous]: text } : rest });
+    const hasPrevText = text.length > 0 && /\S/u.test(text);
+    if (hasPrevText) {
+      draftStash.current.set(previous, text);
+    } else {
+      draftStash.current.delete(previous);
+    }
+    const persistedDrafts = loadState().drafts ?? {};
+    const { [tabKey]: persistedNext = '', ...rest } = persistedDrafts;
+    const next = draftStash.current.get(tabKey) ?? persistedNext;
+    draftStash.current.delete(tabKey);
+    saveState({
+      drafts: hasPrevText && text.length <= MAX_PERSISTED_DRAFT_CHARS ? { ...rest, [previous]: text } : rest,
+    });
     setText(next);
     imageStash.current.set(previous, images);
     setImages(imageStash.current.get(tabKey) ?? []);
     imageStash.current.delete(tabKey);
+    pastedTextStash.current.set(previous, pastedTexts);
+    setPastedTexts(pastedTextStash.current.get(tabKey) ?? []);
+    pastedTextStash.current.delete(tabKey);
     setCaret(next.length);
   }, [tabKey]);
 
@@ -130,6 +250,11 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     const composerEl = composerRef.current;
     const max = Math.max(MAX_HEIGHT, inputHeight ?? 0);
     el.style.maxHeight = `${max}px`;
+    // 大文本必然超出最大可视高度：直接钳位到 max，跳过 height:auto 触发的 Blink 全量重排
+    if (exceedsMaxHeightFast(text, max)) {
+      el.style.height = `${max}px`;
+      return;
+    }
     const prevComposerHeight = composerEl?.offsetHeight ?? 0;
     const prevTextareaScrollTop = el.scrollTop;
     // 测量期间锁定外层输入卡片最小高度，避免 height:auto 临时收缩导致上方对话流滚动条被钳位上跳
@@ -196,6 +321,22 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
 
   useEffect(() => {
     if (prefill.n === 0) return;
+    if (shouldFoldLargePaste(prefill.text)) {
+      if (prefill.mode === 'restore') {
+        setPastedTexts((current) => [buildPastedAttachment(prefill.text), ...current]);
+      } else {
+        setPastedTexts([buildPastedAttachment(prefill.text)]);
+        setText('');
+        setCaret(0);
+      }
+      requestAnimationFrame(() => {
+        const el = ref.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      });
+      return;
+    }
     const current = ref.current?.value ?? '';
     const next = prefill.mode === 'restore' && current.trim() ? `${prefill.text}\n${current}` : prefill.text;
     setText(next);
@@ -345,11 +486,16 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
 
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
   const readOnly = session.subagentOf !== undefined || remoteReadOnly;
-  const canSend = connected && !readOnly && (text.trim().length > 0 || images.length > 0);
+  const hasText = text.length > 0 && /\S/u.test(text);
+  const canSend = connected && !readOnly && (hasText || pastedTexts.length > 0 || images.length > 0);
   const send = () => {
     if (!canSend) return;
-    postToHost({ type: 'sendMessage', payload: { text: text.trim(), includeActive, ...(images.length ? { images } : {}) } });
+    const trimmed = hasText ? text.trim() : '';
+    const outgoingParts = [...pastedTexts.map((p) => p.text), ...(trimmed ? [trimmed] : [])];
+    const outgoingText = outgoingParts.join('\n\n');
+    postToHost({ type: 'sendMessage', payload: { text: outgoingText, includeActive, ...(images.length ? { images } : {}) } });
     setText('');
+    setPastedTexts([]);
     setCaret(0);
     setImages([]);
     setToggledKey(undefined);
@@ -389,7 +535,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
 
   const syncCaret = () => setCaret(ref.current?.selectionStart ?? 0);
   const showStop = session.running && !readOnly;
-  const showSend = !showStop || text.trim().length > 0 || images.length > 0;
+  const showSend = !showStop || hasText || pastedTexts.length > 0 || images.length > 0;
 
   const isMobileRemote = useView((s) => s.clientSurface === 'mobile-web');
 
@@ -452,6 +598,34 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           data-testid="composer-resize"
         />
         <ContextChips active={active} included={includeActive} onToggle={() => active && setToggledKey(toggledKey === active.key ? undefined : active.key)} pinned={context.pinned} />
+        {pastedTexts.length ? (
+          <div className="composer__pasted flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="composer-pasted-texts">
+            {pastedTexts.map((item) => {
+              const sizeLabel = formatPastedSize(item.charCount);
+              return (
+                <span
+                  key={item.id}
+                  data-testid="pasted-text-chip"
+                  className="chip inline-flex h-6.5 max-w-full min-w-0 items-center gap-1.5 rounded-chip bg-field py-0.5 pr-1 pl-2 text-[11.5px] leading-4 text-ink-2 shadow-hairline"
+                  title={t('composer.pastedTextTitle', item.lineCount, sizeLabel, item.preview)}
+                >
+                  <FileIcon className="size-3 shrink-0 text-ink-3" />
+                  <span className="chip__label min-w-0 truncate font-mono leading-4">
+                    {t('composer.pastedText', item.lineCount, sizeLabel)}
+                  </span>
+                  <button
+                    type="button"
+                    className="chip__remove inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] text-ink-3 transition-colors duration-100 hover:bg-line/70 hover:text-ink"
+                    aria-label={t('composer.pastedTextRemove')}
+                    onClick={() => setPastedTexts((current) => current.filter((p) => p.id !== item.id))}
+                  >
+                    <CloseIcon className="size-3" />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        ) : null}
         {images.length ? (
           <div className="composer__images flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="composer-images">
             {images.map((image) => (
@@ -463,6 +637,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           ref={ref}
           className="composer__input block min-h-10 w-full resize-none border-0 bg-transparent px-2 pt-1.5 pb-1 text-ink outline-none leading-[1.5] placeholder:truncate placeholder:text-ink-3"
           value={text}
+          spellCheck={text.length < SPELLCHECK_MAX_CHARS}
           onChange={(event) => {
             setText(event.target.value);
             setCaret(event.target.selectionStart);
@@ -472,9 +647,19 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           onKeyDown={onKeyDown}
           onPaste={(event) => {
             const files = imageFiles(event.clipboardData.items);
-            if (files.length === 0) return;
-            if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
-            void addImages(files);
+            const pasted = event.clipboardData.getData('text/plain');
+            if (pasted && isLargeText(pasted)) {
+              event.preventDefault();
+              if (/\S/u.test(pasted)) {
+                setPastedTexts((current) => [...current, buildPastedAttachment(pasted)]);
+              }
+              if (files.length > 0) void addImages(files);
+              return;
+            }
+            if (files.length > 0) {
+              if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
+              void addImages(files);
+            }
           }}
           disabled={readOnly}
           placeholder={

@@ -200,7 +200,7 @@ import {
   updateProjectConfigsMap,
 } from '../projects/ProjectService.ts';
 import { fetchRemoteProviderModels, ProviderProxy } from '../providers/ProviderProxy.ts';
-import { createProxyAwareFetch, createProxyAwareWebSocket } from '../providers/proxyFetch.ts';
+import { createProxyAwareFetch, createProxyAwareWebSocket, describeFetchError } from '../providers/proxyFetch.ts';
 import {
   clearQuotaCacheFor,
   queryAntigravityQuota,
@@ -4050,7 +4050,7 @@ export function createHarnessHostRuntime(
                   openExternal: (url) => platform.openExternal(url),
                   fetchImpl,
                 })
-              : startGcloudAdcAuth({ kind });
+              : startGcloudAdcAuth({ kind, env: processEnv() });
 
           activeGoogleAuthHandle = handle;
           const result = await handle.promise;
@@ -4085,7 +4085,7 @@ export function createHarnessHostRuntime(
           post({ type: 'toast', payload: { level: 'info', text: t('storage.authSucceeded', saved.name) } });
         } catch (error) {
           activeGoogleAuthHandle = undefined;
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           if (detail === 'Authorization cancelled') {
             setRemoteStorageAuthState({ status: 'idle' });
             return;
@@ -4115,7 +4115,7 @@ export function createHarnessHostRuntime(
           });
           post({ type: 'toast', payload: { level: 'info', text: t('storage.testOk', config.name) } });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'remoteFileActionDone',
             payload: { storageId: message.payload.id, action: 'test', ok: false, message: detail },
@@ -4149,7 +4149,7 @@ export function createHarnessHostRuntime(
             },
           });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'remoteFilesListed',
             payload: { requestId, storageId, dirPath: dirPath ?? '', breadcrumbs: [], items: [], error: detail },
@@ -4189,7 +4189,7 @@ export function createHarnessHostRuntime(
             }),
           });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'diffContent',
             payload: { path: remotePath, title: name, kind: 'cannotPreview', message: t('storage.previewFailed', detail) },
@@ -4245,7 +4245,7 @@ export function createHarnessHostRuntime(
           });
           post({ type: 'toast', payload: { level: 'info', text: t('storage.downloaded', safeName, destDir) } });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'remoteFileActionDone',
             payload: { storageId, action: 'download', ok: false, message: detail },
@@ -4296,7 +4296,7 @@ export function createHarnessHostRuntime(
           });
           post({ type: 'toast', payload: { level: 'info', text: t('storage.uploaded', uploadList.length) } });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'remoteFileActionDone',
             payload: { storageId, action: 'upload', ok: false, message: detail },
@@ -4322,7 +4322,7 @@ export function createHarnessHostRuntime(
           });
           post({ type: 'toast', payload: { level: 'info', text: t('storage.fileDeleted', name) } });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'remoteFileActionDone',
             payload: { storageId, action: 'delete', ok: false, message: detail },
@@ -4348,7 +4348,7 @@ export function createHarnessHostRuntime(
           });
           post({ type: 'toast', payload: { level: 'info', text: t('storage.folderCreated', name) } });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           post({
             type: 'remoteFileActionDone',
             payload: { storageId, action: 'mkdir', ok: false, message: detail },

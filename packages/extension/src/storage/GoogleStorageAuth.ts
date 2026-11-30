@@ -10,7 +10,7 @@ import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { FetchLike } from '../providers/proxyFetch.ts';
+import { describeFetchError, isWslEnvironment, type FetchLike } from '../providers/proxyFetch.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -18,6 +18,21 @@ const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v2/userinfo';
 const OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
+const OAUTH_TOKEN_FETCH_TIMEOUT_MS = 20_000;
+const OAUTH_USERINFO_FETCH_TIMEOUT_MS = 10_000;
+
+const NETWORK_ERROR_RE =
+  /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|EPIPE|TLS|SSL|socket|proxy|socks5|timeout|timed out/iu;
+
+/** 展开 Google OAuth 请求异常的真实底层原因，并针对 WSL2 / 代理环境附带可操作排查提示。 */
+export function formatGoogleAuthNetworkError(err: unknown, inWsl = isWslEnvironment()): string {
+  const detail = describeFetchError(err);
+  if (!NETWORK_ERROR_RE.test(detail)) return detail;
+  const hint = inWsl
+    ? '（WSL2 下请确认 Windows 代理已开启「允许局域网连接」或在 VS Code 设置 http.proxy / WSL2 mirrored 网络）'
+    : '（无法连接 Google 授权接口，请检查网络或配置 VS Code http.proxy / HTTPS_PROXY 代理）';
+  return `${detail} ${hint}`;
+}
 
 export const GOOGLE_OAUTH_CLIENT_ID_KEY = 'harnessDeck.remoteStorage.googleClientId';
 export const GOOGLE_OAUTH_CLIENT_SECRET_KEY = 'harnessDeck.remoteStorage.googleClientSecret';
@@ -148,6 +163,8 @@ export async function startGoogleLoopbackOAuth(options: {
   readonly tokenEndpoint?: string;
   readonly userinfoEndpoint?: string;
   readonly timeoutMs?: number;
+  readonly tokenFetchTimeoutMs?: number;
+  readonly isWsl?: boolean;
 }): Promise<ActiveGoogleAuthHandle> {
   const clientId = options.clientId.trim();
   if (!clientId) {
@@ -247,6 +264,7 @@ export async function startGoogleLoopbackOAuth(options: {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: form.toString(),
+          signal: AbortSignal.timeout(options.tokenFetchTimeoutMs ?? OAUTH_TOKEN_FETCH_TIMEOUT_MS),
         });
         const tokenJson = (await tokenRes.json().catch(() => ({}))) as Record<string, unknown>;
         if (!tokenRes.ok || typeof tokenJson.access_token !== 'string') {
@@ -265,6 +283,7 @@ export async function startGoogleLoopbackOAuth(options: {
           const infoRes = await options.fetchImpl(options.userinfoEndpoint ?? GOOGLE_USERINFO_ENDPOINT, {
             method: 'GET',
             headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(OAUTH_USERINFO_FETCH_TIMEOUT_MS),
           });
           if (infoRes.ok) {
             const info = (await infoRes.json().catch(() => ({}))) as Record<string, unknown>;
@@ -297,10 +316,10 @@ export async function startGoogleLoopbackOAuth(options: {
           ...(email ? { email } : {}),
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const detail = formatGoogleAuthNetworkError(err, options.isWsl);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(renderCallbackHtml(false, msg));
-        finishErr(err instanceof Error ? err : new Error(msg));
+        res.end(renderCallbackHtml(false, `连接 Google 授权服务失败：${detail}`));
+        finishErr(new Error(detail, { cause: err }));
       }
     })();
   });
@@ -352,6 +371,7 @@ export async function startGoogleLoopbackOAuth(options: {
 export function startGcloudAdcAuth(options: {
   readonly kind: GoogleStorageAuthKind;
   readonly adcPath?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }): ActiveGoogleAuthHandle {
   const adcPath = options.adcPath ?? resolveDefaultGcloudAdcPath();
   let child: ChildProcess | undefined;
@@ -371,6 +391,7 @@ export function startGcloudAdcAuth(options: {
 
     await new Promise<void>((resolveProc, rejectProc) => {
       const proc = spawn('gcloud', ['auth', 'application-default', 'login', `--scopes=${scopes}`], {
+        ...(options.env ? { env: options.env } : {}),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });

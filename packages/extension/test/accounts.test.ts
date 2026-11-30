@@ -24,8 +24,11 @@ import {
   clearAccountCredentials,
   codebuddyAuthDir,
   codebuddyInternetEnvForRegion,
+  ensureZcodeManagedSecretFile,
+  isHeadlessLinuxCredentialEnv,
   prepareAccountLaunchPatch,
   removeIsolatedAccountData,
+  resolveZcodeCredentialsPath,
   switchAntigravityCredentialSlot,
   switchCodebuddyCredentialSlot,
   syncActiveAntigravitySlotFromDisk,
@@ -816,6 +819,166 @@ describe('AccountIsolation & AccountInspector', () => {
       assert.equal(keyringQuota.status, 'authenticated');
       assert.equal(keyringQuota.identity, 'keyring@gmail.com');
       assert.equal(keyringQuota.quota?.windows[0]?.remainingPercent, 42);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-provisions ZCode managed credential secret on headless Linux, inspects v2 credentials, and respects existing sources', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-accounts-zcode-'));
+    try {
+      const fakeHome = join(root, 'home');
+      const storageRoot = join(root, 'storage');
+      const secrets = memorySecrets();
+
+      // 1. 环境判定：仅无头 Linux（缺 DBUS / 无图形界面 / SSH / 容器 / WSL）触发
+      assert.equal(
+        isHeadlessLinuxCredentialEnv(
+          { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+          'linux',
+          'Linux 6.8.0-generic',
+        ),
+        false,
+      );
+      assert.equal(isHeadlessLinuxCredentialEnv({ DISPLAY: ':0' }, 'linux', 'Linux 6.8.0-generic'), true);
+      assert.equal(
+        isHeadlessLinuxCredentialEnv(
+          { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+          'linux',
+          'Linux 6.8.0-generic',
+        ),
+        true,
+      );
+      assert.equal(
+        isHeadlessLinuxCredentialEnv(
+          { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', SSH_CONNECTION: '1 2 3 4' },
+          'linux',
+          'Linux 6.8.0-generic',
+        ),
+        true,
+      );
+      assert.equal(isHeadlessLinuxCredentialEnv({}, 'darwin'), false);
+      assert.equal(isHeadlessLinuxCredentialEnv({}, 'win32'), false);
+
+      // 2. Linux 桌面环境不自动创建密钥文件
+      const desktopPatch = await prepareAccountLaunchPatch({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: {
+          HOME: fakeHome,
+          DISPLAY: ':0',
+          DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+        },
+        secrets,
+        platform: 'linux',
+        procVersion: 'Linux 6.8.0-generic',
+      });
+      assert.equal(desktopPatch.env.ZCODE_CREDENTIAL_SECRET_FILE, undefined);
+
+      // 3. 无头 Linux 自动创建 0600 密钥文件，并保持幂等不覆写
+      const headlessEnv = { HOME: fakeHome };
+      const firstPatch = await prepareAccountLaunchPatch({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: headlessEnv,
+        secrets,
+        platform: 'linux',
+        procVersion: 'Linux 6.8.0-generic',
+      });
+      const secretPath = firstPatch.env.ZCODE_CREDENTIAL_SECRET_FILE;
+      assert.equal(secretPath, join(fakeHome, '.zcode', 'v2', 'credential-secret'));
+      const firstSecret = await readFile(secretPath!, 'utf8');
+      assert.ok(Buffer.byteLength(firstSecret, 'utf8') >= 32 && Buffer.byteLength(firstSecret, 'utf8') <= 4096);
+      if (process.platform !== 'win32') {
+        const info = await stat(secretPath!);
+        assert.equal(info.mode & 0o077, 0);
+      }
+
+      const secondPatch = await prepareAccountLaunchPatch({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: headlessEnv,
+        secrets,
+        platform: 'linux',
+        procVersion: 'Linux 6.8.0-generic',
+      });
+      assert.equal(secondPatch.env.ZCODE_CREDENTIAL_SECRET_FILE, secretPath);
+      assert.equal(await readFile(secretPath!, 'utf8'), firstSecret);
+
+      // 4. 用户已显式配置 ZCODE_CREDENTIAL_SECRET 时绝不同时注入 ZCODE_CREDENTIAL_SECRET_FILE
+      const explicitSecretPatch = await prepareAccountLaunchPatch({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: { HOME: fakeHome, ZCODE_CREDENTIAL_SECRET: 'user-managed-secret-at-least-32-bytes-long' },
+        secrets,
+        platform: 'linux',
+        procVersion: 'Linux 6.8.0-generic',
+      });
+      assert.equal(explicitSecretPatch.env.ZCODE_CREDENTIAL_SECRET_FILE, undefined);
+
+      // 5. 已有系统钥匙串凭据（credential-source=os 或 enc:v2:os:）时不切换为受管密钥文件
+      const osHome = join(root, 'os-home');
+      await mkdir(join(osHome, '.zcode', 'v2'), { recursive: true });
+      await writeFile(join(osHome, '.zcode', 'v2', 'credential-source'), 'os\n', 'utf8');
+      assert.equal(
+        await ensureZcodeManagedSecretFile({
+          env: { HOME: osHome },
+          platform: 'linux',
+          procVersion: 'Linux 6.8.0-generic',
+        }),
+        undefined,
+      );
+
+      // 6. ZCode v2 凭据状态探测与退出清理（保留 credential-secret）
+      const unauth = await inspectOfficialAccount({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: headlessEnv,
+        secrets,
+      });
+      assert.equal(unauth.status, 'unauthenticated');
+
+      const credsPath = await resolveZcodeCredentialsPath(headlessEnv);
+      await writeFile(
+        credsPath,
+        JSON.stringify({
+          'oauth:bigmodel:access_token': 'enc:v2:env:0123456789abcdef01234567:cipher',
+          zcodejwttoken: 'enc:v2:env:0123456789abcdef01234567:jwt',
+        }),
+        'utf8',
+      );
+      const authed = await inspectOfficialAccount({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: headlessEnv,
+        secrets,
+      });
+      assert.equal(authed.status, 'authenticated');
+      assert.equal(authed.plan, 'BigModel');
+      assert.equal(authed.hasSecret, true);
+
+      await clearAccountCredentials({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: headlessEnv,
+        secrets,
+      });
+      const afterLogout = await inspectOfficialAccount({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        baseEnv: headlessEnv,
+        secrets,
+      });
+      assert.equal(afterLogout.status, 'unauthenticated');
+      assert.equal(await readFile(secretPath!, 'utf8'), firstSecret);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

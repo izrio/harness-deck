@@ -7,7 +7,7 @@
  * - 不主动刷新会破坏 CLI 自身 token rotation 的 OAuth 凭据。
  */
 import { readFile, stat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { AccountAuthStatus, AccountConfig, QuotaView } from '@harness-deck/shared';
 import { queryClaudeQuota } from '../claude/quota.ts';
 import type { SecretStore } from '../host/HostPlatform.ts';
@@ -31,6 +31,7 @@ import {
   readAntigravityDiskTokenRaw,
   readCodebuddyDiskAuthSnapshot,
   resolveUserHome,
+  resolveZcodeCredentialsPath,
 } from './AccountIsolation.ts';
 
 export interface AccountInspectionResult {
@@ -618,19 +619,88 @@ async function inspectDsh(params: {
 }
 
 async function inspectZcode(env: Readonly<Record<string, string | undefined>>): Promise<AccountInspectionResult> {
+  const credentialsPath = await resolveZcodeCredentialsPath(env);
+  const v2Dir = dirname(credentialsPath);
+  const credentials = await readJsonFile(credentialsPath);
+  if (credentials) {
+    const present = (key: string): boolean => {
+      const val = credentials[key];
+      return typeof val === 'string' && val.trim().length > 0;
+    };
+    const keys = Object.keys(credentials).filter((k) => present(k));
+    const hasBigModelOAuth = present('oauth:bigmodel:access_token');
+    const hasZaiOAuth = present('oauth:zai:access_token') || present('oauth:zai_cn:access_token');
+    const hasJwt = present('zcodejwttoken');
+    const codingPlanKeys = keys.filter(
+      (k) => k.startsWith('account-provider:coding-plan:') && k.endsWith(':api-key'),
+    );
+    const hasBigModelKey = codingPlanKeys.some((k) => k.includes('bigmodel'));
+    const hasZaiKey = codingPlanKeys.some((k) => k.includes('zai'));
+    if (hasBigModelOAuth || hasZaiOAuth || hasJwt || codingPlanKeys.length > 0) {
+      const plan =
+        hasBigModelOAuth && hasZaiOAuth
+          ? 'BigModel / Z.AI'
+          : hasBigModelOAuth
+            ? 'BigModel'
+            : hasZaiOAuth
+              ? 'Z.AI'
+              : hasBigModelKey
+                ? 'BigModel · API Key'
+                : hasZaiKey
+                  ? 'Z.AI · API Key'
+                  : codingPlanKeys.length > 0
+                    ? 'Coding Plan · API Key'
+                    : 'ZCode';
+      return {
+        status: 'authenticated',
+        plan,
+        hasSecret: true,
+      };
+    }
+  }
+
+  const providerConfigPath =
+    env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE?.trim()
+      ? resolve(env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE.trim())
+      : join(v2Dir, 'provider_config.json');
+  const providerConfig = await readJsonFile(providerConfigPath);
+  const rules = rec(rec(providerConfig?.config)?.providerConfigRules)?.providerRules;
+  if (providerConfig?.schemaVersion === 1 && Array.isArray(rules)) {
+    const hasUsablePersonalProvider = rules.some((raw) => {
+      const rule = rec(raw);
+      const cfg = rec(rule?.config);
+      const access = rec(cfg?.access);
+      return (
+        rule?.enabled !== false &&
+        cfg?.visibility !== 'hidden' &&
+        typeof access?.apiKey === 'string' &&
+        access.apiKey.trim().length > 0
+      );
+    });
+    if (hasUsablePersonalProvider) {
+      return {
+        status: 'authenticated',
+        plan: 'API Key',
+        hasSecret: true,
+      };
+    }
+  }
+
+  // 兼容旧版 ~/.zcode/auth.json
   const home = resolveUserHome(env);
-  const zcodeDir = join(home, '.zcode');
-  const exists = await pathExists(zcodeDir);
-  if (!exists) return { status: 'unauthenticated' };
-  const auth = await readJsonFile(join(zcodeDir, 'auth.json'));
-  const identity =
-    (typeof auth?.email === 'string' && auth.email.trim()) ||
-    (typeof auth?.username === 'string' && auth.username.trim()) ||
-    undefined;
-  return {
-    status: auth ? 'authenticated' : 'unknown',
-    ...(identity ? { identity } : {}),
-  };
+  const auth = await readJsonFile(join(home, '.zcode', 'auth.json'));
+  if (auth) {
+    const identity =
+      (typeof auth.email === 'string' && auth.email.trim()) ||
+      (typeof auth.username === 'string' && auth.username.trim()) ||
+      undefined;
+    return {
+      status: 'authenticated',
+      ...(identity ? { identity } : {}),
+    };
+  }
+
+  return { status: 'unauthenticated' };
 }
 
 /** 探测指定官方账号的登录状态、脱敏身份、套餐与可选额度。 */

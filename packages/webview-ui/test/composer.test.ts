@@ -6,6 +6,8 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
 import type { HostSnapshot, HostToWebview } from '@harness-deck/shared';
+import { activeAtToken, extractFileTrigger, splitMentions } from '../src/mentions.ts';
+import type { PersistedState } from '../src/vscode.ts';
 
 const posted: { type: string; payload: unknown }[] = [];
 /** Webview 保存的状态（草稿等）；每个用例之后清掉。 */
@@ -218,6 +220,193 @@ describe('输入框', () => {
     expect(observedMinHeightsDuringAuto).toEqual(['168px']);
     expect(card.style.minHeight).toBe('');
     expect(box.style.height).toBe('44px');
+  });
+
+  it('粘贴超长文本时折叠为轻量附件胶囊，不撑爆 textarea 或 vscode.setState，发送时完整拼接内容', () => {
+    render(createElement(Composer));
+    host({
+      type: 'snapshot',
+      payload: snapshot({
+        tabs: {
+          items: [
+            { key: 't1', title: '会话一', running: false },
+            { key: 't2', title: '会话二', running: false },
+          ],
+          active: 't1',
+        },
+      }),
+    });
+
+    const box = input();
+    const hugeLog = Array.from({ length: 260 }, (_, idx) => `2026-11-30 line-${idx} ${'x'.repeat(60)}`).join('\n');
+    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: { items: unknown[]; types: string[]; getData: (type: string) => string };
+    };
+    Object.defineProperty(pasteEvent, 'clipboardData', {
+      value: {
+        items: [],
+        types: ['text/plain'],
+        getData: (type: string) => (type === 'text/plain' ? hugeLog : ''),
+      },
+    });
+
+    fireEvent(box, pasteEvent);
+    expect(pasteEvent.defaultPrevented).toBe(true);
+    expect(box.value).toBe('');
+    const chip = screen.getByTestId('pasted-text-chip');
+    expect(chip.textContent).toContain('260');
+
+    // 切标签后不串页，切回后自动恢复大文本胶囊
+    host({
+      type: 'tabs',
+      payload: {
+        items: [
+          { key: 't1', title: '会话一', running: false },
+          { key: 't2', title: '会话二', running: false },
+        ],
+        active: 't2',
+      },
+    });
+    expect(screen.queryByTestId('pasted-text-chip')).toBeNull();
+    host({
+      type: 'tabs',
+      payload: {
+        items: [
+          { key: 't1', title: '会话一', running: false },
+          { key: 't2', title: '会话二', running: false },
+        ],
+        active: 't1',
+      },
+    });
+    expect(screen.getByTestId('pasted-text-chip')).toBeTruthy();
+
+    // 附带一句说明并发送，完整发送粘贴正文 + 说明并清空胶囊
+    fireEvent.change(box, { target: { value: '请分析这份日志' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(posted.at(-1)).toMatchObject({
+      type: 'sendMessage',
+      payload: { text: `${hugeLog}\n\n请分析这份日志` },
+    });
+    expect(screen.queryByTestId('pasted-text-chip')).toBeNull();
+    expect(box.value).toBe('');
+  });
+
+  it('超大草稿直接进入 textarea 时跳过 height:auto 全量重排、关闭拼写检查且不写入 vscode.setState', () => {
+    render(createElement(Composer));
+    host({ type: 'snapshot', payload: snapshot() });
+
+    const box = input();
+    let scrollHeightReads = 0;
+    Object.defineProperty(box, 'scrollHeight', {
+      configurable: true,
+      get: () => {
+        scrollHeightReads += 1;
+        return 9999;
+      },
+    });
+
+    const hugeDraft = 'A'.repeat(100_000);
+    fireEvent.change(box, { target: { value: hugeDraft, selectionStart: hugeDraft.length } });
+
+    expect(scrollHeightReads).toBe(0);
+    expect(box.style.height).toBe('200px');
+    expect(box.getAttribute('spellcheck')).toBe('false');
+    expect((state as PersistedState | undefined)?.draft).toBeUndefined();
+  });
+
+  it('mentions 工具在超大单行文本下保持有界扫描与正确匹配', () => {
+    const hugeLine = `${'a'.repeat(300_000)} @src/app.ts`;
+    expect(activeAtToken(hugeLine)).toEqual({ prefix: '@src/app.ts', query: 'src/app.ts', quoted: false });
+    expect(extractFileTrigger(hugeLine, hugeLine.length)).toEqual({
+      token: { prefix: '@src/app.ts', query: 'src/app.ts', quoted: false },
+      start: hugeLine.length - '@src/app.ts'.length,
+    });
+
+    const hugeQuoted = `${'b'.repeat(100_000)} @"my folder/file.ts`;
+    expect(activeAtToken(hugeQuoted)).toEqual({
+      prefix: '@"my folder/file.ts',
+      query: 'my folder/file.ts',
+      quoted: true,
+    });
+
+    // 邮箱地址里的 @ 不应误触发文件引用
+    expect(activeAtToken('contact user@example.com')).toBeUndefined();
+    // 超过 50,000 字符的大文本直接透传，避免对话气泡全量正则切分卡顿
+    const hugeMessage = `${'@foo.ts '.repeat(10_000)}`;
+    expect(splitMentions(hugeMessage)).toEqual([{ kind: 'text', text: hugeMessage }]);
+  });
+
+  it('防抖期间卸载组件会冲刷草稿，且空白大粘贴、图文混合大粘贴与 restoreDraft 大文本均安全处理', () => {
+    const view = render(createElement(Composer));
+    host({ type: 'snapshot', payload: snapshot() });
+
+    const box = input();
+    // 1. 250ms 防抖未到前卸载组件，草稿仍会被冲刷持久化
+    fireEvent.change(box, { target: { value: '未落盘草稿', selectionStart: 5 } });
+    view.unmount();
+    expect((state as PersistedState | undefined)?.draft).toBe('未落盘草稿');
+
+    // 重新挂载测试粘贴与还原边界
+    state = undefined;
+    render(createElement(Composer));
+    host({ type: 'snapshot', payload: snapshot() });
+    const box2 = input();
+
+    // 2. 纯空白 250 行粘贴：阻止撑爆 textarea，且不生成无意义附件胶囊、不激活发送按钮
+    const blankPaste = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: { items: unknown[]; types: string[]; getData: (type: string) => string };
+    };
+    Object.defineProperty(blankPaste, 'clipboardData', {
+      value: {
+        items: [],
+        types: ['text/plain'],
+        getData: (type: string) => (type === 'text/plain' ? '\n'.repeat(250) : ''),
+      },
+    });
+    fireEvent(box2, blankPaste);
+    expect(blankPaste.defaultPrevented).toBe(true);
+    expect(box2.value).toBe('');
+    expect(screen.queryByTestId('pasted-text-chip')).toBeNull();
+    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 3. 图文混合大粘贴（带图片项 + 超长文本）：同样折叠超长文本，避免绕过折叠撑爆 textarea
+    const hugeMixed = `mixed-content-${'z'.repeat(15_000)}`;
+    const fakeImgFile = new File([new Uint8Array([1, 2, 3])], 'clip.png', { type: 'image/png' });
+    const mixedPaste = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: { items: unknown[]; types: string[]; getData: (type: string) => string };
+    };
+    Object.defineProperty(mixedPaste, 'clipboardData', {
+      value: {
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => fakeImgFile }],
+        types: ['Files', 'text/plain'],
+        getData: (type: string) => (type === 'text/plain' ? hugeMixed : ''),
+      },
+    });
+    fireEvent(box2, mixedPaste);
+    expect(mixedPaste.defaultPrevented).toBe(true);
+    expect(box2.value).toBe('');
+    expect(screen.getAllByTestId('pasted-text-chip')).toHaveLength(1);
+
+    // 移除现有胶囊后测试 restoreDraft 大文本：还原为胶囊且保留用户新输入的短文字
+    fireEvent.click(screen.getByRole('button', { name: '移除粘贴文本' }));
+    expect(screen.queryByTestId('pasted-text-chip')).toBeNull();
+    fireEvent.change(box2, { target: { value: '补充说明' } });
+
+    const failedHugeText = `failed-huge-${'m'.repeat(14_000)}`;
+    host({ type: 'restoreDraft', payload: { text: failedHugeText } });
+    expect(box2.value).toBe('补充说明');
+    expect(screen.getAllByTestId('pasted-text-chip')).toHaveLength(1);
+    fireEvent.keyDown(box2, { key: 'Enter' });
+    expect(posted.at(-1)).toMatchObject({
+      type: 'sendMessage',
+      payload: { text: `${failedHugeText}\n\n补充说明` },
+    });
+
+    // 4. 编辑重发（replace 模式）带超大文本时同样折叠进胶囊而不灌入 textarea
+    const resendHuge = `resend-huge-${'k'.repeat(14_000)}`;
+    act(() => store.requestPrefill(resendHuge, 'replace'));
+    expect(box2.value).toBe('');
+    expect(screen.getAllByTestId('pasted-text-chip')).toHaveLength(1);
   });
 });
 

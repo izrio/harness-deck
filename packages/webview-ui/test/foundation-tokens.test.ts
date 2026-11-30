@@ -48,4 +48,8 @@ describe('beautifului-foundation 设计令牌', () => {
     expect(dark).toContain('--canvas: oklch(0.222 0.008 264);');
     expect(dark).toContain('--surface: oklch(0.258 0.01 266);');
   });
+
+  it('全局 :focus-visible 声明位于 @layer base 内，避免覆盖 Tailwind 工具类造成双蓝框', () => {
+    expect(css).toMatch(/@layer base\s*\{\s*:focus-visible\s*\{/u);
+  });
 });

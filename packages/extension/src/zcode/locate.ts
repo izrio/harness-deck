@@ -1,14 +1,18 @@
 /**
- * 查找本机的 ZCode 运行时（CLI 可执行文件或 ZCode 桌面端内置的 `zcode.cjs`）：
- * 1. 设置项 `harnessDeck.zcode.path` 或环境变量 `ZCODE_BIN`
- * 2. PATH（以及 `~/.zcode/bin`、`~/.local/bin`）中的 `zcode` 命令
- * 3. ZCode 官方桌面客户端默认安装目录里的 `resources/glm/zcode.cjs`
+ * 查找本机的 ZCode CLI 运行时（`zcode-app-cli`）：
+ * 1. 设置项 `harnessDeck.zcode.path` 或环境变量 `ZCODE_BIN`（显式配置时同时支持 `.cjs`/`.js` 脚本）
+ * 2. PATH（以及 `~/.zcode/bin`、`~/.local/bin`）中的 `zcode` CLI 命令
+ *
+ * 注意：ZCode 桌面客户端（Electron 应用本体及内置 `resources/glm/zcode.cjs`）不支持直接作为独立
+ * `app-server --stdio` CLI 运行时启动且没有 CLI 版本信息；自动探测阶段必须跳过桌面端应用与内置脚本，
+ * 避免将其误判为“已安装但无版本”并导致运行时启动失败。
  */
 import { constants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { access, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
-import { locateExecutable, verifyExecutableFile } from '../runtime/locate.ts';
+import { dirname, join } from 'node:path';
+import { isWslWindowsExecutable, locateExecutable, verifyExecutableFile } from '../runtime/locate.ts';
+import { isWslEnvironment, isWslWindowsPath } from '../runtime/wsl.ts';
 
 export interface LocateZcodeOptions {
   readonly configuredPath?: string;
@@ -31,12 +35,64 @@ export type LocateZcodeResult =
       readonly extraEnv: Readonly<Record<string, string>>;
       /** 用于缓存校验与状态展示的目标文件路径（脚本路径或可执行文件路径）。 */
       readonly targetPath: string;
-      readonly source: 'setting' | 'path' | 'desktop';
+      readonly source: 'setting' | 'path';
     }
   | { readonly kind: 'notFound'; readonly configuredPathInvalid: boolean };
 
 function isNodeScript(filePath: string): boolean {
   return /\.(cjs|mjs|js)$/iu.test(filePath.trim());
+}
+
+/**
+ * 纯路径判断目标是否属于 ZCode 桌面端（Electron 应用包或内置 `resources/glm/zcode.cjs`），
+ * 用于跳过桌面端误检及清理旧版环境缓存。
+ */
+export function isZcodeDesktopAppPath(filePath: string): boolean {
+  const normalized = filePath.trim().replace(/\\/gu, '/');
+  if (!normalized) return false;
+  if (/(?:^|\/)ZCode\.app(?:\/|$)/iu.test(normalized)) return true;
+  if (/(?:^|\/)resources\/(?:glm|app)\/zcode\.cjs$/iu.test(normalized)) return true;
+  if (/(?:^|\/)(?:Programs|Program Files(?: \(x86\))?|opt|lib)\/ZCode\/zcode(?:\.exe)?$/iu.test(normalized)) return true;
+  return false;
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath, constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 判断候选可执行文件（含软链接目标）是否为 ZCode Electron 桌面客户端本体，
+ * 通过路径特征及同级 `resources/app.asar` / `resources/glm/zcode.cjs` 识别，避免误启动桌面 GUI。
+ */
+export async function isZcodeDesktopExecutable(filePath: string): Promise<boolean> {
+  if (isZcodeDesktopAppPath(filePath)) return true;
+  let resolved = filePath;
+  try {
+    resolved = await realpath(filePath);
+    if (resolved !== filePath && isZcodeDesktopAppPath(resolved)) return true;
+  } catch {
+    // 软链接无法解析时回退使用原始路径继续判断
+  }
+  const dir = dirname(resolved);
+  const desktopMarkers = [
+    join(dir, 'resources', 'app.asar'),
+    join(dir, 'resources', 'glm', 'zcode.cjs'),
+    join(dir, 'resources', 'app', 'zcode.cjs'),
+    join(dir, 'resources', 'app', 'package.json'),
+    join(dir, '..', 'Resources', 'app.asar'),
+    join(dir, '..', 'Resources', 'glm', 'zcode.cjs'),
+    join(dir, '..', 'Resources', 'app', 'zcode.cjs'),
+    join(dir, '..', 'Resources', 'app', 'package.json'),
+  ];
+  for (const marker of desktopMarkers) {
+    if (await pathExists(marker)) return true;
+  }
+  return false;
 }
 
 async function isReadableFile(filePath: string): Promise<boolean> {
@@ -72,49 +128,31 @@ export async function verifyZcodeTarget(
   return verified ? { mtimeMs: verified.mtimeMs, size: verified.size } : undefined;
 }
 
-function desktopScriptCandidates(platform: NodeJS.Platform, env: LocateZcodeOptions['env']): string[] {
-  const home = platform === 'win32' ? (env.HOME ?? env.USERPROFILE ?? homedir()) : (env.HOME ?? homedir());
-  if (platform === 'darwin') {
-    return [
-      '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs',
-      join(home, 'Applications/ZCode.app/Contents/Resources/glm/zcode.cjs'),
-      '/Applications/ZCode.app/Contents/Resources/app/zcode.cjs',
-    ];
-  }
-  if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA ?? join(home, 'AppData', 'Local');
-    const programFiles = env.ProgramFiles ?? 'C:\\Program Files';
-    return [
-      join(localAppData, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs'),
-      join(programFiles, 'ZCode', 'resources', 'glm', 'zcode.cjs'),
-    ];
-  }
-  return [
-    '/opt/ZCode/resources/glm/zcode.cjs',
-    '/opt/zcode/resources/glm/zcode.cjs',
-    '/usr/lib/zcode/resources/glm/zcode.cjs',
-    join(home, '.local', 'share', 'zcode', 'resources', 'glm', 'zcode.cjs'),
-  ];
+function zcodeCandidateNames(platform: NodeJS.Platform, env: LocateZcodeOptions['env']): string[] {
+  if (platform !== 'win32') return ['zcode'];
+  const extensions = (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((ext) => ext.trim().toLowerCase())
+    .filter(Boolean);
+  return extensions.map((ext) => `zcode${ext}`);
 }
 
-function augmentedEnvWithCommonDirs(env: LocateZcodeOptions['env'], platform: NodeJS.Platform): Record<string, string | undefined> {
+function searchDirsForZcode(env: LocateZcodeOptions['env'], platform: NodeJS.Platform): string[] {
   const home = platform === 'win32' ? (env.HOME ?? env.USERPROFILE ?? homedir()) : (env.HOME ?? homedir());
   const extraDirs =
     platform === 'win32'
       ? [join(home, '.zcode', 'bin')]
       : [join(home, '.zcode', 'bin'), join(home, '.local', 'bin')];
-  const key = platform === 'win32' && env.Path !== undefined && env.PATH === undefined ? 'Path' : 'PATH';
   const current = env.PATH ?? env.Path ?? '';
-  const parts = current.split(delimiter).filter(Boolean);
-  for (const dir of extraDirs.reverse()) {
-    if (!parts.includes(dir)) parts.unshift(dir);
-  }
-  return { ...env, [key]: parts.join(delimiter) };
+  const pathDelimiter = platform === 'win32' ? ';' : ':';
+  const pathDirs = current.split(pathDelimiter).filter(Boolean);
+  // 常见 CLI 目录（~/.zcode/bin、~/.local/bin）优先于通用 PATH
+  return [...extraDirs, ...pathDirs];
 }
 
 async function resolveScriptRunner(
   scriptPath: string,
-  source: 'setting' | 'desktop',
+  source: 'setting',
   options: LocateZcodeOptions,
 ): Promise<LocateZcodeResult> {
   const nodeLoc = await locateExecutable('node', {
@@ -144,7 +182,7 @@ async function resolveScriptRunner(
       source,
     };
   }
-  return { kind: 'notFound', configuredPathInvalid: source === 'setting' };
+  return { kind: 'notFound', configuredPathInvalid: true };
 }
 
 export async function locateZcode(options: LocateZcodeOptions): Promise<LocateZcodeResult> {
@@ -174,27 +212,31 @@ export async function locateZcode(options: LocateZcodeOptions): Promise<LocateZc
     return { kind: 'notFound', configuredPathInvalid: true };
   }
 
-  const searchEnv = augmentedEnvWithCommonDirs(options.env, options.platform);
-  const onPath = await locateExecutable('zcode', {
-    env: searchEnv,
-    platform: options.platform,
-    ...(options.isWsl !== undefined ? { isWsl: options.isWsl } : {}),
-    ...(options.wslMountRoots !== undefined ? { wslMountRoots: options.wslMountRoots } : {}),
-  });
-  if (onPath.kind === 'found') {
-    return {
-      kind: 'found',
-      command: onPath.command,
-      scriptArgs: [],
-      extraEnv: {},
-      targetPath: onPath.command,
-      source: 'path',
-    };
-  }
+  const inWsl = options.platform === 'linux' && (options.isWsl ?? isWslEnvironment(options.env));
+  const names = zcodeCandidateNames(options.platform, options.env);
+  const dirs = searchDirsForZcode(options.env, options.platform);
+  const seenDirs = new Set<string>();
 
-  for (const candidate of desktopScriptCandidates(options.platform, options.env)) {
-    if (await isReadableFile(candidate)) {
-      return resolveScriptRunner(candidate, 'desktop', options);
+  for (const directory of dirs) {
+    if (!directory) continue;
+    const dedupKey = options.platform === 'win32' ? directory.toLowerCase() : directory;
+    if (seenDirs.has(dedupKey)) continue;
+    seenDirs.add(dedupKey);
+    if (inWsl && isWslWindowsPath(directory, options.wslMountRoots)) continue;
+
+    for (const name of names) {
+      const candidate = join(directory, name);
+      if (!(await verifyExecutableFile(candidate, options.platform))) continue;
+      if (inWsl && (await isWslWindowsExecutable(candidate, options.wslMountRoots))) continue;
+      if (await isZcodeDesktopExecutable(candidate)) continue;
+      return {
+        kind: 'found',
+        command: candidate,
+        scriptArgs: [],
+        extraEnv: {},
+        targetPath: candidate,
+        source: 'path',
+      };
     }
   }
 

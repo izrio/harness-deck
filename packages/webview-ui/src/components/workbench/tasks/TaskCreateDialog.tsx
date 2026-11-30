@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch';
 import { useT, type MessageKey } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
-import { activeAtToken, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
+import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
 import { useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
 import { BackendLogo } from '../../BackendLogo.tsx';
@@ -26,10 +26,7 @@ const AGENT_NONE_VALUE = '__none__';
 let nextTaskSearchId = 500_000;
 
 function fileTriggerAt(text: string, caret: number): { readonly token: ActiveAtToken; readonly start: number } | undefined {
-  const before = text.slice(0, caret);
-  const line = before.slice(before.lastIndexOf('\n') + 1);
-  const token = activeAtToken(line);
-  return token ? { token, start: caret - token.prefix.length } : undefined;
+  return extractFileTrigger(text, caret);
 }
 
 function formatPickedMention(path: string): string {
@@ -305,6 +302,7 @@ export function TaskCreateDialog({
                   data-testid="task-input-prompt"
                   rows={6}
                   value={prompt}
+                  spellCheck={prompt.length < 4_000}
                   placeholder={t('wb.tasks.newPlaceholder')}
                   aria-label={t('wb.tasks.fieldPrompt')}
                   aria-autocomplete="list"

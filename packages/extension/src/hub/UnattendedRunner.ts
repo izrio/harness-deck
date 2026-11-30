@@ -5,6 +5,7 @@
  * 收集完整 Markdown 输出写回规则历史，并通过 `onSessionCreated` 立即隐藏后台会话 id，不进入左侧会话列表。
  */
 import { isAbsolute, relative, resolve } from 'node:path';
+import { ensureZcodeManagedSecretFile } from '../accounts/AccountIsolation.ts';
 import type { AcpInitialize } from '../acp/AcpController.ts';
 import { AcpConnection, AcpError, AcpTimeoutError } from '../acp/connection.ts';
 import {
@@ -457,11 +458,17 @@ export class UnattendedRunner {
     const onExternalAbort = () => runAbort.abort(req.signal?.reason ?? new Error('Aborted'));
     req.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
+    const zcodeEnv: Record<string, string | undefined> = { ...zcodeCfg.env, ...located.extraEnv };
+    const zcodeSecretFile = await ensureZcodeManagedSecretFile({ env: zcodeEnv }).catch(() => undefined);
+    if (zcodeSecretFile) {
+      zcodeEnv.ZCODE_CREDENTIAL_SECRET_FILE = zcodeSecretFile;
+    }
+
     const conn = new ZcodeConnection({
       command: located.command,
       args: [...located.scriptArgs, 'app-server', '--stdio'],
       cwd: req.projectPath,
-      env: { ...zcodeCfg.env, ...located.extraEnv },
+      env: zcodeEnv,
       log: this.host.log,
       onStderr: (line) => this.host.runtimeLog?.(line, 'stderr'),
       onNotification: (method, params) => {

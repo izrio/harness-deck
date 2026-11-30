@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { splitMentions } from '../../mentions.ts';
 import { requestMarkdownPreview, requestPrefill, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
@@ -237,7 +237,7 @@ export function QueueEditor({ item, onDone }: { item: Of<'user'>; onDone: () => 
         className="queue-editor min-h-0 resize-y rounded-[12px] bg-surface text-[13.5px] shadow-card"
         value={text}
         autoFocus
-        rows={Math.min(8, Math.max(2, text.split('\n').length))}
+        rows={Math.max(2, cappedLineCount(text, 8))}
         aria-label={t('queue.editLabel')}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
@@ -263,11 +263,21 @@ export function QueueEditor({ item, onDone }: { item: Of<'user'>; onDone: () => 
   );
 }
 
+function cappedLineCount(text: string, limit: number): number {
+  let lines = 1;
+  let pos = -1;
+  while (lines < limit && (pos = text.indexOf('\n', pos + 1)) !== -1) {
+    lines++;
+  }
+  return lines;
+}
+
 export function UserText({ text }: { text: string }) {
   const t = useT();
+  const parts = useMemo(() => splitMentions(text), [text]);
   return (
     <>
-      {splitMentions(text).map((part, index) =>
+      {parts.map((part, index) =>
         part.kind === 'text' ? (
           part.text
         ) : (
