@@ -26,9 +26,10 @@ import {
   TrashIcon,
 } from '../icons.tsx';
 import { ValuePill } from '../beautifului/index.ts';
-import { BackendLogo } from '../BackendLogo.tsx';
+import { AgentMultiSelect } from './AgentMultiSelect.tsx';
 import { FALLBACK_BACKENDS } from '@/lib/workbenchOptions';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
@@ -48,7 +49,6 @@ import {
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
 function formatInstalls(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/u, '')}M`;
@@ -89,15 +89,17 @@ export function SkillSettings() {
   const [ref, setRef] = useState('');
   const [subpath, setSubpath] = useState('');
   const [selectedSubpaths, setSelectedSubpaths] = useState<string[]>([]);
-  const [allAgentsMode, setAllAgentsMode] = useState(true);
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | undefined>();
   const [pendingInstall, setPendingInstall] = useState(false);
 
   const [importOpen, setImportOpen] = useState(false);
   const [selectedImportKeys, setSelectedImportKeys] = useState<string[]>([]);
-  const [importAllAgents, setImportAllAgents] = useState(true);
   const [importAgents, setImportAgents] = useState<string[]>([]);
+
+  const allAgentIds = useMemo(() => agents.map((a) => a.id), [agents]);
+  const isAllAgentsSelected = (ids: readonly string[]): boolean =>
+    allAgentIds.length > 0 && allAgentIds.every((id) => ids.includes(id));
 
   useEffect(() => {
     if (skills.scanned) {
@@ -125,8 +127,7 @@ export function SkillSettings() {
     setRef('');
     setSubpath('');
     setSelectedSubpaths([]);
-    setAllAgentsMode(true);
-    setSelectedAgents(agents.map((a) => a.id));
+    setSelectedAgents(allAgentIds);
     setPendingInstall(false);
     setDialogOpen(true);
   };
@@ -164,22 +165,6 @@ export function SkillSettings() {
     setSelectedSubpaths((prev) => (prev.includes(sp) ? prev.filter((item) => item !== sp) : [...prev, sp]));
   };
 
-  const toggleDialogAgent = (agentId: string) => {
-    if (allAgentsMode) {
-      setAllAgentsMode(false);
-      setSelectedAgents([agentId]);
-      return;
-    }
-    const next = selectedAgents.includes(agentId)
-      ? selectedAgents.filter((id) => id !== agentId)
-      : [...selectedAgents, agentId];
-    if (next.length === 0) {
-      setAllAgentsMode(true);
-    } else {
-      setSelectedAgents(next);
-    }
-  };
-
   const handleInstall = () => {
     const cleanRepo = repoUrl.trim();
     if (!cleanRepo) {
@@ -197,7 +182,7 @@ export function SkillSettings() {
         ...(cleanRef ? { ref: cleanRef } : {}),
         ...(cleanSubpath ? { subpath: cleanSubpath } : {}),
         ...(hasScannedList ? { selectedSubpaths } : {}),
-        ...(!allAgentsMode && selectedAgents.length > 0 ? { agents: selectedAgents } : {}),
+        ...(!isAllAgentsSelected(selectedAgents) && selectedAgents.length > 0 ? { agents: selectedAgents } : {}),
       },
     });
   };
@@ -231,14 +216,8 @@ export function SkillSettings() {
     });
   };
 
-  const toggleSkillAgent = (skill: InstalledSkillView, agentId: string) => {
-    const current = skill.agents ?? [];
-    if (current.length === 0) {
-      updateSkillLocalAndHost(skill, { agents: [agentId] });
-      return;
-    }
-    const next = current.includes(agentId) ? current.filter((id) => id !== agentId) : [...current, agentId];
-    updateSkillLocalAndHost(skill, { agents: next.length > 0 ? next : null });
+  const updateSkillAgents = (skill: InstalledSkillView, nextIds: string[]) => {
+    updateSkillLocalAndHost(skill, { agents: isAllAgentsSelected(nextIds) ? null : nextIds });
   };
 
   useEffect(() => {
@@ -324,30 +303,13 @@ export function SkillSettings() {
   };
 
   const openImportDialog = () => {
-    setImportAllAgents(true);
-    setImportAgents(agents.map((a) => a.id));
+    setImportAgents(allAgentIds);
     setImportOpen(true);
     postToHost({ type: 'scanAgentSkills', payload: {} });
   };
 
   const toggleImportCandidate = (key: string) => {
     setSelectedImportKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
-  };
-
-  const toggleImportAgent = (agentId: string) => {
-    if (importAllAgents) {
-      setImportAllAgents(false);
-      setImportAgents([agentId]);
-      return;
-    }
-    const next = importAgents.includes(agentId)
-      ? importAgents.filter((id) => id !== agentId)
-      : [...importAgents, agentId];
-    if (next.length === 0) {
-      setImportAllAgents(true);
-    } else {
-      setImportAgents(next);
-    }
   };
 
   const submitImport = () => {
@@ -359,7 +321,7 @@ export function SkillSettings() {
           sourceDir: item.sourceDir,
           importedFrom: item.sourceAgentName,
         })),
-        ...(!importAllAgents && importAgents.length > 0 ? { agents: importAgents } : {}),
+        ...(!isAllAgentsSelected(importAgents) && importAgents.length > 0 ? { agents: importAgents } : {}),
       },
     });
     setImportOpen(false);
@@ -446,177 +408,133 @@ export function SkillSettings() {
               </Button>
             </div>
           ) : (
-            <div className="flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl bg-field/55 px-4 dark:bg-surface/65">
+            <div className="flex flex-col gap-4">
               {skills.items.map((skill) => {
-                const isUniversal = !skill.agents || skill.agents.length === 0;
+                const selectedSkillAgents = !skill.agents || skill.agents.length === 0 ? allAgentIds : skill.agents;
                 const busy = skill.busy !== undefined;
                 return (
-                  <div
+                  <Card
                     key={skill.id}
                     className={cn(
-                      'flex flex-col gap-2.5 py-4 transition-opacity',
+                      'gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none transition-opacity dark:bg-surface/65',
                       skill.enabled ? '' : 'opacity-60',
                     )}
                     data-testid={`skill-item-${skill.id}`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="font-mono text-[13px] font-semibold text-ink">
-                            /{skill.name}
-                          </span>
-                          <span
-                            className="inline-flex items-center gap-1 truncate font-mono text-[11px] text-ink-3"
-                            title={skill.repoUrl}
-                          >
-                            {skill.sourceKind === 'local' ? (
-                              <>
-                                <FolderIcon className="size-3 shrink-0" />
-                                <span>{skill.importedFrom || skill.repoUrl}</span>
-                              </>
-                            ) : (
-                              <>
-                                <GitBranchIcon className="size-3 shrink-0" />
-                                <span>
-                                  {shortRepoLabel(skill.repoUrl)}
-                                  {skill.subpath ? `/${skill.subpath}` : ''}
-                                </span>
-                              </>
-                            )}
-                          </span>
-                          {skill.ref || skill.commit ? (
-                            <span className="font-mono text-[11px] text-ink-3">
-                              {skill.ref ? `${skill.ref}${skill.commit ? `@${skill.commit}` : ''}` : skill.commit}
+                    <div className="flex flex-col gap-2 px-4 py-3.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-mono text-[13.5px] font-semibold text-ink">
+                              /{skill.name}
                             </span>
-                          ) : null}
+                            <span
+                              className="inline-flex items-center gap-1 truncate font-mono text-[11px] text-ink-3"
+                              title={skill.repoUrl}
+                            >
+                              {skill.sourceKind === 'local' ? (
+                                <>
+                                  <FolderIcon className="size-3 shrink-0" />
+                                  <span>{skill.importedFrom || skill.repoUrl}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <GitBranchIcon className="size-3 shrink-0" />
+                                  <span>
+                                    {shortRepoLabel(skill.repoUrl)}
+                                    {skill.subpath ? `/${skill.subpath}` : ''}
+                                  </span>
+                                </>
+                              )}
+                            </span>
+                            {skill.ref || skill.commit ? (
+                              <span className="font-mono text-[11px] text-ink-3">
+                                {skill.ref ? `${skill.ref}${skill.commit ? `@${skill.commit}` : ''}` : skill.commit}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Switch
+                            size="default"
+                            checked={skill.enabled}
+                            disabled={busy}
+                            aria-label={skill.name}
+                            data-testid={`toggle-skill-${skill.id}`}
+                            onCheckedChange={(checked) => updateSkillLocalAndHost(skill, { enabled: checked })}
+                          />
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                className="shrink-0 text-ink-2 hover:text-ink"
+                                data-testid={`skill-actions-${skill.id}`}
+                                aria-label={t('common.moreActions')}
+                                title={t('common.moreActions')}
+                              >
+                                <MoreIcon className="size-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="min-w-40">
+                              <DropdownMenuItem
+                                className="gap-2 text-[12.5px]"
+                                data-testid={`preview-skill-${skill.id}`}
+                                onSelect={() => requestMarkdownPreview(skill.skillMdPath)}
+                              >
+                                <EyeIcon className="size-3.5 text-ink-2" />
+                                <span>{t('settings.skills.preview')}</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                className="gap-2 text-[12.5px]"
+                                disabled={busy}
+                                data-testid={`sync-skill-${skill.id}`}
+                                onSelect={() => postToHost({ type: 'syncSkill', payload: { id: skill.id } })}
+                              >
+                                {skill.busy === 'updating' ? (
+                                  <SpinnerIcon className="size-3.5 text-ink-2" />
+                                ) : (
+                                  <RefreshIcon className="size-3.5 text-ink-2" />
+                                )}
+                                <span>
+                                  {skill.busy === 'updating' ? t('settings.skills.syncing') : t('settings.skills.sync')}
+                                </span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                className="gap-2 text-[12.5px]"
+                                disabled={busy}
+                                data-testid={`delete-skill-${skill.id}`}
+                                onSelect={() => postToHost({ type: 'deleteSkill', payload: { id: skill.id } })}
+                              >
+                                <TrashIcon className="size-3.5" />
+                                <span>{t('settings.skills.delete')}</span>
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Switch
-                          size="default"
-                          checked={skill.enabled}
-                          disabled={busy}
-                          aria-label={skill.name}
-                          data-testid={`toggle-skill-${skill.id}`}
-                          onCheckedChange={(checked) => updateSkillLocalAndHost(skill, { enabled: checked })}
-                        />
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              className="shrink-0 text-ink-2 hover:text-ink"
-                              data-testid={`skill-actions-${skill.id}`}
-                              aria-label={t('common.moreActions')}
-                              title={t('common.moreActions')}
-                            >
-                              <MoreIcon className="size-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end" className="min-w-40">
-                            <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
-                              data-testid={`preview-skill-${skill.id}`}
-                              onSelect={() => requestMarkdownPreview(skill.skillMdPath)}
-                            >
-                              <EyeIcon className="size-3.5 text-ink-2" />
-                              <span>{t('settings.skills.preview')}</span>
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
-                              disabled={busy}
-                              data-testid={`sync-skill-${skill.id}`}
-                              onSelect={() => postToHost({ type: 'syncSkill', payload: { id: skill.id } })}
-                            >
-                              {skill.busy === 'updating' ? (
-                                <SpinnerIcon className="size-3.5 text-ink-2" />
-                              ) : (
-                                <RefreshIcon className="size-3.5 text-ink-2" />
-                              )}
-                              <span>
-                                {skill.busy === 'updating' ? t('settings.skills.syncing') : t('settings.skills.sync')}
-                              </span>
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
-                              variant="destructive"
-                              className="gap-2 text-[12.5px]"
-                              disabled={busy}
-                              data-testid={`delete-skill-${skill.id}`}
-                              onSelect={() => postToHost({ type: 'deleteSkill', payload: { id: skill.id } })}
-                            >
-                              <TrashIcon className="size-3.5" />
-                              <span>{t('settings.skills.delete')}</span>
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
+                      {skill.description ? (
+                        <p className="m-0 text-[12px] leading-relaxed text-ink-2">{skill.description}</p>
+                      ) : null}
                     </div>
 
-                    {skill.description ? (
-                      <p className="m-0 text-[12px] leading-relaxed text-ink-2">{skill.description}</p>
-                    ) : null}
-
-                    <TooltipProvider delayDuration={150}>
-                      <div
-                        className="flex flex-wrap items-center gap-1"
-                        role="group"
-                        aria-label={t('settings.skills.agentsLabel')}
-                      >
-                        <button
-                          type="button"
-                          data-testid={`skill-agent-all-${skill.id}`}
-                          aria-pressed={isUniversal}
-                          onClick={() => updateSkillLocalAndHost(skill, { agents: null })}
-                          className={cn(
-                            'inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] transition-colors',
-                            isUniversal
-                              ? 'bg-accent-tint/90 font-medium text-accent-ink'
-                              : 'bg-transparent text-ink-3 hover:bg-canvas/75 hover:text-ink dark:hover:bg-page/50',
-                          )}
-                        >
-                          {isUniversal ? <CheckIcon className="size-2.5" /> : null}
-                          <span>{t('settings.skills.allAgents')}</span>
-                        </button>
-                        {agents.map((agent) => {
-                          const selected = !isUniversal && Boolean(skill.agents?.includes(agent.id));
-                          return (
-                            <Tooltip key={agent.id}>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  data-testid={`skill-agent-${skill.id}-${agent.id}`}
-                                  aria-label={agent.name}
-                                  aria-pressed={selected}
-                                  title={agent.name}
-                                  onClick={() => toggleSkillAgent(skill, agent.id)}
-                                  className={cn(
-                                    'relative inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-all',
-                                    selected
-                                      ? 'bg-accent-tint/90'
-                                      : 'opacity-40 grayscale hover:bg-canvas/75 hover:opacity-90 hover:grayscale-0 dark:hover:bg-page/50',
-                                  )}
-                                >
-                                  <BackendLogo backend={agent} size="sm" />
-                                  {selected ? (
-                                    <span
-                                      className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full bg-brand ring-2 ring-field dark:ring-surface"
-                                      aria-hidden="true"
-                                    />
-                                  ) : null}
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent side="top" className="px-2 py-1 text-[11px]">
-                                {agent.name}
-                              </TooltipContent>
-                            </Tooltip>
-                          );
-                        })}
-                      </div>
-                    </TooltipProvider>
-                  </div>
+                    <div className="mx-4 border-t border-line/55 py-3">
+                      <AgentMultiSelect
+                        agents={agents}
+                        value={selectedSkillAgents}
+                        allowEmpty={false}
+                        variant="icon"
+                        ariaLabel={t('settings.skills.agentsLabel')}
+                        testIdPrefix={`skill-agent-${skill.id}`}
+                        onChange={(next) => updateSkillAgents(skill, next)}
+                      />
+                    </div>
+                  </Card>
                 );
               })}
             </div>
@@ -904,41 +822,15 @@ export function SkillSettings() {
                 <span className="text-[12px] font-medium text-ink-2">
                   {t('settings.skills.dialog.targetAgents')}
                 </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="skill-install-agent-all"
-                    onClick={() => setAllAgentsMode(true)}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
-                      allAgentsMode
-                        ? 'bg-accent-tint font-medium text-accent-ink'
-                        : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink'
-                    }`}
-                  >
-                    {allAgentsMode ? <CheckIcon className="size-3" /> : null}
-                    <span>{t('settings.skills.allAgentsBtn')}</span>
-                  </button>
-                  {agents.map((agent) => {
-                    const active = !allAgentsMode && selectedAgents.includes(agent.id);
-                    return (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        data-testid={`skill-install-agent-${agent.id}`}
-                        onClick={() => toggleDialogAgent(agent.id)}
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
-                          active
-                            ? 'bg-accent-tint font-medium text-accent-ink'
-                            : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink'
-                        }`}
-                      >
-                        <BackendLogo backend={agent} size="sm" />
-                        <span>{agent.name}</span>
-                        {active ? <CheckIcon className="size-3" /> : null}
-                      </button>
-                    );
-                  })}
-                </div>
+                <AgentMultiSelect
+                  agents={agents}
+                  value={selectedAgents}
+                  allowEmpty={false}
+                  variant="pill"
+                  ariaLabel={t('settings.skills.dialog.targetAgents')}
+                  testIdPrefix="skill-install-agent"
+                  onChange={setSelectedAgents}
+                />
               </div>
 
               {formError || skills.error ? (
@@ -1105,41 +997,15 @@ export function SkillSettings() {
 
               <div className="flex flex-col gap-1.5">
                 <span className="text-[12px] font-medium text-ink-2">{t('settings.skills.dialog.targetAgents')}</span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="skill-import-agent-all"
-                    onClick={() => setImportAllAgents(true)}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
-                      importAllAgents
-                        ? 'bg-accent-tint font-medium text-accent-ink'
-                        : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink'
-                    }`}
-                  >
-                    {importAllAgents ? <CheckIcon className="size-3" /> : null}
-                    <span>{t('settings.skills.allAgentsBtn')}</span>
-                  </button>
-                  {agents.map((agent) => {
-                    const selected = !importAllAgents && importAgents.includes(agent.id);
-                    return (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        data-testid={`skill-import-agent-${agent.id}`}
-                        onClick={() => toggleImportAgent(agent.id)}
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
-                          selected
-                            ? 'bg-accent-tint font-medium text-accent-ink'
-                            : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink'
-                        }`}
-                      >
-                        <BackendLogo backend={agent} size="sm" />
-                        <span>{agent.name}</span>
-                        {selected ? <CheckIcon className="size-3" /> : null}
-                      </button>
-                    );
-                  })}
-                </div>
+                <AgentMultiSelect
+                  agents={agents}
+                  value={importAgents}
+                  allowEmpty={false}
+                  variant="pill"
+                  ariaLabel={t('settings.skills.dialog.targetAgents')}
+                  testIdPrefix="skill-import-agent"
+                  onChange={setImportAgents}
+                />
               </div>
             </div>
 

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { AgentProfile, BackendsState, ModelOption, PermissionState, ScheduleFrequency } from '@harness-deck/shared';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Dispatch, type KeyboardEvent, type SetStateAction } from 'react';
+import type { AgentProfile, BackendsState, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
+import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -8,6 +9,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { useT, type MessageKey } from '../../../i18n.ts';
+import { extractImageFiles, extractPastedImages, preparePromptImages } from '../../../lib/imageInput.ts';
 import { cn } from '../../../lib/utils.ts';
 import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
 import { useView } from '../../../store.ts';
@@ -16,6 +18,7 @@ import { BackendLogo } from '../../BackendLogo.tsx';
 import { focusActiveMenuRow, GlideMenu } from '../../beautifului/index.ts';
 import { Completion, type CompletionItem } from '../../Completion.tsx';
 import { CheckIcon, ChecklistIcon, ChevronDownIcon, PaperclipIcon, PlayIcon, PlusIcon } from '../../icons.tsx';
+import { ImageThumb } from '../../Images.tsx';
 import { ModelPicker, type ModelPickerSelection } from '../../ModelPicker.tsx';
 import { PermissionPicker } from '../../PermissionPicker.tsx';
 
@@ -38,6 +41,8 @@ export function TaskCreateDialog({
   backends,
   prompt,
   setPrompt,
+  images,
+  setImages,
   title,
   setTitle,
   projectPath,
@@ -78,6 +83,8 @@ export function TaskCreateDialog({
   backends: BackendsState;
   prompt: string;
   setPrompt: (v: string) => void;
+  images: readonly PromptImage[];
+  setImages: Dispatch<SetStateAction<PromptImage[]>>;
   title: string;
   setTitle: (v: string) => void;
   projectPath: string;
@@ -121,6 +128,10 @@ export function TaskCreateDialog({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const handledFilesRef = useRef(pendingTaskFiles.n);
+  const createOpenRef = useRef(createOpen);
+  createOpenRef.current = createOpen;
+  const imagesCountRef = useRef(images.length);
+  imagesCountRef.current = images.length;
   const [caret, setCaret] = useState(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [dismissedFor, setDismissedFor] = useState<string | undefined>();
@@ -234,6 +245,24 @@ export function TaskCreateDialog({
 
   const syncCaret = () => setCaret(textareaRef.current?.selectionStart ?? 0);
 
+  const addImages = async (files: readonly File[]) => {
+    if (files.length === 0) return;
+    const added = await preparePromptImages(files, imagesCountRef.current, t);
+    if (!added.length || !createOpenRef.current) return;
+    setImages((current) => [...current, ...added].slice(0, MAX_IMAGES));
+  };
+
+  const handlePaste = (event: ClipboardEvent) => {
+    const files = extractPastedImages(event.clipboardData);
+    if (files.length === 0) return;
+    if (!event.clipboardData.types.includes('text/plain')) {
+      event.preventDefault();
+    }
+    void addImages(files);
+  };
+
+  const canSubmit = prompt.trim().length > 0 || images.length > 0;
+
   const runtimeItems = useMemo(
     () => (backends.items.length > 0 ? backends.items : [{ id: 'dsh', name: 'DeepSeek' }]),
     [backends.items],
@@ -258,7 +287,12 @@ export function TaskCreateDialog({
 
   return (
     <Dialog open={createOpen} onOpenChange={(open) => !open && closeCreateModal()}>
-      <DialogContent data-testid="kanban-task-creator" aria-modal="true" className="sm:max-w-[560px]">
+      <DialogContent
+        data-testid="kanban-task-creator"
+        aria-modal="true"
+        className="sm:max-w-[560px]"
+        onPaste={handlePaste}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[14px]">
             <ChecklistIcon className="size-4 text-accent-ink" data-testid="task-dialog-icon" />
@@ -296,7 +330,30 @@ export function TaskCreateDialog({
                 />
               ) : null}
 
-              <div className="composer surface-glass relative flex flex-col rounded-2xl border border-black/8 p-1.5 shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-ring/45 focus-within:shadow-[0_0_0_1px_color-mix(in_oklch,var(--accent)_30%,transparent),var(--shadow-composer)] dark:border-white/[0.07] dark:inset-shadow-[0_1px_rgb(255_255_255/3%)]">
+              <div
+                className="composer surface-glass relative flex flex-col rounded-2xl border border-black/8 p-1.5 shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-ring/45 focus-within:shadow-[0_0_0_1px_color-mix(in_oklch,var(--accent)_30%,transparent),var(--shadow-composer)] dark:border-white/[0.07] dark:inset-shadow-[0_1px_rgb(255_255_255/3%)]"
+                onDragOver={(event) => {
+                  if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+                }}
+                onDrop={(event) => {
+                  const files = extractImageFiles(event.dataTransfer.files);
+                  if (files.length === 0) return;
+                  event.preventDefault();
+                  void addImages(files);
+                }}
+              >
+                {images.length > 0 ? (
+                  <div className="composer__images flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="task-composer-images">
+                    {images.map((image) => (
+                      <ImageThumb
+                        key={image.localId}
+                        image={image}
+                        size="small"
+                        onRemove={() => setImages((current) => current.filter((i) => i.localId !== image.localId))}
+                      />
+                    ))}
+                  </div>
+                ) : null}
                 <textarea
                   ref={textareaRef}
                   data-testid="task-input-prompt"
@@ -627,7 +684,7 @@ export function TaskCreateDialog({
             variant="outline"
             size="sm"
             data-testid="task-create-run-btn"
-            disabled={!prompt.trim()}
+            disabled={!canSubmit}
             onClick={() => handleCreateTask(true)}
           >
             <PlayIcon className="size-3" />
@@ -637,7 +694,7 @@ export function TaskCreateDialog({
             type="button"
             size="sm"
             data-testid="task-create-btn"
-            disabled={!prompt.trim()}
+            disabled={!canSubmit}
             onClick={() => handleCreateTask(false)}
           >
             <PlusIcon className="size-3" />

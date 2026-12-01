@@ -81,6 +81,7 @@ import {
   prepareAccountLaunchPatch,
   readAntigravityDiskTokenRaw,
   readAntigravityPrimaryTokenRaw,
+  readCodebuddyDiskAuthSnapshot,
   removeIsolatedAccountData,
   switchAntigravityCredentialSlot,
   switchCodebuddyCredentialSlot,
@@ -137,6 +138,7 @@ import {
   detectNodeEnv,
   fetchNpmVersions,
   installNpmPackage,
+  installOrUpdateNativeBackend,
   isValidNpmVersion,
   listNpmGlobalPackages,
   probeCommandVersion,
@@ -148,6 +150,7 @@ import {
   DSH_PROFILE,
   builtinProfiles,
   deleteBackendSetting,
+  nativeInstallerFor,
   npmPackageFor,
   parseProfiles,
   profileView,
@@ -691,7 +694,7 @@ export function createHarnessHostRuntime(
   );
   const versionsLoading = new Set<string>();
   const versionsError = new Map<string, string>();
-  const backendBusy = new Map<string, 'installing' | 'uninstalling' | 'switching'>();
+  const backendBusy = new Map<string, 'installing' | 'uninstalling' | 'switching' | 'updating'>();
   const npmOwnership = new Map<string, boolean>();
   let acpRegistry: AcpRegistryState | undefined;
   let nodeEnv: NodeEnvState = restoredEnvCache?.nodeEnv ?? { checked: false, hasNode: false, hasNpm: false };
@@ -762,19 +765,29 @@ export function createHarnessHostRuntime(
     ]);
   };
 
-  // ---- 跨智能体统一会话标签 ----
-  const unifiedTabsStorageKey = (): string =>
-    folders().length > 1 || workspacePath !== defaultWorkspacePath()
-      ? `${UNIFIED_TABS_KEY}:${workspacePath}`
-      : UNIFIED_TABS_KEY;
-
+  // ---- 跨智能体 / 跨项目统一会话标签 ----
   const unifiedTabs = new UnifiedTabsModel({
-    load: () => platform.workspaceState.get<unknown>(unifiedTabsStorageKey()),
-    save: (next) => void platform.workspaceState.update(unifiedTabsStorageKey(), next),
+    load: () =>
+      platform.workspaceState.get<unknown>(UNIFIED_TABS_KEY) ??
+      platform.workspaceState.get<unknown>(`${UNIFIED_TABS_KEY}:${workspacePath}`),
+    save: (next) => void platform.workspaceState.update(UNIFIED_TABS_KEY, next),
   });
   let unifiedTabsRestored = false;
   let suppressTabSync = false;
   let lastPostedTabsJson = '';
+
+  const projectDisplayName = (projectPath: string | undefined): string | undefined => {
+    const trimmed = projectPath?.trim();
+    if (!trimmed) return undefined;
+    const norm = normalizeProjectPath(trimmed) || trimmed;
+    const folder = folders().find((f) => (normalizeProjectPath(f.path) || f.path) === norm);
+    if (folder?.name) return folder.name;
+    const recent = readRecentProjects().find((r) => (normalizeProjectPath(r.path) || r.path) === norm);
+    if (recent?.name) return recent.name;
+    const clean = trimmed.replace(/[\\/]+$/u, '');
+    const tail = clean.split(/[\\/]/u).pop();
+    return tail || basename(clean) || trimmed;
+  };
 
   const withSuppressedTabSync = async <T>(fn: () => Promise<T>): Promise<T> => {
     const prev = suppressTabSync;
@@ -791,14 +804,17 @@ export function createHarnessHostRuntime(
     const currentProfiles = profiles();
     const validBackendIds = new Set(currentProfiles.map((p) => p.id));
     const seedId = seedEntry?.backend.profile.id ?? targetBackendId;
+    const seedProject = seedEntry?.workspacePath ?? workspacePath;
     const snap = seedEntry?.backend.controller.peekSnapshot?.();
     const fallbackTabs = snap?.tabs.items.map((item) => ({
       ...(item.sessionId ? { sessionId: item.sessionId } : {}),
       title: item.title,
+      ...(seedProject ? { projectPath: seedProject } : {}),
     }));
     const fallbackActiveSessionId = snap?.tabs.items.find((item) => item.key === snap.tabs.active)?.sessionId;
     const res = unifiedTabs.restore({
       defaultBackendId: seedId,
+      ...(seedProject ? { defaultProjectPath: seedProject } : {}),
       validBackendIds,
       ...(fallbackTabs ? { fallbackTabs } : {}),
       ...(fallbackActiveSessionId ? { fallbackActiveSessionId } : {}),
@@ -812,12 +828,15 @@ export function createHarnessHostRuntime(
     if (!unifiedTabsRestored || unifiedTabs.items.length === 0) {
       const fallbackId = active?.backend.profile.id ?? targetBackendId;
       const fallbackName = profileNames.get(fallbackId) ?? fallbackId;
+      const fallbackProjectName = projectDisplayName(workspacePath);
       return {
         items: [
           {
             key: 'draft',
             backendId: fallbackId,
             backendName: fallbackName,
+            ...(workspacePath ? { projectPath: workspacePath } : {}),
+            ...(fallbackProjectName ? { projectName: fallbackProjectName } : {}),
             title: t('session.new'),
             running: false,
           },
@@ -828,11 +847,22 @@ export function createHarnessHostRuntime(
     const newTitle = t('session.new');
     return unifiedTabs.view((tab) => {
       const backendName = profileNames.get(tab.backendId) ?? tab.backendId;
+      const effectiveProject = tab.worktreePath ?? tab.projectPath;
+      const projectName = projectDisplayName(effectiveProject);
       if (!tab.sessionId) {
-        return { backendName, title: newTitle, running: false };
+        return {
+          backendName,
+          ...(projectName ? { projectName } : {}),
+          title: newTitle,
+          running: false,
+        };
       }
       const managed = managedBackends.get(tab.backendId);
-      const snap = managed?.backend.controller.peekSnapshot?.();
+      const workspaceMatches =
+        !effectiveProject ||
+        !managed?.workspacePath ||
+        managed.workspacePath === effectiveProject;
+      const snap = workspaceMatches ? managed?.backend.controller.peekSnapshot?.() : undefined;
       let title = tab.cachedTitle || newTitle;
       let running = false;
       let needsAttention = false;
@@ -858,6 +888,7 @@ export function createHarnessHostRuntime(
       }
       return {
         backendName,
+        ...(projectName ? { projectName } : {}),
         title,
         running,
         ...(needsAttention ? { needsAttention: true } : {}),
@@ -906,13 +937,14 @@ export function createHarnessHostRuntime(
     const cur = unifiedTabs.current;
     if (!cur || cur.backendId !== backendId) return;
     const liveTitle = activeBackendTab.title && activeBackendTab.title !== t('session.new') ? activeBackendTab.title : undefined;
+    const activeProject = active?.workspacePath ?? workspacePath;
     if (!cur.sessionId && reportedSessionId) {
       sessionChannels.commitDraftToSession(backendId, reportedSessionId, cur.key, channelFor(backendId));
-      unifiedTabs.bindCurrentSession(backendId, reportedSessionId, liveTitle);
+      unifiedTabs.bindCurrentSession(backendId, reportedSessionId, liveTitle, activeProject);
     } else if (cur.sessionId && !reportedSessionId) {
-      unifiedTabs.openNew(backendId);
+      unifiedTabs.openNew(backendId, { projectPath: activeProject });
     } else if (cur.sessionId && reportedSessionId && cur.sessionId !== reportedSessionId) {
-      unifiedTabs.open(backendId, reportedSessionId, liveTitle);
+      unifiedTabs.open(backendId, reportedSessionId, liveTitle, activeProject);
     } else if (cur.sessionId && reportedSessionId && liveTitle) {
       unifiedTabs.updateCachedTitle(backendId, reportedSessionId, liveTitle);
     }
@@ -2172,22 +2204,7 @@ export function createHarnessHostRuntime(
     );
     if (!picked) return;
     const nextPath = normalizeProjectPath(picked.id) || picked.id;
-    if (nextPath === workspacePath) return;
-    workspacePath = nextPath;
-    await platform.workspaceState.update(FOLDER_KEY, workspacePath);
-    await saveRecentProjectPath(workspacePath);
-    unifiedTabsRestored = false;
-    if (active) {
-      active.workspacePath = workspacePath;
-      active.lastObservedSessionId = undefined;
-      notifierFor(active.backend.profile.id).reset();
-      active.backend.controller.setWorkspace(workspacePath);
-      ensureUnifiedTabsRestored(active);
-      active.backend.controller.backendsChanged();
-      pushUnifiedTabs(true);
-    }
-    pushProjects();
-    void hub?.refreshSourceControl();
+    await switchWorkspace(nextPath);
   };
 
   const postForBackend = (backendId: string, message: HostToWebview): void => {
@@ -2334,6 +2351,7 @@ export function createHarnessHostRuntime(
               profile.id,
               obs.sessionId,
               obs.title && obs.title !== t('session.new') ? obs.title : undefined,
+              entry?.workspacePath ?? workspacePath,
             );
           }
         }
@@ -2613,7 +2631,9 @@ export function createHarnessHostRuntime(
         }
       } else if (entry.workspacePath !== workspacePath) {
         entry.workspacePath = workspacePath;
-        entry.backend.controller.setWorkspace(workspacePath);
+        entry.backend.controller.setWorkspace(workspacePath, {
+          skipAutoOpen: Boolean(options?.openBlank || options?.targetSessionId),
+        });
       }
       let desiredBlank = options?.openBlank === true;
       let desiredSessionId = options?.targetSessionId;
@@ -2622,6 +2642,16 @@ export function createHarnessHostRuntime(
         if (restoredFromPersisted && !options) {
           const curTab = unifiedTabs.current;
           if (curTab?.backendId === entry.backend.profile.id) {
+            const curTabProject = curTab.worktreePath ?? curTab.projectPath;
+            if (curTabProject && curTabProject !== workspacePath) {
+              workspacePath = curTabProject;
+              await platform.workspaceState.update(FOLDER_KEY, workspacePath);
+              if (entry.workspacePath !== workspacePath) {
+                entry.workspacePath = workspacePath;
+                entry.backend.controller.setWorkspace(workspacePath, { skipAutoOpen: true });
+              }
+              pushProjects();
+            }
             const currentControllerSession = entry.backend.controller.peekSnapshot?.().session.id;
             if (curTab.sessionId && curTab.sessionId !== currentControllerSession) {
               desiredSessionId = curTab.sessionId;
@@ -2701,7 +2731,7 @@ export function createHarnessHostRuntime(
     enqueueBackendTransition(async () => {
       ensureUnifiedTabsRestored(active);
       const backendId = active?.backend.profile.id ?? targetBackendId;
-      const createdTab = unifiedTabs.openNew(backendId);
+      const createdTab = unifiedTabs.openNew(backendId, { projectPath: workspacePath });
       const desiredChannel = resolveSessionEffectiveChannel(backendId, { tabKey: createdTab.key });
       if (await reloadSingleProcessBackendForChannel(backendId, desiredChannel, { openBlank: true })) {
         pushUnifiedTabs();
@@ -2713,31 +2743,169 @@ export function createHarnessHostRuntime(
       pushUnifiedTabs();
     });
 
-  /**
-   * 串行化切换工作区：同一时间只有一个 cwd 处于活动状态。
-   * worktree 会话靠它实现——切过去后其他工作区的会话保留在标签/历史里，但不再收到实时事件。
-   */
-  const switchWorkspace = async (projectPath: string, options?: { readonly skipControllerSync?: boolean }): Promise<void> => {
-    const nextPath = normalizeProjectPath(projectPath) || projectPath;
-    await saveRecentProjectPath(nextPath);
-    if (nextPath === workspacePath) {
-      pushProjects();
-      return;
+  const applyWorkspacePath = async (
+    nextPath: string,
+    options?: { readonly skipControllerSync?: boolean; readonly skipAutoOpen?: boolean },
+  ): Promise<void> => {
+    const changed = nextPath !== workspacePath;
+    if (changed) {
+      workspacePath = nextPath;
+      await platform.workspaceState.update(FOLDER_KEY, workspacePath);
     }
-    workspacePath = nextPath;
-    await platform.workspaceState.update(FOLDER_KEY, workspacePath);
-    unifiedTabsRestored = false;
-    if (!options?.skipControllerSync && active) {
+    if (!options?.skipControllerSync && active && active.workspacePath !== workspacePath) {
       active.workspacePath = workspacePath;
       active.lastObservedSessionId = undefined;
       notifierFor(active.backend.profile.id).reset();
-      active.backend.controller.setWorkspace(workspacePath);
-      ensureUnifiedTabsRestored(active);
+      await withSuppressedTabSync(async () => {
+        active!.backend.controller.setWorkspace(workspacePath, {
+          skipAutoOpen: options?.skipAutoOpen === true,
+        });
+      });
       active.backend.controller.backendsChanged();
-      pushUnifiedTabs(true);
     }
-    pushProjects();
-    void hub?.refreshSourceControl();
+    if (changed) {
+      pushProjects();
+      void hub?.refreshSourceControl();
+    }
+  };
+
+  const activateUnifiedTabUnlocked = async (key: string): Promise<void> => {
+    ensureUnifiedTabsRestored(active);
+    const tab = unifiedTabs.setActive(key);
+    if (!tab) return;
+    // 跨项目 / 多 worktree 隔离标签：切回绑定了目标项目或 worktree 的标签时自动同步活动工作区
+    const targetWorkspace = tab.worktreePath ?? tab.projectPath;
+    if (targetWorkspace && targetWorkspace !== workspacePath) {
+      workspacePath = targetWorkspace;
+      await platform.workspaceState.update(FOLDER_KEY, workspacePath);
+      pushProjects();
+      void hub?.refreshSourceControl();
+    }
+    const desiredChannel = resolveSessionEffectiveChannel(
+      tab.backendId,
+      tab.sessionId ? { sessionId: tab.sessionId } : { tabKey: tab.key },
+    );
+    const tabActivateOpts: ActivateBackendOptions = tab.sessionId
+      ? { targetSessionId: tab.sessionId }
+      : { openBlank: true };
+    if (tab.backendId !== active?.backend.profile.id) {
+      if (await reloadSingleProcessBackendForChannel(tab.backendId, desiredChannel, tabActivateOpts)) {
+        if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.sessionId);
+        log(`已通过标签切换到底层 ${active?.backend.profile.name ?? tab.backendId}`);
+        return;
+      }
+      await activateBackend(tab.backendId, false, tabActivateOpts);
+      if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.sessionId);
+      log(`已通过标签切换到底层 ${active?.backend.profile.name ?? tab.backendId}`);
+      return;
+    }
+    if (await reloadSingleProcessBackendForChannel(tab.backendId, desiredChannel, tabActivateOpts)) {
+      if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.sessionId);
+      pushUnifiedTabs(true);
+      return;
+    }
+    if (active) {
+      if (targetWorkspace && active.workspacePath !== targetWorkspace) {
+        active.workspacePath = targetWorkspace;
+        active.lastObservedSessionId = undefined;
+        notifierFor(active.backend.profile.id).reset();
+        await withSuppressedTabSync(async () => {
+          active!.backend.controller.setWorkspace(targetWorkspace, { skipAutoOpen: true });
+        });
+        active.backend.controller.backendsChanged();
+      }
+      await withSuppressedTabSync(async () => {
+        if (tab.sessionId) {
+          await active!.backend.controller.handle({
+            type: 'switchSession',
+            payload: { sessionId: tab.sessionId },
+          });
+        } else {
+          await active!.backend.controller.handle({ type: 'newSession', payload: {} });
+        }
+      });
+      if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.sessionId);
+    }
+    pushUnifiedTabs(true);
+  };
+
+  /**
+   * 跨项目隔离切换工作区：
+   * - 保留顶部已打开的其他项目会话标签，不再重置标签栏；
+   * - 当前在空的新对话标签上切换项目时，就地更新该标签归属项目；
+   * - 当前在已有会话标签上切换项目时，保留当前标签，切到目标项目已有标签或新开一个空标签；
+   * - `preserveCurrentTab: true` 供工作台跳转（紧接着会打开/新建指定会话）仅更新底层工作区路径。
+   */
+  const switchWorkspace = async (
+    projectPath: string,
+    options?: { readonly skipControllerSync?: boolean; readonly preserveCurrentTab?: boolean },
+  ): Promise<void> => {
+    const nextPath = normalizeProjectPath(projectPath) || projectPath;
+    await saveRecentProjectPath(nextPath);
+    if (options?.preserveCurrentTab) {
+      if (nextPath === workspacePath) {
+        pushProjects();
+        return;
+      }
+      await applyWorkspacePath(nextPath, {
+        skipControllerSync: options.skipControllerSync,
+        skipAutoOpen: true,
+      });
+      pushUnifiedTabs();
+      return;
+    }
+
+    await enqueueBackendTransition(async () => {
+      ensureUnifiedTabsRestored(active);
+      const cur = unifiedTabs.current;
+      const curWorkspace = cur?.worktreePath ?? cur?.projectPath;
+      if (nextPath === workspacePath && (!cur || curWorkspace === nextPath)) {
+        if (cur && !cur.projectPath && !cur.worktreePath) {
+          unifiedTabs.setTabProject(cur.key, nextPath);
+          pushUnifiedTabs();
+        }
+        pushProjects();
+        return;
+      }
+
+      if (cur && !cur.sessionId && !cur.worktreePath) {
+        // 当前在空的新对话标签上切换项目：就地更新该标签归属的项目，保留其他项目标签
+        unifiedTabs.setTabProject(cur.key, nextPath);
+        await applyWorkspacePath(nextPath, {
+          skipControllerSync: options?.skipControllerSync,
+          skipAutoOpen: true,
+        });
+        if (!options?.skipControllerSync && active) {
+          await withSuppressedTabSync(() => active!.backend.controller.handle({ type: 'newSession', payload: {} }));
+        }
+        pushProjects();
+        pushUnifiedTabs(true);
+        return;
+      }
+
+      // 当前在已有会话标签上切换项目：保留当前标签，优先激活目标项目已有标签，否则新开空标签
+      const existing = unifiedTabs.findLastByProject(nextPath);
+      if (existing) {
+        await activateUnifiedTabUnlocked(existing.key);
+        pushProjects();
+        return;
+      }
+
+      const backendId = active?.backend.profile.id ?? targetBackendId;
+      const createdTab = unifiedTabs.openNew(backendId, { projectPath: nextPath });
+      await applyWorkspacePath(nextPath, {
+        skipControllerSync: options?.skipControllerSync,
+        skipAutoOpen: true,
+      });
+      const desiredChannel = resolveSessionEffectiveChannel(backendId, { tabKey: createdTab.key });
+      if (!(await reloadSingleProcessBackendForChannel(backendId, desiredChannel, { openBlank: true }))) {
+        if (!options?.skipControllerSync && active) {
+          await withSuppressedTabSync(() => active!.backend.controller.handle({ type: 'newSession', payload: {} }));
+        }
+      }
+      pushProjects();
+      pushUnifiedTabs(true);
+    });
   };
 
   const openSessionInActive = (
@@ -2746,7 +2914,7 @@ export function createHarnessHostRuntime(
     enqueueBackendTransition(async () => {
       ensureUnifiedTabsRestored(active);
       const backendId = active?.backend.profile.id ?? targetBackendId;
-      unifiedTabs.open(backendId, payload.sessionId, payload.label);
+      unifiedTabs.open(backendId, payload.sessionId, payload.label, workspacePath);
       const desiredChannel = resolveSessionEffectiveChannel(backendId, { sessionId: payload.sessionId });
       if (await reloadSingleProcessBackendForChannel(backendId, desiredChannel, { targetSessionId: payload.sessionId })) {
         pushUnifiedTabs();
@@ -2760,62 +2928,15 @@ export function createHarnessHostRuntime(
   openSessionInActiveFn = openSessionInActive;
 
   const activateUnifiedTab = (key: string): Promise<void> =>
-    enqueueBackendTransition(async () => {
-      ensureUnifiedTabsRestored(active);
-      const tab = unifiedTabs.setActive(key);
-      if (!tab) return;
-      // 多 worktree 并行标签（P1-5）：切换回绑定了独立 worktree 的标签时自动同步工作区，不中断其他后台标签执行
-      if (tab.worktreePath && tab.worktreePath !== workspacePath) {
-        workspacePath = tab.worktreePath;
-        await platform.workspaceState.update(FOLDER_KEY, workspacePath);
-        pushProjects();
-        void hub?.refreshSourceControl();
-      }
-      const desiredChannel = resolveSessionEffectiveChannel(
-        tab.backendId,
-        tab.sessionId ? { sessionId: tab.sessionId } : { tabKey: tab.key },
-      );
-      const tabActivateOpts: ActivateBackendOptions = tab.sessionId
-        ? { targetSessionId: tab.sessionId }
-        : { openBlank: true };
-      if (tab.backendId !== active?.backend.profile.id) {
-        if (await reloadSingleProcessBackendForChannel(tab.backendId, desiredChannel, tabActivateOpts)) {
-          if (tab.sessionId) void refreshSessionCheckpoints(tab.worktreePath ?? workspacePath, tab.sessionId);
-          log(`已通过标签切换到底层 ${active?.backend.profile.name ?? tab.backendId}`);
-          return;
-        }
-        await activateBackend(tab.backendId, false, tabActivateOpts);
-        if (tab.sessionId) void refreshSessionCheckpoints(tab.worktreePath ?? workspacePath, tab.sessionId);
-        log(`已通过标签切换到底层 ${active?.backend.profile.name ?? tab.backendId}`);
-        return;
-      }
-      if (await reloadSingleProcessBackendForChannel(tab.backendId, desiredChannel, tabActivateOpts)) {
-        if (tab.sessionId) void refreshSessionCheckpoints(tab.worktreePath ?? workspacePath, tab.sessionId);
-        pushUnifiedTabs();
-        return;
-      }
-      if (active) {
-        if (tab.worktreePath && active.workspacePath !== tab.worktreePath) {
-          active.workspacePath = tab.worktreePath;
-          active.backend.controller.setWorkspace(tab.worktreePath);
-        }
-        await withSuppressedTabSync(async () => {
-          if (tab.sessionId) {
-            await active!.backend.controller.handle({
-              type: 'switchSession',
-              payload: { sessionId: tab.sessionId },
-            });
-          } else {
-            await active!.backend.controller.handle({ type: 'newSession', payload: {} });
-          }
-        });
-        if (tab.sessionId) void refreshSessionCheckpoints(tab.worktreePath ?? workspacePath, tab.sessionId);
-      }
-      pushUnifiedTabs();
-    });
+    enqueueBackendTransition(() => activateUnifiedTabUnlocked(key));
 
-  type ClosedTabLike = { readonly backendId: string; readonly sessionId?: string };
-  /** 统一标签关闭后的收尾：同步底层标签、切换活动标签并推送最新标签栏。 */
+  type ClosedTabLike = {
+    readonly backendId: string;
+    readonly sessionId?: string;
+    readonly projectPath?: string;
+    readonly worktreePath?: string;
+  };
+  /** 统一标签关闭后的收尾：同步底层标签、切换活动标签与项目工作区并推送最新标签栏。 */
   const finishClosedTabs = async (
     closed: readonly ClosedTabLike[],
     activeChanged: boolean,
@@ -2824,17 +2945,27 @@ export function createHarnessHostRuntime(
     for (const tab of closed) {
       await closeSessionInController(tab.backendId, tab.sessionId);
     }
+    if (activeChanged) {
+      const nextWorkspace = nextActive.worktreePath ?? nextActive.projectPath;
+      if (nextWorkspace && nextWorkspace !== workspacePath) {
+        workspacePath = nextWorkspace;
+        await platform.workspaceState.update(FOLDER_KEY, workspacePath);
+        pushProjects();
+        void hub?.refreshSourceControl();
+      }
+    }
     if (activeChanged && nextActive.backendId !== active?.backend.profile.id) {
       await activateBackend(
         nextActive.backendId,
         false,
         nextActive.sessionId ? { targetSessionId: nextActive.sessionId } : { openBlank: true },
       );
-      pushUnifiedTabs();
+      pushUnifiedTabs(true);
       return;
     }
     if (activeChanged && active) {
       const nextTab = unifiedTabs.current;
+      const nextWorkspace = nextActive.worktreePath ?? nextActive.projectPath;
       const desiredChannel = resolveSessionEffectiveChannel(
         nextActive.backendId,
         nextActive.sessionId ? { sessionId: nextActive.sessionId } : nextTab ? { tabKey: nextTab.key } : undefined,
@@ -2845,6 +2976,15 @@ export function createHarnessHostRuntime(
         nextActive.sessionId ? { targetSessionId: nextActive.sessionId } : { openBlank: true },
       );
       if (!reloaded) {
+        if (nextWorkspace && active.workspacePath !== nextWorkspace) {
+          active.workspacePath = nextWorkspace;
+          active.lastObservedSessionId = undefined;
+          notifierFor(active.backend.profile.id).reset();
+          await withSuppressedTabSync(async () => {
+            active!.backend.controller.setWorkspace(nextWorkspace, { skipAutoOpen: true });
+          });
+          active.backend.controller.backendsChanged();
+        }
         await withSuppressedTabSync(async () => {
           if (nextActive.sessionId) {
             await active!.backend.controller.handle({
@@ -2857,7 +2997,7 @@ export function createHarnessHostRuntime(
         });
       }
     }
-    pushUnifiedTabs();
+    pushUnifiedTabs(true);
   };
 
   const closeUnifiedTab = (key: string): Promise<void> =>
@@ -2927,8 +3067,8 @@ export function createHarnessHostRuntime(
         pushBackends();
         return;
       }
-      // 当前在已有会话的标签上切换智能体：保留当前标签，切到目标智能体已有标签或新开一个空标签
-      const existing = unifiedTabs.findLastByBackend(resolved);
+      // 当前在已有会话的标签上切换智能体：保留当前标签，切到当前项目下目标智能体已有标签或新开一个空标签
+      const existing = unifiedTabs.findLastByBackend(resolved, workspacePath);
       if (existing) {
         unifiedTabs.setActive(existing.key);
         await activateBackend(
@@ -2937,7 +3077,7 @@ export function createHarnessHostRuntime(
           existing.sessionId ? { targetSessionId: existing.sessionId } : { openBlank: true },
         );
       } else {
-        unifiedTabs.openNew(resolved);
+        unifiedTabs.openNew(resolved, { projectPath: workspacePath });
         await activateBackend(resolved, false, { openBlank: true });
       }
       log(`已切换到底层 ${active?.backend.profile.name ?? resolved}`);
@@ -3021,15 +3161,62 @@ export function createHarnessHostRuntime(
     const profile = profiles().find((p) => p.id === id);
     const name = profile?.name ?? id;
     const pkg = npmPackageFor(id);
-    if (!pkg) {
+    const nativeMode = !pkg ? nativeInstallerFor(id) : undefined;
+    if (!pkg && !nativeMode) {
       post({ type: 'toast', payload: { level: 'error', text: t('backend.noNpmPackage', name) } });
       return;
     }
+    if (backendBusy.has(id)) return;
+
+    if (nativeMode) {
+      const wasInstalled = availability.get(id) === true;
+      const executable = cachedExecutables.get(id)?.command;
+      backendBusy.set(id, wasInstalled ? 'updating' : 'installing');
+      pushBackends();
+      try {
+        await enqueueBackendTransition(async () => {
+          await stopAndDeleteManagedBackend(id);
+        });
+        const res = await installOrUpdateNativeBackend(id, {
+          installed: wasInstalled,
+          ...(executable ? { executable } : {}),
+          env: processEnv(),
+          platform: process.platform,
+          onLog: runtimeLog,
+        });
+        cachedExecutables.delete(id);
+        await checkAvailability();
+        await enqueueBackendTransition(async () => {
+          if (!active && targetBackendId === id) {
+            await activateBackend(id);
+          }
+        });
+        if (res.ok) {
+          const nextVer = installedVersions.get(id);
+          const text = wasInstalled
+            ? nextVer
+              ? t('backend.updateOkVersion', name, nextVer)
+              : t('backend.updateOk', name)
+            : t('backend.installOk', name);
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } else {
+          const text = wasInstalled
+            ? t('backend.updateFailed', name, res.message ?? 'unknown error')
+            : t('backend.installFailed', name, res.message ?? 'unknown error');
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      } finally {
+        backendBusy.delete(id);
+        pushBackends();
+      }
+      return;
+    }
+    if (!pkg) return;
+
     if (version !== undefined && !isValidNpmVersion(version)) {
       post({ type: 'toast', payload: { level: 'error', text: t('backend.invalidVersion', version) } });
       return;
     }
-    if (backendBusy.has(id)) return;
     if (!nodeEnv.checked || !nodeEnv.hasNode || !nodeEnv.hasNpm || !npmCommand) await checkAvailability();
     if (!nodeEnv.hasNode || !nodeEnv.hasNpm || !npmCommand) {
       post({ type: 'toast', payload: { level: 'error', text: t('backend.nodeRequired') } });
@@ -3173,6 +3360,7 @@ export function createHarnessHostRuntime(
 
   hub = new WorkbenchHub({
     globalState: platform.globalState,
+    storageDir: storageRoot,
     runner: unattendedRunner,
     locale: getLocale,
     isWorkspaceTrusted: () => platform.isWorkspaceTrusted(),
@@ -3223,7 +3411,7 @@ export function createHarnessHostRuntime(
     switchProjectAndBackend: async (projectPath, backendId) => {
       const targetId = backendId ?? active?.backend.profile.id;
       const switchingBackend = Boolean(targetId && targetId !== active?.backend.profile.id);
-      await switchWorkspace(projectPath, { skipControllerSync: switchingBackend });
+      await switchWorkspace(projectPath, { skipControllerSync: switchingBackend, preserveCurrentTab: true });
       if (switchingBackend && targetId) {
         await switchBackend(targetId);
       }
@@ -3248,12 +3436,12 @@ export function createHarnessHostRuntime(
       startIfNeeded();
       ensureUnifiedTabsRestored(active);
       const backendId = active?.backend.profile.id ?? targetBackendId;
-      unifiedTabs.openNew(backendId);
+      unifiedTabs.openNew(backendId, { projectPath: workspacePath });
       const sessionId = await withSuppressedTabSync(async () =>
         current()?.controller.startProgrammaticSession?.(req),
       );
       if (sessionId) {
-        unifiedTabs.bindCurrentSession(backendId, sessionId, req.title);
+        unifiedTabs.bindCurrentSession(backendId, sessionId, req.title, workspacePath);
       }
       pushUnifiedTabs();
       return sessionId;
@@ -4760,9 +4948,9 @@ export function createHarnessHostRuntime(
           post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
           return;
         }
-        // Antigravity 仅通过官方 `agy -p /usage --output-format json` CLI 查询，
-        // 若当前正处于切换账号槽位/重启底层过渡期，需等待磁盘槽位切换完成后再调用 CLI，避免串读旧账号。
-        if (providerId === 'antigravity') {
+        // Antigravity / CodeBuddy 的 OAuth 槽位依赖共享磁盘凭据目录，
+        // 若当前正处于切换账号槽位/重启底层过渡期，需等待磁盘槽位切换完成后再查询，避免串读旧账号。
+        if (providerId === 'antigravity' || providerId === 'codebuddy') {
           await switching.catch(() => undefined);
           if (!isQuotaFetchEnabled()) {
             post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
@@ -4862,6 +5050,30 @@ export function createHarnessHostRuntime(
             secrets: platform.secrets,
             activateSlot: false,
           });
+          let codebuddyRawToken: string | undefined;
+          if (providerId === 'codebuddy') {
+            if (!isSystemAccountId(activeAccId) && accPatch.env.CODEBUDDY_API_KEY?.trim()) {
+              // 独立 API Key 账号不串读磁盘 OAuth 槽位
+              codebuddyRawToken = '';
+            } else {
+              const slotKey = accountSlotSecretKey(activeAccId);
+              const storedSlot = (await platform.secrets.get(slotKey))?.trim();
+              const canReadDisk = isSystemAccountId(activeAccId)
+                ? !lastActiveCodebuddyAccountId || lastActiveCodebuddyAccountId === activeAccId
+                : lastActiveCodebuddyAccountId === activeAccId && Boolean(storedSlot);
+              let resolvedSlot = storedSlot;
+              if (canReadDisk) {
+                const diskRaw = (await readCodebuddyDiskAuthSnapshot(processEnv()))?.trim();
+                if (diskRaw) {
+                  resolvedSlot = diskRaw;
+                  if (diskRaw !== storedSlot) {
+                    await platform.secrets.store(slotKey, diskRaw).catch(() => undefined);
+                  }
+                }
+              }
+              codebuddyRawToken = resolvedSlot ?? '';
+            }
+          }
           const query =
             providerId === 'claude'
               ? queryClaudeQuota
@@ -4871,10 +5083,16 @@ export function createHarnessHostRuntime(
           const antigravityCliCommand =
             providerId === 'antigravity' && canUseAntigravityCli ? await resolveAntigravityCliCommand(profile) : undefined;
           const debugReasons: string[] = [];
+          const rawTokenJson =
+            providerId === 'antigravity'
+              ? antigravityRawToken
+              : providerId === 'codebuddy'
+                ? codebuddyRawToken
+                : undefined;
           const quota = await query({
             env: accPatch.env,
             getHttpProxy: () => platform.settings.getHttpProxy(),
-            ...(antigravityRawToken !== undefined ? { rawTokenJson: antigravityRawToken } : {}),
+            ...(rawTokenJson !== undefined ? { rawTokenJson } : {}),
             ...(antigravityCliCommand ? { cliCommand: antigravityCliCommand } : {}),
             ...(providerId === 'antigravity' && runtimeOptions.runAntigravityUsageCli
               ? { runCliUsage: runtimeOptions.runAntigravityUsageCli }
@@ -4927,7 +5145,9 @@ export function createHarnessHostRuntime(
           } else {
             const reasonText = debugReasons.length > 0 ? debugReasons.join('; ') : 'unavailable';
             const traceEnabled = platform.settings.get<boolean>('backendTrace', false);
-            const hasRuntimeFailure = debugReasons.some((r) => r !== 'disk-token-missing');
+            const hasRuntimeFailure = debugReasons.some(
+              (r) => r !== 'disk-token-missing' && r !== 'credentials-missing',
+            );
             if (traceEnabled || (hasRuntimeFailure && lastQuotaFailureLog.get(failureKey) !== reasonText)) {
               if (hasRuntimeFailure) {
                 lastQuotaFailureLog.set(failureKey, reasonText);
@@ -6018,11 +6238,16 @@ export function createHarnessHostRuntime(
           startIfNeeded();
           ensureUnifiedTabsRestored(active);
           const backendId = active?.backend.profile.id ?? targetBackendId;
-          unifiedTabs.openNew(backendId, { path: result.worktreePath, branch: result.branch });
+          unifiedTabs.openNew(backendId, {
+            projectPath: result.worktreePath,
+            worktree: { path: result.worktreePath, branch: result.branch },
+          });
           if (active) {
             active.workspacePath = result.worktreePath;
-            active.backend.controller.setWorkspace(result.worktreePath);
-            await withSuppressedTabSync(() => active!.backend.controller.handle({ type: 'newSession', payload: {} }));
+            await withSuppressedTabSync(async () => {
+              active!.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
+              await active!.backend.controller.handle({ type: 'newSession', payload: {} });
+            });
           }
           pushProjects();
           pushUnifiedTabs(true);
@@ -6690,6 +6915,10 @@ export function createHarnessHostRuntime(
       if (frame) {
         post({ type: 'browserFrame', payload: frame });
       }
+      return;
+    }
+    if (message.type === 'browserFrameAck') {
+      browserManager.ackFrame(message.payload.timestamp);
       return;
     }
     if (message.type === 'previewMarkdown') {

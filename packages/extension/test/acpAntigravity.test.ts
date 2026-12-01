@@ -36,8 +36,9 @@ describe('Antigravity 内置 ACP 底层', () => {
       command: 'agy acp',
       executable: 'agy',
       args: ['acp'],
-      installHint: 'hint:antigravity',
+      nativeInstaller: 'install-and-update',
     });
+    expect(view.installCommand).toMatch(/antigravity\.google\/cli\/install\.(?:sh|ps1)/u);
     expect(view.npmPackage).toBeUndefined();
 
     const overridden = parseProfiles(
@@ -388,12 +389,60 @@ describe('Antigravity 内置 ACP 底层', () => {
 
     const interactions = controller.snapshot().interactions;
     expect(interactions).toMatchObject([
-      { kind: 'approval', toolName: 'run_command', subject: 'pnpm vitest run', subjectKind: 'command' },
-      { kind: 'approval', toolName: 'edit_file', subject: 'README.md', subjectKind: 'file' },
+      { kind: 'approval', toolName: 'run_command', subject: 'pnpm vitest run', subjectKind: 'command', allowAlways: '始终允许' },
+      { kind: 'approval', toolName: 'edit_file', subject: 'README.md', subjectKind: 'file', allowAlways: '始终允许' },
     ]);
 
+    // 针对仅返回 allow_once / reject_once 的 MCP 工具：勾选「始终允许」后，同会话同类工具自动放行，不同工具仍需审批
+    const mcpOptions = [
+      { optionId: 'allow_once', kind: 'allow_once', name: 'Allow' },
+      { optionId: 'reject_once', kind: 'reject_once', name: 'Deny' },
+    ];
+    const mcp1 = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_mcp_1',
+        name: 'mcp_harness-browser_browser_screenshot',
+        kind: 'other',
+        title: 'Run mcp_harness-browser_browser_screenshot',
+      },
+      options: mcpOptions,
+    });
+    const mcpCard = controller
+      .snapshot()
+      .interactions.find((i) => i.kind === 'approval' && i.toolName === 'mcp_harness-browser_browser_screenshot');
+    expect(mcpCard && mcpCard.kind === 'approval' ? mcpCard.allowAlways : undefined).toBe('始终允许');
+    await controller.handle({ type: 'respondApproval', payload: { id: mcpCard!.id, decision: 'allowAlways' } });
+    await expect(mcp1).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } });
+
+    const mcp2 = await controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_mcp_2',
+        name: 'mcp_harness-browser_browser_screenshot',
+        kind: 'other',
+        title: 'Run mcp_harness-browser_browser_screenshot',
+      },
+      options: mcpOptions,
+    });
+    expect(mcp2).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } });
+
+    const otherMcp = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_mcp_3',
+        name: 'mcp_harness-browser_browser_click',
+        kind: 'other',
+        title: 'Run mcp_harness-browser_browser_click',
+      },
+      options: mcpOptions,
+    });
+    expect(
+      controller.snapshot().interactions.some((i) => i.kind === 'approval' && i.toolName === 'mcp_harness-browser_browser_click'),
+    ).toBe(true);
+
     controller.dispose();
-    await Promise.all([cmdPerm, editPerm]);
+    await Promise.all([cmdPerm, editPerm, otherMcp]);
   });
 
   it('Skills 挂载使用 --add-dir（cli 模式），并能扫描 Antigravity 原生 MCP 配置', async () => {

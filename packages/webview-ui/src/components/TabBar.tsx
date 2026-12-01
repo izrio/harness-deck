@@ -97,6 +97,12 @@ export function TabBar() {
   }, [tabs.active, tabs.items, updateScrollState]);
 
   if (tabs.items.length === 0) return null;
+  const distinctProjects = new Set(
+    tabs.items
+      .map((item) => item.projectPath?.trim() || item.projectName?.trim())
+      .filter((v): v is string => Boolean(v)),
+  );
+  const showProjectBadge = distinctProjects.size > 1;
   const close = (key: string) => postToHost({ type: 'closeTab', payload: { key } });
   const closeMany = (key: string, scope: CloseScope) => postToHost({ type: 'closeTabs', payload: { key, scope } });
 
@@ -175,12 +181,14 @@ export function TabBar() {
             const dragging = drag?.key === tab.key;
             const showDropBefore = drag !== null && !dragging && drag.at === index;
             const showDropAfter = drag !== null && !dragging && drag.at === index + 1 && index === tabs.items.length - 1;
+            const tabTooltip = [backend?.name, tab.projectName, tab.title].filter(Boolean).join(' · ');
             return (
               <ContextMenu key={tab.key}>
                 <ContextMenuTrigger asChild>
                   <div
                     className={cn(
-                      'tab group/tab relative flex h-7 min-w-[72px] max-w-[184px] flex-none items-center gap-1.5 rounded-[7px] pr-1.5 pl-2.5 text-[12.5px] leading-4 select-none transition-[background-color,color,opacity] duration-100 max-md:min-h-7 max-md:min-w-[56px] max-md:max-w-[140px] max-md:gap-1 max-md:pr-1 max-md:pl-2 max-md:text-[12px]',
+                      'tab group/tab relative flex h-7 min-w-[72px] flex-none items-center gap-1.5 rounded-[7px] pr-1.5 pl-2.5 text-[12.5px] leading-4 select-none transition-[background-color,color,opacity] duration-100 max-md:min-h-7 max-md:min-w-[56px] max-md:max-w-[140px] max-md:gap-1 max-md:pr-1 max-md:pl-2 max-md:text-[12px]',
+                      showProjectBadge ? 'max-w-[216px]' : 'max-w-[184px]',
                       active
                         ? 'tab--active cursor-default bg-surface font-medium text-ink shadow-hairline dark:bg-field'
                         : 'cursor-pointer text-ink-2 hover:bg-hover hover:text-ink',
@@ -191,7 +199,8 @@ export function TabBar() {
                     tabIndex={active ? 0 : -1}
                     draggable
                     data-backend-id={backendId}
-                    title={backend?.name ? `${backend.name} · ${tab.title}` : tab.title}
+                    data-project-path={tab.projectPath}
+                    title={tabTooltip}
                     onClick={() => !active && postToHost({ type: 'activateTab', payload: { key: tab.key } })}
                     onAuxClick={(event) => {
                       if (event.button === 1) close(tab.key);
@@ -235,6 +244,14 @@ export function TabBar() {
                       >
                         <GitBranchIcon className="size-2.5 shrink-0" />
                         <span className="max-w-16 truncate">{tab.worktreeBranch}</span>
+                      </span>
+                    ) : showProjectBadge && tab.projectName ? (
+                      <span
+                        className="hidden shrink-0 items-center rounded bg-hover px-1.5 py-0.5 text-[10px] leading-none text-ink-3 sm:inline-flex"
+                        title={tab.projectPath ?? tab.projectName}
+                        data-testid="tab-project-badge"
+                      >
+                        <span className="max-w-16 truncate">{tab.projectName}</span>
                       </span>
                     ) : null}
                     <button

@@ -1,6 +1,6 @@
 import type { McpTransport } from '@harness-deck/shared';
-import { CheckIcon, PlugIcon } from '../../icons.tsx';
-import { BackendLogo } from '../../BackendLogo.tsx';
+import { PlugIcon } from '../../icons.tsx';
+import { AgentMultiSelect } from '../AgentMultiSelect.tsx';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -11,7 +11,7 @@ import type { BackendView } from '@harness-deck/shared';
 import type { Dispatch, SetStateAction } from 'react';
 import { useT } from '../../../i18n.ts';
 
-export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste, setShowJsonPaste, jsonText, setJsonText, closeForm, applyPastedJson, toggleFormAgent, submitForm }: { agents: readonly Pick<BackendView, 'id' | 'name'>[]; form: McpFormState | undefined; setForm: (form: McpFormState | undefined) => void; formError: string | undefined; showJsonPaste: boolean; setShowJsonPaste: Dispatch<SetStateAction<boolean>>; jsonText: string; setJsonText: (text: string) => void; closeForm: () => void; applyPastedJson: () => void; toggleFormAgent: (agentId: string) => void; submitForm: () => void }) {
+export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste, setShowJsonPaste, jsonText, setJsonText, closeForm, applyPastedJson, submitForm }: { agents: readonly Pick<BackendView, 'id' | 'name'>[]; form: McpFormState | undefined; setForm: (form: McpFormState | undefined) => void; formError: string | undefined; showJsonPaste: boolean; setShowJsonPaste: Dispatch<SetStateAction<boolean>>; jsonText: string; setJsonText: (text: string) => void; closeForm: () => void; applyPastedJson: () => void; submitForm: () => void }) {
   const t = useT();
   return (
     <Dialog open={Boolean(form)} onOpenChange={(open) => !open && closeForm()}>
@@ -187,28 +187,14 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
                   </Button>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {agents.map((agent) => {
-                  const selected = form.agents.includes(agent.id);
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      data-testid={`mcp-form-agent-${agent.id}`}
-                      onClick={() => toggleFormAgent(agent.id)}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
-                        selected
-                          ? 'bg-accent-tint font-medium text-accent-ink'
-                          : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink'
-                      }`}
-                    >
-                      <BackendLogo backend={agent} size="sm" />
-                      <span>{agent.name}</span>
-                      {selected ? <CheckIcon className="size-3" /> : null}
-                    </button>
-                  );
-                })}
-              </div>
+              <AgentMultiSelect
+                agents={agents}
+                value={form.agents}
+                variant="pill"
+                ariaLabel={t('settings.mcp.form.agents')}
+                testIdPrefix="mcp-form-agent"
+                onChange={(next) => setForm({ ...form, agents: next })}
+              />
             </div>
 
             {formError ? (

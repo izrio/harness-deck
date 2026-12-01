@@ -8,6 +8,9 @@ import { CdpClient, type CdpSocketLike } from '../src/browser/CdpClient.ts';
 import {
   EmbeddedBrowserManager,
   type BrowserFramePayload,
+  Utf8LineChunkDecoder,
+  discoverBrowserExecutable,
+  formatChromiumEarlyExitError,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
 } from '../src/browser/EmbeddedBrowserManager.ts';
@@ -105,6 +108,60 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
       arg: 'D:\\work\\halo\\browser-profile',
       isWslWinExe: true,
     });
+  });
+
+  it('discoverBrowserExecutable 在 WSL2 优先原生 Linux/Playwright 浏览器，仅在 WSL2 回退 Windows .exe，并格式化 MZ/ENOEXEC 报错', () => {
+    const winChrome = '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe';
+    const pwChrome = '/home/u/.cache/ms-playwright/chromium-1200/chrome-linux/chrome';
+
+    // 1. WSL2 下同时存在 Playwright Linux Chromium 与 Windows chrome.exe：优先选择 Linux 原生 Playwright 浏览器
+    expect(
+      discoverBrowserExecutable({
+        platform: 'linux',
+        env: { WSL_DISTRO_NAME: 'Ubuntu-22.04' },
+        home: '/home/u',
+        isWsl: true,
+        exists: (p) => p === winChrome || p === pwChrome,
+        findInPath: () => undefined,
+        findPlaywright: () => pwChrome,
+      }),
+    ).toBe(pwChrome);
+
+    // 2. WSL2 下不存在 Linux 浏览器时，回退到 Windows chrome.exe
+    expect(
+      discoverBrowserExecutable({
+        platform: 'linux',
+        env: { WSL_DISTRO_NAME: 'Ubuntu-22.04' },
+        home: '/home/u',
+        isWsl: true,
+        exists: (p) => p === winChrome,
+        findInPath: () => undefined,
+        findPlaywright: () => undefined,
+      }),
+    ).toBe(winChrome);
+
+    // 3. 非 WSL 普通 Linux 即使挂载了 /mnt/c 也不误选 Windows chrome.exe
+    expect(
+      discoverBrowserExecutable({
+        platform: 'linux',
+        env: {},
+        home: '/home/u',
+        isWsl: false,
+        exists: (p) => p === winChrome,
+        findInPath: () => undefined,
+        findPlaywright: () => undefined,
+      }),
+    ).toBeUndefined();
+
+    // 4. formatChromiumEarlyExitError 将 /bin/sh 执行 PE 产生的 MZ 乱码报错转为可读排错提示
+    const formatted = formatChromiumEarlyExitError(
+      2,
+      null,
+      `${winChrome}: 1: MZx@: not found\n${winChrome}: 3: Syntax error: word unexpected (expecting ")")`,
+      winChrome,
+    );
+    expect(formatted).toContain('WSL2 无法启动 Windows 浏览器');
+    expect(formatted).toContain('WSLInterop');
   });
 
   it('CdpClient 支持请求响应匹配、事件订阅与断连清理', async () => {
@@ -347,7 +404,7 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     const screencastCall = calls.find((c) => c.method === 'Page.startScreencast');
     expect(screencastCall?.params).toMatchObject({
       format: 'jpeg',
-      quality: 92,
+      quality: 72,
       maxWidth: 1200,
       maxHeight: 800,
     });
@@ -696,5 +753,177 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     socket.emit('message', JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { url: 'https://app.test/page-b' } } }));
     const preserved = manager.getState().consoleLogs;
     expect(preserved.map((l) => l.text)).toEqual(['keep me', 'Navigated to https://app.test/page-b']);
+  });
+
+  it('Utf8LineChunkDecoder 正确处理跨分片大帧、CRLF 与多字节 UTF-8 拆分', () => {
+    const decoder = new Utf8LineChunkDecoder();
+    const chinese = Buffer.from('{"text":"你好世界"}\r\n{"n":2}\npart', 'utf8');
+    // 刻意在多字节中文字符中间切分
+    const c1 = chinese.subarray(0, 11);
+    const c2 = chinese.subarray(11, 21);
+    const c3 = chinese.subarray(21);
+
+    expect(decoder.push(c1)).toEqual([]);
+    expect(decoder.push(c2)).toEqual([]);
+    expect(decoder.push(c3)).toEqual(['{"text":"你好世界"}', '{"n":2}']);
+    expect(decoder.push(Buffer.from('ial\n', 'utf8'))).toEqual(['partial']);
+  });
+
+  it('EmbeddedBrowserManager 支持帧背压双缓冲、去重、鼠标移动/滚轮合并与控制台状态推送防抖', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'hd-browser-perf-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+
+    const calls: { id: number; method: string; params?: Record<string, unknown> }[] = [];
+    const deferredMouseResponses: (() => void)[] = [];
+    let socket!: FakeSocket;
+
+    const origConnect = CdpClient.connect.bind(CdpClient);
+    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation(async (wsUrl) => {
+      return origConnect(wsUrl, {
+        socketFactory: () => {
+          socket = new FakeSocket();
+          const origSend = socket.send.bind(socket);
+          socket.send = (raw: string) => {
+            origSend(raw);
+            const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
+            calls.push(msg);
+            if (msg.method === 'Input.dispatchMouseEvent') {
+              deferredMouseResponses.push(() => {
+                socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+              });
+              return;
+            }
+            queueMicrotask(() => {
+              if (msg.method === 'Page.captureScreenshot') {
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { data: 'init-frame' } }));
+                return;
+              }
+              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+            });
+          };
+          queueMicrotask(() => socket.emit('open'));
+          return socket;
+        },
+      });
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    const frames: BrowserFramePayload[] = [];
+    let stateEmitCount = 0;
+    const manager = new EmbeddedBrowserManager({
+      storageRoot: tmpRoot,
+      onStateChange: () => {
+        stateEmitCount += 1;
+      },
+      onFrame: (f) => frames.push(f),
+    });
+    cleanups.push(() => manager.dispose());
+
+    await manager.launch({ cdpUrl: 'ws://127.0.0.1:9222/devtools/page/1' });
+    // 激活 Webview 背压模式
+    manager.ackFrame(Date.now());
+    await vi.advanceTimersByTimeAsync(25);
+
+    const framesBefore = frames.length;
+    const acksBefore = calls.filter((c) => c.method === 'Page.screencastFrameAck').length;
+
+    // 1. 连续推入 3 帧：第 1 帧立即发出并 ack CDP；第 2/3 帧在未收到 Webview ack 前被合并覆盖且暂缓 CDP ack
+    socket.emit(
+      'message',
+      JSON.stringify({ method: 'Page.screencastFrame', params: { sessionId: 101, data: 'frame-1' } }),
+    );
+    socket.emit(
+      'message',
+      JSON.stringify({ method: 'Page.screencastFrame', params: { sessionId: 102, data: 'frame-2' } }),
+    );
+    socket.emit(
+      'message',
+      JSON.stringify({ method: 'Page.screencastFrame', params: { sessionId: 103, data: 'frame-3' } }),
+    );
+
+    expect(frames.length - framesBefore).toBe(1);
+    expect(frames.at(-1)?.data).toBe('frame-1');
+    // sessionId 101 已发出，102 被 103 取代时释放，103 仍在等待 Webview ack
+    const ackIdsAfterBurst = calls
+      .slice(acksBefore)
+      .filter((c) => c.method === 'Page.screencastFrameAck')
+      .map((c) => c.params?.sessionId);
+    expect(ackIdsAfterBurst).toContain(101);
+    expect(ackIdsAfterBurst).not.toContain(103);
+
+    // 收到 Webview ack 后（超过最小帧间隔），跳过 frame-2 直接推送最新 frame-3 并释放 sessionId 103
+    await vi.advanceTimersByTimeAsync(25);
+    manager.ackFrame(Date.now());
+    expect(frames.length - framesBefore).toBe(2);
+    expect(frames.at(-1)?.data).toBe('frame-3');
+    const ackIdsAfterRelease = calls
+      .filter((c) => c.method === 'Page.screencastFrameAck')
+      .map((c) => c.params?.sessionId);
+    expect(ackIdsAfterRelease).toContain(103);
+
+    // 完全相同的帧跳过重复推送，但仍 ack CDP
+    await vi.advanceTimersByTimeAsync(25);
+    manager.ackFrame(Date.now());
+    socket.emit(
+      'message',
+      JSON.stringify({ method: 'Page.screencastFrame', params: { sessionId: 104, data: 'frame-3' } }),
+    );
+    expect(frames.length - framesBefore).toBe(2);
+    expect(
+      calls.some((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 104),
+    ).toBe(true);
+
+    // 2. 高频 wheel 在前一个 CDP 请求未返回时累加 delta，仅再补发 1 次合并后的请求
+    const wheelP1 = manager.dispatchMouse({ action: 'wheel', x: 100, y: 100, deltaX: 0, deltaY: 40 });
+    const wheelP2 = manager.dispatchMouse({ action: 'wheel', x: 110, y: 120, deltaX: 5, deltaY: 60 });
+    const wheelP3 = manager.dispatchMouse({ action: 'wheel', x: 120, y: 130, deltaX: 10, deltaY: 80 });
+    expect(deferredMouseResponses).toHaveLength(1);
+    deferredMouseResponses.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(deferredMouseResponses).toHaveLength(1);
+    deferredMouseResponses.shift()!();
+    await Promise.all([wheelP1, wheelP2, wheelP3]);
+
+    const wheelCalls = calls.filter((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mouseWheel');
+    expect(wheelCalls).toHaveLength(2);
+    expect(wheelCalls[1]?.params).toMatchObject({ x: 120, y: 130, deltaX: 15, deltaY: 140 });
+
+    // 3. 高频 move 在前一个 CDP 请求未返回时仅保留最后坐标
+    const moveP1 = manager.dispatchMouse({ action: 'move', x: 10, y: 10 });
+    const moveP2 = manager.dispatchMouse({ action: 'move', x: 20, y: 20 });
+    const moveP3 = manager.dispatchMouse({ action: 'move', x: 30, y: 40 });
+    expect(deferredMouseResponses).toHaveLength(1);
+    deferredMouseResponses.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(deferredMouseResponses).toHaveLength(1);
+    deferredMouseResponses.shift()!();
+    await Promise.all([moveP1, moveP2, moveP3]);
+
+    const moveCalls = calls.filter((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mouseMoved');
+    expect(moveCalls).toHaveLength(2);
+    expect(moveCalls[1]?.params).toMatchObject({ x: 30, y: 40 });
+
+    // 4. 突发 console 日志合并防抖推送状态，同时 getState() 同步可读全部日志
+    const emitsBeforeConsole = stateEmitCount;
+    for (let i = 0; i < 10; i += 1) {
+      socket.emit(
+        'message',
+        JSON.stringify({
+          method: 'Runtime.consoleAPICalled',
+          params: { type: 'log', args: [{ type: 'string', value: `burst-${i}` }] },
+        }),
+      );
+    }
+    expect(manager.getState().consoleLogs.slice(-10).map((l) => l.text)).toContain('burst-9');
+    expect(stateEmitCount).toBe(emitsBeforeConsole);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(stateEmitCount).toBe(emitsBeforeConsole + 1);
   });
 });

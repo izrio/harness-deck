@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   DSH_PROFILE,
+  builtinProfiles,
   deleteBackendSetting,
+  nativeInstallerFor,
   parseProfiles,
   profileDriver,
   profileInstanceId,
@@ -91,5 +93,13 @@ describe('底层配置', () => {
       env: {},
     });
     expect(dshCustom[0]?.id).toBe('dsh-acp');
+
+    // Antigravity 内置配置暴露原生安装/更新能力与安装命令
+    const agy = builtinProfiles((id) => `hint:${id}`).find((p) => p.id === 'antigravity');
+    expect(agy).toBeDefined();
+    expect(nativeInstallerFor('antigravity')).toBe('install-and-update');
+    const agyView = profileView(agy!, { available: true, version: '1.5.20', builtinIds: new Set(['antigravity']) });
+    expect(agyView.nativeInstaller).toBe('install-and-update');
+    expect(agyView.installCommand).toMatch(/antigravity\.google\/cli\/install\.(?:sh|ps1)/u);
   });
 });

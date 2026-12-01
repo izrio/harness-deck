@@ -192,6 +192,8 @@ export class AcpController implements ChatBackendController {
   private stored: StoredSession[];
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private readonly permissions = new Map<string, PendingPermission>();
+  /** 会话级「始终允许」兜底白名单（当 ACP 代理未提供原生 allow_always 选项时生效）。 */
+  private readonly alwaysAllowedTools = new Map<string, Set<string>>();
   private permissionCounter = 0;
   private queueCounter = 0;
   /** 当前编辑器和用「添加到对话」固定的上下文。 */
@@ -303,6 +305,7 @@ export class AcpController implements ChatBackendController {
   dispose(): void {
     if (this.renderTimer) clearTimeout(this.renderTimer);
     this.cancelPermissions();
+    this.alwaysAllowedTools.clear();
   }
 
   /** 取消等待中的审批（代理收到 cancelled）；给了会话 id 时只取消这个会话的。 */
@@ -403,9 +406,11 @@ export class AcpController implements ChatBackendController {
         }
       }
     }
-    if (req.prompt?.trim()) {
-      if (!req.title?.trim()) this.remember(sessionId, req.prompt.trim());
-      void this.prompt(this.link ?? link, sessionId, req.prompt.trim(), []);
+    const trimmedPrompt = req.prompt?.trim() ?? '';
+    const images = req.images ?? [];
+    if (trimmedPrompt || images.length > 0) {
+      if (!req.title?.trim() && trimmedPrompt) this.remember(sessionId, trimmedPrompt);
+      void this.prompt(this.link ?? link, sessionId, trimmedPrompt, images);
     }
     this.scheduleRender();
     return sessionId;
@@ -481,7 +486,7 @@ export class AcpController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  setWorkspace(path: string): void {
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
@@ -491,14 +496,14 @@ export class AcpController implements ChatBackendController {
     this.loading.clear();
     this.creatingDraft = undefined;
     this.bound = undefined;
-    this.activeId = this.options.loadActiveSessionId();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.draftId = undefined;
     this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.link) {
       void this.refreshList();
       if (this.activeId) void this.load(this.activeId);
-      else void this.ensureDraft();
+      else if (!options?.skipAutoOpen) void this.ensureDraft();
     }
     this.scheduleRender();
   }
@@ -1401,12 +1406,37 @@ export class AcpController implements ChatBackendController {
 
   // ---------------------------------------------------------------- 审批
 
+  private pickOption(
+    options: PendingPermission['options'],
+    prefix: 'allow' | 'reject',
+  ): PendingPermission['options'][number] | undefined {
+    return options.find((o) => o.kind === `${prefix}_once`) ?? options.find((o) => o.kind?.startsWith(prefix));
+  }
+
+  /** 为同一会话的兜底「始终允许」生成稳定的工具归类键；无法归类时返回 undefined，避免误放行未知工具。 */
+  private approvalToolKey(call: AcpToolCall): string | undefined {
+    const name = call.name?.trim();
+    if (name) return `name:${name}`;
+    const kind = call.kind?.trim();
+    if (kind && kind !== 'other') return `kind:${kind}`;
+    const title = call.title?.trim();
+    if (title) return `title:${title}`;
+    return undefined;
+  }
+
   private askPermission(params: unknown): Promise<unknown> {
     const { sessionId, toolCall, options } = (params ?? {}) as { sessionId?: string; toolCall?: AcpToolCall; options?: PendingPermission['options'] };
     if (!sessionId || !toolCall || !options?.length) return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     // 请求里可能只有 toolCallId 和参数（CodeBuddy）：用已经收到的工具调用补上标题、类型和位置
     const known = this.projections.get(sessionId)?.toolCall(toolCall.toolCallId);
     const call: AcpToolCall = known ? { ...known, ...Object.fromEntries(Object.entries(toolCall).filter(([, v]) => v !== undefined && v !== null)) } : toolCall;
+    const toolKey = this.approvalToolKey(call);
+    if (toolKey && this.alwaysAllowedTools.get(sessionId)?.has(toolKey) && this.dirtyTargetsForCall(call).length === 0) {
+      const autoOption = options.find((o) => o.kind === 'allow_always') ?? this.pickOption(options, 'allow');
+      if (autoOption) {
+        return Promise.resolve({ outcome: { outcome: 'selected', optionId: autoOption.optionId } });
+      }
+    }
     return new Promise((resolvePermission) => {
       const id = `perm-${++this.permissionCounter}`;
       this.permissions.set(id, { id, sessionId, toolCall: call, options, resolve: resolvePermission });
@@ -1425,25 +1455,55 @@ export class AcpController implements ChatBackendController {
       this.toast('error', t('approval.dirty'));
       return;
     }
-    const pick = (prefix: string) => pending.options.find((o) => o.kind === `${prefix}_once`) ?? pending.options.find((o) => o.kind?.startsWith(prefix));
-    const option = decision === 'allowAlways' ? (pending.options.find((o) => o.kind === 'allow_always') ?? pick('allow')) : decision === 'allow' ? pick('allow') : pick('reject');
+    const nativeAlways = pending.options.find((o) => o.kind === 'allow_always');
+    const option =
+      decision === 'allowAlways'
+        ? (nativeAlways ?? this.pickOption(pending.options, 'allow'))
+        : decision === 'allow'
+          ? this.pickOption(pending.options, 'allow')
+          : this.pickOption(pending.options, 'reject');
     this.permissions.delete(id);
     pending.resolve(option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : { outcome: { outcome: 'cancelled' } });
+
+    // 代理未提供原生 allow_always 时，在宿主侧记住本会话的该工具并自动放行当前队列里同会话同类请求
+    if (decision === 'allowAlways' && !nativeAlways && option) {
+      const toolKey = this.approvalToolKey(pending.toolCall);
+      if (toolKey) {
+        let allowed = this.alwaysAllowedTools.get(pending.sessionId);
+        if (!allowed) {
+          allowed = new Set<string>();
+          this.alwaysAllowedTools.set(pending.sessionId, allowed);
+        }
+        allowed.add(toolKey);
+        for (const [otherId, other] of [...this.permissions]) {
+          if (other.sessionId !== pending.sessionId) continue;
+          if (this.approvalToolKey(other.toolCall) !== toolKey) continue;
+          if (this.dirtyTargets(other).length > 0) continue;
+          const otherAllow = other.options.find((o) => o.kind === 'allow_always') ?? this.pickOption(other.options, 'allow');
+          if (!otherAllow) continue;
+          this.permissions.delete(otherId);
+          other.resolve({ outcome: { outcome: 'selected', optionId: otherAllow.optionId } });
+        }
+      }
+    }
     this.scheduleRender();
   }
 
   /** 审批要改的文件（绝对路径）；不是修改文件的工具时为 undefined。 */
-  private editTarget(pending: PendingPermission): string | undefined {
-    const call = pending.toolCall;
+  private editTargetForCall(call: AcpToolCall): string | undefined {
     if (call.kind !== 'edit' && call.kind !== 'delete' && call.kind !== 'move' && !(call.content ?? []).some((c) => c.type === 'diff')) return undefined;
     const path = call.locations?.[0]?.path ?? inputFilePath(call.rawInput);
     return path ? this.absolute(path) : undefined;
   }
 
   /** 要改的文件里在编辑器中有未保存内容的（显示用的路径）。 */
-  private dirtyTargets(pending: PendingPermission): string[] {
-    const target = this.editTarget(pending);
+  private dirtyTargetsForCall(call: AcpToolCall): string[] {
+    const target = this.editTargetForCall(call);
     return target && this.workbench.dirtyFiles().includes(target) ? [displayPath(target, this.workspacePath)] : [];
+  }
+
+  private dirtyTargets(pending: PendingPermission): string[] {
+    return this.dirtyTargetsForCall(pending.toolCall);
   }
 
   private interactionOf(pending: PendingPermission): PendingInteraction {
@@ -1458,6 +1518,11 @@ export class AcpController implements ChatBackendController {
           ? { subject: displayPath(path, this.workspacePath), subjectKind: 'file' as const }
           : undefined;
     const always = pending.options.find((o) => o.kind === 'allow_always');
+    const allowAlwaysLabel = always
+      ? always.name?.trim() || t('acp.allowAlways')
+      : this.pickOption(pending.options, 'allow') && this.approvalToolKey(call)
+        ? t('acp.allowAlways')
+        : undefined;
     return {
       kind: 'approval',
       id: pending.id,
@@ -1466,7 +1531,7 @@ export class AcpController implements ChatBackendController {
       ...(subject ?? {}),
       previewable: false,
       dirtyFiles: this.dirtyTargets(pending),
-      ...(always ? { allowAlways: always.name?.trim() || t('acp.allowAlways') } : {}),
+      ...(allowAlwaysLabel ? { allowAlways: allowAlwaysLabel } : {}),
     };
   }
 

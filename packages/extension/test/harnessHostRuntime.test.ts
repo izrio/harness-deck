@@ -604,6 +604,119 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     expect(afterClose?.active).toBe(claudeTabKey);
   });
 
+  it('切换项目时不重置顶部会话标签，支持 A/B 项目标签并存隔离与跨项目标签切换', async () => {
+    const env = createFakePlatform({
+      initialSettings: { defaultBackend: 'dsh' },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const latestTabs = () => {
+      for (let i = env.posted.length - 1; i >= 0; i--) {
+        const msg = env.posted[i]!;
+        if (msg.type === 'tabs') return msg.payload;
+        if (msg.type === 'snapshot') return msg.payload.tabs;
+      }
+      return undefined;
+    };
+    const latestProjects = () => {
+      for (let i = env.posted.length - 1; i >= 0; i--) {
+        const msg = env.posted[i]!;
+        if (msg.type === 'projects') return msg.payload;
+        if (msg.type === 'snapshot' && msg.payload.projects) return msg.payload.projects;
+      }
+      return undefined;
+    };
+
+    const dsh = factory.byId.get('dsh')?.[0];
+    expect(dsh).toBeDefined();
+
+    // 1. A 项目（/repo/alpha）已有会话 dsh-a1
+    dsh?.observe({ sessionId: 'dsh-a1', title: 'Alpha 会话', running: false, hasTurnOutput: true });
+    await flushAsync();
+
+    // 2. 在底部切换项目到 B 项目（/repo/beta）：保留 A 项目标签，新开 B 项目空标签
+    runtime.handleWebviewMessage({
+      type: 'openProject',
+      payload: { path: '/repo/beta', inPlace: true },
+    });
+    await flushAsync();
+
+    const afterSwitchToBeta = latestTabs();
+    expect(afterSwitchToBeta?.items).toHaveLength(2);
+    expect(afterSwitchToBeta?.items[0]).toMatchObject({
+      backendId: 'dsh',
+      sessionId: 'dsh-a1',
+      projectPath: '/repo/alpha',
+      projectName: 'alpha',
+      title: 'Alpha 会话',
+    });
+    expect(afterSwitchToBeta?.items[1]).toMatchObject({
+      backendId: 'dsh',
+      projectPath: '/repo/beta',
+      projectName: 'beta',
+    });
+    expect(afterSwitchToBeta?.items[1]?.sessionId).toBeUndefined();
+    expect(afterSwitchToBeta?.active).toBe(afterSwitchToBeta?.items[1]?.key);
+    expect(latestProjects()?.currentPath).toBe('/repo/beta');
+
+    // 3. B 项目发出首条消息绑定 dsh-b1
+    dsh?.observe({ sessionId: 'dsh-b1', title: 'Beta 会话', running: false, hasTurnOutput: true });
+    await flushAsync();
+
+    const afterBetaBind = latestTabs();
+    expect(afterBetaBind?.items).toHaveLength(2);
+    expect(afterBetaBind?.items[1]).toMatchObject({
+      sessionId: 'dsh-b1',
+      projectPath: '/repo/beta',
+      title: 'Beta 会话',
+    });
+
+    // 4. 点击第一个标签切回 A 项目：工作区切回 /repo/alpha 并加载 dsh-a1，B 项目标签继续保留
+    const alphaKey = afterBetaBind!.items[0]!.key;
+    const betaKey = afterBetaBind!.items[1]!.key;
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: alphaKey } });
+    await flushAsync();
+
+    expect(latestProjects()?.currentPath).toBe('/repo/alpha');
+    expect(dsh?.switchedSessions).toContain('dsh-a1');
+    const afterBackToAlpha = latestTabs();
+    expect(afterBackToAlpha?.active).toBe(alphaKey);
+    expect(afterBackToAlpha?.items).toHaveLength(2);
+    expect(afterBackToAlpha?.items[1]).toMatchObject({
+      key: betaKey,
+      sessionId: 'dsh-b1',
+      projectPath: '/repo/beta',
+      title: 'Beta 会话',
+    });
+
+    // 5. 新建空标签后在空标签上切到 C 项目（/repo/gamma）：就地更新该空标签，A/B 均保留
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    runtime.handleWebviewMessage({
+      type: 'openProject',
+      payload: { path: '/repo/gamma', inPlace: true },
+    });
+    await flushAsync();
+
+    const afterGamma = latestTabs();
+    expect(afterGamma?.items).toHaveLength(3);
+    expect(afterGamma?.items[2]).toMatchObject({
+      projectPath: '/repo/gamma',
+      projectName: 'gamma',
+    });
+    expect(afterGamma?.active).toBe(afterGamma?.items[2]?.key);
+    expect(latestProjects()?.currentPath).toBe('/repo/gamma');
+
+    // 6. 关闭当前 C 项目空标签后自动切回 B 项目并同步当前工作区为 /repo/beta
+    runtime.handleWebviewMessage({ type: 'closeTab', payload: { key: afterGamma!.items[2]!.key } });
+    await flushAsync();
+    expect(latestTabs()?.active).toBe(betaKey);
+    expect(latestProjects()?.currentPath).toBe('/repo/beta');
+  });
+
   it('冷启动恢复跨智能体标签时不提前启动非激活智能体，点击对应标签后按需启动并加载会话', async () => {
     const env = createFakePlatform({
       initialSettings: { defaultBackend: 'claude' },

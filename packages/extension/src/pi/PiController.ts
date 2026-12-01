@@ -340,9 +340,11 @@ export class PiController implements ChatBackendController {
     if (req.model?.model) {
       await this.selectModel(req.model.provider ?? 'anthropic', req.model.model, req.model.reasoningEffort);
     }
-    if (req.prompt?.trim()) {
-      if (!req.title?.trim()) this.remember(sessionId, req.prompt.trim());
-      void this.dispatchSend(link, sessionId, req.prompt.trim(), []);
+    const trimmedPrompt = req.prompt?.trim() ?? '';
+    const images = req.images ?? [];
+    if (trimmedPrompt || images.length > 0) {
+      if (!req.title?.trim() && trimmedPrompt) this.remember(sessionId, trimmedPrompt);
+      void this.dispatchSend(link, sessionId, trimmedPrompt, images);
     }
     this.scheduleRender();
     return sessionId;
@@ -407,7 +409,7 @@ export class PiController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  setWorkspace(path: string): void {
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
@@ -416,7 +418,7 @@ export class PiController implements ChatBackendController {
     this.diskSessions = [];
     this.loadedSessions.clear();
     this.loading.clear();
-    this.activeId = this.options.loadActiveSessionId();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.projections.clear();
     this.tabs.restore(this.activeId);
     // 工作区目录变更时重启 `pi --mode rpc` 子进程使其 cwd 对准新目录

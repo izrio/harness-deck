@@ -17,6 +17,7 @@ import {
 import { requestMarkdownPreview } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { CodeBlock } from './CodeBlock.tsx';
+import { MermaidBlock } from './MermaidBlock.tsx';
 import { EyeIcon } from './icons.tsx';
 import { useT } from '../i18n.ts';
 
@@ -35,8 +36,10 @@ const components: Components = {
   code: ({ className, children }) => {
     const text = String(children ?? '');
     const lang = /language-([\w+#.-]+)/u.exec(className ?? '')?.[1];
+    const cleanCode = text.replace(/\n$/u, '');
+    if (lang?.toLowerCase() === 'mermaid') return <MermaidBlock code={cleanCode} />;
     // 带语言标记或多行的是代码块，其余是行内代码
-    if (lang || text.includes('\n')) return <CodeBlock code={text.replace(/\n$/u, '')} {...(lang ? { lang } : {})} />;
+    if (lang || text.includes('\n')) return <CodeBlock code={cleanCode} {...(lang ? { lang } : {})} />;
     const file = parseFileRef(text);
     if (file) return <FileRef text={text} file={file} />;
     return <code className="inline-code">{children}</code>;

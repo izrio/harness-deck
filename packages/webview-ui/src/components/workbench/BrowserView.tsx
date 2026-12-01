@@ -6,6 +6,7 @@
  *   并在 AI 自动点击或操作页面时显示操作摘要与视口点击高亮环。
  */
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -95,13 +96,20 @@ function mouseButtonFromEvent(button: number): 'left' | 'middle' | 'right' {
   return 'left';
 }
 
+function frameToDataUri(frame: BrowserFrameEvent): string {
+  return `data:image/${frame.format === 'png' ? 'png' : 'jpeg'};base64,${frame.data}`;
+}
+
 export default function BrowserView() {
   const t = useT();
   const browser = useView((s) => s.browser);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
 
   const [urlInput, setUrlInput] = useState(browser.url === 'about:blank' ? '' : browser.url);
-  const [frame, setFrame] = useState<BrowserFrameEvent | undefined>(() => getLastBrowserFrame());
+  const latestFrameRef = useRef<BrowserFrameEvent | undefined>(getLastBrowserFrame());
+  const [hasFrame, setHasFrame] = useState<boolean>(() => Boolean(latestFrameRef.current));
+  const lastAppliedSrcRef = useRef<string>('');
+  const frameDecodeSeqRef = useRef(0);
   const [devtoolsOpen, setDevtoolsOpen] = useState(false);
   const [devtoolsTab, setDevtoolsTab] = useState<BrowserDevToolsTab>('console');
   const [devtoolsDock, setDevtoolsDock] = useState<BrowserDevToolsDock>('bottom');
@@ -125,13 +133,50 @@ export default function BrowserView() {
   const viewportBoxRef = useRef<HTMLDivElement>(null);
   const bodyContainerRef = useRef<HTMLDivElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const contextCoordsRef = useRef<{ readonly x: number; readonly y: number } | undefined>(undefined);
   const lastMoveSentRef = useRef(0);
   const lastInspectSentRef = useRef(0);
+  const wheelPendingRef = useRef<
+    { x: number; y: number; deltaX: number; deltaY: number; modifiers: number } | undefined
+  >(undefined);
+  const wheelRafRef = useRef<number | undefined>(undefined);
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const urlFocusedRef = useRef(false);
   const lastDprRef = useRef(currentDeviceScaleFactor());
+
+  const applyFrameToImg = useCallback((el: HTMLImageElement, nextFrame: BrowserFrameEvent) => {
+    const uri = frameToDataUri(nextFrame);
+    const seq = ++frameDecodeSeqRef.current;
+    const sendAck = () => {
+      if (seq !== frameDecodeSeqRef.current) return;
+      postToHost({ type: 'browserFrameAck', payload: { timestamp: nextFrame.timestamp } });
+    };
+    if (lastAppliedSrcRef.current !== uri) {
+      lastAppliedSrcRef.current = uri;
+      el.src = uri;
+    }
+    if (typeof el.decode === 'function') {
+      void el.decode().then(sendAck, sendAck);
+    } else {
+      sendAck();
+    }
+  }, []);
+
+  const setImgElement = useCallback(
+    (el: HTMLImageElement | null) => {
+      imgRef.current = el;
+      if (!el) {
+        lastAppliedSrcRef.current = '';
+        return;
+      }
+      const cur = latestFrameRef.current;
+      if (cur) {
+        applyFrameToImg(el, cur);
+      }
+    },
+    [applyFrameToImg],
+  );
 
   useEffect(() => {
     if (!urlFocusedRef.current) {
@@ -142,7 +187,14 @@ export default function BrowserView() {
   useEffect(() => {
     postToHost({ type: 'browserRequestFrame', payload: {} });
     const unsubFrame = subscribeBrowserFrame((nextFrame) => {
-      setFrame(nextFrame);
+      latestFrameRef.current = nextFrame;
+      const el = imgRef.current;
+      if (el) {
+        // 直接更新 DOM 图像源，绕过 React 整树重渲染以消除高帧率下的主线程卡顿
+        applyFrameToImg(el, nextFrame);
+      } else {
+        setHasFrame(true);
+      }
     });
     const unsubInspect = subscribeBrowserInspect((event) => {
       if (event.mode === 'hover') {
@@ -174,16 +226,26 @@ export default function BrowserView() {
       unsubNetBody();
       unsubConsoleObj();
       unsubClipboard();
+      if (wheelRafRef.current !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(wheelRafRef.current);
+        wheelRafRef.current = undefined;
+      }
+      wheelPendingRef.current = undefined;
     };
-  }, []);
+  }, [applyFrameToImg]);
 
-  // 浏览器停止或清空控制台时重置对象展开缓存
+  // 浏览器停止或清空控制台时重置对象展开缓存与首帧标记
   useEffect(() => {
     if (browser.status !== 'running') {
       setInspectMode(false);
       setHoveredElement(undefined);
       setConsoleObjects({});
       requestedConsoleObjectsRef.current.clear();
+      if (browser.status === 'stopped') {
+        latestFrameRef.current = undefined;
+        lastAppliedSrcRef.current = '';
+        setHasFrame(false);
+      }
     }
   }, [browser.status]);
 
@@ -393,7 +455,8 @@ export default function BrowserView() {
       });
       return;
     }
-    if (now - lastMoveSentRef.current < 40) return;
+    const minMoveInterval = (event.buttons & 1) !== 0 ? 16 : 24;
+    if (now - lastMoveSentRef.current < minMoveInterval) return;
     lastMoveSentRef.current = now;
     postToHost({
       type: 'browserMouse',
@@ -462,21 +525,52 @@ export default function BrowserView() {
     });
   };
 
-  const handleWheel = (event: WheelEvent<HTMLImageElement>) => {
-    if (remoteReadOnly || browser.status !== 'running') return;
-    const coords = mapPointerCoords(event.clientX, event.clientY);
-    if (!coords) return;
+  const flushWheel = () => {
+    wheelRafRef.current = undefined;
+    const pending = wheelPendingRef.current;
+    wheelPendingRef.current = undefined;
+    if (!pending) return;
     postToHost({
       type: 'browserMouse',
       payload: {
         action: 'wheel',
-        x: coords.x,
-        y: coords.y,
-        deltaX: Math.round(event.deltaX),
-        deltaY: Math.round(event.deltaY),
-        modifiers: keyModifiers(event),
+        x: pending.x,
+        y: pending.y,
+        deltaX: Math.max(-5_000, Math.min(5_000, Math.round(pending.deltaX))),
+        deltaY: Math.max(-5_000, Math.min(5_000, Math.round(pending.deltaY))),
+        modifiers: pending.modifiers,
       },
     });
+  };
+
+  const handleWheel = (event: WheelEvent<HTMLImageElement>) => {
+    if (remoteReadOnly || browser.status !== 'running') return;
+    const coords = mapPointerCoords(event.clientX, event.clientY);
+    if (!coords) return;
+    const modifiers = keyModifiers(event);
+    const pending = wheelPendingRef.current;
+    if (pending) {
+      pending.x = coords.x;
+      pending.y = coords.y;
+      pending.deltaX += event.deltaX;
+      pending.deltaY += event.deltaY;
+      pending.modifiers = modifiers;
+    } else {
+      wheelPendingRef.current = {
+        x: coords.x,
+        y: coords.y,
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        modifiers,
+      };
+    }
+    if (wheelRafRef.current === undefined) {
+      if (typeof requestAnimationFrame === 'function') {
+        wheelRafRef.current = requestAnimationFrame(flushWheel);
+      } else {
+        flushWheel();
+      }
+    }
   };
 
   const triggerPasteFromMenu = () => {
@@ -990,13 +1084,13 @@ export default function BrowserView() {
             className="relative flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-auto bg-inset/60 outline-none focus-visible:ring-1 focus-visible:ring-ring/40"
           >
             {isRunning || isStarting ? (
-              frame ? (
+              hasFrame ? (
                 <ContextMenu>
                   <ContextMenuTrigger asChild>
                     <div className="relative flex max-h-full max-w-full items-center justify-center">
                       <img
-                        ref={imgRef}
-                        src={`data:image/${frame.format === 'png' ? 'png' : 'jpeg'};base64,${frame.data}`}
+                        ref={setImgElement}
+                        decoding="async"
                         alt={browser.title || browser.url}
                         draggable={false}
                         onMouseMove={handleMouseMove}

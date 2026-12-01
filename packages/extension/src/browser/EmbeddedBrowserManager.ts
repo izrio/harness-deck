@@ -26,6 +26,11 @@ import type {
 } from '@harness-deck/shared';
 import { CdpClient, type CdpSocketLike } from './CdpClient.ts';
 import {
+  isWslEnvironment,
+  isWslWindowsPath,
+  resolveWslWindowsSpawnSpec,
+} from '../runtime/wsl.ts';
+import {
   cdpPropertyDescriptorsToProperties,
   cdpRemoteObjectToArg,
   extractCompletionTarget,
@@ -55,13 +60,18 @@ const COMMAND_LINE_COMPLETIONS = [
 ] as const;
 const MAX_NETWORK_REQUESTS = 120;
 const MAX_NETWORK_BODY_CHARS = 200_000;
-const NETWORK_EMIT_DEBOUNCE_MS = 80;
-const FRAME_MIN_INTERVAL_MS = 50;
-const CRISP_FRAME_SETTLE_MS = 260;
+const NETWORK_EMIT_DEBOUNCE_MS = 200;
+const CONSOLE_EMIT_DEBOUNCE_MS = 120;
+const FRAME_MIN_INTERVAL_MS = 16;
+const FRAME_ACK_TIMEOUT_MS = 180;
+const FRAME_ACK_MAX_CONSECUTIVE_TIMEOUTS = 3;
+const CRISP_FRAME_SETTLE_MS = 450;
 const DEFAULT_WIDTH = 1024;
 const DEFAULT_HEIGHT = 720;
 const DEFAULT_DEVICE_SCALE_FACTOR = 2;
-const SCREECAST_JPEG_QUALITY = 92;
+const SCREECAST_JPEG_QUALITY = 72;
+const CRISP_JPEG_QUALITY = 92;
+const WSL_BRIDGE_MAX_STREAM_SCALE = 1;
 
 export interface BrowserFramePayload {
   readonly data: string;
@@ -200,14 +210,32 @@ function findPlaywrightOrPuppeteerBrowser(platform: NodeJS.Platform, home: strin
                 join(root, dir, 'chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
               ]
             : platform === 'win32'
-              ? [join(root, dir, 'chrome-win', 'chrome.exe')]
-              : [join(root, dir, 'chrome-linux', 'chrome')];
+              ? [join(root, dir, 'chrome-win', 'chrome.exe'), join(root, dir, 'chrome-win64', 'chrome.exe')]
+              : [join(root, dir, 'chrome-linux', 'chrome'), join(root, dir, 'chrome-linux64', 'chrome')];
         for (const candidate of candidates) {
           if (existsSync(candidate)) return candidate;
         }
       }
     } catch {
       // ignore
+    }
+  }
+
+  if (platform === 'linux') {
+    const puppeteerChromeRoot = join(home, '.cache', 'puppeteer', 'chrome');
+    if (existsSync(puppeteerChromeRoot)) {
+      try {
+        const dirs = readdirSync(puppeteerChromeRoot)
+          .filter((name) => name.startsWith('linux-'))
+          .sort()
+          .reverse();
+        for (const dir of dirs) {
+          const candidate = join(puppeteerChromeRoot, dir, 'chrome-linux64', 'chrome');
+          if (existsSync(candidate)) return candidate;
+        }
+      } catch {
+        // ignore
+      }
     }
   }
   return undefined;
@@ -219,10 +247,18 @@ export function discoverBrowserExecutable(options?: {
   readonly env?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly home?: string;
+  readonly isWsl?: boolean;
+  readonly exists?: (filePath: string) => boolean;
+  readonly findInPath?: (commands: readonly string[], platform: NodeJS.Platform) => string | undefined;
+  readonly findPlaywright?: (platform: NodeJS.Platform, home: string) => string | undefined;
 }): string | undefined {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? process.platform;
   const home = options?.home ?? homedir();
+  const exists = options?.exists ?? existsSync;
+  const pathFinder = options?.findInPath ?? findInPath;
+  const playwrightFinder = options?.findPlaywright ?? findPlaywrightOrPuppeteerBrowser;
+  const inWsl = platform === 'linux' && (options?.isWsl ?? isWslEnvironment(env));
 
   const explicitCandidates = [
     options?.configuredPath?.trim(),
@@ -232,7 +268,7 @@ export function discoverBrowserExecutable(options?: {
   ].filter((v): v is string => Boolean(v));
 
   for (const candidate of explicitCandidates) {
-    if (existsSync(candidate)) return candidate;
+    if (exists(candidate)) return candidate;
   }
 
   const staticCandidates: string[] = [];
@@ -264,28 +300,43 @@ export function discoverBrowserExecutable(options?: {
       '/usr/bin/microsoft-edge',
       '/usr/bin/microsoft-edge-stable',
       '/usr/bin/brave-browser',
+      '/opt/google/chrome/chrome',
+      '/opt/microsoft/msedge/msedge',
       '/snap/bin/chromium',
-      // WSL2 宿主机 Windows 浏览器回退
-      '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
-      '/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-      '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-      '/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe',
     );
   }
 
   for (const candidate of staticCandidates) {
-    if (existsSync(candidate)) return candidate;
+    if (exists(candidate)) return candidate;
   }
 
-  const fromPath = findInPath(
+  const fromPath = pathFinder(
     platform === 'win32'
       ? ['chrome.exe', 'msedge.exe', 'chromium.exe']
       : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser'],
     platform,
   );
-  if (fromPath) return fromPath;
+  if (fromPath && (!inWsl || !isWslWindowsPath(fromPath))) {
+    return fromPath;
+  }
 
-  return findPlaywrightOrPuppeteerBrowser(platform, home);
+  const fromPlaywright = playwrightFinder(platform, home);
+  if (fromPlaywright) return fromPlaywright;
+
+  // WSL2 宿主机 Windows 浏览器仅作为最后回退（优先使用 Linux 原生浏览器或 Playwright 缓存）
+  if (inWsl) {
+    const wslWindowsCandidates = [
+      '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+      '/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+      '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      '/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe',
+    ];
+    for (const candidate of wslWindowsCandidates) {
+      if (exists(candidate)) return candidate;
+    }
+  }
+
+  return undefined;
 }
 
 function toWslWindowsPath(linuxPath: string): string | undefined {
@@ -329,13 +380,15 @@ function toWslLinuxPath(winPath: string): string | undefined {
 const WIN_DRIVE_PATH_RE = /^[A-Za-z]:\\/u;
 
 function probeWindowsEnvVar(varName: string): string | undefined {
-  const cmdPaths = ['/mnt/c/Windows/System32/cmd.exe', 'cmd.exe'];
+  const cmdPaths = ['/mnt/c/Windows/System32/cmd.exe', '/mnt/c/WINDOWS/system32/cmd.exe', 'cmd.exe'];
   const cwd = existsSync('/mnt/c') ? '/mnt/c' : undefined;
   for (const cmd of cmdPaths) {
     if (cmd.startsWith('/') && !existsSync(cmd)) continue;
     try {
-      const res = spawnSync(cmd, ['/d', '/c', `echo %${varName}%`], {
+      const spec = resolveWslWindowsSpawnSpec(cmd, ['/d', '/c', `echo %${varName}%`]);
+      const res = spawnSync(spec.file, [...spec.args], {
         ...(cwd ? { cwd } : {}),
+        ...(spec.env ? { env: spec.env } : {}),
         encoding: 'utf8',
         timeout: 2_500,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -431,6 +484,36 @@ export function resolveChromiumUserDataDir(
   };
 }
 
+/** 格式化浏览器过早退出时的可读错误（识别 WSL2 Windows `.exe` 互操作失效导致的 `MZ`/`Exec format error` 报错）。 */
+export function formatChromiumEarlyExitError(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  stderrBuf: string,
+  execPath: string,
+): string {
+  const tail = stderrBuf.trim().slice(-240);
+  const isWinExe = /\.exe$/iu.test(execPath);
+  const looksLikePeShellFallback =
+    isWinExe &&
+    (/MZ[\s\S]{0,60}not found/iu.test(stderrBuf) ||
+      /Syntax error:\s*word unexpected/iu.test(stderrBuf) ||
+      /Exec format error/iu.test(stderrBuf));
+  const looksLikeWslInteropFailure =
+    isWinExe &&
+    (/UtilAcceptVsock|Cannot connect to interop|WSL_INTEROP|CreateNtProcess/iu.test(stderrBuf) ||
+      looksLikePeShellFallback);
+
+  if (looksLikeWslInteropFailure) {
+    return (
+      `WSL2 无法启动 Windows 浏览器（${execPath}）：当前 WSL 互操作（binfmt_misc / WSLInterop）不可用。` +
+      `可在 WSL 内安装 Linux 版 Chromium/Chrome（如 sudo apt install chromium-browser），` +
+      `恢复 WSLInterop（/usr/lib/binfmt.d/WSLInterop.conf），或在连接设置中填写远程 CDP 地址。` +
+      (tail ? `（原始输出：${tail}）` : '')
+    );
+  }
+  return `Browser exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuf.slice(-200)}`;
+}
+
 const WSL_CDP_BRIDGE_CSHARP = [
   'using System;',
   'using System.IO;',
@@ -483,15 +566,17 @@ const WSL_CDP_BRIDGE_CSHARP = [
   '  }',
   '  private static async Task RunAsync(string origin) {',
   '    string wsUrl = ResolveWsUrl(origin);',
-  '    var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\\n" };',
+  '    var stdoutStream = Console.OpenStandardOutput();',
   '    var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));',
   '    var ws = new ClientWebSocket();',
   '    await ws.ConnectAsync(new Uri(wsUrl), CancellationToken.None);',
-  '    stdout.WriteLine("{\\"__halo_ready\\":true,\\"wsUrl\\":\\"" + wsUrl.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"") + "\\"}");',
+  '    byte[] readyBytes = Encoding.UTF8.GetBytes("{\\"__halo_ready\\":true,\\"wsUrl\\":\\"" + wsUrl.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"") + "\\"}\\n");',
+  '    stdoutStream.Write(readyBytes, 0, readyBytes.Length);',
+  '    stdoutStream.Flush();',
   '    var cts = new CancellationTokenSource();',
   '    var readWs = Task.Run(async () => {',
-  '      var buf = new byte[65536];',
-  '      var ms = new MemoryStream();',
+  '      var buf = new byte[262144];',
+  '      var ms = new MemoryStream(262144);',
   '      try {',
   '        while (ws.State == WebSocketState.Open && !cts.IsCancellationRequested) {',
   '          ms.SetLength(0);',
@@ -501,8 +586,20 @@ const WSL_CDP_BRIDGE_CSHARP = [
   '            if (r.MessageType == WebSocketMessageType.Close) return;',
   '            ms.Write(buf, 0, r.Count);',
   '          } while (!r.EndOfMessage);',
-  '          string msg = Encoding.UTF8.GetString(ms.ToArray()).Replace("\\r", "").Replace("\\n", "");',
-  '          stdout.WriteLine(msg);',
+  '          int len = (int)ms.Length;',
+  '          byte[] raw = ms.GetBuffer();',
+  '          int writePos = 0;',
+  '          bool hasCrLf = false;',
+  '          for (int i = 0; i < len; i++) {',
+  '            byte b = raw[i];',
+  '            if (b == 10 || b == 13) { hasCrLf = true; continue; }',
+  '            if (hasCrLf) raw[writePos] = b;',
+  '            writePos++;',
+  '          }',
+  '          ms.SetLength(writePos);',
+  '          ms.WriteByte(10);',
+  '          stdoutStream.Write(ms.GetBuffer(), 0, writePos + 1);',
+  '          stdoutStream.Flush();',
   '        }',
   '      } catch {}',
   '      finally { cts.Cancel(); }',
@@ -536,6 +633,59 @@ function findWslPowerShell(): string | undefined {
 }
 
 /**
+ * O(n) 按行分帧解码器：用 `Buffer[]` 累积跨 chunk 的大帧，仅在命中 `\n`（0x0a）时
+ * 一次性合并并提取完整行，避免大消息到达时字符串 `+=` + `split('\n')` 带来的 O(n²) 拷贝抖动。
+ */
+export class Utf8LineChunkDecoder {
+  private chunks: Buffer[] = [];
+  private totalLength = 0;
+
+  push(chunk: Buffer): string[] {
+    if (chunk.length === 0) return [];
+    const nlIndex = chunk.indexOf(0x0a);
+    if (nlIndex === -1) {
+      this.chunks.push(chunk);
+      this.totalLength += chunk.length;
+      return [];
+    }
+
+    const lines: string[] = [];
+    let start = 0;
+    let nextNl = nlIndex;
+    while (nextNl !== -1) {
+      let lineBuf: Buffer;
+      if (this.chunks.length > 0) {
+        if (nextNl > start) {
+          this.chunks.push(chunk.subarray(start, nextNl));
+          this.totalLength += nextNl - start;
+        }
+        lineBuf = Buffer.concat(this.chunks, this.totalLength);
+        this.chunks = [];
+        this.totalLength = 0;
+      } else {
+        lineBuf = chunk.subarray(start, nextNl);
+      }
+      const end = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+      lines.push(lineBuf.toString('utf8', 0, end));
+      start = nextNl + 1;
+      nextNl = chunk.indexOf(0x0a, start);
+    }
+
+    if (start < chunk.length) {
+      const rest = chunk.subarray(start);
+      this.chunks.push(rest);
+      this.totalLength += rest.length;
+    }
+    return lines;
+  }
+
+  reset(): void {
+    this.chunks = [];
+    this.totalLength = 0;
+  }
+}
+
+/**
  * WSL2 NAT 模式下 Linux 无法直连 Windows `127.0.0.1:<cdpPort>`：
  * 通过 Windows 内置 PowerShell + .NET `ClientWebSocket` 走标准输入输出管道转发 CDP JSON-RPC，
  * 免防火墙配置、免管理员权限、免额外依赖。
@@ -543,7 +693,7 @@ function findWslPowerShell(): string | undefined {
 export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
   readyState = 0; // CONNECTING
   private readonly proc: ChildProcess;
-  private stdoutBuf = '';
+  private readonly lineDecoder = new Utf8LineChunkDecoder();
   private stderrBuf = '';
   private closed = false;
 
@@ -553,22 +703,24 @@ export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
     const script = `$ProgressPreference = 'SilentlyContinue'\nAdd-Type -TypeDefinition @'\n${WSL_CDP_BRIDGE_CSHARP}\n'@\n[HaloCdpBridge]::Run('${safeOrigin}')`;
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
     const cwd = existsSync('/mnt/c') ? '/mnt/c' : undefined;
-    this.proc = spawn(
-      powerShellPath,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      {
-        ...(cwd ? { cwd } : {}),
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    );
+    const spec = resolveWslWindowsSpawnSpec(powerShellPath, [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-EncodedCommand',
+      encoded,
+    ]);
+    this.proc = spawn(spec.file, [...spec.args], {
+      ...(cwd ? { cwd } : {}),
+      ...(spec.env ? { env: spec.env } : {}),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
 
     this.proc.stdout?.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf8');
-      const lines = this.stdoutBuf.split('\n');
-      this.stdoutBuf = lines.pop() ?? '';
-      for (const rawLine of lines) {
-        const line = rawLine.replace(/\r$/u, '');
+      const lines = this.lineDecoder.push(chunk);
+      for (const line of lines) {
         if (!line) continue;
         if (this.readyState === 0) {
           try {
@@ -921,15 +1073,35 @@ export class EmbeddedBrowserManager {
   private networkMap = new Map<string, MutableNetworkEntry>();
   private networkOrder: string[] = [];
   private networkEmitTimer?: ReturnType<typeof setTimeout>;
+  private consoleEmitTimer?: ReturnType<typeof setTimeout>;
   private error?: string;
 
   private child?: ChildProcess;
   private client?: CdpClient;
+  private usingWslBridge = false;
   private lastFrame?: BrowserFramePayload;
+  private lastFrameDigest?: string;
   private pendingFrame?: BrowserFramePayload;
+  private pendingCdpAckSessionId?: number;
   private lastFrameSentAt = 0;
+  private frameSeq = 0;
+  private frameClientAware = false;
+  private frameInFlight = false;
+  private frameAckTimeouts = 0;
+  private frameInFlightTimer?: ReturnType<typeof setTimeout>;
   private frameFlushTimer?: ReturnType<typeof setTimeout>;
   private crispFrameTimer?: ReturnType<typeof setTimeout>;
+  private crispFrameInFlight = false;
+  private mouseMoveInFlight = false;
+  private pendingMouseMove?: BrowserMouseInput;
+  private mouseWheelInFlight = false;
+  private pendingMouseWheel?: {
+    x: number;
+    y: number;
+    deltaX: number;
+    deltaY: number;
+    modifiers: number;
+  };
   private navigationSeq = 0;
   private launching?: Promise<BrowserState>;
   private disposed = false;
@@ -970,6 +1142,23 @@ export class EmbeddedBrowserManager {
 
   getLastFrame(): BrowserFramePayload | undefined {
     return this.lastFrame;
+  }
+
+  /** Webview 完成一帧渲染后的背压回执：立即释放下一帧并通知 Chromium 继续推流。 */
+  ackFrame(_timestamp?: number): void {
+    if (this.disposed) return;
+    this.frameClientAware = true;
+    this.frameAckTimeouts = 0;
+    if (this.frameInFlightTimer) {
+      clearTimeout(this.frameInFlightTimer);
+      this.frameInFlightTimer = undefined;
+    }
+    this.frameInFlight = false;
+    if (this.pendingFrame) {
+      this.flushPendingFrame();
+    } else {
+      this.flushPendingCdpAck();
+    }
   }
 
   isAiEnabled(): boolean {
@@ -1506,6 +1695,10 @@ export class EmbeddedBrowserManager {
       clearTimeout(this.frameFlushTimer);
       this.frameFlushTimer = undefined;
     }
+    if (this.frameInFlightTimer) {
+      clearTimeout(this.frameInFlightTimer);
+      this.frameInFlightTimer = undefined;
+    }
     if (this.crispFrameTimer) {
       clearTimeout(this.crispFrameTimer);
       this.crispFrameTimer = undefined;
@@ -1514,7 +1707,21 @@ export class EmbeddedBrowserManager {
       clearTimeout(this.networkEmitTimer);
       this.networkEmitTimer = undefined;
     }
+    if (this.consoleEmitTimer) {
+      clearTimeout(this.consoleEmitTimer);
+      this.consoleEmitTimer = undefined;
+    }
     this.pendingFrame = undefined;
+    this.pendingCdpAckSessionId = undefined;
+    this.lastFrameDigest = undefined;
+    this.frameInFlight = false;
+    this.frameAckTimeouts = 0;
+    this.crispFrameInFlight = false;
+    this.usingWslBridge = false;
+    this.mouseMoveInFlight = false;
+    this.pendingMouseMove = undefined;
+    this.mouseWheelInFlight = false;
+    this.pendingMouseWheel = undefined;
 
     const client = this.client;
     this.client = undefined;
@@ -1722,30 +1929,93 @@ export class EmbeddedBrowserManager {
     const modifiers = input.modifiers ?? 0;
 
     if (input.action === 'wheel') {
-      await client.send('Input.dispatchMouseEvent', {
-        type: 'mouseWheel',
+      const deltaX = input.deltaX ?? 0;
+      const deltaY = input.deltaY ?? 0;
+      if (this.mouseWheelInFlight) {
+        if (this.pendingMouseWheel) {
+          this.pendingMouseWheel.x = x;
+          this.pendingMouseWheel.y = y;
+          this.pendingMouseWheel.deltaX += deltaX;
+          this.pendingMouseWheel.deltaY += deltaY;
+          this.pendingMouseWheel.modifiers = modifiers;
+        } else {
+          this.pendingMouseWheel = { x, y, deltaX, deltaY, modifiers };
+        }
+        return;
+      }
+      this.mouseWheelInFlight = true;
+      let cur: { x: number; y: number; deltaX: number; deltaY: number; modifiers: number } | undefined = {
         x,
         y,
-        deltaX: input.deltaX ?? 0,
-        deltaY: input.deltaY ?? 0,
+        deltaX,
+        deltaY,
         modifiers,
-      });
+      };
+      try {
+        while (cur && this.client === client && client.connected) {
+          await client.send('Input.dispatchMouseEvent', {
+            type: 'mouseWheel',
+            x: cur.x,
+            y: cur.y,
+            deltaX: cur.deltaX,
+            deltaY: cur.deltaY,
+            modifiers: cur.modifiers,
+          });
+          cur = this.pendingMouseWheel;
+          this.pendingMouseWheel = undefined;
+        }
+      } finally {
+        this.mouseWheelInFlight = false;
+        this.pendingMouseWheel = undefined;
+      }
       return;
     }
 
+    if (input.action === 'move') {
+      const normalizedMove: BrowserMouseInput = {
+        ...input,
+        x,
+        y,
+        modifiers,
+      };
+      if (this.mouseMoveInFlight) {
+        this.pendingMouseMove = normalizedMove;
+        return;
+      }
+      this.mouseMoveInFlight = true;
+      let cur: BrowserMouseInput | undefined = normalizedMove;
+      try {
+        while (cur && this.client === client && client.connected) {
+          const inferredButton =
+            cur.button ??
+            (cur.buttons && (cur.buttons & 1) !== 0 ? 'left' : 'none');
+          await client.send('Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x: cur.x,
+            y: cur.y,
+            button: inferredButton,
+            ...(cur.buttons !== undefined ? { buttons: cur.buttons } : {}),
+            clickCount: cur.clickCount ?? 0,
+            modifiers: cur.modifiers ?? 0,
+          });
+          cur = this.pendingMouseMove;
+          this.pendingMouseMove = undefined;
+        }
+      } finally {
+        this.mouseMoveInFlight = false;
+        this.pendingMouseMove = undefined;
+      }
+      return;
+    }
+
+    // 点击/释放事件自带精确坐标，丢弃尚未发出的过期 move，确保即时响应
+    this.pendingMouseMove = undefined;
     const typeMap = {
-      move: 'mouseMoved',
       down: 'mousePressed',
       up: 'mouseReleased',
     } as const;
 
-    const inferredButton =
-      input.button ??
-      (input.action === 'move'
-        ? input.buttons && (input.buttons & 1) !== 0
-          ? 'left'
-          : 'none'
-        : 'left');
+    const inferredButton = input.button ?? 'left';
 
     await client.send('Input.dispatchMouseEvent', {
       type: typeMap[input.action],
@@ -1753,7 +2023,7 @@ export class EmbeddedBrowserManager {
       y,
       button: inferredButton,
       ...(input.buttons !== undefined ? { buttons: input.buttons } : {}),
-      clickCount: input.clickCount ?? (input.action === 'move' ? 0 : 1),
+      clickCount: input.clickCount ?? 1,
       modifiers,
     });
   }
@@ -2226,7 +2496,16 @@ export class EmbeddedBrowserManager {
       'about:blank',
     ];
 
-    const child = spawn(execPath, args, {
+    const spec = resolveWslWindowsSpawnSpec(execPath, args);
+    const cwd = resolved.isWslWinExe && existsSync('/mnt/c') ? '/mnt/c' : undefined;
+    if (spec.viaInit) {
+      this.options.log?.(
+        `WSL2 binfmt_misc WSLInterop unavailable; launching Windows browser via ${spec.file}: ${execPath}`,
+      );
+    }
+    const child = spawn(spec.file, [...spec.args], {
+      ...(cwd ? { cwd } : {}),
+      ...(spec.env ? { env: spec.env } : {}),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -2262,7 +2541,7 @@ export class EmbeddedBrowserManager {
       child.once('error', (error) => finish(error));
       child.once('exit', (code, signal) => {
         if (this.child === child) this.child = undefined;
-        finish(new Error(`Browser exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuf.slice(-200)}`));
+        finish(new Error(formatChromiumEarlyExitError(code, signal, stderrBuf, execPath)));
       });
     });
 
@@ -2281,6 +2560,7 @@ export class EmbeddedBrowserManager {
   private async connectCdpClient(cdpHttpOrigin: string, preferWslBridgeFallback: boolean): Promise<CdpClient> {
     try {
       const pageWsUrl = await this.resolvePageTargetWsUrl(cdpHttpOrigin, preferWslBridgeFallback ? 1_500 : undefined);
+      this.usingWslBridge = false;
       return await CdpClient.connect(pageWsUrl);
     } catch (directError) {
       if (!preferWslBridgeFallback) throw directError;
@@ -2289,10 +2569,12 @@ export class EmbeddedBrowserManager {
       this.options.log?.(
         `WSL2 direct CDP fetch to ${cdpHttpOrigin} failed (${directError instanceof Error ? directError.message : String(directError)}); falling back to Windows stdio CDP bridge`,
       );
-      return await CdpClient.connect(cdpHttpOrigin, {
+      const client = await CdpClient.connect(cdpHttpOrigin, {
         timeoutMs: 15_000,
         socketFactory: (origin) => new WslCdpBridgeSocket(origin, psPath),
       });
+      this.usingWslBridge = true;
+      return client;
     }
   }
 
@@ -2325,17 +2607,20 @@ export class EmbeddedBrowserManager {
       const data = typeof params.data === 'string' ? params.data : '';
       const sessionId = typeof params.sessionId === 'number' ? params.sessionId : undefined;
       const meta = (params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined) ?? {};
-      if (sessionId !== undefined) {
-        void client.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
+      if (!data) {
+        this.ackCdpScreencast(sessionId);
+        return;
       }
-      if (!data) return;
-      this.enqueueFrame({
-        data,
-        format: 'jpeg',
-        width: meta.deviceWidth ?? this.viewportWidth,
-        height: meta.deviceHeight ?? this.viewportHeight,
-        timestamp: Date.now(),
-      });
+      this.enqueueFrame(
+        {
+          data,
+          format: 'jpeg',
+          width: meta.deviceWidth ?? this.viewportWidth,
+          height: meta.deviceHeight ?? this.viewportHeight,
+          timestamp: Date.now(),
+        },
+        sessionId,
+      );
       this.scheduleCrispFrame(CRISP_FRAME_SETTLE_MS);
     });
 
@@ -2684,11 +2969,14 @@ export class EmbeddedBrowserManager {
   }
 
   private async startScreencast(client: CdpClient): Promise<void> {
+    const streamScale = this.usingWslBridge
+      ? Math.min(this.deviceScaleFactor, WSL_BRIDGE_MAX_STREAM_SCALE)
+      : this.deviceScaleFactor;
     await client.send('Page.startScreencast', {
       format: 'jpeg',
       quality: SCREECAST_JPEG_QUALITY,
-      maxWidth: Math.round(this.viewportWidth * this.deviceScaleFactor),
-      maxHeight: Math.round(this.viewportHeight * this.deviceScaleFactor),
+      maxWidth: Math.round(this.viewportWidth * streamScale),
+      maxHeight: Math.round(this.viewportHeight * streamScale),
       everyNthFrame: 1,
     });
   }
@@ -2705,20 +2993,33 @@ export class EmbeddedBrowserManager {
     if (this.crispFrameTimer) clearTimeout(this.crispFrameTimer);
     this.crispFrameTimer = setTimeout(() => {
       this.crispFrameTimer = undefined;
-      if (this.disposed || this.status !== 'running' || !this.client?.connected) return;
-      void this.captureQuickFrame('png');
+      if (this.disposed || this.status !== 'running' || !this.client?.connected || this.crispFrameInFlight) return;
+      // 画面静止后仅补发高质量 JPEG（相比无损 PNG 体积缩小 5~10 倍，不阻塞 Chromium 渲染管线）
+      void this.captureQuickFrame('jpeg', CRISP_JPEG_QUALITY, true);
     }, delayMs);
   }
 
-  private async captureQuickFrame(format: 'png' | 'jpeg' = 'png'): Promise<void> {
+  private async captureQuickFrame(
+    format: 'png' | 'jpeg' = 'png',
+    quality = CRISP_JPEG_QUALITY,
+    skipIfSuperseded = false,
+  ): Promise<void> {
     const client = this.client;
     if (!client?.connected) return;
+    const seqBefore = this.frameSeq;
+    if (skipIfSuperseded) {
+      if (this.crispFrameInFlight) return;
+      this.crispFrameInFlight = true;
+    }
     try {
       const res = await client.send<{ data?: string }>(
         'Page.captureScreenshot',
-        format === 'png' ? { format: 'png' } : { format: 'jpeg', quality: SCREECAST_JPEG_QUALITY },
+        format === 'png' ? { format: 'png' } : { format: 'jpeg', quality },
         5_000,
       );
+      if (skipIfSuperseded && this.frameSeq !== seqBefore) {
+        return;
+      }
       if (res.data) {
         this.enqueueFrame({
           data: res.data,
@@ -2730,33 +3031,126 @@ export class EmbeddedBrowserManager {
       }
     } catch {
       // ignore
+    } finally {
+      if (skipIfSuperseded) {
+        this.crispFrameInFlight = false;
+      }
     }
   }
 
-  private enqueueFrame(frame: BrowserFramePayload): void {
+  private computeFrameDigest(frame: BrowserFramePayload): string {
+    const data = frame.data;
+    const head = data.length <= 96 ? data : data.slice(0, 48);
+    const tail = data.length <= 96 ? '' : data.slice(-48);
+    return `${frame.format ?? 'jpeg'}:${data.length}:${head}:${tail}`;
+  }
+
+  private ackCdpScreencast(sessionId?: number): void {
+    if (sessionId === undefined) return;
+    const client = this.client;
+    if (!client?.connected) return;
+    void client.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
+  }
+
+  private flushPendingCdpAck(): void {
+    if (this.pendingCdpAckSessionId === undefined) return;
+    const sid = this.pendingCdpAckSessionId;
+    this.pendingCdpAckSessionId = undefined;
+    this.ackCdpScreencast(sid);
+  }
+
+  private armFrameAckTimeout(): void {
+    if (this.frameInFlightTimer) {
+      clearTimeout(this.frameInFlightTimer);
+    }
+    this.frameInFlightTimer = setTimeout(() => {
+      this.frameInFlightTimer = undefined;
+      if (this.disposed) return;
+      this.frameInFlight = false;
+      this.frameAckTimeouts += 1;
+      if (this.frameAckTimeouts >= FRAME_ACK_MAX_CONSECUTIVE_TIMEOUTS) {
+        this.frameClientAware = false;
+      }
+      if (this.pendingFrame) {
+        this.flushPendingFrame();
+      } else {
+        this.flushPendingCdpAck();
+      }
+    }, FRAME_ACK_TIMEOUT_MS);
+  }
+
+  private deliverFrame(frame: BrowserFramePayload): void {
+    this.lastFrameSentAt = Date.now();
+    this.lastFrameDigest = this.computeFrameDigest(frame);
+    if (this.frameClientAware) {
+      this.frameInFlight = true;
+      this.armFrameAckTimeout();
+    }
+    // 发出当前帧时立即 ack CDP，实现 1 帧双缓冲流水线（Chromium 编码与 Webview 解码并行）
+    this.flushPendingCdpAck();
+    this.options.onFrame(frame);
+  }
+
+  private flushPendingFrame(): void {
+    if (this.disposed || this.frameInFlight) return;
+    const latest = this.pendingFrame;
+    if (!latest) {
+      this.flushPendingCdpAck();
+      return;
+    }
+    const elapsed = Date.now() - this.lastFrameSentAt;
+    if (elapsed < FRAME_MIN_INTERVAL_MS) {
+      if (!this.frameFlushTimer) {
+        this.frameFlushTimer = setTimeout(() => {
+          this.frameFlushTimer = undefined;
+          this.flushPendingFrame();
+        }, FRAME_MIN_INTERVAL_MS - elapsed);
+      }
+      return;
+    }
+    this.pendingFrame = undefined;
+    this.deliverFrame(latest);
+  }
+
+  private enqueueFrame(frame: BrowserFramePayload, cdpSessionId?: number): void {
+    this.frameSeq += 1;
     this.lastFrame = frame;
+    const digest = this.computeFrameDigest(frame);
+    if (digest === this.lastFrameDigest) {
+      this.ackCdpScreencast(cdpSessionId);
+      return;
+    }
+
+    if (cdpSessionId !== undefined) {
+      if (this.pendingCdpAckSessionId !== undefined && this.pendingCdpAckSessionId !== cdpSessionId) {
+        this.ackCdpScreencast(this.pendingCdpAckSessionId);
+      }
+      this.pendingCdpAckSessionId = cdpSessionId;
+    }
+
+    if (this.frameInFlight) {
+      // 上一帧尚未被 Webview 消费，覆盖为最新帧并暂缓 CDP ack，防止慢通道下编码堆积
+      this.pendingFrame = frame;
+      return;
+    }
+
     const now = Date.now();
     const elapsed = now - this.lastFrameSentAt;
     if (elapsed >= FRAME_MIN_INTERVAL_MS) {
-      this.lastFrameSentAt = now;
       this.pendingFrame = undefined;
       if (this.frameFlushTimer) {
         clearTimeout(this.frameFlushTimer);
         this.frameFlushTimer = undefined;
       }
-      this.options.onFrame(frame);
+      this.deliverFrame(frame);
       return;
     }
+
     this.pendingFrame = frame;
     if (!this.frameFlushTimer) {
       this.frameFlushTimer = setTimeout(() => {
         this.frameFlushTimer = undefined;
-        const latest = this.pendingFrame;
-        this.pendingFrame = undefined;
-        if (latest && !this.disposed) {
-          this.lastFrameSentAt = Date.now();
-          this.options.onFrame(latest);
-        }
+        this.flushPendingFrame();
       }, FRAME_MIN_INTERVAL_MS - elapsed);
     }
   }
@@ -2821,6 +3215,14 @@ export class EmbeddedBrowserManager {
     }, NETWORK_EMIT_DEBOUNCE_MS);
   }
 
+  private scheduleConsoleEmit(): void {
+    if (this.disposed || this.consoleEmitTimer) return;
+    this.consoleEmitTimer = setTimeout(() => {
+      this.consoleEmitTimer = undefined;
+      if (!this.disposed) this.emitState();
+    }, CONSOLE_EMIT_DEBOUNCE_MS);
+  }
+
   private pushConsole(
     level: BrowserConsoleLevel,
     text: string,
@@ -2835,7 +3237,7 @@ export class EmbeddedBrowserManager {
       ...extra,
     };
     this.consoleLogs = [...this.consoleLogs.slice(-(MAX_CONSOLE_LOGS - 1)), entry];
-    this.emitState();
+    this.scheduleConsoleEmit();
     return entry;
   }
 
@@ -2845,6 +3247,14 @@ export class EmbeddedBrowserManager {
 
   private emitState(): void {
     if (this.disposed) return;
+    if (this.networkEmitTimer) {
+      clearTimeout(this.networkEmitTimer);
+      this.networkEmitTimer = undefined;
+    }
+    if (this.consoleEmitTimer) {
+      clearTimeout(this.consoleEmitTimer);
+      this.consoleEmitTimer = undefined;
+    }
     this.options.onStateChange(this.getState());
   }
 }

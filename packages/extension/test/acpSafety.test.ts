@@ -120,19 +120,57 @@ describe('ACP 审批', () => {
     c.dispose();
   });
 
-  it('代理提供「始终允许」时卡片带上它的名称，选它回传 allow_always 的选项', async () => {
-    const { c, approvals } = setup();
+  it('代理提供「始终允许」时回传原生 allow_always；未提供时由宿主兜底本会话同类工具自动放行且不绕过脏文件检查', async () => {
+    let dirty: string[] = [];
+    const { c, approvals } = setup({ dirtyFiles: () => dirty });
     c.setLink(fakeLink(), { authMethods: [] });
     await flush();
     const answer = c.onAgentRequest('session/request_permission', editRequest);
     expect(approvals()[0]!.allowAlways).toBe('Always allow edits');
     await c.handle({ type: 'respondApproval', payload: { id: approvals()[0]!.id, decision: 'allowAlways' } });
     await expect(answer).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'always' } });
-    // 没有这个选项的代理：卡片上不出现
-    const plain = c.onAgentRequest('session/request_permission', { ...editRequest, options: editRequest.options.filter((o) => o.kind !== 'allow_always') });
+
+    // 未提供 allow_always 的代理：卡片兜底展示「始终允许」，点击后回传 allow_once 并记住本会话同类工具
+    const onceOnlyOptions = editRequest.options.filter((o) => o.kind !== 'allow_always');
+    const plain1 = c.onAgentRequest('session/request_permission', {
+      ...editRequest,
+      toolCall: { ...editRequest.toolCall, toolCallId: 'c2' },
+      options: onceOnlyOptions,
+    });
+    expect(approvals()[0]!.allowAlways).toBe('始终允许');
+    await c.handle({ type: 'respondApproval', payload: { id: approvals()[0]!.id, decision: 'allowAlways' } });
+    await expect(plain1).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+
+    // 同会话再次请求同类工具且无脏文件：自动放行，不再弹窗
+    const autoAllowed = await c.onAgentRequest('session/request_permission', {
+      ...editRequest,
+      toolCall: { ...editRequest.toolCall, toolCallId: 'c3' },
+      options: onceOnlyOptions,
+    });
+    expect(autoAllowed).toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+    expect(approvals()).toHaveLength(0);
+
+    // 存在未保存文件时仍弹窗保护，不自动放行
+    dirty = ['/w/src/a.ts'];
+    const dirtyBlocked = c.onAgentRequest('session/request_permission', {
+      ...editRequest,
+      toolCall: { ...editRequest.toolCall, toolCallId: 'c4' },
+      options: onceOnlyOptions,
+    });
+    expect(approvals()).toHaveLength(1);
+    await c.handle({ type: 'respondApproval', payload: { id: approvals()[0]!.id, decision: 'reject' } });
+    await expect(dirtyBlocked).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'no' } });
+    dirty = [];
+
+    // 连 allow 选项都没有时，不显示「始终允许」
+    const rejectOnly = c.onAgentRequest('session/request_permission', {
+      ...editRequest,
+      toolCall: { toolCallId: 'c5', name: 'other_tool', kind: 'other', title: 'Other' },
+      options: [{ optionId: 'no', name: 'Reject', kind: 'reject_once' }],
+    });
     expect(approvals()[0]!.allowAlways).toBeUndefined();
     await c.handle({ type: 'respondApproval', payload: { id: approvals()[0]!.id, decision: 'reject' } });
-    await plain;
+    await rejectOnly;
     c.dispose();
   });
 

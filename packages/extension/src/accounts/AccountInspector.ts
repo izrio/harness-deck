@@ -13,7 +13,7 @@ import { queryClaudeQuota } from '../claude/quota.ts';
 import type { SecretStore } from '../host/HostPlatform.ts';
 import { createProxyAwareFetch, type FetchLike } from '../providers/proxyFetch.ts';
 import { queryAntigravityQuota } from '../quota/antigravity.ts';
-import { queryCodebuddyQuota } from '../quota/codebuddy.ts';
+import { extractCodebuddyAuthInfo, queryCodebuddyQuota } from '../quota/codebuddy.ts';
 import { parseEpochMs, rec, type QuotaServiceOptions, type Rec } from '../quota/util.ts';
 import {
   accountApiKeySecretKey,
@@ -277,6 +277,7 @@ async function inspectCodebuddy(params: {
   let authenticated = false;
   let hasSecret = false;
   let plan = regionPlan;
+  let slotRaw: string | undefined;
 
   // 1. 优先检查独立账号保存的官方 CODEBUDDY_API_KEY
   if (!isSystemAccountId(accountId)) {
@@ -293,7 +294,7 @@ async function inspectCodebuddy(params: {
   if (!authenticated) {
     const slotKey = accountSlotSecretKey(accountId);
     const storedSlot = (await secrets.get(slotKey))?.trim();
-    let slotRaw = storedSlot;
+    slotRaw = storedSlot;
     // 只有当前激活槽位才允许读取磁盘最新凭据；非激活槽位（含非激活时的本机默认账号）与尚未登录的新增账号绝不读取磁盘，避免串号
     const canReadDisk = isSystemAccountId(accountId)
       ? isActiveSlot !== false
@@ -310,6 +311,13 @@ async function inspectCodebuddy(params: {
     if (slotRaw) {
       authenticated = true;
       hasSecret = true;
+      const authInfo = extractCodebuddyAuthInfo(slotRaw);
+      if (authInfo?.identity && !identity) identity = authInfo.identity;
+      if (!plan && authInfo?.domain) {
+        const lowerDomain = authInfo.domain.toLowerCase();
+        if (lowerDomain.includes('codebuddy.ai')) plan = 'Global';
+        else if (lowerDomain.includes('codebuddy.cn') || lowerDomain.includes('copilot.tencent.com')) plan = 'CN';
+      }
     }
   }
 
@@ -359,6 +367,7 @@ async function inspectCodebuddy(params: {
     }
     quota = await queryCodebuddyQuota({
       env: quotaEnv,
+      rawTokenJson: slotRaw ?? '',
       ...(getHttpProxy ? { getHttpProxy } : {}),
     }).catch(() => undefined);
     if (quota && !authenticated) authenticated = true;

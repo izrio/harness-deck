@@ -30,13 +30,18 @@ export interface QuotaServiceOptions {
 export const rec = (value: unknown): Rec | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Rec) : undefined;
 
-/** 把 epoch 秒 / 毫秒 / RFC3339（含纳秒）统一解析成 epoch ms。 */
+/** 把 epoch 秒 / 毫秒 / 纯数字时间戳字符串 / RFC3339（含纳秒）统一解析成 epoch ms。 */
 export function parseEpochMs(raw: unknown): number | undefined {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw < 1e12 ? raw * 1000 : raw;
   if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) return num < 1e12 ? num * 1000 : num;
+    }
     // Antigravity 的 expiry 带纳秒（2026-11-19T23:22:39.239248724+08:00），V8 只认到毫秒，先截断。
-    const trimmed = raw.trim().replace(/(\.\d{3})\d+/u, '$1');
-    const parsed = Date.parse(trimmed);
+    const normalized = trimmed.replace(/(\.\d{3})\d+/u, '$1');
+    const parsed = Date.parse(normalized);
     if (Number.isFinite(parsed)) return parsed;
   }
   return undefined;

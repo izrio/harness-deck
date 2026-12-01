@@ -15,6 +15,7 @@ import type {
   ModelState,
   PreferencesState,
   ProjectsState,
+  PromptImage,
   ProvidersState,
   RuntimeStatus,
   WebviewToHost,
@@ -35,6 +36,7 @@ export interface CrossProjectSession {
 
 export interface ProgrammaticSessionRequest {
   readonly prompt?: string;
+  readonly images?: readonly PromptImage[];
   readonly title?: string;
   readonly model?: { readonly provider?: string; readonly model: string; readonly reasoningEffort?: string };
   readonly permissionPreset?: 'read-only' | 'workspace-write' | 'danger-full-access';
@@ -69,7 +71,7 @@ export interface ChatBackendController {
   projectsChanged(): void;
   /** 扩展（Agent Skills 与 MCP 服务器）配置变化（推送给 Webview）。 */
   extensionsChanged?(): void;
-  setWorkspace(path: string): void;
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void;
   renameSession(explicitTitle?: string): Promise<void>;
   configureApiKey(): Promise<void>;
   setRuntimeStatus(status: RuntimeStatus): void;

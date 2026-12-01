@@ -433,6 +433,12 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('browserClearConsole'), payload: empty }),
   z.object({ type: z.literal('browserRequestFrame'), payload: empty }),
   z.object({
+    type: z.literal('browserFrameAck'),
+    payload: z.object({
+      timestamp: z.number().nonnegative().optional(),
+    }),
+  }),
+  z.object({
     type: z.literal('browserInspectAt'),
     payload: z.object({
       x: z.number().min(0).max(10_000),
@@ -809,24 +815,28 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       runImmediately: z.boolean().optional(),
     }),
   }),
-  /** 任务看板模块：创建任务（支持可选定时规则与权限模式）、状态流转、顺序调整与顺序自动执行。 */
+  /** 任务看板模块：创建任务（支持可选图片附件、定时规则与权限模式）、状态流转、顺序调整与顺序自动执行。 */
   z.object({
     type: z.literal('createTask'),
-    payload: z.object({
-      title: z.string().max(240).optional(),
-      prompt: z.string().min(1).max(50_000),
-      projectPath: z.string().min(1).max(4_096),
-      backendId: z.string().min(1).max(100),
-      provider: z.string().max(100).optional(),
-      model: z.string().max(200).optional(),
-      reasoningEffort: z.string().max(100).optional(),
-      agentId: z.string().min(1).max(100).optional(),
-      permissionPreset: z.string().min(1).max(100).optional(),
-      useWorktree: z.boolean().optional(),
-      worktreeBranch: z.string().max(200).optional(),
-      schedule: scheduleFrequencySchema.optional(),
-      autoStart: z.boolean().optional(),
-    }),
+    payload: z
+      .object({
+        title: z.string().max(240).optional(),
+        prompt: z.string().max(50_000),
+        /** 粘贴或拖进任务输入框的图片（base64，不带 data: 前缀）。 */
+        images: z.array(imageSchema).max(MAX_IMAGES).optional(),
+        projectPath: z.string().min(1).max(4_096),
+        backendId: z.string().min(1).max(100),
+        provider: z.string().max(100).optional(),
+        model: z.string().max(200).optional(),
+        reasoningEffort: z.string().max(100).optional(),
+        agentId: z.string().min(1).max(100).optional(),
+        permissionPreset: z.string().min(1).max(100).optional(),
+        useWorktree: z.boolean().optional(),
+        worktreeBranch: z.string().max(200).optional(),
+        schedule: scheduleFrequencySchema.optional(),
+        autoStart: z.boolean().optional(),
+      })
+      .refine((payload) => payload.prompt.trim().length > 0 || (payload.images?.length ?? 0) > 0, { message: 'empty task' }),
   }),
   z.object({
     type: z.literal('pickTaskFiles'),

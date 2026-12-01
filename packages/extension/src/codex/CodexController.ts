@@ -407,9 +407,11 @@ export class CodexController implements ChatBackendController {
     this.tabs.setCurrentSession(threadId);
     this.threadModes.set(threadId, targetMode);
     if (req.title?.trim()) this.remember(threadId, req.title.trim(), true);
-    if (req.prompt?.trim()) {
-      if (!req.title?.trim()) this.remember(threadId, req.prompt.trim());
-      void this.dispatchSend(link, threadId, req.prompt.trim(), []);
+    const trimmedPrompt = req.prompt?.trim() ?? '';
+    const images = req.images ?? [];
+    if (trimmedPrompt || images.length > 0) {
+      if (!req.title?.trim() && trimmedPrompt) this.remember(threadId, trimmedPrompt);
+      void this.dispatchSend(link, threadId, trimmedPrompt, images);
     }
     this.scheduleRender();
     return threadId;
@@ -474,7 +476,7 @@ export class CodexController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  setWorkspace(path: string): void {
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
@@ -483,7 +485,7 @@ export class CodexController implements ChatBackendController {
     this.listed = [];
     this.loading.clear();
     this.resumed.clear();
-    this.activeId = this.options.loadActiveSessionId();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.link) {

@@ -1,7 +1,7 @@
 import type { McpImportCandidate } from '@harness-deck/shared';
 import { postToHost } from '../../../vscode.ts';
-import { CheckIcon, DownloadIcon, FolderIcon, RefreshIcon, SpinnerIcon } from '../../icons.tsx';
-import { BackendLogo } from '../../BackendLogo.tsx';
+import { DownloadIcon, FolderIcon, RefreshIcon, SpinnerIcon } from '../../icons.tsx';
+import { AgentMultiSelect } from '../AgentMultiSelect.tsx';
 import { ValuePill } from '../../beautifului/index.ts';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -10,7 +10,7 @@ import { serverSummary } from './mcpParsers.ts';
 import type { BackendView, ExtensionsState } from '@harness-deck/shared';
 import { useT } from '../../../i18n.ts';
 
-export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, selectedCandidateKeys, setSelectedCandidateKeys, importAgents, toggleCandidate, toggleImportAgent, candidates, selectedCandidates, submitImport }: { agents: readonly Pick<BackendView, 'id' | 'name'>[]; mcp: ExtensionsState['mcp']; importOpen: boolean; setImportOpen: (open: boolean) => void; selectedCandidateKeys: readonly string[]; setSelectedCandidateKeys: (keys: string[]) => void; importAgents: readonly string[]; toggleCandidate: (key: string) => void; toggleImportAgent: (agentId: string) => void; candidates: readonly McpImportCandidate[]; selectedCandidates: readonly McpImportCandidate[]; submitImport: () => void }) {
+export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, selectedCandidateKeys, setSelectedCandidateKeys, importAgents, setImportAgents, toggleCandidate, candidates, selectedCandidates, submitImport }: { agents: readonly Pick<BackendView, 'id' | 'name'>[]; mcp: ExtensionsState['mcp']; importOpen: boolean; setImportOpen: (open: boolean) => void; selectedCandidateKeys: readonly string[]; setSelectedCandidateKeys: (keys: string[]) => void; importAgents: readonly string[]; setImportAgents: (ids: string[]) => void; toggleCandidate: (key: string) => void; candidates: readonly McpImportCandidate[]; selectedCandidates: readonly McpImportCandidate[]; submitImport: () => void }) {
   const t = useT();
   return (
     <Dialog open={importOpen} onOpenChange={(open) => !open && setImportOpen(false)}>
@@ -141,28 +141,14 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
 
             <div className="flex flex-col gap-1.5">
               <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.import.targetAgents')}</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {agents.map((agent) => {
-                  const selected = importAgents.includes(agent.id);
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      data-testid={`mcp-import-agent-${agent.id}`}
-                      onClick={() => toggleImportAgent(agent.id)}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors ${
-                        selected
-                          ? 'bg-accent-tint font-medium text-accent-ink'
-                          : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink'
-                      }`}
-                    >
-                      <BackendLogo backend={agent} size="sm" />
-                      <span>{agent.name}</span>
-                      {selected ? <CheckIcon className="size-3" /> : null}
-                    </button>
-                  );
-                })}
-              </div>
+              <AgentMultiSelect
+                agents={agents}
+                value={importAgents}
+                variant="pill"
+                ariaLabel={t('settings.mcp.import.targetAgents')}
+                testIdPrefix="mcp-import-agent"
+                onChange={setImportAgents}
+              />
             </div>
           </div>
 

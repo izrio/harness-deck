@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 0.21.0
+
+### 中文
+
+- **CodeBuddy 积分余额免 Cookie 直连查询**：直接复用本机 CodeBuddy CLI 的 OAuth 登录态（`CodeBuddyExtension/Data/Public/auth/*.info`）与多账号隔离槽位快照，个人账号直连 `/v2/billing/meter/get-user-resource` 并按资源包名聚合有效月度套餐与签到赠送包（兼容 `*Precise` 高精度字段与 CST 重置时间），企业账号兼容 `/v2/billing/meter/get-enterprise-user-usage`，同时保留控制台 Cookie 作为兜底与覆盖。
+- **Markdown Mermaid 图表离线渲染**：对话消息与预览支持离线渲染 `mermaid` 代码块，提供图表/源码切换与缩放查看体验。
+- **任务看板图片附件支持**：新建任务支持粘贴或上传图片附件并在任务卡片中预览，执行任务时自动将附件传递给对应智能体。
+- **内置浏览器帧流控与交互优化**：引入按需拉帧与帧确认（`browserRequestFrame` / `browserFrameAck`）机制，优化内置浏览器预览流畅度、设备/视口控制与远程只读权限放行。
+- **Antigravity 原生安装更新与设置页精简**：内置 Antigravity CLI 支持一键原生安装与版本更新；重构智能体卡片、Skills、MCP、通知与高级设置页，新增多选智能体作用域控件（`AgentMultiSelect`），并支持 ACP 会话级「始终允许」审批记忆、跨端标签栏优化及 WSL2 Windows 辅助工具调用兼容。
+
+### English
+
+- **Cookie-Free CodeBuddy Credits Query**: Reuses local CodeBuddy CLI OAuth sessions (`CodeBuddyExtension/Data/Public/auth/*.info`) and isolated multi-account slot snapshots to query personal credits directly via `/v2/billing/meter/get-user-resource` (aggregating active monthly and bonus packages, parsing `*Precise` string metrics and CST timestamps) and enterprise usage via `/v2/billing/meter/get-enterprise-user-usage`, while keeping console cookies as an optional fallback.
+- **Offline Mermaid Diagram Rendering**: Added offline `mermaid` diagram rendering in Markdown messages with source/diagram toggle and zoom controls.
+- **Task Board Image Attachments**: Added paste/upload image attachments when creating tasks, inline thumbnails on task cards, and automatic attachment forwarding when running tasks.
+- **Built-in Browser Frame Flow Control**: Added demand-driven frame requests and acknowledgments (`browserRequestFrame` / `browserFrameAck`) for smoother embedded browser streaming and remote read-only access.
+- **Antigravity Native Installer & Settings Refresh**: Added one-click native install/update support for Antigravity CLI, streamlined Agent/Skills/MCP/Notification/Other settings with a reusable `AgentMultiSelect` control, added session-scoped "Always allow" ACP approval memory, refined unified tabs, and hardened WSL2 Windows helper invocation.
+
 ## 0.20.1
 
 ### 中文

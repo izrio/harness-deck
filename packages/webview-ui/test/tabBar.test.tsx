@@ -193,4 +193,39 @@ describe('TabBar 跨智能体标签与图标渲染', () => {
     fireEvent.click(leftBtn);
     expect(scrollLeft).toBeLessThan(afterRight);
   });
+
+  it('单项目标签不显示项目徽章，多项目标签并存时在各标签上展示所属项目标识', () => {
+    render(<TabBar />);
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          tabs: {
+            items: [
+              { key: 'utab-1', backendId: 'dsh', sessionId: 's1', projectPath: '/repo/alpha', projectName: 'alpha', title: '任务一', running: false },
+              { key: 'utab-2', backendId: 'dsh', sessionId: 's2', projectPath: '/repo/alpha', projectName: 'alpha', title: '任务二', running: false },
+            ],
+            active: 'utab-1',
+          },
+        }),
+      });
+    });
+    expect(screen.queryAllByTestId('tab-project-badge')).toHaveLength(0);
+
+    act(() => {
+      applyHostMessage({
+        type: 'tabs',
+        payload: {
+          items: [
+            { key: 'utab-1', backendId: 'dsh', sessionId: 's1', projectPath: '/repo/alpha', projectName: 'alpha', title: 'A 任务', running: false },
+            { key: 'utab-2', backendId: 'claude', sessionId: 'c1', projectPath: '/repo/beta', projectName: 'beta', title: 'B 任务', running: false },
+          ],
+          active: 'utab-2',
+        },
+      });
+    });
+    const badges = screen.getAllByTestId('tab-project-badge');
+    expect(badges).toHaveLength(2);
+    expect(badges.map((b) => b.textContent)).toEqual(['alpha', 'beta']);
+  });
 });

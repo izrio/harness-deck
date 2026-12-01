@@ -173,6 +173,16 @@ export function npmPackageFor(id: string): string | undefined {
   return BACKEND_NPM_PACKAGES[id];
 }
 
+/** 内置底层对应的原生安装/更新能力（非 npm 包，如 Google Antigravity CLI `agy`）。 */
+export const BACKEND_NATIVE_INSTALLERS: Readonly<Record<string, 'install-only' | 'install-and-update'>> = {
+  antigravity: 'install-and-update',
+};
+
+/** 查找某个底层 id 是否支持原生一键安装/更新。 */
+export function nativeInstallerFor(id: string): 'install-only' | 'install-and-update' | undefined {
+  return BACKEND_NATIVE_INSTALLERS[id];
+}
+
 /** 内置底层的安装命令（供复制和提示）。 */
 const INSTALL_COMMANDS: Readonly<Record<string, string>> = {
   dsh: 'npm install -g @deepseek-ai/dsh',
@@ -184,6 +194,15 @@ const INSTALL_COMMANDS: Readonly<Record<string, string>> = {
   zcode: 'npm install -g zcode-app-cli',
 };
 
+function installCommandFor(id: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (id === 'antigravity') {
+    return platform === 'win32'
+      ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+      : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+  }
+  return INSTALL_COMMANDS[id];
+}
+
 export interface ProfileViewMeta {
   readonly available?: boolean;
   readonly npmOwned?: boolean;
@@ -191,7 +210,7 @@ export interface ProfileViewMeta {
   readonly versions?: readonly string[];
   readonly versionsLoading?: boolean;
   readonly versionsError?: string;
-  readonly busy?: 'installing' | 'uninstalling' | 'switching';
+  readonly busy?: 'installing' | 'uninstalling' | 'switching' | 'updating';
   readonly builtinIds?: ReadonlySet<string>;
   readonly overriddenIds?: ReadonlySet<string>;
 }
@@ -256,8 +275,9 @@ export function deleteBackendSetting(raw: unknown, id: string): AcpProfileSettin
  */
 export function profileView(profile: BackendProfile, meta?: ProfileViewMeta | boolean): BackendView {
   const info: ProfileViewMeta = typeof meta === 'boolean' ? { available: meta } : (meta ?? {});
-  const installCommand = INSTALL_COMMANDS[profile.id];
+  const installCommand = installCommandFor(profile.id);
   const npmPackage = BACKEND_NPM_PACKAGES[profile.id];
+  const nativeInstaller = BACKEND_NATIVE_INSTALLERS[profile.id];
   const isBuiltin = info.builtinIds ? info.builtinIds.has(profile.id) : profile.kind !== 'acp';
   const isOverridden = info.overriddenIds?.has(profile.id) ?? false;
   const isCustom = profile.kind === 'acp' && !isBuiltin;
@@ -284,6 +304,7 @@ export function profileView(profile: BackendProfile, meta?: ProfileViewMeta | bo
     ...(info.npmOwned !== undefined ? { npmOwned: info.npmOwned } : {}),
     ...(info.version ? { version: info.version } : {}),
     ...(npmPackage ? { npmPackage } : {}),
+    ...(nativeInstaller ? { nativeInstaller } : {}),
     ...(info.versions !== undefined ? { versions: info.versions } : {}),
     ...(info.versionsLoading ? { versionsLoading: true } : {}),
     ...(info.versionsError ? { versionsError: info.versionsError } : {}),

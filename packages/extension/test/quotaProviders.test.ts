@@ -459,6 +459,7 @@ describe('CodeBuddy 订阅额度查询', () => {
       const h = init?.headers as Record<string, string>;
       headers.push(h);
       if (url.startsWith('https://www.codebuddy.cn')) return new Response('{}', { status: 401 });
+      if (url.endsWith('/v2/billing/meter/get-user-resource')) return new Response('{}', { status: 404 });
       if (url.endsWith('/console/accounts')) return jsonResponse({ data: [{ enterpriseId: 'ent-42' }] });
       bodies.push(JSON.parse(String(init?.body)));
       return jsonResponse(CB_USAGE);
@@ -467,8 +468,8 @@ describe('CodeBuddy 订阅额度查询', () => {
     const quota = await queryCodebuddyQuota({ env, fetchImpl, now: () => NOW });
 
     expect(urls).toEqual([
-      'https://www.codebuddy.cn/console/accounts',
-      `https://www.codebuddy.cn${CB_USAGE_PATH}`,
+      'https://www.codebuddy.cn/v2/billing/meter/get-user-resource',
+      'https://www.codebuddy.ai/v2/billing/meter/get-user-resource',
       'https://www.codebuddy.ai/console/accounts',
       `https://www.codebuddy.ai${CB_USAGE_PATH}`,
     ]);
@@ -497,7 +498,9 @@ describe('CodeBuddy 订阅额度查询', () => {
     const env = { ...(await emptyHome()), CODEBUDDY_COOKIE: 'session=tolerant' };
     const reset = Date.parse('2026-11-25T00:00:00.239Z');
     const fetchImpl: FetchLike = async (input, init) => {
-      if (String(input).endsWith('/console/accounts')) return jsonResponse({ enterprise_id: 'ent-7' });
+      const url = String(input);
+      if (url.endsWith('/v2/billing/meter/get-user-resource')) return new Response('{}', { status: 404 });
+      if (url.endsWith('/console/accounts')) return jsonResponse({ enterprise_id: 'ent-7' });
       expect(JSON.parse(String(init?.body))).toEqual({ enterpriseId: 'ent-7' });
       return jsonResponse({
         data: [
@@ -560,7 +563,7 @@ describe('CodeBuddy 订阅额度查询', () => {
     let current = NOW;
     let usageCalls = 0;
     const fetchImpl: FetchLike = async (input) => {
-      if (String(input).endsWith(CB_USAGE_PATH)) usageCalls += 1;
+      if (String(input).includes('/billing/meter/')) usageCalls += 1;
       return jsonResponse(CB_USAGE);
     };
 
@@ -576,6 +579,254 @@ describe('CodeBuddy 订阅额度查询', () => {
     clearCodebuddyQuotaCache();
     await queryCodebuddyQuota({ env, fetchImpl, now: () => current });
     expect(usageCalls).toBe(3);
+  });
+
+  it('直接复用 CodeBuddy CLI 的 OAuth .info 登录态查询个人版资源包积分，聚合同名有效包并过滤已用完包', async () => {
+    const home = await emptyHome();
+    const authDir =
+      process.platform === 'darwin'
+        ? join(home.HOME!, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+        : process.platform === 'win32'
+          ? join(home.HOME!, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+          : join(home.HOME!, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+    await mkdir(authDir, { recursive: true });
+    await writeFile(
+      join(authDir, 'Tencent-Cloud.coding-copilot.info'),
+      JSON.stringify({
+        account: { uid: 'uid-personal-1', type: 'personal', nickname: 'L' },
+        auth: { accessToken: 'cb-oauth-jwt-secret', tokenType: 'Bearer', domain: 'www.codebuddy.cn' },
+      }),
+      'utf8',
+    );
+
+    const seenCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fetchImpl: FetchLike = async (input, init) => {
+      seenCalls.push({ url: String(input), headers: init?.headers as Record<string, string> });
+      return jsonResponse({
+        code: 0,
+        msg: 'OK',
+        data: {
+          Response: {
+            Data: {
+              TotalCount: 4,
+              TotalDosage: 628,
+              Accounts: [
+                {
+                  PackageName: 'CodeBuddy个人版国内运营裂变包',
+                  CapacityType: 1,
+                  Status: 3,
+                  CapacitySize: 100,
+                  CapacityUsed: 100,
+                  CapacityRemain: 0,
+                  CapacitySizePrecise: '100',
+                  CapacityUsedPrecise: '100',
+                  CapacityRemainPrecise: '0',
+                  DeductionEndTime: NOW + 86_400_000,
+                  ExpiredTime: '2026-11-18 09:00:00',
+                },
+                {
+                  PackageName: 'CodeBuddy个人版国内运营裂变包',
+                  CapacityType: 1,
+                  Status: 0,
+                  CapacitySize: 100,
+                  CapacityUsed: 72,
+                  CapacityRemain: 28,
+                  CapacitySizePrecise: '100',
+                  CapacityUsedPrecise: '71.13999899',
+                  CapacityRemainPrecise: '28.86000101',
+                  DeductionEndTime: Date.parse('2026-11-24T11:15:15+08:00'),
+                  ExpiredTime: '',
+                },
+                {
+                  PackageName: 'CodeBuddy个人版国内运营裂变包',
+                  CapacityType: 1,
+                  Status: 0,
+                  CapacitySize: 100,
+                  CapacityUsed: 0,
+                  CapacityRemain: 100,
+                  CapacitySizePrecise: '100',
+                  CapacityUsedPrecise: '0',
+                  CapacityRemainPrecise: '100',
+                  DeductionEndTime: Date.parse('2026-11-25T09:52:44+08:00'),
+                  ExpiredTime: '',
+                },
+                {
+                  PackageName: 'CodeBuddy个人体验版',
+                  CapacityType: 4,
+                  Status: 0,
+                  CapacitySize: 500,
+                  CapacityUsed: 0,
+                  CapacityRemain: 500,
+                  CycleCapacitySizePrecise: '500',
+                  CycleCapacityUsedPrecise: '0',
+                  CycleCapacityRemainPrecise: '500',
+                  CycleEndTime: '2026-11-30 23:59:59',
+                  DeductionEndTime: Date.parse('2034-10-01T00:00:00+08:00'),
+                  ExpiredTime: '',
+                },
+              ],
+            },
+          },
+        },
+      });
+    };
+
+    const quota = await queryCodebuddyQuota({ env: home, fetchImpl, now: () => NOW });
+
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0]!.url).toBe('https://www.codebuddy.cn/v2/billing/meter/get-user-resource');
+    expect(seenCalls[0]!.headers.authorization).toBe('Bearer cb-oauth-jwt-secret');
+    expect(seenCalls[0]!.headers['x-user-id']).toBe('uid-personal-1');
+    expect(seenCalls[0]!.headers['x-domain']).toBe('www.codebuddy.cn');
+    expect(JSON.stringify(quota)).not.toContain('cb-oauth-jwt-secret');
+    expect(quota?.mode).toBe('credits');
+    expect(quota?.windows).toEqual([
+      {
+        kind: 'cycle',
+        label: '',
+        usedPercent: 10.2,
+        remainingPercent: 89.8,
+        remainingAmount: 628.9,
+        totalAmount: 700,
+        usedAmount: 71.1,
+        resetsAt: Date.parse('2026-11-30T23:59:59+08:00'),
+      },
+      {
+        kind: 'cycle',
+        label: 'CodeBuddy个人体验版',
+        usedPercent: 0,
+        remainingPercent: 100,
+        remainingAmount: 500,
+        totalAmount: 500,
+        usedAmount: 0,
+        resetsAt: Date.parse('2026-11-30T23:59:59+08:00'),
+      },
+      {
+        kind: 'cycle',
+        label: 'CodeBuddy个人版国内运营裂变包',
+        usedPercent: 35.6,
+        remainingPercent: 64.4,
+        remainingAmount: 128.9,
+        totalAmount: 200,
+        usedAmount: 71.1,
+        resetsAt: Date.parse('2026-11-24T11:15:15+08:00'),
+      },
+    ]);
+  });
+
+  it('OAuth 企业账号调用 v2 企业用量接口解析 credit/limitNum，且 rawTokenJson 与 CODEBUDDY_CONFIG_DIR 严格隔离防串号', async () => {
+    const home = await emptyHome();
+    const slotJson = JSON.stringify({
+      files: {
+        'Tencent-Cloud.coding-copilot.info': JSON.stringify({
+          account: { uid: 'ent-user-1', enterpriseId: 'ent-99' },
+          auth: { accessToken: 'ent-token-xyz', domain: 'www.codebuddy.ai' },
+        }),
+      },
+    });
+    const urls: string[] = [];
+    const bodies: unknown[] = [];
+    const fetchImpl: FetchLike = async (input, init) => {
+      urls.push(String(input));
+      bodies.push(JSON.parse(String(init?.body)));
+      expect((init?.headers as Record<string, string>)['x-enterprise-id']).toBe('ent-99');
+      return jsonResponse({
+        code: 0,
+        data: { credit: '120.5', limitNum: '500', cycleResetTime: '2026-12-01 00:00:00' },
+      });
+    };
+
+    const quota = await queryCodebuddyQuota({ env: home, rawTokenJson: slotJson, fetchImpl, now: () => NOW });
+    expect(urls).toEqual(['https://www.codebuddy.ai/v2/billing/meter/get-enterprise-user-usage']);
+    expect(bodies).toEqual([{ enterpriseId: 'ent-99', uid: 'ent-user-1' }]);
+    expect(quota?.windows).toEqual([
+      {
+        kind: 'cycle',
+        label: '',
+        usedPercent: 24.1,
+        remainingPercent: 75.9,
+        remainingAmount: 379.5,
+        totalAmount: 500,
+        usedAmount: 120.5,
+        resetsAt: Date.parse('2026-12-01T00:00:00+08:00'),
+      },
+    ]);
+
+    // 传入空 rawTokenJson 时不回退读取全局磁盘 .info，也不发请求
+    let calls = 0;
+    const reasons: string[] = [];
+    const empty = await queryCodebuddyQuota({
+      env: home,
+      rawTokenJson: '',
+      fetchImpl: async () => {
+        calls += 1;
+        return jsonResponse({});
+      },
+      now: () => NOW,
+      onDebug: (d) => reasons.push(d),
+    });
+    expect(empty).toBeUndefined();
+    expect(calls).toBe(0);
+    expect(reasons).toEqual(['credentials-missing']);
+  });
+
+  it('显式 Cookie 失效时自动回退到 OAuth 槽位；OAuth 令牌加密且无 Cookie 时上报非敏感诊断原因', async () => {
+    const home = await emptyHome();
+    const slotJson = JSON.stringify({
+      account: { uid: 'u-fallback' },
+      auth: { accessToken: 'fresh-oauth-token', domain: 'www.codebuddy.cn' },
+    });
+    const authSeen: string[] = [];
+    const quota = await queryCodebuddyQuota({
+      env: { ...home, CODEBUDDY_COOKIE: 'session=expired-cookie' },
+      rawTokenJson: slotJson,
+      fetchImpl: async (_input, init) => {
+        const h = init?.headers as Record<string, string>;
+        if (h.cookie) {
+          authSeen.push('cookie');
+          return new Response('{}', { status: 401 });
+        }
+        authSeen.push('oauth');
+        return jsonResponse({
+          code: 0,
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageName: 'Pro',
+                    CapacityType: 4,
+                    Status: 0,
+                    CycleCapacitySizePrecise: '1000',
+                    CycleCapacityUsedPrecise: '250',
+                    CycleCapacityRemainPrecise: '750',
+                  },
+                ],
+              },
+            },
+          },
+        });
+      },
+      now: () => NOW,
+    });
+    expect(authSeen).toEqual(['cookie', 'cookie', 'oauth']);
+    expect(quota?.windows[0]?.remainingAmount).toBe(750);
+
+    clearCodebuddyQuotaCache();
+    const reasons: string[] = [];
+    const encryptedSlot = JSON.stringify({
+      account: { uid: 'u-enc' },
+      auth: { accessToken: { v: 1, ciphertext: 'opaque' } },
+    });
+    const failed = await queryCodebuddyQuota({
+      env: home,
+      rawTokenJson: encryptedSlot,
+      fetchImpl: async () => jsonResponse({}),
+      now: () => NOW,
+      onDebug: (d) => reasons.push(d),
+    });
+    expect(failed).toBeUndefined();
+    expect(reasons).toEqual(['oauth-token-encrypted']);
   });
 
   it('指定 CODEBUDDY_CONFIG_DIR 时不回退读取默认 ~/.codebuddy/usage-cookie 以免多账号串号', async () => {

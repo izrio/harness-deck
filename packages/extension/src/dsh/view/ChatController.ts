@@ -252,7 +252,7 @@ export class ChatController implements ChatBackendController {
   }
 
   /** 多根工作区切换文件夹：会话列表、新建会话和路径显示都换到这个文件夹。 */
-  setWorkspace(path: string): void {
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
@@ -260,7 +260,7 @@ export class ChatController implements ChatBackendController {
     this.turnDiffs.clear();
     this.subagentParents.clear();
     this.subagentLabels.clear();
-    this.activeId = this.options.loadActiveSessionId();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.staleService = undefined;
     this.staleStream = undefined;
     this.disposeBackground();
@@ -1551,8 +1551,10 @@ export class ChatController implements ChatBackendController {
         .setPermission(sessionId, req.permissionPreset)
         .catch((error: unknown) => this.options.log(`为程序化会话设置权限失败：${describe(error)}`));
     }
-    if (req.prompt?.trim()) {
-      await service.prompt(sessionId, req.prompt.trim());
+    const trimmedPrompt = req.prompt?.trim() ?? '';
+    const images = req.images ?? [];
+    if (trimmedPrompt || images.length > 0) {
+      await service.prompt(sessionId, trimmedPrompt, undefined, images);
     }
     this.scheduleRender();
     return sessionId;

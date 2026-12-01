@@ -5,7 +5,14 @@
  */
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { TASK_COLUMNS, type KanbanTask, type ScheduleFrequency, type TaskBoardState, type TaskColumn } from '@harness-deck/shared';
+import {
+  TASK_COLUMNS,
+  type ImageView,
+  type KanbanTask,
+  type ScheduleFrequency,
+  type TaskBoardState,
+  type TaskColumn,
+} from '@harness-deck/shared';
 import { normalizeProjectPath } from '../projects/ProjectService.ts';
 import { computeNextRunAt } from './ScheduleEngine.ts';
 
@@ -14,6 +21,8 @@ export const MAX_KANBAN_TASKS = 300;
 export interface CreateTaskInput {
   readonly title?: string;
   readonly prompt: string;
+  /** 仅保存轻量图片元数据（不含 base64），完整图片数据由 WorkbenchHub 单独存储。 */
+  readonly images?: readonly ImageView[];
   readonly projectPath: string;
   readonly backendId: string;
   readonly provider?: string;
@@ -24,6 +33,24 @@ export interface CreateTaskInput {
   readonly useWorktree?: boolean;
   readonly worktreeBranch?: string;
   readonly schedule?: ScheduleFrequency;
+}
+
+function sanitizeImageViews(raw: unknown): readonly ImageView[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const list: ImageView[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Partial<ImageView>;
+    if (typeof item.mediaType !== 'string' || !item.mediaType) continue;
+    const view: ImageView = {
+      mediaType: item.mediaType,
+      ...(typeof item.localId === 'string' && item.localId ? { localId: item.localId } : {}),
+      ...(typeof item.attachmentId === 'string' && item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+      ...(typeof item.name === 'string' && item.name ? { name: item.name } : {}),
+    };
+    list.push(view);
+  }
+  return list.length > 0 ? list : undefined;
 }
 
 function isScheduleFrequency(value: unknown): value is ScheduleFrequency {
@@ -40,7 +67,11 @@ function isTaskColumn(value: unknown): value is TaskColumn {
   return typeof value === 'string' && (TASK_COLUMNS as readonly string[]).includes(value);
 }
 
-export function deriveTaskTitle(prompt: string, explicitTitle?: string): string {
+export function deriveTaskTitle(
+  prompt: string,
+  explicitTitle?: string,
+  images?: readonly ImageView[],
+): string {
   const cleanExplicit = explicitTitle?.replace(/\s+/gu, ' ').trim();
   if (cleanExplicit) return cleanExplicit.slice(0, 120);
   const firstLine = prompt
@@ -48,7 +79,11 @@ export function deriveTaskTitle(prompt: string, explicitTitle?: string): string 
     .map((line) => line.replace(/^#+\s*/u, '').trim())
     .find((line) => line.length > 0);
   const fallback = firstLine ?? prompt.replace(/\s+/gu, ' ').trim();
-  return fallback.length > 72 ? `${fallback.slice(0, 72)}…` : fallback || 'Untitled Task';
+  if (fallback) return fallback.length > 72 ? `${fallback.slice(0, 72)}…` : fallback;
+  const firstImageName = images?.find((img) => img.name)?.name?.trim();
+  if (firstImageName) return firstImageName.slice(0, 72);
+  if (images && images.length > 0) return images.length === 1 ? 'Image Task' : `Image Task (${images.length})`;
+  return 'Untitled Task';
 }
 
 /** 解析持久化的看板数据；宿主重启时把中断的 `in_progress` 任务退回 `todo` 队首以便继续执行。 */
@@ -70,10 +105,12 @@ export function parseTaskBoardState(raw: unknown): TaskBoardState {
       // 宿主重启后原进程已不在跑，若之前停在 in_progress 则回到 todo 等待重新调度
       const status: TaskColumn = rawStatus === 'in_progress' ? 'todo' : rawStatus;
       const projectPath = normalizeProjectPath(t.projectPath) || t.projectPath;
+      const images = sanitizeImageViews(t.images);
       items.push({
         id: t.id,
-        title: typeof t.title === 'string' && t.title.trim() ? t.title : deriveTaskTitle(t.prompt),
+        title: typeof t.title === 'string' && t.title.trim() ? t.title : deriveTaskTitle(t.prompt, undefined, images),
         prompt: t.prompt,
+        ...(images ? { images } : {}),
         status,
         projectPath,
         projectName: typeof t.projectName === 'string' && t.projectName ? t.projectName : basename(projectPath) || projectPath,
@@ -110,12 +147,14 @@ export function createKanbanTask(
   nowMs: number,
 ): { readonly board: TaskBoardState; readonly task: KanbanTask } {
   const prompt = input.prompt.trim();
+  const images = sanitizeImageViews(input.images);
   const projectPath = normalizeProjectPath(input.projectPath) || input.projectPath;
   const scheduledAt = input.schedule ? computeNextRunAt(input.schedule, nowMs) : undefined;
   const task: KanbanTask = {
     id: `task-${randomUUID().slice(0, 8)}`,
-    title: deriveTaskTitle(prompt, input.title),
+    title: deriveTaskTitle(prompt, input.title, images),
     prompt,
+    ...(images ? { images } : {}),
     status: 'todo',
     projectPath,
     projectName: basename(projectPath) || projectPath,

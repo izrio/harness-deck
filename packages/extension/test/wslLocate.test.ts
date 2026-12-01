@@ -6,7 +6,13 @@ import { detectNodeEnv } from '../src/backend/npmManager.ts';
 import { locateClaude } from '../src/claude/locate.ts';
 import { locatePi } from '../src/pi/locate.ts';
 import { locateDsh, locateExecutable } from '../src/runtime/locate.ts';
-import { isWslWindowsPath, parseWslDrvFsMountRoots } from '../src/runtime/wsl.ts';
+import {
+  findWslInteropSocket,
+  isWslBinfmtInteropEnabled,
+  isWslWindowsPath,
+  parseWslDrvFsMountRoots,
+  resolveWslWindowsSpawnSpec,
+} from '../src/runtime/wsl.ts';
 import { locateZcode } from '../src/zcode/locate.ts';
 
 const dirs: string[] = [];
@@ -56,6 +62,110 @@ describe('WSL Windows 宿主机挂载路径识别', () => {
     // 支持自定义 automount.root
     expect(isWslWindowsPath('/drives/c/Users/foo/dsh', ['/drives/c'])).toBe(true);
     expect(isWslWindowsPath('/drives/cache/dsh', ['/drives/c'])).toBe(false);
+  });
+
+  it('准确识别 binfmt_misc WSLInterop 启用与失效状态，并在失效时回退通过 /init 保留 argv[0] 启动 .exe', () => {
+    const enabledFiles: Record<string, string> = {
+      '/proc/sys/fs/binfmt_misc/status': 'enabled\n',
+      '/proc/sys/fs/binfmt_misc/WSLInterop': 'enabled\ninterpreter /init\nflags: PF\noffset 0\nmagic 4d5a\n',
+    };
+    expect(
+      isWslBinfmtInteropEnabled({
+        listDir: () => ['register', 'status', 'WSLInterop'],
+        readFile: (p) => {
+          const v = enabledFiles[p];
+          if (v === undefined) throw new Error('ENOENT');
+          return v;
+        },
+      }),
+    ).toBe(true);
+
+    // systemd-binfmt 清空 WSLInterop 后仅剩 register/status
+    expect(
+      isWslBinfmtInteropEnabled({
+        listDir: () => ['register', 'status'],
+        readFile: (p) => (p.endsWith('/status') ? 'enabled\n' : ''),
+      }),
+    ).toBe(false);
+
+    // binfmt_misc 正常启用时直接执行 .exe，不包 /init
+    expect(
+      resolveWslWindowsSpawnSpec('/mnt/c/Program Files/Google/Chrome/Application/chrome.exe', ['--headless=new'], {
+        platform: 'linux',
+        isWsl: true,
+        binfmtEnabled: true,
+      }),
+    ).toEqual({
+      file: '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+      args: ['--headless=new'],
+      viaInit: false,
+    });
+
+    // binfmt_misc 失效时自动包装为 /init <exe> <exe> ...args（保留 argv[0]）
+    const wrapped = resolveWslWindowsSpawnSpec(
+      '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+      ['--headless=new', '--remote-debugging-port=0'],
+      {
+        platform: 'linux',
+        isWsl: true,
+        binfmtEnabled: false,
+        initPath: '/init',
+        env: { WSL_INTEROP: '/run/WSL/2300_interop' },
+        exists: (p) => p === '/run/WSL/2300_interop',
+      },
+    );
+    expect(wrapped).toEqual({
+      file: '/init',
+      args: [
+        '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+        '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+        '--headless=new',
+        '--remote-debugging-port=0',
+      ],
+      viaInit: true,
+    });
+
+    // 裸文件名（如 ipconfig.exe）自动解析完整路径，且 WSL_INTEROP 失效时自动回退可用套接字
+    const wrappedBare = resolveWslWindowsSpawnSpec('ipconfig.exe', ['/all'], {
+      platform: 'linux',
+      isWsl: true,
+      binfmtEnabled: false,
+      initPath: '/init',
+      env: { PATH: '/usr/bin:/mnt/c/Windows/System32', WSL_INTEROP: '/run/WSL/stale_interop' },
+      exists: (p) => p === '/mnt/c/Windows/System32/ipconfig.exe',
+      findInteropSocket: () => '/run/WSL/5602_interop',
+    });
+    expect(wrappedBare.viaInit).toBe(true);
+    expect(wrappedBare.file).toBe('/init');
+    expect(wrappedBare.args).toEqual([
+      '/mnt/c/Windows/System32/ipconfig.exe',
+      '/mnt/c/Windows/System32/ipconfig.exe',
+      '/all',
+    ]);
+    expect(wrappedBare.env?.WSL_INTEROP).toBe('/run/WSL/5602_interop');
+
+    // 原生 Linux 可执行文件或非 WSL 环境下绝不包装 /init
+    expect(
+      resolveWslWindowsSpawnSpec('/usr/bin/chromium', ['--headless=new'], {
+        platform: 'linux',
+        isWsl: true,
+        binfmtEnabled: false,
+        initPath: '/init',
+      }),
+    ).toEqual({ file: '/usr/bin/chromium', args: ['--headless=new'], viaInit: false });
+
+    // findWslInteropSocket 优先选取最新非 1_interop 的活跃套接字
+    const mtimes: Record<string, number> = {
+      '/run/WSL/1_interop': 9999,
+      '/run/WSL/2300_interop': 1000,
+      '/run/WSL/5602_interop': 2000,
+    };
+    expect(
+      findWslInteropSocket({
+        listDir: () => ['1_interop', '2300_interop', '5602_interop', 'other'],
+        statMtime: (p) => mtimes[p],
+      }),
+    ).toBe('/run/WSL/5602_interop');
   });
 });
 

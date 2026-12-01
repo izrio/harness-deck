@@ -144,6 +144,7 @@ export function extraSearchDirsForCommand(
   const home = platform === 'win32' ? (env.USERPROFILE ?? env.HOME) : env.HOME;
   const dirs: string[] = [];
   if (home) {
+    dirs.push(join(home, '.gemini', 'antigravity-cli', 'bin'));
     dirs.push(join(home, '.local', 'bin'));
   }
   if (platform === 'win32' && env.LOCALAPPDATA) {

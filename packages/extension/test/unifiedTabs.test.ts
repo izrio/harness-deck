@@ -206,4 +206,53 @@ describe('UnifiedTabsModel 跨智能体统一会话标签', () => {
     expect(res.activeChanged).toBe(true);
     expect(summary()).toEqual([{ backendId: 'dsh', sessionId: undefined, cachedTitle: undefined }]);
   });
+
+  it('跨项目隔离：支持 A/B 项目标签并存、按项目区分空标签与查找、并持久化恢复 projectPath', () => {
+    const first = makeModel();
+    first.model.restore({
+      defaultBackendId: 'dsh',
+      defaultProjectPath: '/repo/alpha',
+      validBackendIds: VALID,
+      fallbackTabs: [{ sessionId: 's-a1', title: 'A 项目任务', projectPath: '/repo/alpha' }],
+      fallbackActiveSessionId: 's-a1',
+    });
+
+    // 在 A 项目外新开 B 项目空标签：不会覆盖 A 项目标签
+    const bBlank = first.model.openNew('dsh', { projectPath: '/repo/beta' });
+    expect(first.model.items).toHaveLength(2);
+    expect(first.model.items[0]).toMatchObject({ projectPath: '/repo/alpha', sessionId: 's-a1' });
+    expect(bBlank).toMatchObject({ projectPath: '/repo/beta', sessionId: undefined });
+
+    // 空标签就地切换项目（B -> C）只改当前空标签
+    first.model.setTabProject(bBlank.key, '/repo/gamma');
+    expect(bBlank.projectPath).toBe('/repo/gamma');
+
+    // 绑定 C 项目会话后，按项目查找互不干扰
+    first.model.bindCurrentSession('dsh', 's-c1', 'C 项目任务', '/repo/gamma');
+    expect(first.model.findLastByProject('/repo/alpha')?.sessionId).toBe('s-a1');
+    expect(first.model.findLastByProject('/repo/gamma')?.sessionId).toBe('s-c1');
+    expect(first.model.findLastByBackend('dsh', '/repo/alpha')?.sessionId).toBe('s-a1');
+    expect(first.model.findLastByBackend('dsh', '/repo/gamma')?.sessionId).toBe('s-c1');
+
+    // 持久化数据包含每个标签的 projectPath，冷启动恢复完整保留
+    expect(first.persisted).toEqual({
+      items: [
+        { backendId: 'dsh', sessionId: 's-a1', projectPath: '/repo/alpha', title: 'A 项目任务' },
+        { backendId: 'dsh', sessionId: 's-c1', projectPath: '/repo/gamma', title: 'C 项目任务' },
+      ],
+      active: { backendId: 'dsh', sessionId: 's-c1', projectPath: '/repo/gamma' },
+    });
+
+    const second = makeModel(first.persisted);
+    second.model.restore({
+      defaultBackendId: 'dsh',
+      defaultProjectPath: '/repo/gamma',
+      validBackendIds: VALID,
+    });
+    expect(second.model.items.map((t) => ({ sessionId: t.sessionId, projectPath: t.projectPath }))).toEqual([
+      { sessionId: 's-a1', projectPath: '/repo/alpha' },
+      { sessionId: 's-c1', projectPath: '/repo/gamma' },
+    ]);
+    expect(second.model.current).toMatchObject({ sessionId: 's-c1', projectPath: '/repo/gamma' });
+  });
 });

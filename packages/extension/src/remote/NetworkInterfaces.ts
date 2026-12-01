@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import type { RemoteInterfaceCandidate } from '@harness-deck/shared';
-import { isWslEnvironment } from '../runtime/wsl.ts';
+import { isWslEnvironment, resolveWslWindowsSpawnSpec } from '../runtime/wsl.ts';
 
 const VIRTUAL_INTERFACE_PREFIXES = [
   'docker',
@@ -399,7 +399,9 @@ function runWindowsToolRaw(exeName: string, args: readonly string[]): Promise<Bu
     let child;
     try {
       // 显式关闭 stdin（'ignore'），避免 WSL interop 下的 Windows 控制台工具阻塞等待输入
-      child = spawn(cmd, [...args], {
+      const spec = resolveWslWindowsSpawnSpec(cmd, args);
+      child = spawn(spec.file, [...spec.args], {
+        ...(spec.env ? { env: spec.env } : {}),
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
       });

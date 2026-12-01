@@ -6,7 +6,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { TASK_COLUMNS, type TaskColumn } from '@harness-deck/shared/limits';
-import type { KanbanTask, ModelOption, PermissionState, ScheduleFrequency } from '@harness-deck/shared';
+import type { KanbanTask, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
 import { useT, type MessageKey } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { consumePendingCreateTask, useView } from '../../store.ts';
@@ -56,6 +56,7 @@ export function TasksView() {
   const defaultProject = projects.currentPath ?? projects.recent[0]?.path ?? '';
 
   const [prompt, setPrompt] = useState('');
+  const [images, setImages] = useState<PromptImage[]>([]);
   const [title, setTitle] = useState('');
   const [projectPath, setProjectPath] = useState(defaultProject);
   const [backendId, setBackendId] = useState(backends.active || 'dsh');
@@ -89,6 +90,7 @@ export function TasksView() {
     const initBackend = backends.active || 'dsh';
     setTitle('');
     setPrompt('');
+    setImages([]);
     setProjectPath(defaultProject);
     setBackendId(initBackend);
     setSelectedModel(models.current ? { ...models.current } : undefined);
@@ -228,7 +230,7 @@ export function TasksView() {
   const handleCreateTask = (autoStart = false) => {
     const cleanPrompt = prompt.trim();
     const targetProject = projectPath || defaultProject || '/';
-    if (!cleanPrompt) return;
+    if (!cleanPrompt && images.length === 0) return;
     const schedule = buildSchedule();
 
     postToHost({
@@ -236,6 +238,7 @@ export function TasksView() {
       payload: {
         ...(title.trim() ? { title: title.trim() } : {}),
         prompt: cleanPrompt,
+        ...(images.length > 0 ? { images } : {}),
         projectPath: targetProject,
         backendId: backendId || 'dsh',
         ...(selectedModel?.provider ? { provider: selectedModel.provider } : {}),
@@ -249,6 +252,7 @@ export function TasksView() {
       },
     });
     setPrompt('');
+    setImages([]);
     setTitle('');
     setCreateOpen(false);
     setPendingFetch(undefined);
@@ -321,6 +325,8 @@ export function TasksView() {
         backends={backends}
         prompt={prompt}
         setPrompt={setPrompt}
+        images={images}
+        setImages={setImages}
         title={title}
         setTitle={setTitle}
         projectPath={projectPath}

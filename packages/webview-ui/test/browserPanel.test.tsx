@@ -524,4 +524,90 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     fireEvent.keyDown(consoleInput, { key: 'l', ctrlKey: true });
     expect(posted).toContainEqual({ type: 'browserClearConsole', payload: {} });
   });
+
+  it('推流画面直接更新 DOM 并发送 browserFrameAck，且在同一动画帧内合并滚轮事件', async () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => undefined) as typeof cancelAnimationFrame;
+
+    try {
+      host({ type: 'snapshot', payload: baseSnapshot() });
+      render(createElement(App));
+
+      fireEvent.click(screen.getByTestId('toggle-right-panel'));
+      fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
+      await screen.findByTestId('right-panel-browser');
+
+      host({
+        type: 'browserState',
+        payload: {
+          status: 'running',
+          url: 'http://localhost:5173',
+          title: 'Perf Demo',
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+          viewportWidth: 1000,
+          viewportHeight: 600,
+          viewportPreset: 'responsive',
+          aiEnabled: true,
+          consoleLogs: [],
+        },
+      });
+
+      host({
+        type: 'browserFrame',
+        payload: { data: 'Zmlyc3Q=', width: 1000, height: 600, timestamp: 1001 },
+      });
+
+      const img = (await screen.findByAltText('Perf Demo')) as HTMLImageElement;
+      expect(img.src).toBe('data:image/jpeg;base64,Zmlyc3Q=');
+      expect(posted).toContainEqual({ type: 'browserFrameAck', payload: { timestamp: 1001 } });
+
+      // 第二帧直接通过 ref 更新 img.src 并回执 ack
+      host({
+        type: 'browserFrame',
+        payload: { data: 'c2Vjb25k', width: 1000, height: 600, timestamp: 1002 },
+      });
+      expect(img.src).toBe('data:image/jpeg;base64,c2Vjb25k');
+      expect(posted).toContainEqual({ type: 'browserFrameAck', payload: { timestamp: 1002 } });
+
+      // 同一帧内连续 3 次滚轮事件应合并为 1 次累加 delta 的 browserMouse(wheel)
+      img.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 500, height: 300, right: 500, bottom: 300, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      posted.length = 0;
+
+      fireEvent.wheel(img, { clientX: 100, clientY: 50, deltaX: 0, deltaY: 40 });
+      fireEvent.wheel(img, { clientX: 105, clientY: 55, deltaX: 10, deltaY: 60 });
+      fireEvent.wheel(img, { clientX: 110, clientY: 60, deltaX: 5, deltaY: 50 });
+
+      expect(posted.filter((m) => (m as { type?: string }).type === 'browserMouse')).toHaveLength(0);
+      expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!(16);
+      }
+
+      const wheelMessages = posted.filter(
+        (m): m is { type: string; payload: Record<string, unknown> } =>
+          typeof m === 'object' && m !== null && (m as { type?: string }).type === 'browserMouse',
+      );
+      expect(wheelMessages).toHaveLength(1);
+      expect(wheelMessages[0]!.payload).toEqual({
+        action: 'wheel',
+        x: 220,
+        y: 120,
+        deltaX: 15,
+        deltaY: 150,
+        modifiers: 0,
+      });
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    }
+  });
 });

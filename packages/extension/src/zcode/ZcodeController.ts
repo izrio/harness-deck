@@ -339,9 +339,11 @@ export class ZcodeController implements ChatBackendController {
             : 'auto';
       await this.applyMode(sessionId, targetMode, true);
     }
-    if (req.prompt?.trim()) {
-      if (!req.title?.trim()) this.remember(sessionId, req.prompt.trim());
-      void this.dispatchSend(link, sessionId, req.prompt.trim(), []);
+    const trimmedPrompt = req.prompt?.trim() ?? '';
+    const images = req.images ?? [];
+    if (trimmedPrompt || images.length > 0) {
+      if (!req.title?.trim() && trimmedPrompt) this.remember(sessionId, trimmedPrompt);
+      void this.dispatchSend(link, sessionId, trimmedPrompt, images);
     }
     this.scheduleRender();
     return sessionId;
@@ -406,7 +408,7 @@ export class ZcodeController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  setWorkspace(path: string): void {
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
@@ -415,7 +417,7 @@ export class ZcodeController implements ChatBackendController {
     this.listed = [];
     this.loading.clear();
     this.subscribed.clear();
-    this.activeId = this.options.loadActiveSessionId();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.link) {

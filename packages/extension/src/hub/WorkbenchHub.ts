@@ -7,12 +7,14 @@
  * 4. 任务（tasks）：四列看板（待执行/执行中/待验收/已完成）及按顺序连续执行调度器
  * 5. 会话（sessions）：跨项目会话注册表与按项目分组会话管理
  */
-import { basename } from 'node:path';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type {
   AgentProfile,
   GroupedSessionItem,
   HostSnapshot,
   HostToWebview,
+  ImageView,
   OverviewRunningItem,
   OverviewTodoItem,
   OverviewUnreadItem,
@@ -20,6 +22,7 @@ import type {
   OverviewWaitingItem,
   ProjectsState,
   ProjectSessionGroup,
+  PromptImage,
   ProviderConfig,
   SourceControlActionResult,
   SourceControlState,
@@ -29,7 +32,6 @@ import type {
   WorkbenchOverview,
   WorkbenchState,
 } from '@harness-deck/shared';
-import { isAbsolute, relative, resolve } from 'node:path';
 import type { BackendProfile, CrossProjectSession, ProgrammaticSessionRequest, SessionObservation } from '../backend/types.ts';
 import type { DiffRequest } from '../vm/workbench.ts';
 import { readGitFileAtRef, readGitStatus } from '../sourceControl/gitStatus.ts';
@@ -163,6 +165,8 @@ export interface ActiveControllerContext {
 
 export interface WorkbenchHubHost {
   readonly globalState: StateStore;
+  /** 可选扩展数据目录：用于独立落盘任务附带的图片，避免 base64 进入 globalState 与快照。 */
+  readonly storageDir?: string;
   readonly runner: UnattendedRunner;
   readonly locale: () => 'zh' | 'en';
   readonly isWorkspaceTrusted: () => boolean;
@@ -227,6 +231,7 @@ export class WorkbenchHub {
   private hiddenSet: Set<string>;
   private agentData: StoredAgentData;
   private taskBoard: TaskBoardState;
+  private readonly taskImages = new Map<string, readonly PromptImage[]>();
   private registry = new Map<string, StoredRegistrySession>();
   private deletedSessionKeys: Set<string>;
   private readonly runningRuleIds = new Set<string>();
@@ -1612,8 +1617,30 @@ export class WorkbenchHub {
         return true;
 
       case 'createTask': {
-        const { board, task } = createKanbanTask(this.taskBoard, message.payload, this.now());
+        const prevIds = new Set(this.taskBoard.items.map((item) => item.id));
+        const rawImages = message.payload.images;
+        const imageViews: readonly ImageView[] | undefined =
+          rawImages && rawImages.length > 0
+            ? rawImages.map((img) => ({
+                localId: img.localId,
+                mediaType: img.mediaType,
+                ...(img.name ? { name: img.name } : {}),
+              }))
+            : undefined;
+        const { board, task } = createKanbanTask(
+          this.taskBoard,
+          { ...message.payload, ...(imageViews ? { images: imageViews } : { images: undefined }) },
+          this.now(),
+        );
+        if (rawImages && rawImages.length > 0) {
+          await this.saveTaskImages(task.id, rawImages);
+        }
         this.taskBoard = board;
+        const nextIds = new Set(board.items.map((item) => item.id));
+        const prunedIds = [...prevIds].filter((id) => !nextIds.has(id));
+        if (prunedIds.length > 0) {
+          void this.deleteTaskImages(prunedIds);
+        }
         await this.saveTaskBoard();
         this.pushNow();
         if (message.payload.autoStart || this.taskBoard.autoRun) {
@@ -1647,13 +1674,18 @@ export class WorkbenchHub {
           this.activeTaskTracker = undefined;
         }
         this.taskBoard = deleteKanbanTask(this.taskBoard, message.payload.id);
+        await this.deleteTaskImages([message.payload.id]);
         await this.saveTaskBoard();
         this.pushNow();
         return true;
       }
 
       case 'clearDoneTasks': {
+        const removedIds = this.taskBoard.items.filter((item) => item.status === 'done').map((item) => item.id);
         this.taskBoard = clearDoneKanbanTasks(this.taskBoard);
+        if (removedIds.length > 0) {
+          await this.deleteTaskImages(removedIds);
+        }
         await this.saveTaskBoard();
         this.pushNow();
         return true;
@@ -1914,8 +1946,10 @@ export class WorkbenchHub {
       }
 
       await this.host.switchProjectAndBackend(executionProjectPath, target.backendId);
+      const taskImages = target.images?.length ? await this.loadTaskImages(target.id) : undefined;
       const sessionId = await this.host.startProgrammaticSession({
         prompt: fullPrompt,
+        ...(taskImages && taskImages.length > 0 ? { images: taskImages } : {}),
         title: target.title,
         ...(target.model
           ? {
@@ -2592,6 +2626,62 @@ export class WorkbenchHub {
 
   private async saveTaskBoard(): Promise<void> {
     await this.host.globalState.update(TASKS_STORAGE_KEY, this.taskBoard);
+  }
+
+  private taskImageFilePath(taskId: string): string | undefined {
+    if (!this.host.storageDir) return undefined;
+    const safeId = taskId.replace(/[^A-Za-z0-9_-]/gu, '_');
+    return join(this.host.storageDir, 'task-images', `${safeId}.json`);
+  }
+
+  private async saveTaskImages(taskId: string, images: readonly PromptImage[]): Promise<void> {
+    this.taskImages.set(taskId, images);
+    const filePath = this.taskImageFilePath(taskId);
+    if (!filePath) return;
+    try {
+      await mkdir(join(this.host.storageDir!, 'task-images'), { recursive: true });
+      await writeFile(filePath, JSON.stringify(images), 'utf8');
+    } catch (error) {
+      this.host.log(`保存任务图片附件失败 (${taskId})：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async loadTaskImages(taskId: string): Promise<readonly PromptImage[] | undefined> {
+    const cached = this.taskImages.get(taskId);
+    if (cached && cached.length > 0) return cached;
+    const filePath = this.taskImageFilePath(taskId);
+    if (!filePath) return undefined;
+    try {
+      const raw = JSON.parse(await readFile(filePath, 'utf8')) as unknown;
+      if (!Array.isArray(raw)) return undefined;
+      const list = raw.filter(
+        (entry): entry is PromptImage =>
+          Boolean(
+            entry &&
+              typeof entry === 'object' &&
+              typeof (entry as PromptImage).localId === 'string' &&
+              typeof (entry as PromptImage).mediaType === 'string' &&
+              typeof (entry as PromptImage).data === 'string' &&
+              (entry as PromptImage).data.length > 0,
+          ),
+      );
+      if (list.length > 0) {
+        this.taskImages.set(taskId, list);
+        return list;
+      }
+    } catch {
+      // 文件不存在或已清理时静默降级为仅文本执行
+    }
+    return undefined;
+  }
+
+  private async deleteTaskImages(taskIds: readonly string[]): Promise<void> {
+    for (const id of taskIds) {
+      this.taskImages.delete(id);
+      const filePath = this.taskImageFilePath(id);
+      if (!filePath) continue;
+      await rm(filePath, { force: true }).catch(() => undefined);
+    }
   }
 
   private now(): number {

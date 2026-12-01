@@ -23,6 +23,7 @@ import { Readable, type Duplex } from 'node:stream';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
 import WebSocket from 'ws';
+import { resolveWslWindowsSpawnSpec } from '../runtime/wsl.ts';
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
@@ -359,11 +360,15 @@ function queryWindowsInternetSettingsRegistry(): Promise<WindowsSystemProxyConfi
 
     let child;
     try {
-      child = spawn(
-        regExe,
-        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-        { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true },
-      );
+      const spec = resolveWslWindowsSpawnSpec(regExe, [
+        'query',
+        'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      ]);
+      child = spawn(spec.file, [...spec.args], {
+        ...(spec.env ? { env: spec.env } : {}),
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
     } catch {
       finish(undefined);
       return;

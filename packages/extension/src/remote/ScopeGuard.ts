@@ -32,6 +32,8 @@ const READ_ONLY_ALLOWED_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'terminalSelect',
   'fetchSkillMarket',
   'fetchMcpMarket',
+  'browserRequestFrame',
+  'browserFrameAck',
   'browserGetConsoleObject',
   'listRemoteFiles',
   'previewRemoteFile',

@@ -261,10 +261,11 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     // 通知配置（界面 -> 通知）
     fireEvent.click(screen.getByTestId('settings-tab-notifications'));
     expect(screen.getByTestId('settings-notifications')).toBeTruthy();
+    expect(screen.queryByTestId('notif-test-btn')).toBeNull();
+    expect(screen.getByText('允许在任务状态变化时弹出提醒')).toBeTruthy();
+    expect(screen.getByText('单轮回复结束并准备好继续对话')).toBeTruthy();
     fireEvent.click(screen.getByTestId('notif-turn-complete'));
     expect(posted).toContainEqual({ type: 'setPreferences', payload: { notifications: { onTurnComplete: false } } });
-    fireEvent.click(screen.getByTestId('notif-test-btn'));
-    expect(posted).toContainEqual({ type: 'testNotification', payload: {} });
   });
 
   it('支持面板内 Markdown 文件预览，与聊天回复及计划审阅共用排版变量', () => {
@@ -400,12 +401,83 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'openSettings', payload: {} });
   });
 
+  it('运行时列表不显示执行中状态、版本号为纯绿色无背景，且支持 Antigravity 一键安装与更新', () => {
+    const snap = baseSnapshot();
+    host({
+      type: 'snapshot',
+      payload: {
+        ...snap,
+        backends: {
+          ...snap.backends,
+          active: 'antigravity',
+          defaultBackend: 'antigravity',
+          nodeEnv: { checked: true, hasNode: false, hasNpm: false },
+          items: [
+            {
+              id: 'antigravity',
+              name: 'Antigravity',
+              kind: 'acp',
+              builtin: true,
+              available: true,
+              version: '1.5.20',
+              running: true,
+              nativeInstaller: 'install-and-update',
+              installCommand: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+            },
+            {
+              id: 'antigravity-missing',
+              name: 'Antigravity Missing',
+              kind: 'acp',
+              builtin: true,
+              available: false,
+              nativeInstaller: 'install-and-update',
+              installCommand: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+            },
+          ],
+        },
+      },
+    });
+    render(createElement(SettingsPage));
+    fireEvent.click(screen.getByTestId('settings-tab-agents'));
+
+    // 1. 不显示「执行中」状态
+    expect(screen.queryByTestId('backend-running-badge-antigravity')).toBeNull();
+    expect(screen.queryByText('执行中')).toBeNull();
+
+    // 2. 版本号为绿色无背景 span（不使用带背景的 code 标签），默认启动位于版本后且无背景
+    const versionEl = screen.getByTestId('backend-version-antigravity');
+    expect(versionEl.tagName).toBe('SPAN');
+    expect(versionEl.textContent).toBe('v1.5.20');
+    expect(versionEl.className).toContain('text-green');
+    const defaultEl = screen.getByTestId('backend-default-badge-antigravity');
+    expect(defaultEl.className).not.toContain('bg-');
+    expect(versionEl.compareDocumentPosition(defaultEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 3. 已安装的 Antigravity（即使没有 npm）支持一键点击「更新到最新版本」
+    openActionsMenu('backend-actions-antigravity');
+    const updateItem = screen.getByTestId('update-backend-menu-antigravity');
+    expect(updateItem.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(updateItem);
+    expect(posted).toContainEqual({ type: 'installBackend', payload: { id: 'antigravity' } });
+
+    // 4. 未安装的原生安装项支持直接点击「安装」（无需 npm）
+    openActionsMenu('backend-actions-antigravity-missing');
+    const installItem = screen.getByTestId('install-backend-menu-antigravity-missing');
+    expect(installItem.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(installItem);
+    expect(posted).toContainEqual({ type: 'installBackend', payload: { id: 'antigravity-missing' } });
+  });
+
   it('会话 -> 会话支持交互与上下文开关配置', () => {
     host({ type: 'snapshot', payload: baseSnapshot() });
     render(createElement(SettingsPage));
     fireEvent.click(screen.getByTestId('settings-tab-session'));
 
     expect(screen.getByTestId('settings-preferences')).toBeTruthy();
+    expect(screen.queryByTestId('rename-session-btn')).toBeNull();
+    expect(screen.getByText('发送消息时自动附带选区或当前文件')).toBeTruthy();
+    expect(screen.getByText('每轮回复结束后在对话流中列出改动文件')).toBeTruthy();
+    expect(screen.getByText('关闭后不探测用量，也不调用任何额度接口')).toBeTruthy();
     fireEvent.click(screen.getByTestId('pref-include-active'));
     expect(posted).toContainEqual({ type: 'setPreferences', payload: { includeActiveEditor: false } });
     fireEvent.click(screen.getByTestId('pref-show-turn-changes'));
@@ -832,8 +904,15 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     });
     expect(screen.getByTestId('skill-discovered-list')).toBeTruthy();
 
-    // 限定只带给 DeepSeek 并点击安装
-    fireEvent.click(screen.getByTestId('skill-install-agent-dsh'));
+    // 默认全部 Agent 选中且无「全部通用」按钮；取消勾选其余 Agent 后限定只带给 DeepSeek 并点击安装
+    expect(screen.queryByTestId('skill-install-agent-all')).toBeNull();
+    expect(screen.getByTestId('skill-install-agent-dsh').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('skill-install-agent-claude').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('skill-install-agent-opencode').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('skill-install-agent-zcode').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByTestId('skill-install-agent-claude'));
+    fireEvent.click(screen.getByTestId('skill-install-agent-opencode'));
+    fireEvent.click(screen.getByTestId('skill-install-agent-zcode'));
     fireEvent.click(screen.getByTestId('skill-install-submit'));
     expect(posted).toContainEqual({
       type: 'installGitSkills',
@@ -900,12 +979,19 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     fireEvent.click(screen.getByTestId('markdown-preview-close'));
     expect(screen.getByTestId('settings-skills')).toBeTruthy();
 
-    // 切换为全部 Agent 通用、同步更新、停用与卸载
-    fireEvent.click(screen.getByTestId('skill-agent-all-frontend-design'));
+    // 无「全部 Agent 通用」按钮；勾选其余全部 Agent 自动归一化为全选（agents: null），全部图标呈选中态
+    expect(screen.queryByTestId('skill-agent-all-frontend-design')).toBeNull();
+    fireEvent.click(screen.getByTestId('skill-agent-frontend-design-claude'));
+    fireEvent.click(screen.getByTestId('skill-agent-frontend-design-opencode'));
+    fireEvent.click(screen.getByTestId('skill-agent-frontend-design-zcode'));
     expect(posted).toContainEqual({
       type: 'updateSkill',
       payload: { id: 'frontend-design', agents: null },
     });
+    expect(screen.getByTestId('skill-agent-frontend-design-dsh').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('skill-agent-frontend-design-claude').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('skill-agent-frontend-design-opencode').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('skill-agent-frontend-design-zcode').getAttribute('aria-pressed')).toBe('true');
 
     openActionsMenu('skill-actions-frontend-design');
     fireEvent.click(screen.getByTestId('sync-skill-frontend-design'));

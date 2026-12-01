@@ -18,6 +18,8 @@ export interface UnifiedTab {
   readonly key: string;
   backendId: string;
   sessionId: string | undefined;
+  /** 所属项目目录路径（用于跨项目会话标签隔离，切标签时自动同步活动工作区）。 */
+  projectPath?: string;
   /** 最近已知的会话标题（冷启动时目标智能体尚未启动也可正确展示）。 */
   cachedTitle?: string;
   /** 独立 worktree 路径（支持多 worktree 并行标签，P1-5）。 */
@@ -29,6 +31,7 @@ export interface UnifiedTab {
 export interface PersistedUnifiedTab {
   readonly backendId: string;
   readonly sessionId: string;
+  readonly projectPath?: string;
   readonly title?: string;
   readonly worktreePath?: string;
   readonly worktreeBranch?: string;
@@ -39,6 +42,7 @@ export interface PersistedUnifiedTabs {
   readonly active?: {
     readonly backendId: string;
     readonly sessionId?: string;
+    readonly projectPath?: string;
   };
 }
 
@@ -49,8 +53,9 @@ export interface UnifiedTabsOptions {
 
 export interface RestoreUnifiedTabsOptions {
   readonly defaultBackendId: string;
+  readonly defaultProjectPath?: string;
   readonly validBackendIds: ReadonlySet<string>;
-  readonly fallbackTabs?: readonly { readonly sessionId?: string; readonly title?: string }[];
+  readonly fallbackTabs?: readonly { readonly sessionId?: string; readonly title?: string; readonly projectPath?: string }[];
   readonly fallbackActiveSessionId?: string;
 }
 
@@ -80,6 +85,8 @@ export function parsePersistedUnifiedTabs(raw: unknown): PersistedUnifiedTabs | 
     const item = entry as Record<string, unknown>;
     const backendId = typeof item.backendId === 'string' ? item.backendId.trim() : '';
     const sessionId = typeof item.sessionId === 'string' ? item.sessionId.trim() : '';
+    const projectPath =
+      typeof item.projectPath === 'string' && item.projectPath.trim() ? item.projectPath.trim() : undefined;
     const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : undefined;
     const worktreePath =
       typeof item.worktreePath === 'string' && item.worktreePath.trim() ? item.worktreePath.trim() : undefined;
@@ -89,6 +96,7 @@ export function parsePersistedUnifiedTabs(raw: unknown): PersistedUnifiedTabs | 
     items.push({
       backendId,
       sessionId,
+      ...(projectPath ? { projectPath } : {}),
       ...(title ? { title } : {}),
       ...(worktreePath ? { worktreePath } : {}),
       ...(worktreeBranch ? { worktreeBranch } : {}),
@@ -102,8 +110,16 @@ export function parsePersistedUnifiedTabs(raw: unknown): PersistedUnifiedTabs | 
       typeof rawActive.sessionId === 'string' && rawActive.sessionId.trim() && !isPendingSessionId(rawActive.sessionId)
         ? rawActive.sessionId.trim()
         : undefined;
+    const projectPath =
+      typeof rawActive.projectPath === 'string' && rawActive.projectPath.trim()
+        ? rawActive.projectPath.trim()
+        : undefined;
     if (backendId) {
-      active = { backendId, ...(sessionId ? { sessionId } : {}) };
+      active = {
+        backendId,
+        ...(sessionId ? { sessionId } : {}),
+        ...(projectPath ? { projectPath } : {}),
+      };
     }
   }
   return { items, ...(active ? { active } : {}) };
@@ -138,17 +154,20 @@ export class UnifiedTabsModel {
     this.tabs = [];
     this.activeKey = '';
 
+    const defaultProject = opts.defaultProjectPath?.trim() || undefined;
     if (saved) {
       const seen = new Set<string>();
       for (const item of saved.items) {
         if (!opts.validBackendIds.has(item.backendId)) continue;
-        const dedupeKey = `${item.backendId}:${item.sessionId}`;
+        const itemProject = item.projectPath ?? item.worktreePath ?? defaultProject;
+        const dedupeKey = `${item.backendId}:${itemProject ?? ''}:${item.sessionId}`;
         if (seen.has(dedupeKey)) continue;
         seen.add(dedupeKey);
         this.tabs.push({
           key: this.nextKey(),
           backendId: item.backendId,
           sessionId: item.sessionId,
+          ...(itemProject ? { projectPath: itemProject } : {}),
           ...(item.title ? { cachedTitle: item.title } : {}),
           ...(item.worktreePath ? { worktreePath: item.worktreePath } : {}),
           ...(item.worktreeBranch ? { worktreeBranch: item.worktreeBranch } : {}),
@@ -157,15 +176,26 @@ export class UnifiedTabsModel {
 
       let activeTab: UnifiedTab | undefined;
       if (saved.active?.backendId === opts.defaultBackendId) {
+        const activeProject = saved.active.projectPath ?? defaultProject;
         if (saved.active.sessionId) {
-          activeTab = this.tabs.find(
-            (t) => t.backendId === opts.defaultBackendId && t.sessionId === saved.active?.sessionId,
-          );
+          activeTab =
+            (activeProject
+              ? this.tabs.find(
+                  (t) =>
+                    t.backendId === opts.defaultBackendId &&
+                    t.sessionId === saved.active?.sessionId &&
+                    (t.worktreePath ?? t.projectPath) === activeProject,
+                )
+              : undefined) ??
+            this.tabs.find(
+              (t) => t.backendId === opts.defaultBackendId && t.sessionId === saved.active?.sessionId,
+            );
           if (!activeTab) {
             activeTab = {
               key: this.nextKey(),
               backendId: opts.defaultBackendId,
               sessionId: saved.active.sessionId,
+              ...(activeProject ? { projectPath: activeProject } : {}),
             };
             this.tabs.push(activeTab);
           }
@@ -174,6 +204,7 @@ export class UnifiedTabsModel {
             key: this.nextKey(),
             backendId: opts.defaultBackendId,
             sessionId: undefined,
+            ...(activeProject ? { projectPath: activeProject } : {}),
           };
           this.tabs.push(activeTab);
         }
@@ -183,6 +214,9 @@ export class UnifiedTabsModel {
             (t) => t.backendId === opts.defaultBackendId && t.sessionId === opts.fallbackActiveSessionId,
           );
         }
+        if (!activeTab && defaultProject) {
+          activeTab = this.findLastByBackend(opts.defaultBackendId, defaultProject);
+        }
         if (!activeTab) {
           activeTab = this.findLastByBackend(opts.defaultBackendId);
         }
@@ -191,6 +225,7 @@ export class UnifiedTabsModel {
             key: this.nextKey(),
             backendId: opts.defaultBackendId,
             sessionId: undefined,
+            ...(defaultProject ? { projectPath: defaultProject } : {}),
           };
           this.tabs.push(activeTab);
         }
@@ -206,10 +241,12 @@ export class UnifiedTabsModel {
       if (!item.sessionId || isPendingSessionId(item.sessionId)) continue;
       if (seen.has(item.sessionId)) continue;
       seen.add(item.sessionId);
+      const itemProject = item.projectPath ?? defaultProject;
       this.tabs.push({
         key: this.nextKey(),
         backendId: opts.defaultBackendId,
         sessionId: item.sessionId,
+        ...(itemProject ? { projectPath: itemProject } : {}),
         ...(item.title ? { cachedTitle: item.title } : {}),
       });
     }
@@ -218,6 +255,7 @@ export class UnifiedTabsModel {
         key: this.nextKey(),
         backendId: opts.defaultBackendId,
         sessionId: opts.fallbackActiveSessionId,
+        ...(defaultProject ? { projectPath: defaultProject } : {}),
       });
     }
     let activeTab = opts.fallbackActiveSessionId
@@ -228,6 +266,7 @@ export class UnifiedTabsModel {
         key: this.nextKey(),
         backendId: opts.defaultBackendId,
         sessionId: undefined,
+        ...(defaultProject ? { projectPath: defaultProject } : {}),
       };
       this.tabs.push(activeTab);
     }
@@ -235,10 +274,18 @@ export class UnifiedTabsModel {
     return { restoredFromPersisted: false };
   }
 
-  /** 新建对话标签：若指定 worktree 则始终新开独立标签以支持多 worktree 并行；否则复用空标签。 */
-  openNew(backendId: string, worktree?: { readonly path: string; readonly branch?: string }): UnifiedTab {
+  /** 新建对话标签：若指定 worktree 则始终新开独立标签以支持多 worktree 并行；否则仅复用同项目的空标签。 */
+  openNew(
+    backendId: string,
+    options?: {
+      readonly projectPath?: string;
+      readonly worktree?: { readonly path: string; readonly branch?: string };
+    },
+  ): UnifiedTab {
+    const worktree = options?.worktree;
+    const projectPath = (worktree?.path ?? options?.projectPath)?.trim() || undefined;
     if (!worktree) {
-      const blank = this.tabs.find((tab) => !tab.sessionId && !tab.worktreePath);
+      const blank = this.tabs.find((tab) => !tab.sessionId && !tab.worktreePath && tab.projectPath === projectPath);
       if (blank) {
         blank.backendId = backendId;
         this.activeKey = blank.key;
@@ -250,6 +297,7 @@ export class UnifiedTabsModel {
       key: this.nextKey(),
       backendId,
       sessionId: undefined,
+      ...(projectPath ? { projectPath } : {}),
       ...(worktree ? { worktreePath: worktree.path } : {}),
       ...(worktree?.branch ? { worktreeBranch: worktree.branch } : {}),
     };
@@ -257,19 +305,27 @@ export class UnifiedTabsModel {
     return created;
   }
 
-  /** 打开指定智能体的会话：已在标签里时切过去；当前为空标签时就地打开；否则追加到最右侧。 */
-  open(backendId: string, sessionId: string, title?: string): UnifiedTab {
-    const existing = this.tabs.find((tab) => tab.backendId === backendId && tab.sessionId === sessionId);
+  /** 打开指定智能体的会话：已在标签里时切过去；当前为同项目空标签时就地打开；否则追加到最右侧。 */
+  open(backendId: string, sessionId: string, title?: string, projectPath?: string): UnifiedTab {
+    const normProject = projectPath?.trim() || undefined;
+    const existing = this.tabs.find(
+      (tab) =>
+        tab.backendId === backendId &&
+        tab.sessionId === sessionId &&
+        (!normProject || !tab.projectPath || tab.projectPath === normProject),
+    );
     if (existing) {
       if (title) existing.cachedTitle = title;
+      if (normProject && !existing.projectPath) existing.projectPath = normProject;
       this.activeKey = existing.key;
       this.persist();
       return existing;
     }
     const cur = this.current;
-    if (cur && !cur.sessionId) {
+    if (cur && !cur.sessionId && !cur.worktreePath && (!normProject || !cur.projectPath || cur.projectPath === normProject)) {
       cur.backendId = backendId;
       cur.sessionId = sessionId;
+      if (normProject) cur.projectPath = normProject;
       if (title) cur.cachedTitle = title;
       this.persist();
       return cur;
@@ -278,6 +334,7 @@ export class UnifiedTabsModel {
       key: this.nextKey(),
       backendId,
       sessionId,
+      ...(normProject ? { projectPath: normProject } : {}),
       ...(title ? { cachedTitle: title } : {}),
     };
     this.append(created);
@@ -289,6 +346,17 @@ export class UnifiedTabsModel {
     const tab = this.tabs.find((t) => t.key === key);
     if (!tab) return undefined;
     tab.backendId = backendId;
+    this.activeKey = key;
+    this.persist();
+    return tab;
+  }
+
+  /** 将指定标签（通常为空的新对话标签）切换到另一个项目，不清空其他项目标签。 */
+  setTabProject(key: string, projectPath: string): UnifiedTab | undefined {
+    const tab = this.tabs.find((t) => t.key === key);
+    const trimmed = projectPath.trim();
+    if (!tab || !trimmed) return undefined;
+    tab.projectPath = trimmed;
     this.activeKey = key;
     this.persist();
     return tab;
@@ -315,6 +383,7 @@ export class UnifiedTabsModel {
         key: this.nextKey(),
         backendId: tab.backendId,
         sessionId: undefined,
+        ...(tab.projectPath && !tab.worktreePath ? { projectPath: tab.projectPath } : {}),
       };
       this.tabs = [replacement];
       this.activeKey = replacement.key;
@@ -366,10 +435,12 @@ export class UnifiedTabsModel {
 
     this.tabs = this.tabs.filter((tab) => !remove.has(tab.key));
     if (this.tabs.length === 0) {
+      const lastClosed = closed[closed.length - 1]!;
       const replacement: UnifiedTab = {
         key: this.nextKey(),
-        backendId: closed[closed.length - 1]!.backendId,
+        backendId: lastClosed.backendId,
         sessionId: undefined,
+        ...(lastClosed.projectPath && !lastClosed.worktreePath ? { projectPath: lastClosed.projectPath } : {}),
       };
       this.tabs = [replacement];
       this.activeKey = replacement.key;
@@ -385,18 +456,35 @@ export class UnifiedTabsModel {
   }
 
   /** 当前标签发出首条消息后绑定到新创建的会话 id；若该会话已在其他标签则去重。 */
-  bindCurrentSession(backendId: string, sessionId: string, title?: string): boolean {
+  bindCurrentSession(backendId: string, sessionId: string, title?: string, projectPath?: string): boolean {
     const cur = this.current;
     if (!cur || cur.backendId !== backendId) return false;
+    const normProject = projectPath?.trim() || undefined;
     if (cur.sessionId === sessionId) {
+      let changed = false;
       if (title && title !== cur.cachedTitle) {
         cur.cachedTitle = title;
-        this.persist();
+        changed = true;
       }
+      if (normProject && !cur.projectPath) {
+        cur.projectPath = normProject;
+        changed = true;
+      }
+      if (changed) this.persist();
       return false;
     }
-    this.tabs = this.tabs.filter((t) => t === cur || !(t.backendId === backendId && t.sessionId === sessionId));
+    const targetProject = normProject ?? cur.projectPath;
+    this.tabs = this.tabs.filter(
+      (t) =>
+        t === cur ||
+        !(
+          t.backendId === backendId &&
+          t.sessionId === sessionId &&
+          (!targetProject || !t.projectPath || t.projectPath === targetProject)
+        ),
+    );
     cur.sessionId = sessionId;
+    if (normProject && !cur.projectPath) cur.projectPath = normProject;
     if (title) cur.cachedTitle = title;
     this.persist();
     return true;
@@ -448,11 +536,29 @@ export class UnifiedTabsModel {
     return { activeChanged: this.activeKey !== prevActiveKey, nextActive: this.current! };
   }
 
-  findLastByBackend(backendId: string): UnifiedTab | undefined {
+  findLastByBackend(backendId: string, projectPath?: string): UnifiedTab | undefined {
+    const normProject = projectPath?.trim() || undefined;
     for (let i = this.tabs.length - 1; i >= 0; i--) {
-      if (this.tabs[i]!.backendId === backendId) return this.tabs[i];
+      const tab = this.tabs[i]!;
+      if (tab.backendId !== backendId) continue;
+      if (normProject && (tab.worktreePath ?? tab.projectPath) !== normProject) continue;
+      return tab;
     }
     return undefined;
+  }
+
+  findLastByProject(projectPath: string, backendId?: string): UnifiedTab | undefined {
+    const normProject = projectPath.trim();
+    if (!normProject) return undefined;
+    // 优先匹配绑定到该项目本身（非 worktree）的标签，若无则回退匹配 worktreePath 相同的标签
+    let worktreeFallback: UnifiedTab | undefined;
+    for (let i = this.tabs.length - 1; i >= 0; i--) {
+      const tab = this.tabs[i]!;
+      if (backendId && tab.backendId !== backendId) continue;
+      if (!tab.worktreePath && tab.projectPath === normProject) return tab;
+      if (!worktreeFallback && tab.worktreePath === normProject) worktreeFallback = tab;
+    }
+    return worktreeFallback;
   }
 
   hasSession(backendId: string, sessionId: string): boolean {
@@ -464,6 +570,7 @@ export class UnifiedTabsModel {
       key: tab.key,
       backendId: tab.backendId,
       ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
+      ...(tab.projectPath ? { projectPath: tab.projectPath } : {}),
       ...(tab.worktreePath ? { worktreePath: tab.worktreePath } : {}),
       ...(tab.worktreeBranch ? { worktreeBranch: tab.worktreeBranch } : {}),
       ...describe(tab, tab.key === this.activeKey),
@@ -489,6 +596,7 @@ export class UnifiedTabsModel {
       items.push({
         backendId: tab.backendId,
         sessionId: tab.sessionId,
+        ...(tab.projectPath ? { projectPath: tab.projectPath } : {}),
         ...(tab.cachedTitle ? { title: tab.cachedTitle } : {}),
         ...(tab.worktreePath ? { worktreePath: tab.worktreePath } : {}),
         ...(tab.worktreeBranch ? { worktreeBranch: tab.worktreeBranch } : {}),
@@ -499,6 +607,7 @@ export class UnifiedTabsModel {
       ? {
           backendId: cur.backendId,
           ...(cur.sessionId && !isPendingSessionId(cur.sessionId) ? { sessionId: cur.sessionId } : {}),
+          ...(cur.projectPath ? { projectPath: cur.projectPath } : {}),
         }
       : undefined;
     this.options.save({ items, ...(active ? { active } : {}) });

@@ -205,20 +205,21 @@ function runCommand(
   });
 }
 
-function runStreamingNpm(
-  npmCommand: string,
+function runStreamingCommand(
+  command: string,
   args: readonly string[],
   env: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform,
   timeoutMs: number,
+  label: string,
   onLog?: (line: string, stream: 'stdout' | 'stderr') => void,
 ): Promise<NpmCommandResult> {
-  const spec = spawnSpec(npmCommand, args, platform, env);
+  const spec = spawnSpec(command, args, platform, env);
   return new Promise((resolve) => {
     let settled = false;
     const child = spawn(spec.file, spec.args, {
       env: { ...env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
-      // npm 读项目目录的 .npmrc；在 IDE 里 cwd 是工作区，切到 home 才与用户在终端里的行为一致。
+      // 切到 home 执行安装/更新命令，避免项目目录的 .npmrc 或临时文件影响全局工具安装。
       cwd: homedir(),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: platform !== 'win32',
@@ -242,7 +243,7 @@ function runStreamingNpm(
       if (settled) return;
       settled = true;
       void stopRuntime(child, 2_000);
-      resolve({ ok: false, message: `npm ${args[0] ?? ''} timed out` });
+      resolve({ ok: false, message: `${label} timed out` });
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk));
@@ -260,7 +261,7 @@ function runStreamingNpm(
       settled = true;
       clearTimeout(timer);
       if (code === 0) resolve({ ok: true });
-      else resolve({ ok: false, message: tail.slice(-5).join('\n') || `npm exited with code ${String(code)}` });
+      else resolve({ ok: false, message: tail.slice(-5).join('\n') || `${label} exited with code ${String(code)}` });
     });
   });
 }
@@ -383,7 +384,7 @@ export async function installNpmPackage(
   }
   const spec = version ? `${pkg}@${version}` : pkg;
   onLog?.(`$ npm install -g ${spec}`, 'stdout');
-  return runStreamingNpm(npmCommand, ['install', '-g', spec], env, platform, 180_000, onLog);
+  return runStreamingCommand(npmCommand, ['install', '-g', spec], env, platform, 180_000, 'npm install', onLog);
 }
 
 /** 通过 `npm uninstall -g <pkg>` 卸载全局包。 */
@@ -395,7 +396,44 @@ export async function uninstallNpmPackage(
   onLog?: (line: string, stream: 'stdout' | 'stderr') => void,
 ): Promise<NpmCommandResult> {
   onLog?.(`$ npm uninstall -g ${pkg}`, 'stdout');
-  return runStreamingNpm(npmCommand, ['uninstall', '-g', pkg], env, platform, 60_000, onLog);
+  return runStreamingCommand(npmCommand, ['uninstall', '-g', pkg], env, platform, 60_000, 'npm uninstall', onLog);
+}
+
+/** 通过官方独立脚本或内置更新命令安装/更新非 npm 底层（如 Antigravity CLI `agy`）。 */
+export async function installOrUpdateNativeBackend(
+  id: string,
+  options: {
+    readonly installed: boolean;
+    readonly executable?: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly platform?: NodeJS.Platform;
+    readonly onLog?: (line: string, stream: 'stdout' | 'stderr') => void;
+  },
+): Promise<NpmCommandResult> {
+  const platform = options.platform ?? process.platform;
+  if (id === 'antigravity') {
+    if (options.installed && options.executable) {
+      options.onLog?.(`$ ${options.executable} update`, 'stdout');
+      return runStreamingCommand(options.executable, ['update'], options.env, platform, 180_000, 'agy update', options.onLog);
+    }
+    if (platform === 'win32') {
+      const cmd = 'irm https://antigravity.google/cli/install.ps1 | iex';
+      options.onLog?.(`$ powershell -Command "${cmd}"`, 'stdout');
+      return runStreamingCommand(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+        options.env,
+        platform,
+        180_000,
+        'Antigravity install',
+        options.onLog,
+      );
+    }
+    const cmd = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+    options.onLog?.(`$ ${cmd}`, 'stdout');
+    return runStreamingCommand('bash', ['-lc', cmd], options.env, platform, 180_000, 'Antigravity install', options.onLog);
+  }
+  return { ok: false, message: `Unsupported native installer: ${id}` };
 }
 
 /** 对非 npm 安装的命令（例如 DeepSeek Desktop 自带的 dsh）通过 `--version` 读取版本号。 */

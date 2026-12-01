@@ -460,8 +460,10 @@ export class CodebuddyController implements ChatBackendController {
             ? 'plan'
             : 'acceptEdits';
     }
-    if (req.prompt?.trim()) {
-      void this.dispatchSend(pendingKey, req.prompt.trim(), [], false);
+    const trimmedPrompt = req.prompt?.trim() ?? '';
+    const images = req.images ?? [];
+    if (trimmedPrompt || images.length > 0) {
+      void this.dispatchSend(pendingKey, trimmedPrompt, images, false);
     }
     this.scheduleRender();
     return this.activeId;
@@ -570,7 +572,7 @@ export class CodebuddyController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  setWorkspace(path: string): void {
+  setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     for (const link of this.links.values()) void link.dispose();
     this.links.clear();
@@ -581,7 +583,7 @@ export class CodebuddyController implements ChatBackendController {
     this.diskSessions = [];
     this.historyLoaded.clear();
     this.loading.clear();
-    this.activeId = this.options.loadActiveSessionId();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.spawner) {

@@ -1,7 +1,8 @@
 import type { BackendView, McpServerConfig } from '@harness-deck/shared';
 import { GlobeIcon, MoreIcon, PencilIcon, TerminalIcon, TrashIcon } from '../../icons.tsx';
-import { BackendLogo } from '../../BackendLogo.tsx';
+import { AgentMultiSelect } from '../AgentMultiSelect.tsx';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -10,7 +11,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Switch } from '@/components/ui/switch';
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '../../../lib/utils.ts';
 import { serverSummary } from './mcpParsers.ts';
 import { useT } from '../../../i18n.ts';
@@ -19,14 +19,14 @@ export function McpServerCard({
   agents,
   openEdit,
   toggleServerEnabled,
-  toggleServerAgent,
+  setServerAgents,
   deleteServer,
   server,
 }: {
   agents: readonly Pick<BackendView, 'id' | 'name'>[];
   openEdit: (server: McpServerConfig) => void;
   toggleServerEnabled: (server: McpServerConfig, enabled: boolean) => void;
-  toggleServerAgent: (server: McpServerConfig, agentId: string) => void;
+  setServerAgents: (server: McpServerConfig, nextAgents: string[]) => void;
   deleteServer: (id: string) => void;
   server: McpServerConfig;
 }) {
@@ -42,14 +42,14 @@ export function McpServerCard({
   if (headerCount > 0) metaParts.push(t('settings.mcp.headerCount', headerCount));
 
   return (
-    <div
+    <Card
       className={cn(
-        'flex flex-col gap-2.5 py-4 transition-opacity',
+        'gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none transition-opacity dark:bg-surface/65',
         server.enabled ? '' : 'opacity-60',
       )}
       data-testid={`mcp-server-${server.id}`}
     >
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex items-start justify-between gap-3 px-4 py-3.5">
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <div
             className={cn(
@@ -65,7 +65,7 @@ export function McpServerCard({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span className="truncate font-mono text-[13px] font-semibold text-ink">
+              <span className="truncate font-mono text-[13.5px] font-semibold text-ink">
                 {server.name}
               </span>
               <span className="truncate font-mono text-[11px] text-ink-3">
@@ -130,51 +130,17 @@ export function McpServerCard({
         </div>
       </div>
 
-      <TooltipProvider delayDuration={150}>
-        <div
-          className="flex flex-wrap items-center gap-1 sm:pl-10.5"
-          role="group"
-          aria-label={t('settings.mcp.agentsLabel')}
-        >
-          {agents.map((agent) => {
-            const selected = server.agents.includes(agent.id);
-            return (
-              <Tooltip key={agent.id}>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    data-testid={`mcp-agent-${server.id}-${agent.id}`}
-                    aria-label={agent.name}
-                    aria-pressed={selected}
-                    title={agent.name}
-                    onClick={() => toggleServerAgent(server, agent.id)}
-                    className={cn(
-                      'relative inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-all',
-                      selected
-                        ? 'bg-accent-tint/90'
-                        : 'opacity-40 grayscale hover:bg-canvas/75 hover:opacity-90 hover:grayscale-0 dark:hover:bg-page/50',
-                    )}
-                  >
-                    <BackendLogo backend={agent} size="sm" />
-                    {selected ? (
-                      <span
-                        className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full bg-brand ring-2 ring-field dark:ring-surface"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="top" className="px-2 py-1 text-[11px]">
-                  {agent.name}
-                </TooltipContent>
-              </Tooltip>
-            );
-          })}
-          {server.agents.length === 0 ? (
-            <span className="ml-1 text-[11px] text-ink-4">{t('settings.mcp.noAgentsSelected')}</span>
-          ) : null}
-        </div>
-      </TooltipProvider>
-    </div>
+      <div className="mx-4 border-t border-line/55 py-3">
+        <AgentMultiSelect
+          agents={agents}
+          value={server.agents}
+          variant="icon"
+          ariaLabel={t('settings.mcp.agentsLabel')}
+          testIdPrefix={`mcp-agent-${server.id}`}
+          emptyHint={t('settings.mcp.noAgentsSelected')}
+          onChange={(next) => setServerAgents(server, next)}
+        />
+      </div>
+    </Card>
   );
 }

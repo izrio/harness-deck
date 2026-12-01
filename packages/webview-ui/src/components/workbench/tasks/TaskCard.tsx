@@ -8,6 +8,7 @@ import {
   CheckIcon,
   ClockIcon,
   GitBranchIcon,
+  ImageIcon,
   PlayIcon,
   ReplyIcon,
   SpinnerIcon,
@@ -108,7 +109,11 @@ export function TaskCard({
       </div>
 
       {/* 内容描述与结果摘要 */}
-      <p className="m-0 line-clamp-2 text-[12px] leading-relaxed text-ink-2">{task.prompt}</p>
+      {task.prompt ? (
+        <p className="m-0 line-clamp-2 text-[12px] leading-relaxed text-ink-2">{task.prompt}</p>
+      ) : task.images?.length ? (
+        <p className="m-0 text-[12px] leading-relaxed text-ink-3">{t('wb.tasks.imagesCount', task.images.length)}</p>
+      ) : null}
 
       {task.summary && (col === 'review' || col === 'done') ? (
         <p className="m-0 line-clamp-2 border-l-2 border-line-strong pl-2 text-[11.5px] leading-relaxed text-ink-2">
@@ -129,6 +134,15 @@ export function TaskCard({
           </span>
         ) : null}
         {assignedAgent ? <span className="max-w-[100px] truncate leading-4">· {assignedAgent.name}</span> : null}
+        {task.images?.length ? (
+          <span
+            className="inline-flex items-center gap-1 leading-4 text-ink-2 tabular-nums"
+            data-testid={`task-images-badge-${task.id}`}
+          >
+            <ImageIcon className="size-3 shrink-0" />
+            <span className="leading-4">{t('wb.tasks.imagesCount', task.images.length)}</span>
+          </span>
+        ) : null}
         {worktreeLabel ? (
           <span
             className="inline-flex max-w-[140px] items-center gap-1 text-[11px] leading-4 text-accent-ink"

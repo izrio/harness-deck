@@ -106,14 +106,6 @@ export function McpSettings() {
     setJsonText('');
   };
 
-  const toggleFormAgent = (agentId: string) => {
-    if (!form) return;
-    const next = form.agents.includes(agentId)
-      ? form.agents.filter((id) => id !== agentId)
-      : [...form.agents, agentId];
-    setForm({ ...form, agents: next });
-  };
-
   const submitForm = () => {
     if (!form) return;
     const cleanName = form.name.trim();
@@ -211,10 +203,7 @@ export function McpSettings() {
     postToHost({ type: 'toggleMcpServer', payload: { id: server.id, enabled } });
   };
 
-  const toggleServerAgent = (server: McpServerConfig, agentId: string) => {
-    const nextAgents = server.agents.includes(agentId)
-      ? server.agents.filter((id) => id !== agentId)
-      : [...server.agents, agentId];
+  const setServerAgents = (server: McpServerConfig, nextAgents: string[]) => {
     setExtensionsLocal({
       ...extensions,
       mcp: {
@@ -241,10 +230,6 @@ export function McpSettings() {
 
   const toggleCandidate = (key: string) => {
     setSelectedCandidateKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
-  };
-
-  const toggleImportAgent = (agentId: string) => {
-    setImportAgents((prev) => (prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId]));
   };
 
   const candidates: readonly McpImportCandidate[] = mcp.importCandidates ?? [];
@@ -492,9 +477,9 @@ export function McpSettings() {
               </Button>
             </div>
           ) : (
-            <div className="flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl bg-field/55 px-4 dark:bg-surface/65">
+            <div className="flex flex-col gap-4">
               {mcp.servers.map((server) => (
-                <McpServerCard key={server.id} agents={agents} openEdit={openEdit} toggleServerEnabled={toggleServerEnabled} toggleServerAgent={toggleServerAgent} deleteServer={deleteServer} server={server} />
+                <McpServerCard key={server.id} agents={agents} openEdit={openEdit} toggleServerEnabled={toggleServerEnabled} setServerAgents={setServerAgents} deleteServer={deleteServer} server={server} />
               ))}
             </div>
           )}
@@ -649,10 +634,10 @@ export function McpSettings() {
       </Tabs>
 
       {/* 新增 / 编辑 MCP 服务器弹窗 */}
-      <McpFormDialog agents={agents} form={form} setForm={setForm} formError={formError} showJsonPaste={showJsonPaste} setShowJsonPaste={setShowJsonPaste} jsonText={jsonText} setJsonText={setJsonText} closeForm={closeForm} applyPastedJson={applyPastedJson} toggleFormAgent={toggleFormAgent} submitForm={submitForm} />
+      <McpFormDialog agents={agents} form={form} setForm={setForm} formError={formError} showJsonPaste={showJsonPaste} setShowJsonPaste={setShowJsonPaste} jsonText={jsonText} setJsonText={setJsonText} closeForm={closeForm} applyPastedJson={applyPastedJson} submitForm={submitForm} />
 
       {/* 从各 Agent 配置导入弹窗 */}
-      <McpImportDialog agents={agents} mcp={mcp} importOpen={importOpen} setImportOpen={setImportOpen} selectedCandidateKeys={selectedCandidateKeys} setSelectedCandidateKeys={setSelectedCandidateKeys} importAgents={importAgents} toggleCandidate={toggleCandidate} toggleImportAgent={toggleImportAgent} candidates={candidates} selectedCandidates={selectedCandidates} submitImport={submitImport} />
+      <McpImportDialog agents={agents} mcp={mcp} importOpen={importOpen} setImportOpen={setImportOpen} selectedCandidateKeys={selectedCandidateKeys} setSelectedCandidateKeys={setSelectedCandidateKeys} importAgents={importAgents} setImportAgents={setImportAgents} toggleCandidate={toggleCandidate} candidates={candidates} selectedCandidates={selectedCandidates} submitImport={submitImport} />
     </div>
   );
 }

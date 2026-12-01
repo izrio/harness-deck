@@ -1201,6 +1201,7 @@ function installMockHost(): void {
       }
 
       case 'browserRequestFrame':
+      case 'browserFrameAck':
       case 'browserMouse':
       case 'browserKey':
       case 'browserBack':

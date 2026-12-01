@@ -4,8 +4,9 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { CommandView, PromptImage } from '@harness-deck/shared';
-import { IMAGE_MEDIA_TYPES, MAX_IMAGES, type ImageMediaType } from '@harness-deck/shared/limits';
-import { registerLocalImage, showToast, useView } from '../store.ts';
+import { MAX_IMAGES } from '@harness-deck/shared/limits';
+import { useView } from '../store.ts';
+import { extractImageFiles, extractPastedImages, preparePromptImages } from '../lib/imageInput.ts';
 import { ImageThumb } from './Images.tsx';
 import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../mentions.ts';
 import { loadState, MAX_PERSISTED_DRAFT_CHARS, postToHost, saveState } from '../vscode.ts';
@@ -20,7 +21,6 @@ import { StatusDock } from './StatusDock.tsx';
 import { ComposerFooter } from './ComposerFooter.tsx';
 import { useT } from '../i18n.ts';
 
-const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 /** 粘贴超过此字符数或行数时折叠为轻量附件胶囊，避免巨量文本塞入 textarea 导致 Chromium 排版与拼写检查卡死。 */
 export const LARGE_PASTE_CHAR_THRESHOLD = 12_000;
 export const LARGE_PASTE_LINE_THRESHOLD = 200;
@@ -90,21 +90,6 @@ function exceedsMaxHeightFast(text: string, maxHeightPx: number): boolean {
     if (newlines >= approxMaxLines) return true;
   }
   return false;
-}
-
-let imageCounter = 0;
-const nextImageId = () => `${Date.now().toString(36)}-${(++imageCounter).toString(36)}`;
-
-function readImage(file: File): Promise<{ data: string; dataUrl: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result);
-      resolve({ dataUrl, data: dataUrl.slice(dataUrl.indexOf(',') + 1) });
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('read failed'));
-    reader.readAsDataURL(file);
-  });
 }
 
 const MAX_HEIGHT = 200;
@@ -441,47 +426,13 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
 
   const addImages = async (files: readonly File[]) => {
     const targetTab = draftOwner.current;
-    let room = MAX_IMAGES - images.length;
-    const added: PromptImage[] = [];
-    for (const file of files) {
-      if (!(IMAGE_MEDIA_TYPES as readonly string[]).includes(file.type)) {
-        showToast('error', t('image.unsupported', file.type || file.name));
-        continue;
-      }
-      if (file.size > MAX_IMAGE_BYTES) {
-        showToast('error', t('image.tooLarge', file.name || t('image.label'), MAX_IMAGE_BYTES / 1024 / 1024));
-        continue;
-      }
-      if (room <= 0) {
-        showToast('error', t('image.tooMany', MAX_IMAGES));
-        break;
-      }
-      try {
-        const { data, dataUrl } = await readImage(file);
-        const localId = nextImageId();
-        registerLocalImage(localId, dataUrl);
-        const name = file.name && file.name !== 'image.png' ? file.name : undefined;
-        added.push({ localId, mediaType: file.type as ImageMediaType, data, ...(name ? { name } : {}) });
-        room--;
-      } catch {
-        showToast('error', t('image.failed'));
-      }
-    }
+    const added = await preparePromptImages(files, images.length, t);
     if (!added.length) return;
     if (targetTab && draftOwner.current !== targetTab) {
       imageStash.current.set(targetTab, [...(imageStash.current.get(targetTab) ?? []), ...added].slice(0, MAX_IMAGES));
       return;
     }
     setImages((current) => [...current, ...added].slice(0, MAX_IMAGES));
-  };
-
-  const imageFiles = (list: DataTransferItemList | FileList | null | undefined): File[] => {
-    if (!list) return [];
-    if ('length' in list && list.length > 0 && list[0] instanceof File) return [...(list as FileList)].filter((f) => f.type.startsWith('image/'));
-    return [...(list as DataTransferItemList)]
-      .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
   };
 
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
@@ -579,7 +530,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           if (event.dataTransfer.types.includes('Files')) event.preventDefault();
         }}
         onDrop={(event) => {
-          const files = imageFiles(event.dataTransfer.files);
+          const files = extractImageFiles(event.dataTransfer.files);
           if (files.length === 0) return;
           event.preventDefault();
           void addImages(files);
@@ -646,7 +597,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           onClick={syncCaret}
           onKeyDown={onKeyDown}
           onPaste={(event) => {
-            const files = imageFiles(event.clipboardData.items);
+            const files = extractPastedImages(event.clipboardData);
             const pasted = event.clipboardData.getData('text/plain');
             if (pasted && isLargeText(pasted)) {
               event.preventDefault();

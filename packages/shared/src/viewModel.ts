@@ -461,6 +461,10 @@ export interface TabView {
   readonly running: boolean;
   /** 有等待处理的审批或提问。 */
   readonly needsAttention?: boolean;
+  /** 该标签所属的项目目录路径（用于多项目会话标签隔离与切换）。 */
+  readonly projectPath?: string;
+  /** 该标签所属的项目名称（多项目标签共存时用于区分项目来源）。 */
+  readonly projectName?: string;
   /** 该标签绑定的独立 worktree 路径（支持多 worktree 并行运行）。 */
   readonly worktreePath?: string;
   /** 该标签绑定的 worktree 分支名。 */
@@ -584,8 +588,10 @@ export interface BackendView {
   readonly versionsLoading?: boolean;
   /** 拉取版本列表失败时的说明。 */
   readonly versionsError?: string;
-  /** 正在进行安装、卸载或切换版本。 */
-  readonly busy?: 'installing' | 'uninstalling' | 'switching';
+  /** 支持通过官方独立安装脚本/内置命令安装或更新（如 Antigravity 的 install.sh / agy update，非 npm 包）。 */
+  readonly nativeInstaller?: 'install-only' | 'install-and-update';
+  /** 正在进行安装、卸载、更新或切换版本。 */
+  readonly busy?: 'installing' | 'uninstalling' | 'switching' | 'updating';
   /** 找不到时的安装命令（内置底层），可以复制。 */
   readonly installCommand?: string;
   /** 找不到时的安装提示（设置里写的 installHint）。 */
@@ -1016,6 +1022,8 @@ export interface KanbanTask {
   readonly id: string;
   readonly title: string;
   readonly prompt: string;
+  /** 附带图片的轻量元数据（不含 base64 数据，供卡片展示数量与文件名）。 */
+  readonly images?: readonly ImageView[];
   readonly status: TaskColumn;
   readonly projectPath: string;
   readonly projectName: string;

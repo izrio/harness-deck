@@ -20,6 +20,7 @@ import {
   UsersIcon,
 } from '../../icons.tsx';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import {
   Dialog,
   DialogContent,
@@ -93,9 +94,14 @@ export function BackendCard({
   const canSwitchVersion = npmReady && !isBusy && pickedVersion.length > 0 && pickedVersion !== backend.version;
 
   const showSetDefault = !isDefault;
-  const showCopyInstall = Boolean(backend.npmPackage && backend.available && backend.npmOwned === false && backend.installCommand);
+  const showCopyInstall = Boolean(
+    backend.installCommand &&
+      ((backend.npmPackage && backend.available && backend.npmOwned === false) || (!backend.npmPackage && backend.nativeInstaller)),
+  );
   const showSwitchVersion = Boolean(backend.npmPackage && backend.available && backend.npmOwned !== false);
   const showInstall = Boolean(backend.npmPackage && !backend.available);
+  const showNativeInstall = Boolean(!backend.npmPackage && backend.nativeInstaller && !backend.available);
+  const showNativeUpdate = Boolean(!backend.npmPackage && backend.nativeInstaller === 'install-and-update' && backend.available);
   const showApiKey = Boolean(active && capabilities.apiKeySetup);
   const showWebUi = Boolean(active && capabilities.webUi && backend.webUrl);
   const showEdit = backend.kind === 'acp';
@@ -108,6 +114,8 @@ export function BackendCard({
     showCopyInstall ||
     showSwitchVersion ||
     showInstall ||
+    showNativeInstall ||
+    showNativeUpdate ||
     showApiKey ||
     showWebUi ||
     showEdit ||
@@ -116,39 +124,42 @@ export function BackendCard({
 
   return (
     <>
-      <div
-        className="flex items-center gap-3.5 py-3.5"
+      <Card
+        className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65"
         data-testid={`settings-backend-${backend.id}`}
       >
-        <BackendLogo backend={backend} />
+        <div className="flex items-center gap-3.5 px-4 py-3.5">
+          <BackendLogo backend={backend} />
 
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <span
-              className="text-[13px] leading-5 font-semibold text-ink sm:w-28 sm:shrink-0 sm:truncate"
+              className="truncate text-[13.5px] leading-5 font-semibold text-ink"
               title={backend.name}
             >
               {backend.name}
             </span>
 
-            <div className="inline-flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            <div className="inline-flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
               {backend.busy ? (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-accent-ink sm:min-w-[72px]">
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-accent-ink">
                   <SpinnerIcon className="size-3 shrink-0" />
                   <span>{t(`settings.backend.busy.${backend.busy}` as MessageKey)}</span>
                 </span>
               ) : backend.available === undefined ? (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-ink-3 sm:min-w-[72px]">
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-ink-3">
                   <SpinnerIcon className="size-3 shrink-0" />
                   <span>{t('backend.checking')}</span>
                 </span>
               ) : backend.available ? (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-ink-3 tabular-nums sm:min-w-[72px]">
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-green tabular-nums">
                   <span className="size-1.5 shrink-0 rounded-full bg-green" aria-label={t('backend.installed')} />
                   {backend.version ? (
-                    <code className="font-mono text-[11.5px] leading-none text-ink-3">
+                    <span
+                      className="font-mono text-[11.5px] leading-none text-green"
+                      data-testid={`backend-version-${backend.id}`}
+                    >
                       {t('settings.backend.version', backend.version)}
-                    </code>
+                    </span>
                   ) : null}
                 </span>
               ) : (
@@ -160,189 +171,203 @@ export function BackendCard({
 
               {isDefault ? (
                 <span
-                  className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-[10.5px] leading-4 font-medium text-ink-2 dark:bg-page/55"
+                  className="inline-flex items-center text-[11.5px] leading-none text-ink-3"
                   data-testid={`backend-default-badge-${backend.id}`}
                 >
                   {t('settings.backend.default')}
                 </span>
               ) : null}
-
-              {backend.running ? (
-                <span
-                  className="inline-flex items-center gap-1 text-[11px] leading-none font-medium text-accent-ink"
-                  data-testid={`backend-running-badge-${backend.id}`}
-                >
-                  <SpinnerIcon className="size-2.5 shrink-0" />
-                  <span>{t('settings.backend.running')}</span>
-                </span>
-              ) : null}
             </div>
           </div>
 
-          {!backend.npmPackage && backend.available === false && (backend.installHint || backend.command) ? (
-            <p className="mt-1 mb-0 truncate font-mono text-[11.5px] leading-4 text-ink-3">
+          <div className="flex shrink-0 items-center gap-1.5">
+            {boundProvider ? (
+              <button
+                type="button"
+                data-testid={`backend-bound-provider-${backend.id}`}
+                onClick={() => setSettingsTab('providers')}
+                className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-accent-tint/75 px-2.5 py-1 text-[11.5px] font-medium text-accent-ink transition-opacity hover:opacity-85"
+              >
+                <KeyIcon className="size-3 shrink-0" />
+                <span className="truncate">{t('settings.providers.boundBadge', boundProvider.name)}</span>
+              </button>
+            ) : activeAccount ? (
+              <button
+                type="button"
+                data-testid={`backend-active-account-${backend.id}`}
+                onClick={() => setSettingsTab('accounts')}
+                className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-canvas/80 px-2.5 py-1 text-[11.5px] text-ink-2 transition-colors hover:bg-canvas hover:text-ink dark:bg-page/45 dark:hover:bg-page/75"
+              >
+                <UsersIcon className="size-3 shrink-0" />
+                <span className="truncate">{t('settings.accounts.officialBadge', activeAccount.label)}</span>
+              </button>
+            ) : null}
+
+            {hasPrimaryActions || hasDestructiveActions ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="shrink-0 text-ink-2 hover:text-ink"
+                    data-testid={`backend-actions-${backend.id}`}
+                    aria-label={t('common.moreActions')}
+                    title={t('common.moreActions')}
+                  >
+                    <MoreIcon className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-44">
+                  {showSetDefault ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`default-backend-${backend.id}`}
+                      onSelect={() => postToHost({ type: 'selectBackend', payload: { id: backend.id } })}
+                    >
+                      <CheckIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.backend.setDefault')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showSwitchVersion ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`switch-version-menu-${backend.id}`}
+                      disabled={!npmReady || isBusy}
+                      onSelect={() => {
+                        setPickedVersion(backend.version ?? '');
+                        setVersionDialogOpen(true);
+                      }}
+                    >
+                      <HistoryIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.backend.switchVersion')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showInstall ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`install-backend-menu-${backend.id}`}
+                      disabled={!npmReady || isBusy}
+                      onSelect={() => {
+                        setPickedVersion('');
+                        setVersionDialogOpen(true);
+                      }}
+                    >
+                      <DownloadIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.backend.install')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showNativeInstall ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`install-backend-menu-${backend.id}`}
+                      disabled={isBusy}
+                      onSelect={() => postToHost({ type: 'installBackend', payload: { id: backend.id } })}
+                    >
+                      <DownloadIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.backend.install')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showNativeUpdate ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`update-backend-menu-${backend.id}`}
+                      disabled={isBusy}
+                      onSelect={() => postToHost({ type: 'installBackend', payload: { id: backend.id } })}
+                    >
+                      <DownloadIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.backend.updateLatest')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showCopyInstall ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`copy-install-${backend.id}`}
+                      onSelect={() => {
+                        void navigator.clipboard?.writeText(backend.installCommand!);
+                      }}
+                    >
+                      <CopyIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.backend.copyCommand')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showApiKey ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      onSelect={() => postToHost({ type: 'configureApiKey', payload: {} })}
+                    >
+                      <KeyIcon className="size-3.5 text-ink-2" />
+                      <span>{t('apiKey.configure')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showWebUi ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`open-webui-${backend.id}`}
+                      onSelect={() => postToHost({ type: 'openWebUI', payload: {} })}
+                    >
+                      <GlobeIcon className="size-3.5 text-ink-2" />
+                      <span>{t('header.openWebUI')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showEdit ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`edit-backend-${backend.id}`}
+                      onSelect={onEdit}
+                    >
+                      <PencilIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.agents.edit')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showReset ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`reset-backend-${backend.id}`}
+                      onSelect={() => postToHost({ type: 'deleteBackendProfile', payload: { id: backend.id } })}
+                    >
+                      <ReplyIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.agents.resetOverride')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {hasPrimaryActions && hasDestructiveActions ? <DropdownMenuSeparator /> : null}
+                  {showUninstall ? (
+                    <DropdownMenuItem
+                      variant="destructive"
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`uninstall-backend-${backend.id}`}
+                      disabled={!npmReady || isBusy}
+                      onSelect={() => postToHost({ type: 'uninstallBackend', payload: { id: backend.id } })}
+                    >
+                      <TrashIcon className="size-3.5" />
+                      <span>{t('settings.backend.uninstall')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showDelete ? (
+                    <DropdownMenuItem
+                      variant="destructive"
+                      className="gap-2 text-[12.5px]"
+                      data-testid={`delete-backend-${backend.id}`}
+                      onSelect={() => postToHost({ type: 'deleteBackendProfile', payload: { id: backend.id } })}
+                    >
+                      <TrashIcon className="size-3.5" />
+                      <span>{t('settings.agents.delete')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
+          </div>
+        </div>
+
+        {!backend.npmPackage && !backend.nativeInstaller && backend.available === false && (backend.installHint || backend.command) ? (
+          <div className="mx-4 border-t border-line/55 py-2.5">
+            <p className="m-0 truncate font-mono text-[11.5px] leading-4 text-ink-3">
               {backend.installHint ?? backend.command}
             </p>
-          ) : null}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {boundProvider ? (
-            <button
-              type="button"
-              data-testid={`backend-bound-provider-${backend.id}`}
-              onClick={() => setSettingsTab('providers')}
-              className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-accent-tint/75 px-2.5 py-1 text-[11.5px] font-medium text-accent-ink transition-opacity hover:opacity-85"
-            >
-              <KeyIcon className="size-3 shrink-0" />
-              <span className="truncate">{t('settings.providers.boundBadge', boundProvider.name)}</span>
-            </button>
-          ) : activeAccount ? (
-            <button
-              type="button"
-              data-testid={`backend-active-account-${backend.id}`}
-              onClick={() => setSettingsTab('accounts')}
-              className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-canvas/80 px-2.5 py-1 text-[11.5px] text-ink-2 transition-colors hover:bg-canvas hover:text-ink dark:bg-page/45 dark:hover:bg-page/75"
-            >
-              <UsersIcon className="size-3 shrink-0" />
-              <span className="truncate">{t('settings.accounts.officialBadge', activeAccount.label)}</span>
-            </button>
-          ) : null}
-
-          {hasPrimaryActions || hasDestructiveActions ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="shrink-0 text-ink-2 hover:text-ink"
-                  data-testid={`backend-actions-${backend.id}`}
-                  aria-label={t('common.moreActions')}
-                  title={t('common.moreActions')}
-                >
-                  <MoreIcon className="size-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                {showSetDefault ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`default-backend-${backend.id}`}
-                    onSelect={() => postToHost({ type: 'selectBackend', payload: { id: backend.id } })}
-                  >
-                    <CheckIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.backend.setDefault')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showSwitchVersion ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`switch-version-menu-${backend.id}`}
-                    disabled={!npmReady || isBusy}
-                    onSelect={() => {
-                      setPickedVersion(backend.version ?? '');
-                      setVersionDialogOpen(true);
-                    }}
-                  >
-                    <HistoryIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.backend.switchVersion')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showInstall ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`install-backend-menu-${backend.id}`}
-                    disabled={!npmReady || isBusy}
-                    onSelect={() => {
-                      setPickedVersion('');
-                      setVersionDialogOpen(true);
-                    }}
-                  >
-                    <DownloadIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.backend.install')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showCopyInstall ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`copy-install-${backend.id}`}
-                    onSelect={() => {
-                      void navigator.clipboard?.writeText(backend.installCommand!);
-                    }}
-                  >
-                    <CopyIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.backend.copyCommand')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showApiKey ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    onSelect={() => postToHost({ type: 'configureApiKey', payload: {} })}
-                  >
-                    <KeyIcon className="size-3.5 text-ink-2" />
-                    <span>{t('apiKey.configure')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showWebUi ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`open-webui-${backend.id}`}
-                    onSelect={() => postToHost({ type: 'openWebUI', payload: {} })}
-                  >
-                    <GlobeIcon className="size-3.5 text-ink-2" />
-                    <span>{t('header.openWebUI')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showEdit ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`edit-backend-${backend.id}`}
-                    onSelect={onEdit}
-                  >
-                    <PencilIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.agents.edit')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showReset ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`reset-backend-${backend.id}`}
-                    onSelect={() => postToHost({ type: 'deleteBackendProfile', payload: { id: backend.id } })}
-                  >
-                    <ReplyIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.agents.resetOverride')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {hasPrimaryActions && hasDestructiveActions ? <DropdownMenuSeparator /> : null}
-                {showUninstall ? (
-                  <DropdownMenuItem
-                    variant="destructive"
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`uninstall-backend-${backend.id}`}
-                    disabled={!npmReady || isBusy}
-                    onSelect={() => postToHost({ type: 'uninstallBackend', payload: { id: backend.id } })}
-                  >
-                    <TrashIcon className="size-3.5" />
-                    <span>{t('settings.backend.uninstall')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showDelete ? (
-                  <DropdownMenuItem
-                    variant="destructive"
-                    className="gap-2 text-[12.5px]"
-                    data-testid={`delete-backend-${backend.id}`}
-                    onSelect={() => postToHost({ type: 'deleteBackendProfile', payload: { id: backend.id } })}
-                  >
-                    <TrashIcon className="size-3.5" />
-                    <span>{t('settings.agents.delete')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : null}
-        </div>
-      </div>
+          </div>
+        ) : null}
+      </Card>
 
       {backend.npmPackage && backend.npmOwned !== false ? (
         <Dialog open={versionDialogOpen} onOpenChange={setVersionDialogOpen}>

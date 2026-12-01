@@ -8,16 +8,8 @@ import type { AdvancedPreferences, PreferencesState } from '@harness-deck/shared
 import { useT } from '../../i18n.ts';
 import { setPreferencesLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
-import { LogIcon, PencilIcon, RefreshIcon } from '../icons.tsx';
+import { LogIcon, RefreshIcon } from '../icons.tsx';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
@@ -36,11 +28,7 @@ const DEFAULT_ADVANCED: AdvancedPreferences = {
 
 export function GeneralSettings() {
   const t = useT();
-  const session = useView((s) => s.session);
-  const clientSurface = useView((s) => s.clientSurface);
   const preferences = useView((s) => s.preferences);
-  const [renameOpen, setRenameOpen] = useState(false);
-  const [renameDraft, setRenameDraft] = useState('');
 
   const updatePref = (patch: Partial<PreferencesState>) => {
     setPreferencesLocal({ ...preferences, ...patch });
@@ -48,109 +36,48 @@ export function GeneralSettings() {
   };
 
   return (
-    <>
-      <SettingsSection
-        title={t('settings.session.title')}
-        testId="settings-preferences"
-        actions={
-          session.id ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              className="text-ink-2 hover:text-ink"
-              data-testid="rename-session-btn"
-              onClick={() => {
-                if (clientSurface === 'mobile-web') {
-                  setRenameDraft(session.title ?? '');
-                  setRenameOpen(true);
-                } else {
-                  postToHost({ type: 'renameSession', payload: {} });
-                }
-              }}
-            >
-              <PencilIcon className="size-3" />
-              <span>{t('header.rename')}</span>
-            </Button>
-          ) : undefined
-        }
-      >
-        <div className="flex flex-col divide-y divide-line/55 px-4">
-          <div className="flex items-center justify-between gap-6 py-3.5">
-            <span className="min-w-0 flex-1 text-[13px] leading-5 text-ink">{t('settings.includeActiveEditor')}</span>
-            <Switch
-              data-testid="pref-include-active"
-              aria-label={t('settings.includeActiveEditor')}
-              checked={preferences.includeActiveEditor}
-              onCheckedChange={(checked) => updatePref({ includeActiveEditor: checked })}
-            />
+    <SettingsSection title={t('settings.session.title')} testId="settings-preferences">
+      <div className="flex flex-col divide-y divide-line/55 px-4">
+        <div className="flex items-center justify-between gap-6 py-3.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-5 text-ink">{t('settings.includeActiveEditor')}</div>
+            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.includeActiveEditorHint')}</div>
           </div>
-
-          <div className="flex items-center justify-between gap-6 py-3.5">
-            <span className="min-w-0 flex-1 text-[13px] leading-5 text-ink">{t('settings.showTurnChanges')}</span>
-            <Switch
-              data-testid="pref-show-turn-changes"
-              aria-label={t('settings.showTurnChanges')}
-              checked={preferences.showTurnChanges}
-              onCheckedChange={(checked) => updatePref({ showTurnChanges: checked })}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-6 py-3.5">
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] leading-5 text-ink">{t('settings.fetchQuota')}</div>
-              <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.fetchQuotaHint')}</div>
-            </div>
-            <Switch
-              data-testid="pref-fetch-quota"
-              aria-label={t('settings.fetchQuota')}
-              checked={preferences.fetchQuota !== false}
-              onCheckedChange={(checked) => updatePref({ fetchQuota: checked })}
-            />
-          </div>
-        </div>
-      </SettingsSection>
-
-      <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
-        <DialogContent data-testid="mobile-rename-dialog">
-          <DialogHeader>
-            <DialogTitle>{t('mobile.confirm.renameTitle')}</DialogTitle>
-            <DialogDescription className="sr-only">{t('mobile.confirm.renamePlaceholder')}</DialogDescription>
-          </DialogHeader>
-          <Input
-            size="sm"
-            data-testid="mobile-rename-input"
-            value={renameDraft}
-            placeholder={t('mobile.confirm.renamePlaceholder')}
-            onChange={(e) => setRenameDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && renameDraft.trim()) {
-                postToHost({ type: 'renameSession', payload: { title: renameDraft.trim() } });
-                setRenameOpen(false);
-              }
-            }}
+          <Switch
+            data-testid="pref-include-active"
+            aria-label={t('settings.includeActiveEditor')}
+            checked={preferences.includeActiveEditor}
+            onCheckedChange={(checked) => updatePref({ includeActiveEditor: checked })}
           />
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setRenameOpen(false)}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              data-testid="mobile-rename-confirm"
-              disabled={!renameDraft.trim()}
-              onClick={() => {
-                if (!renameDraft.trim()) return;
-                postToHost({ type: 'renameSession', payload: { title: renameDraft.trim() } });
-                setRenameOpen(false);
-              }}
-            >
-              {t('common.save')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+        </div>
+
+        <div className="flex items-center justify-between gap-6 py-3.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-5 text-ink">{t('settings.showTurnChanges')}</div>
+            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.showTurnChangesHint')}</div>
+          </div>
+          <Switch
+            data-testid="pref-show-turn-changes"
+            aria-label={t('settings.showTurnChanges')}
+            checked={preferences.showTurnChanges}
+            onCheckedChange={(checked) => updatePref({ showTurnChanges: checked })}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-6 py-3.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-5 text-ink">{t('settings.fetchQuota')}</div>
+            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.fetchQuotaHint')}</div>
+          </div>
+          <Switch
+            data-testid="pref-fetch-quota"
+            aria-label={t('settings.fetchQuota')}
+            checked={preferences.fetchQuota !== false}
+            onCheckedChange={(checked) => updatePref({ fetchQuota: checked })}
+          />
+        </div>
+      </div>
+    </SettingsSection>
   );
 }
 
