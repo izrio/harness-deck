@@ -9,6 +9,7 @@ import {
   ClockIcon,
   GitBranchIcon,
   ImageIcon,
+  PencilIcon,
   PlayIcon,
   ReplyIcon,
   SpinnerIcon,
@@ -47,6 +48,7 @@ export function TaskCard({
   backends,
   agents,
   projects,
+  onEdit,
 }: {
   task: KanbanTask;
   idx: number;
@@ -56,6 +58,7 @@ export function TaskCard({
   backends: BackendsState;
   agents: readonly AgentProfile[];
   projects: ProjectsState;
+  onEdit?: (task: KanbanTask) => void;
 }) {
   const t = useT();
   const backendInfo = backends.items.find((b) => b.id === task.backendId);
@@ -95,17 +98,33 @@ export function TaskCard({
           <span className="min-w-0 flex-1 truncate text-[13px] leading-5 font-medium text-ink">{task.title}</span>
         </div>
 
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label={t('common.delete')}
-          title={t('common.delete')}
-          className="shrink-0 text-ink-3 hover:text-ink"
-          onClick={() => postToHost({ type: 'deleteTask', payload: { id: task.id } })}
-        >
-          <TrashIcon className="size-3" />
-        </Button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {col !== 'in_progress' && onEdit ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid={`task-edit-${task.id}`}
+              aria-label={t('wb.tasks.edit')}
+              title={t('wb.tasks.edit')}
+              className="shrink-0 text-ink-3 hover:text-ink"
+              onClick={() => onEdit(task)}
+            >
+              <PencilIcon className="size-3" />
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t('common.delete')}
+            title={t('common.delete')}
+            className="shrink-0 text-ink-3 hover:text-ink"
+            onClick={() => postToHost({ type: 'deleteTask', payload: { id: task.id } })}
+          >
+            <TrashIcon className="size-3" />
+          </Button>
+        </div>
       </div>
 
       {/* 内容描述与结果摘要 */}

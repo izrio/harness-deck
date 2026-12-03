@@ -614,6 +614,7 @@ function installMockHost(): void {
           ...(p.includeActiveEditor !== undefined ? { includeActiveEditor: p.includeActiveEditor } : {}),
           ...(p.showTurnChanges !== undefined ? { showTurnChanges: p.showTurnChanges } : {}),
           ...(p.fetchQuota !== undefined ? { fetchQuota: p.fetchQuota } : {}),
+          ...(p.sessionExpirationDays !== undefined ? { sessionExpirationDays: p.sessionExpirationDays } : {}),
           ...(p.schedulePermission !== undefined ? { schedulePermission: p.schedulePermission } : {}),
           ...(p.chatCommands !== undefined ? { chatCommands: p.chatCommands } : {}),
           ...(p.notifications && preferences.notifications
@@ -945,6 +946,50 @@ function installMockHost(): void {
         return;
       }
 
+      case 'updateTask': {
+        const p = message.payload;
+        workbench = {
+          ...workbench,
+          tasks: {
+            ...workbench.tasks,
+            items: workbench.tasks.items.map((item) => {
+              if (item.id !== p.id || item.status === 'in_progress') return item;
+              const {
+                schedule: _prevSchedule,
+                scheduledAt: _prevAt,
+                provider: _prevProvider,
+                model: _prevModel,
+                reasoningEffort: _prevEffort,
+                agentId: _prevAgent,
+                permissionPreset: _prevPerm,
+                useWorktree: _prevWt,
+                worktreeBranch: _prevWtBranch,
+                ...rest
+              } = item;
+              return {
+                ...rest,
+                title: p.title?.trim() || p.prompt.slice(0, 32) || item.title,
+                prompt: p.prompt,
+                projectPath: p.projectPath,
+                projectName: p.projectPath.split('/').pop() || p.projectPath,
+                backendId: p.backendId,
+                ...(p.provider ? { provider: p.provider } : {}),
+                ...(p.model ? { model: p.model } : {}),
+                ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
+                ...(p.agentId ? { agentId: p.agentId } : {}),
+                ...(p.permissionPreset ? { permissionPreset: p.permissionPreset } : {}),
+                ...(p.useWorktree
+                  ? { useWorktree: true, ...(p.worktreeBranch ? { worktreeBranch: p.worktreeBranch } : {}) }
+                  : {}),
+                ...(p.schedule ? { schedule: p.schedule } : {}),
+              };
+            }),
+          },
+        };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+      }
+
       case 'updateTaskStatus':
         workbench = {
           ...workbench,
@@ -1147,6 +1192,7 @@ function installMockHost(): void {
 
       case 'fetchSkillMarket': {
         const q = message.payload.query?.trim().toLowerCase() ?? '';
+        const sort = message.payload.sort ?? 'all-time';
         const items = q
           ? SKILL_MARKET_CATALOG.filter(
               (item) =>
@@ -1164,10 +1210,38 @@ function installMockHost(): void {
               market: {
                 items,
                 source: 'online',
+                sort,
+                page: message.payload.page ?? 0,
+                total: items.length,
+                hasMore: false,
                 ...(q ? { query: message.payload.query?.trim() } : {}),
                 updatedAt: Date.now(),
               },
             },
+          },
+        });
+        return;
+      }
+
+      case 'fetchSkillMarketDetail': {
+        const slug = message.payload.skillId ?? message.payload.name;
+        const url = message.payload.url ?? `https://skills.sh/${message.payload.repo}/${encodeURIComponent(slug)}`;
+        postToWebview({
+          type: 'skillMarketDetail',
+          payload: {
+            id: message.payload.id,
+            name: message.payload.name,
+            repo: message.payload.repo,
+            ref: message.payload.ref ?? 'main',
+            subpath: message.payload.subpath ?? `skills/${slug}`,
+            skillId: slug,
+            url,
+            repoUrl: `https://github.com/${message.payload.repo}`,
+            description: message.payload.description ?? `${message.payload.repo} · ${message.payload.name}`,
+            markdown: `# ${message.payload.name}\n\n${message.payload.description ?? ''}\n\n\`\`\`bash\nnpx skills add ${message.payload.repo} --skill ${slug}\n\`\`\``,
+            ...(message.payload.installs !== undefined ? { installs: message.payload.installs } : {}),
+            ...(message.payload.isOfficial ? { isOfficial: true } : {}),
+            installCommand: `npx skills add ${message.payload.repo} --skill ${slug}`,
           },
         });
         return;
@@ -1195,6 +1269,36 @@ function installMockHost(): void {
                 updatedAt: Date.now(),
               },
             },
+          },
+        });
+        return;
+      }
+
+      case 'fetchMcpMarketDetail': {
+        const p = message.payload;
+        const marketUrl = p.marketUrl ?? (p.slug ? `https://mcpmarket.com/zh/server/${encodeURIComponent(p.slug)}` : 'https://mcpmarket.com/zh');
+        const installCommand = p.command ? [p.command, ...(p.args ?? [])].join(' ') : p.url;
+        postToWebview({
+          type: 'mcpMarketDetail',
+          payload: {
+            id: p.id,
+            name: p.name,
+            ...(p.slug ? { slug: p.slug } : {}),
+            marketUrl,
+            ...(p.repositoryUrl ? { repositoryUrl: p.repositoryUrl } : {}),
+            ...(p.npmPackage ? { npmPackage: p.npmPackage } : {}),
+            ...(p.author ? { author: p.author } : {}),
+            ...(p.stars !== undefined ? { stars: p.stars } : {}),
+            ...(p.version ? { version: p.version } : {}),
+            transport: p.transport,
+            ...(p.command ? { command: p.command } : {}),
+            ...(p.args ? { args: [...p.args] } : {}),
+            ...(p.envKeys ? { envKeys: [...p.envKeys] } : {}),
+            ...(p.url ? { url: p.url } : {}),
+            ...(p.needsConfig ? { needsConfig: true } : {}),
+            description: p.description ?? p.name,
+            ...(installCommand ? { installCommand } : {}),
+            markdown: `# ${p.name}\n\n${p.description ?? ''}`,
           },
         });
         return;

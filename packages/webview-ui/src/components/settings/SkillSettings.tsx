@@ -4,29 +4,39 @@
  * Agent 启动时自动带上并支持在输入框通过 / 调用。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { InstalledSkillView, SkillImportCandidate } from '@harness-deck/shared';
+import type { InstalledSkillView, SkillImportCandidate, SkillMarketDetail, SkillMarketSort } from '@harness-deck/shared';
 import { SKILL_MARKET_CATALOG, type SkillMarketCategory, type SkillMarketEntry } from './skillCatalog.ts';
 import { useT, type MessageKey } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
-import { requestMarkdownPreview, setExtensionsLocal, useView } from '../../store.ts';
+import {
+  closeSkillMarketDetail,
+  requestMarkdownPreview,
+  requestSkillMarketDetail,
+  setExtensionsLocal,
+  useView,
+} from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import {
   CheckIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   EyeIcon,
   FolderIcon,
   GitBranchIcon,
+  GlobeIcon,
   MoreIcon,
   PlusIcon,
   PuzzleIcon,
   RefreshIcon,
   SearchIcon,
+  ShieldCheckIcon,
   SparklesIcon,
   SpinnerIcon,
   TrashIcon,
 } from '../icons.tsx';
 import { ValuePill } from '../beautifului/index.ts';
 import { AgentMultiSelect } from './AgentMultiSelect.tsx';
+import { SkillMarketDetailDialog } from './SkillMarketDetailDialog.tsx';
 import { FALLBACK_BACKENDS } from '@/lib/workbenchOptions';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -56,6 +66,12 @@ function formatInstalls(count: number): string {
   return String(count);
 }
 
+const MARKET_SORTS: readonly { readonly id: SkillMarketSort; readonly labelKey: MessageKey }[] = [
+  { id: 'all-time', labelKey: 'settings.skills.market.sortAllTime' },
+  { id: 'trending', labelKey: 'settings.skills.market.sortTrending' },
+  { id: 'hot', labelKey: 'settings.skills.market.sortHot' },
+];
+
 const MARKET_CATEGORIES: readonly { readonly id: 'all' | SkillMarketCategory; readonly labelKey: MessageKey }[] = [
   { id: 'all', labelKey: 'settings.skills.market.catAll' },
   { id: 'frontend', labelKey: 'settings.skills.market.catFrontend' },
@@ -75,12 +91,14 @@ export function SkillSettings() {
   const t = useT();
   const locale = useView((s) => s.locale);
   const extensions = useView((s) => s.extensions);
+  const skillMarketDetail = useView((s) => s.skillMarketDetail);
   const backendItems = useView((s) => s.backends.items);
   const agents = backendItems.length > 0 ? backendItems : FALLBACK_BACKENDS;
   const { skills } = extensions;
 
   const [activeTab, setActiveTab] = useState<'installed' | 'market'>('installed');
   const [marketQuery, setMarketQuery] = useState('');
+  const [marketSort, setMarketSort] = useState<SkillMarketSort>('all-time');
   const [marketCategory, setMarketCategory] = useState<'all' | SkillMarketCategory>('all');
   const [installingMarketId, setInstallingMarketId] = useState<string | undefined>();
 
@@ -228,21 +246,39 @@ export function SkillSettings() {
 
   const marketRetriedRef = useRef(false);
 
+  const buildMarketFetchPayload = (opts?: {
+    readonly query?: string;
+    readonly sort?: SkillMarketSort;
+    readonly page?: number;
+    readonly force?: boolean;
+  }) => {
+    const q = opts?.query?.trim();
+    const s = opts?.sort ?? marketSort;
+    return {
+      ...(q ? { query: q } : {}),
+      ...(s !== 'all-time' ? { sort: s } : {}),
+      ...(opts?.page && opts.page > 0 ? { page: opts.page } : {}),
+      ...(opts?.force ? { force: true } : {}),
+    };
+  };
+
   useEffect(() => {
     if (activeTab !== 'market') {
       marketRetriedRef.current = false;
       return;
     }
     if (!skills.market) {
-      postToHost({ type: 'fetchSkillMarket', payload: {} });
+      postToHost({ type: 'fetchSkillMarket', payload: buildMarketFetchPayload() });
       return;
     }
     if (skills.market.source === 'fallback' && !skills.market.loading && !marketRetriedRef.current) {
       marketRetriedRef.current = true;
-      const q = marketQuery.trim();
-      postToHost({ type: 'fetchSkillMarket', payload: { ...(q ? { query: q } : {}), force: true } });
+      postToHost({
+        type: 'fetchSkillMarket',
+        payload: buildMarketFetchPayload({ query: marketQuery, force: true }),
+      });
     }
-  }, [activeTab, skills.market, marketQuery]);
+  }, [activeTab, skills.market, marketQuery, marketSort]);
 
   useEffect(() => {
     if (activeTab !== 'market' || !skills.market) return;
@@ -250,10 +286,13 @@ export function SkillSettings() {
     if (trimmed.length === 1) return;
     if (trimmed === (skills.market.query ?? '')) return;
     const timer = window.setTimeout(() => {
-      postToHost({ type: 'fetchSkillMarket', payload: trimmed ? { query: trimmed } : {} });
+      postToHost({
+        type: 'fetchSkillMarket',
+        payload: buildMarketFetchPayload({ query: trimmed }),
+      });
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [activeTab, marketQuery, skills.market]);
+  }, [activeTab, marketQuery, marketSort, skills.market]);
 
   const marketItems = useMemo(() => {
     if (skills.market) {
@@ -298,6 +337,31 @@ export function SkillSettings() {
         repoUrl: entry.repo,
         ref: entry.ref,
         subpath: entry.subpath,
+      },
+    });
+  };
+
+  const installFromDetail = (detail: SkillMarketDetail) => {
+    if (skills.installing) return;
+    setInstallingMarketId(detail.id);
+    postToHost({
+      type: 'installGitSkills',
+      payload: {
+        repoUrl: detail.repo,
+        ref: detail.ref,
+        ...(detail.subpath ? { subpath: detail.subpath } : {}),
+      },
+    });
+  };
+
+  const handleSortChange = (nextSort: SkillMarketSort) => {
+    if (nextSort === marketSort) return;
+    setMarketSort(nextSort);
+    postToHost({
+      type: 'fetchSkillMarket',
+      payload: {
+        ...(marketQuery.trim() ? { query: marketQuery.trim() } : {}),
+        sort: nextSort,
       },
     });
   };
@@ -553,8 +617,10 @@ export function SkillSettings() {
                   onChange={(e) => setMarketQuery(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
-                      const q = marketQuery.trim();
-                      postToHost({ type: 'fetchSkillMarket', payload: { ...(q ? { query: q } : {}), force: true } });
+                      postToHost({
+                        type: 'fetchSkillMarket',
+                        payload: buildMarketFetchPayload({ query: marketQuery, force: true }),
+                      });
                     }
                   }}
                   placeholder={t('settings.skills.market.searchPlaceholder')}
@@ -563,6 +629,18 @@ export function SkillSettings() {
                 />
               </div>
               <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="skill-market-open-home"
+                  className="font-mono text-ink-3 hover:text-ink"
+                  onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://www.skills.sh/' } })}
+                >
+                  <GlobeIcon className="size-3" />
+                  <span>skills.sh</span>
+                  <ExternalLinkIcon className="size-2.5" />
+                </Button>
                 {marketSource && !marketLoading ? (
                   <span
                     data-testid="skill-market-source"
@@ -585,8 +663,10 @@ export function SkillSettings() {
                   disabled={marketLoading}
                   data-testid="skill-market-refresh"
                   onClick={() => {
-                    const q = marketQuery.trim();
-                    postToHost({ type: 'fetchSkillMarket', payload: { ...(q ? { query: q } : {}), force: true } });
+                    postToHost({
+                      type: 'fetchSkillMarket',
+                      payload: buildMarketFetchPayload({ query: marketQuery, force: true }),
+                    });
                   }}
                 >
                   {marketLoading ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
@@ -599,23 +679,44 @@ export function SkillSettings() {
                 {skills.market.error}
               </div>
             ) : null}
-            <div className="flex flex-wrap items-center gap-1">
-              {MARKET_CATEGORIES.map((cat) => {
-                const active = marketCategory === cat.id;
-                return (
-                  <Button
-                    key={cat.id}
-                    type="button"
-                    variant={active ? 'secondary' : 'ghost'}
-                    size="xs"
-                    data-testid={`skill-market-cat-${cat.id}`}
-                    onClick={() => setMarketCategory(cat.id)}
-                    className={cn('rounded-full px-2.5', active ? 'font-medium text-ink' : 'text-ink-3 hover:text-ink')}
-                  >
-                    {t(cat.labelKey)}
-                  </Button>
-                );
-              })}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1" data-testid="skill-market-sorts">
+                {MARKET_SORTS.map((sortOpt) => {
+                  const active = marketSort === sortOpt.id;
+                  return (
+                    <Button
+                      key={sortOpt.id}
+                      type="button"
+                      variant={active ? 'secondary' : 'ghost'}
+                      size="xs"
+                      disabled={marketLoading || marketQuery.trim().length >= 2}
+                      data-testid={`skill-market-sort-${sortOpt.id}`}
+                      onClick={() => handleSortChange(sortOpt.id)}
+                      className={cn('rounded-full px-2.5', active ? 'font-medium text-ink' : 'text-ink-3 hover:text-ink')}
+                    >
+                      {t(sortOpt.labelKey)}
+                    </Button>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {MARKET_CATEGORIES.map((cat) => {
+                  const active = marketCategory === cat.id;
+                  return (
+                    <Button
+                      key={cat.id}
+                      type="button"
+                      variant={active ? 'secondary' : 'ghost'}
+                      size="xs"
+                      data-testid={`skill-market-cat-${cat.id}`}
+                      onClick={() => setMarketCategory(cat.id)}
+                      className={cn('rounded-full px-2.5', active ? 'font-medium text-ink' : 'text-ink-3 hover:text-ink')}
+                    >
+                      {t(cat.labelKey)}
+                    </Button>
+                  );
+                })}
+              </div>
             </div>
 
             {filteredMarket.length === 0 ? (
@@ -623,63 +724,108 @@ export function SkillSettings() {
                 {t('settings.skills.market.empty')}
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {filteredMarket.map((entry) => {
-                  const installed = installedNames.has(entry.name.toLowerCase());
-                  const installingThis = Boolean(skills.installing && installingMarketId === entry.id);
-                  return (
-                    <div
-                      key={entry.id}
-                      data-testid={`skill-market-item-${entry.name}`}
-                      className="flex flex-col justify-between gap-3 rounded-2xl bg-field/55 p-4 transition-colors hover:bg-field/85 dark:bg-surface/65 dark:hover:bg-surface/90"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-mono text-[12.5px] font-semibold text-ink">
-                            /{entry.name}
-                          </span>
-                          {entry.installs !== undefined && entry.installs > 0 ? (
-                            <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
-                              {formatInstalls(entry.installs)}
+              <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {filteredMarket.map((entry) => {
+                    const installed = installedNames.has(entry.name.toLowerCase());
+                    const installingThis = Boolean(skills.installing && installingMarketId === entry.id);
+                    return (
+                      <div
+                        key={entry.id}
+                        role="button"
+                        tabIndex={0}
+                        data-testid={`skill-market-item-${entry.name}`}
+                        onClick={() => requestSkillMarketDetail(entry)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            requestSkillMarketDetail(entry);
+                          }
+                        }}
+                        className="flex cursor-pointer flex-col justify-between gap-3 rounded-2xl bg-field/55 p-4 text-left transition-colors hover:bg-field/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 dark:bg-surface/65 dark:hover:bg-surface/90"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex min-w-0 items-center gap-1.5">
+                              <span className="truncate font-mono text-[12.5px] font-semibold text-ink">
+                                /{entry.name}
+                              </span>
+                              {entry.isOfficial ? (
+                                <ShieldCheckIcon
+                                  className="size-3.5 shrink-0 text-accent-ink"
+                                  aria-label={t('settings.skills.market.officialBadge')}
+                                />
+                              ) : null}
                             </span>
-                          ) : null}
+                            {entry.installs !== undefined && entry.installs > 0 ? (
+                              <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+                                {formatInstalls(entry.installs)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="mt-1 mb-0 line-clamp-2 text-[11.5px] leading-relaxed text-ink-2">
+                            {locale === 'en'
+                              ? (entry.descEn ?? entry.description)
+                              : (entry.descZh ?? entry.description)}
+                          </p>
                         </div>
-                        <p className="mt-1 mb-0 line-clamp-2 text-[11.5px] leading-relaxed text-ink-2">
-                          {locale === 'en'
-                            ? (entry.descEn ?? entry.description)
-                            : (entry.descZh ?? entry.description)}
-                        </p>
-                      </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-[10.5px] text-ink-3">
-                          <GitBranchIcon className="size-3 shrink-0" />
-                          <span className="truncate">{entry.repo}</span>
-                        </span>
-                        {installed ? (
-                          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-green">
-                            <CheckIcon className="size-3" />
-                            <span>{t('settings.skills.market.installed')}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-[10.5px] text-ink-3">
+                            <GitBranchIcon className="size-3 shrink-0" />
+                            <span className="truncate">{entry.repo}</span>
                           </span>
-                        ) : (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="xs"
-                            className="shrink-0"
-                            disabled={Boolean(skills.installing)}
-                            data-testid={`skill-market-install-${entry.name}`}
-                            onClick={() => installFromMarket(entry)}
-                          >
-                            {installingThis ? <SpinnerIcon className="size-3" /> : <DownloadIcon className="size-3" />}
-                            <span>{installingThis ? t('settings.skills.dialog.installing') : t('settings.skills.market.install')}</span>
-                          </Button>
-                        )}
+                          {installed ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-green">
+                              <CheckIcon className="size-3" />
+                              <span>{t('settings.skills.market.installed')}</span>
+                            </span>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="xs"
+                              className="shrink-0"
+                              disabled={Boolean(skills.installing)}
+                              data-testid={`skill-market-install-${entry.name}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                installFromMarket(entry);
+                              }}
+                            >
+                              {installingThis ? <SpinnerIcon className="size-3" /> : <DownloadIcon className="size-3" />}
+                              <span>{installingThis ? t('settings.skills.dialog.installing') : t('settings.skills.market.install')}</span>
+                            </Button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+                {skills.market?.hasMore && !marketQuery.trim() ? (
+                  <div className="flex justify-center pt-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={marketLoading}
+                      data-testid="skill-market-load-more"
+                      onClick={() =>
+                        postToHost({
+                          type: 'fetchSkillMarket',
+                          payload: {
+                            sort: marketSort,
+                            page: (skills.market?.page ?? 0) + 1,
+                          },
+                        })
+                      }
+                    >
+                      {marketLoading ? <SpinnerIcon className="size-3.5" /> : null}
+                      <span>{t('settings.skills.market.loadMore')}</span>
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             )}
           </div>
         </TabsContent>
@@ -1033,6 +1179,14 @@ export function SkillSettings() {
           </DialogContent>
         ) : null}
       </Dialog>
+
+      <SkillMarketDetailDialog
+        detail={skillMarketDetail}
+        installed={Boolean(skillMarketDetail && installedNames.has(skillMarketDetail.name.toLowerCase()))}
+        installing={Boolean(skills.installing && skillMarketDetail && installingMarketId === skillMarketDetail.id)}
+        onClose={closeSkillMarketDetail}
+        onInstall={installFromDetail}
+      />
     </div>
   );
 }

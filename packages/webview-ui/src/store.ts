@@ -4,51 +4,56 @@
  */
 import { useSyncExternalStore } from 'react';
 import { loadState, postToHost, saveState } from './vscode.ts';
-import type {
-  AccountsState,
-  AppearanceState,
-  BrowserConsoleProperty,
-  BrowserDomElement,
-  BrowserState,
-  ClientSurface,
-  CommandView,
-  DiffContentData,
-  DiffRef,
-  ConnectionState,
-  ContextState,
-  ExtensionsState,
-  FileCandidate,
-  HostIdeKind,
-  Locale,
-  HostToWebview,
-  Item,
-  MarkdownPreviewData,
-  ModelState,
-  PendingInteraction,
-  PermissionState,
-  PreferencesState,
-  ProjectsState,
-  PromptImage,
-  ProviderModelItem,
-  ProvidersState,
-  QuotaView,
-  RemoteFileEntry,
-  RemoteScope,
-  RemoteState,
-  RemoteStorageBreadcrumb,
-  RemoteStoragesState,
-  RuntimeStatus,
-  SessionHeader,
-  SessionListItem,
-  SourceControlCommitDetailView,
-  SourceControlCommitFileView,
-  SourceControlCommitView,
-  BackendsState,
-  TabsState,
-  TerminalState,
-  WorkbenchModule,
-  WorkbenchState,
-  WorkspaceState,
+import {
+  DEFAULT_SESSION_EXPIRATION_DAYS,
+  type AccountsState,
+  type AppearanceState,
+  type BrowserConsoleProperty,
+  type BrowserDomElement,
+  type BrowserState,
+  type ClientSurface,
+  type CommandView,
+  type DiffContentData,
+  type DiffRef,
+  type ConnectionState,
+  type ContextState,
+  type ExtensionsState,
+  type FileCandidate,
+  type HostIdeKind,
+  type Locale,
+  type HostToWebview,
+  type Item,
+  type MarkdownPreviewData,
+  type McpMarketDetail,
+  type McpMarketItem,
+  type ModelState,
+  type PendingInteraction,
+  type PermissionState,
+  type PreferencesState,
+  type ProjectsState,
+  type PromptImage,
+  type ProviderModelItem,
+  type ProvidersState,
+  type QuotaView,
+  type RemoteFileEntry,
+  type RemoteScope,
+  type RemoteState,
+  type RemoteStorageBreadcrumb,
+  type RemoteStoragesState,
+  type RuntimeStatus,
+  type SessionHeader,
+  type SessionListItem,
+  type SkillMarketDetail,
+  type SkillMarketItem,
+  type SourceControlCommitDetailView,
+  type SourceControlCommitFileView,
+  type SourceControlCommitView,
+  type BackendsState,
+  type TabsState,
+  type TerminalState,
+  type WorkbenchModule,
+  type WorkbenchState,
+  type WorkspaceState,
 } from '@harness-deck/shared';
 
 export type SettingsTab =
@@ -220,6 +225,8 @@ export interface ViewState {
   readonly settingsOpen: boolean;
   readonly settingsTab: SettingsTab;
   readonly markdownPreview?: MarkdownPreviewData & { readonly loading?: boolean };
+  readonly skillMarketDetail?: SkillMarketDetail;
+  readonly mcpMarketDetail?: McpMarketDetail;
   readonly diffContent?: DiffContentData;
   readonly remote?: RemoteState;
   readonly terminal: TerminalState;
@@ -358,6 +365,7 @@ const initialState: ViewState = {
     includeActiveEditor: true,
     showTurnChanges: false,
     fetchQuota: true,
+    sessionExpirationDays: DEFAULT_SESSION_EXPIRATION_DAYS,
     schedulePermission: 'danger-full-access',
     notifications: {
       enabled: true,
@@ -651,6 +659,106 @@ export function closeMarkdownPreview(): void {
   set({ markdownPreview: undefined });
 }
 
+export function requestSkillMarketDetail(item: SkillMarketItem): void {
+  const skillSlug = item.skillId?.trim() || item.name;
+  const url = item.url?.trim() || `https://skills.sh/${item.repo}/${encodeURIComponent(skillSlug)}`;
+  const repoUrl = /^https?:\/\//iu.test(item.repo) ? item.repo : `https://github.com/${item.repo}`;
+  set({
+    skillMarketDetail: {
+      id: item.id,
+      name: item.name,
+      repo: item.repo,
+      ref: item.ref,
+      subpath: item.subpath,
+      skillId: skillSlug,
+      url,
+      repoUrl,
+      description: item.description,
+      ...(item.installs !== undefined ? { installs: item.installs } : {}),
+      ...(item.isOfficial ? { isOfficial: true } : {}),
+      installCommand: `npx skills add ${item.repo} --skill ${skillSlug}`,
+      loading: true,
+    },
+  });
+  postToHost({
+    type: 'fetchSkillMarketDetail',
+    payload: {
+      id: item.id,
+      name: item.name,
+      repo: item.repo,
+      ref: item.ref,
+      subpath: item.subpath,
+      skillId: skillSlug,
+      url,
+      ...(item.installs !== undefined ? { installs: item.installs } : {}),
+      ...(item.isOfficial ? { isOfficial: true } : {}),
+      description: item.description,
+    },
+  });
+}
+
+export function closeSkillMarketDetail(): void {
+  set({ skillMarketDetail: undefined });
+}
+
+export function requestMcpMarketDetail(item: McpMarketItem): void {
+  const marketUrl =
+    item.marketUrl?.trim() ||
+    (item.slug ? `https://mcpmarket.com/zh/server/${encodeURIComponent(item.slug)}` : 'https://mcpmarket.com/zh');
+  const installCommand = item.command
+    ? [item.command, ...(item.args ?? [])].join(' ')
+    : item.npmPackage
+      ? `npx -y ${item.npmPackage}`
+      : item.url;
+  set({
+    mcpMarketDetail: {
+      id: item.id,
+      name: item.name,
+      ...(item.slug ? { slug: item.slug } : {}),
+      marketUrl,
+      ...(item.repositoryUrl ? { repositoryUrl: item.repositoryUrl } : {}),
+      ...(item.npmPackage ? { npmPackage: item.npmPackage } : {}),
+      ...(item.author ? { author: item.author } : {}),
+      ...(item.stars !== undefined ? { stars: item.stars } : {}),
+      ...(item.version ? { version: item.version } : {}),
+      transport: item.transport,
+      ...(item.command ? { command: item.command } : {}),
+      ...(item.args ? { args: [...item.args] } : {}),
+      ...(item.envKeys ? { envKeys: [...item.envKeys] } : {}),
+      ...(item.url ? { url: item.url } : {}),
+      ...(item.needsConfig ? { needsConfig: true } : {}),
+      description: item.description,
+      ...(installCommand ? { installCommand } : {}),
+      loading: true,
+    },
+  });
+  postToHost({
+    type: 'fetchMcpMarketDetail',
+    payload: {
+      id: item.id,
+      name: item.name,
+      ...(item.slug ? { slug: item.slug } : {}),
+      marketUrl,
+      ...(item.repositoryUrl ? { repositoryUrl: item.repositoryUrl } : {}),
+      ...(item.npmPackage ? { npmPackage: item.npmPackage } : {}),
+      ...(item.author ? { author: item.author } : {}),
+      ...(item.stars !== undefined ? { stars: item.stars } : {}),
+      ...(item.version ? { version: item.version } : {}),
+      transport: item.transport,
+      ...(item.command ? { command: item.command } : {}),
+      ...(item.args ? { args: [...item.args] } : {}),
+      ...(item.envKeys ? { envKeys: [...item.envKeys] } : {}),
+      ...(item.url ? { url: item.url } : {}),
+      ...(item.needsConfig ? { needsConfig: true } : {}),
+      description: item.description,
+    },
+  });
+}
+
+export function closeMcpMarketDetail(): void {
+  set({ mcpMarketDetail: undefined });
+}
+
 export function closeDiffContent(): void {
   set({ diffContent: undefined });
 }
@@ -881,6 +989,16 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'markdownPreview':
       if (state.markdownPreview?.path === message.payload.path) {
         set({ markdownPreview: message.payload });
+      }
+      return;
+    case 'skillMarketDetail':
+      if (state.skillMarketDetail?.id === message.payload.id) {
+        set({ skillMarketDetail: { ...message.payload, loading: false } });
+      }
+      return;
+    case 'mcpMarketDetail':
+      if (state.mcpMarketDetail?.id === message.payload.id) {
+        set({ mcpMarketDetail: { ...message.payload, loading: false } });
       }
       return;
     case 'diffContent':

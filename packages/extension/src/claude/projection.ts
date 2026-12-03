@@ -268,7 +268,7 @@ export class ClaudeSessionProjection {
       case 'system': {
         if (raw.subtype === 'init') {
           if (typeof raw.model === 'string' && raw.model) this.model = raw.model;
-          if (typeof raw.permissionMode === 'string' && raw.permissionMode && !this.mode) {
+          if (!isReplay && typeof raw.permissionMode === 'string' && raw.permissionMode && !this.mode) {
             this.mode = raw.permissionMode;
           }
           if (Array.isArray(raw.slash_commands)) {

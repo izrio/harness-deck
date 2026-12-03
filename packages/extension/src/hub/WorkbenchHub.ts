@@ -9,28 +9,33 @@
  */
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
-import type {
-  AgentProfile,
-  GroupedSessionItem,
-  HostSnapshot,
-  HostToWebview,
-  ImageView,
-  OverviewRunningItem,
-  OverviewTodoItem,
-  OverviewUnreadItem,
-  OverviewUpcomingItem,
-  OverviewWaitingItem,
-  ProjectsState,
-  ProjectSessionGroup,
-  PromptImage,
-  ProviderConfig,
-  SourceControlActionResult,
-  SourceControlState,
-  TaskBoardState,
-  WebviewToHost,
-  WorkbenchModule,
-  WorkbenchOverview,
-  WorkbenchState,
+import {
+  DEFAULT_SESSION_EXPIRATION_DAYS,
+  MAX_IMAGES,
+  SESSION_EXPIRATION_DAY_MS,
+  isSessionExpired,
+  normalizeSessionExpirationDays,
+  type AgentProfile,
+  type GroupedSessionItem,
+  type HostSnapshot,
+  type HostToWebview,
+  type ImageView,
+  type OverviewRunningItem,
+  type OverviewTodoItem,
+  type OverviewUnreadItem,
+  type OverviewUpcomingItem,
+  type OverviewWaitingItem,
+  type ProjectsState,
+  type ProjectSessionGroup,
+  type PromptImage,
+  type ProviderConfig,
+  type SourceControlActionResult,
+  type SourceControlState,
+  type TaskBoardState,
+  type WebviewToHost,
+  type WorkbenchModule,
+  type WorkbenchOverview,
+  type WorkbenchState,
 } from '@harness-deck/shared';
 import type { BackendProfile, CrossProjectSession, ProgrammaticSessionRequest, SessionObservation } from '../backend/types.ts';
 import type { DiffRequest } from '../vm/workbench.ts';
@@ -117,6 +122,7 @@ import {
   parseTaskBoardState,
   reorderKanbanTask,
   setKanbanAutoRun,
+  updateKanbanTask,
   updateKanbanTaskStatus,
 } from './TaskBoardStore.ts';
 import type { SchedulePermissionPreset, UnattendedRunner } from './UnattendedRunner.ts';
@@ -193,6 +199,10 @@ export interface WorkbenchHubHost {
   readonly projects: () => ProjectsState;
   readonly profiles: () => readonly BackendProfile[];
   readonly schedulePermission: () => SchedulePermissionPreset;
+  /** 会话列表过期天数（默认 7 天；0 表示永不过期）。 */
+  readonly sessionExpirationDays?: () => number;
+  /** 当前活动及已打开标签页对应的会话 key（`backendId:sessionId`），过期策略豁免它们。 */
+  readonly activeSessionKeys?: () => ReadonlySet<string>;
   readonly activeContext: () => ActiveControllerContext | undefined;
   readonly liveContexts?: () => readonly ActiveControllerContext[];
   readonly backendContext?: (backendId: string) => ActiveControllerContext | undefined;
@@ -241,6 +251,7 @@ export class WorkbenchHub {
   private taskDispatching = false;
   private tickTimer: ReturnType<typeof setInterval> | undefined;
   private pushTimer: ReturnType<typeof setTimeout> | undefined;
+  private nextSessionExpirationAt: number | undefined;
   private unsubscribeExternalState: (() => void) | undefined;
   private readonly abort = new AbortController();
 
@@ -1649,6 +1660,66 @@ export class WorkbenchHub {
         return true;
       }
 
+      case 'updateTask': {
+        const existing = this.taskBoard.items.find((item) => item.id === message.payload.id);
+        if (!existing || existing.status === 'in_progress') {
+          return true;
+        }
+        const addedImages = message.payload.images ?? [];
+        const hasKeepList = message.payload.keepImageLocalIds !== undefined;
+        let nextImageViews: readonly ImageView[] | undefined;
+
+        if (hasKeepList || addedImages.length > 0) {
+          const existingFull = (await this.loadTaskImages(existing.id)) ?? [];
+          const keepSet = hasKeepList
+            ? new Set(message.payload.keepImageLocalIds)
+            : new Set(existingFull.map((img) => img.localId));
+          const keptFull = existingFull.filter((img) => keepSet.has(img.localId));
+          const mergedFull = [...keptFull, ...addedImages].slice(0, MAX_IMAGES);
+          if (mergedFull.length > 0) {
+            await this.saveTaskImages(existing.id, mergedFull);
+          } else {
+            await this.deleteTaskImages([existing.id]);
+          }
+          const keptViews = (existing.images ?? []).filter((img) => (img.localId ? keepSet.has(img.localId) : false));
+          const addedViews: ImageView[] = addedImages.map((img) => ({
+            localId: img.localId,
+            mediaType: img.mediaType,
+            ...(img.name ? { name: img.name } : {}),
+          }));
+          nextImageViews = [...keptViews, ...addedViews].slice(0, MAX_IMAGES);
+        }
+
+        const { board, task } = updateKanbanTask(
+          this.taskBoard,
+          {
+            id: message.payload.id,
+            ...(message.payload.title !== undefined ? { title: message.payload.title } : {}),
+            prompt: message.payload.prompt,
+            ...(nextImageViews !== undefined ? { images: nextImageViews } : {}),
+            projectPath: message.payload.projectPath,
+            backendId: message.payload.backendId,
+            ...(message.payload.provider !== undefined ? { provider: message.payload.provider } : {}),
+            ...(message.payload.model !== undefined ? { model: message.payload.model } : {}),
+            ...(message.payload.reasoningEffort !== undefined ? { reasoningEffort: message.payload.reasoningEffort } : {}),
+            ...(message.payload.agentId !== undefined ? { agentId: message.payload.agentId } : {}),
+            ...(message.payload.permissionPreset !== undefined ? { permissionPreset: message.payload.permissionPreset } : {}),
+            ...(message.payload.useWorktree !== undefined ? { useWorktree: message.payload.useWorktree } : {}),
+            ...(message.payload.worktreeBranch !== undefined ? { worktreeBranch: message.payload.worktreeBranch } : {}),
+            schedule: message.payload.schedule ?? null,
+          },
+          this.now(),
+        );
+        if (!task) return true;
+        this.taskBoard = board;
+        await this.saveTaskBoard();
+        this.pushNow();
+        if (this.taskBoard.autoRun) {
+          void this.pumpTaskQueue();
+        }
+        return true;
+      }
+
       case 'updateTaskStatus': {
         if (this.activeTaskTracker?.taskId === message.payload.id && message.payload.status !== 'in_progress') {
           this.activeTaskTracker = undefined;
@@ -1743,8 +1814,13 @@ export class WorkbenchHub {
 
   /** 定时轮询入口（测试也可直接调用）：同时触发到期定时规则与到期的定时看板任务。 */
   async tickSchedules(): Promise<void> {
-    if (this.abort.signal.aborted || !this.host.isWorkspaceTrusted()) return;
+    if (this.abort.signal.aborted) return;
     const now = this.now();
+    if (this.nextSessionExpirationAt !== undefined && now > this.nextSessionExpirationAt) {
+      this.nextSessionExpirationAt = undefined;
+      this.schedulePush();
+    }
+    if (!this.host.isWorkspaceTrusted()) return;
     if (!this.host.isBackgroundSchedulerActive?.()) {
       const due = findDueRules(this.scheduleData.rules, now, this.runningRuleIds);
       for (const rule of due) {
@@ -2230,11 +2306,51 @@ export class WorkbenchHub {
       if (path && !grouped.has(path)) grouped.set(path, []);
     }
 
+    const expirationDays = normalizeSessionExpirationDays(
+      this.host.sessionExpirationDays?.() ?? DEFAULT_SESSION_EXPIRATION_DAYS,
+    );
+    const now = this.now();
+    const activeKeys = new Set<string>(this.host.activeSessionKeys?.() ?? []);
+    for (const ctx of contexts) {
+      const sid = ctx.snapshot.session.id;
+      if (sid) activeKeys.add(`${ctx.backendId}:${sid}`);
+    }
+    let nextExpireAt: number | undefined;
+
     for (const [key, rec] of this.registry) {
       if (this.isHiddenSession(rec.id) || this.isDeletedSession(rec.backendId, rec.id)) continue;
       const targetProject = resolveEnclosingProjectPath(rec.projectPath, knownPaths);
       if (!targetProject) continue;
       const live = liveMap.get(key);
+      const effectiveUpdatedAt = live?.updatedAt ?? rec.updatedAt;
+      const running = live?.running ?? false;
+      const needsAttention = live?.needsAttention;
+      const keep = activeKeys.has(key);
+      if (
+        isSessionExpired(
+          {
+            updatedAt: effectiveUpdatedAt,
+            running,
+            ...(needsAttention ? { needsAttention: true } : {}),
+          },
+          expirationDays,
+          now,
+          keep ? { keep: true } : undefined,
+        )
+      ) {
+        continue;
+      }
+      if (
+        !keep &&
+        !running &&
+        !needsAttention &&
+        expirationDays > 0 &&
+        Number.isFinite(effectiveUpdatedAt) &&
+        effectiveUpdatedAt > 0
+      ) {
+        const expiresAt = effectiveUpdatedAt + expirationDays * SESSION_EXPIRATION_DAY_MS;
+        nextExpireAt = nextExpireAt === undefined ? expiresAt : Math.min(nextExpireAt, expiresAt);
+      }
       createdAtByKey.set(key, rec.createdAt);
       const branch =
         rec.branch ??
@@ -2245,15 +2361,16 @@ export class WorkbenchHub {
         projectPath: targetProject,
         backendId: rec.backendId,
         backendName: backendNameOf(rec.backendId),
-        updatedAt: live?.updatedAt ?? rec.updatedAt,
-        running: live?.running ?? false,
-        ...(live?.needsAttention ? { needsAttention: true } : {}),
+        updatedAt: effectiveUpdatedAt,
+        running,
+        ...(needsAttention ? { needsAttention: true } : {}),
         ...(rec.unread ? { unread: true } : {}),
         ...(rec.agentName ? { agentName: rec.agentName } : {}),
         ...(rec.model ? { model: rec.model } : {}),
         ...(branch ? { branch } : {}),
       });
     }
+    this.nextSessionExpirationAt = nextExpireAt;
 
     const recentMap = new Map<string, { readonly name: string; readonly lastOpenedAt: number }>();
     for (const p of projects.recent) {
@@ -2560,8 +2677,21 @@ export class WorkbenchHub {
     }
 
     const knownPaths = this.knownProjectPaths();
+    const visibleSessionKeys = new Set<string>();
+    for (const group of sessionGroups) {
+      for (const s of group.sessions) {
+        visibleSessionKeys.add(`${s.backendId}:${s.id}`);
+      }
+    }
     for (const [key, rec] of this.registry) {
-      if (!rec.unread || this.isHiddenSession(rec.id) || this.isDeletedSession(rec.backendId, rec.id)) continue;
+      if (
+        !rec.unread ||
+        !visibleSessionKeys.has(key) ||
+        this.isHiddenSession(rec.id) ||
+        this.isDeletedSession(rec.backendId, rec.id)
+      ) {
+        continue;
+      }
       const targetProject = resolveEnclosingProjectPath(rec.projectPath, knownPaths);
       if (!targetProject) continue;
       unread.push({

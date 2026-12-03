@@ -54,6 +54,22 @@ describe('底层配置', () => {
     expect(parseProfiles({ name: 'x' }).map((p) => p.id)).toEqual(['dsh']);
   });
 
+  it('传入内置运行时清单时，Claude Code 与 Codex 固定排在第一、第二位', () => {
+    const builtins = builtinProfiles((id) => `hint:${id}`);
+    expect(builtins.slice(0, 2).map((p) => p.id)).toEqual(['claude', 'codex']);
+    expect(parseProfiles([{ name: 'Custom Agent', command: 'custom-acp' }], undefined, builtins).map((p) => p.id)).toEqual([
+      'claude',
+      'codex',
+      'dsh',
+      'pi',
+      'codebuddy',
+      'opencode',
+      'antigravity',
+      'zcode',
+      'custom-agent',
+    ]);
+  });
+
   it('支持新增、更新、删除外部智能体配置并生成完整视图', () => {
     const added = upsertBackendSetting([], {
       id: 'Gemini CLI',

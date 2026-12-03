@@ -40,8 +40,11 @@ import {
   BUILTIN_MCP_MARKET,
   BUILTIN_SKILL_MARKET,
   clearMarketCacheForTests,
+  fetchMcpMarketDetail,
   fetchOnlineMcpMarket,
   fetchOnlineSkillMarket,
+  fetchSkillMarketDetail,
+  parseMcpMarketHtml,
   parseMcpRegistryPayload,
 } from '../src/extensions/marketService.ts';
 
@@ -797,5 +800,222 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
     expect(fallbackSkills.source).toBe('fallback');
     expect(fallbackSkills.items.length).toBe(BUILTIN_SKILL_MARKET.length);
     expect(fallbackSkills.error).toContain('network down');
+  });
+
+  it('在线技能市场优先对接 skills.sh 榜单分页，并支持按需拉取技能详情（含目录发现与页面回退）', async () => {
+    clearMarketCacheForTests();
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://skills.sh/api/skills/all-time/0') {
+        return new Response(
+          JSON.stringify({
+            skills: [
+              {
+                source: 'vercel-labs/skills',
+                skillId: 'find-skills',
+                name: 'find-skills',
+                installs: 4651583,
+                isOfficial: true,
+              },
+            ],
+            total: 9907,
+            hasMore: true,
+            page: 0,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://skills.sh/api/skills/trending/0') {
+        return new Response(
+          JSON.stringify({
+            skills: [
+              {
+                source: 'mattpocock/skills',
+                skillId: 'improve-arch',
+                name: 'improve-arch',
+                installs: 12000,
+              },
+            ],
+            total: 200,
+            hasMore: false,
+            page: 0,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://raw.githubusercontent.com/vercel-labs/skills/main/skills/find-skills/SKILL.md') {
+        return new Response(
+          '---\nname: find-skills\ndescription: Discover and install agent skills\n---\n\n# Find Skills\n\nDetailed guide here.\n',
+          { status: 200 },
+        );
+      }
+      if (url === 'https://api.github.com/repos/mattpocock/skills/git/trees/HEAD?recursive=1') {
+        return new Response(
+          JSON.stringify({
+            tree: [{ type: 'blob', path: '.claude/skills/improve-arch/SKILL.md' }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://raw.githubusercontent.com/mattpocock/skills/HEAD/.claude/skills/improve-arch/SKILL.md') {
+        return new Response(
+          '---\nname: improve-arch\ndescription: Refactor architecture cleanly\n---\n\n# Improve Architecture\n',
+          { status: 200 },
+        );
+      }
+      if (url === 'https://skills.sh/acme/only-web/web-skill') {
+        return new Response(
+          '<html><head><meta name="description" content="Fallback summary from skills.sh" /></head><body><div class="prose prose-invert"><h1>Web Skill</h1><p>Loaded directly from skills.sh page.</p></div></body></html>',
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const allTime = await fetchOnlineSkillMarket({ force: true, fetchImpl: mockFetch });
+    expect(allTime.source).toBe('online');
+    expect(allTime.sort).toBe('all-time');
+    expect(allTime.total).toBe(9907);
+    expect(allTime.hasMore).toBe(true);
+    expect(allTime.items).toEqual([
+      expect.objectContaining({
+        name: 'find-skills',
+        repo: 'vercel-labs/skills',
+        skillId: 'find-skills',
+        url: 'https://skills.sh/vercel-labs/skills/find-skills',
+        installs: 4651583,
+        isOfficial: true,
+      }),
+    ]);
+
+    const trending = await fetchOnlineSkillMarket({ sort: 'trending', force: true, fetchImpl: mockFetch });
+    expect(trending.source).toBe('online');
+    expect(trending.sort).toBe('trending');
+    expect(trending.items[0]?.name).toBe('improve-arch');
+
+    // 1. 直接命中 raw.githubusercontent.com 的 SKILL.md
+    const directDetail = await fetchSkillMarketDetail({
+      id: 'vercel-labs/skills/find-skills',
+      name: 'find-skills',
+      repo: 'vercel-labs/skills',
+      skillId: 'find-skills',
+      subpath: 'skills/find-skills',
+      installs: 4651583,
+      isOfficial: true,
+      fetchImpl: mockFetch,
+    });
+    expect(directDetail.description).toBe('Discover and install agent skills');
+    expect(directDetail.markdown).toContain('# Find Skills');
+    expect(directDetail.markdown).not.toContain('---');
+    expect(directDetail.url).toBe('https://skills.sh/vercel-labs/skills/find-skills');
+    expect(directDetail.installCommand).toBe('npx skills add vercel-labs/skills --skill find-skills');
+
+    // 2. 自定义目录通过 GitHub Tree API 自动定位并更新 subpath
+    const discoveredDetail = await fetchSkillMarketDetail({
+      id: 'mattpocock/skills/improve-arch',
+      name: 'improve-arch',
+      repo: 'mattpocock/skills',
+      skillId: 'improve-arch',
+      subpath: 'skills/improve-arch',
+      fetchImpl: mockFetch,
+    });
+    expect(discoveredDetail.subpath).toBe('.claude/skills/improve-arch');
+    expect(discoveredDetail.description).toBe('Refactor architecture cleanly');
+    expect(discoveredDetail.markdown).toContain('# Improve Architecture');
+
+    // 3. GitHub 均未命中时回退解析 skills.sh 详情页正文
+    const pageFallbackDetail = await fetchSkillMarketDetail({
+      id: 'acme/only-web/web-skill',
+      name: 'web-skill',
+      repo: 'acme/only-web',
+      skillId: 'web-skill',
+      fetchImpl: mockFetch,
+    });
+    expect(pageFallbackDetail.description).toBe('Fallback summary from skills.sh');
+    expect(pageFallbackDetail.markdown).toContain('# Web Skill');
+    expect(pageFallbackDetail.markdown).toContain('Loaded directly from skills.sh page.');
+  });
+
+  it('在线 MCP 市场优先对接 mcpmarket.com/zh 榜单，并支持按需拉取服务器详情与 GitHub README', async () => {
+    clearMarketCacheForTests();
+    const rscListPayload =
+      '59:["$","$L56","6457",{"tool":{"id":6457,"name":"Context7","slug":"context7-1","description":"Up-to-date docs for LLMs","category":"Learning & Documentation","categorySlug":"learning-documentation","github_stars":65791,"npm_package":"@upstash/context7-mcp","owner":{"name":"upstash"}},"rank":1}]\n' +
+      '60:["$","$L56","8888",{"tool":{"id":8888,"name":"Firecrawl","slug":"firecrawl","description":"Scrape any website into markdown","category":"Web Scraping","categorySlug":"web-scraping-data-collection","github_stars":18500,"owner":{"name":"mendableai"}},"rank":2}]';
+    const leaderboardHtml = `<html><head><title>MCP Market</title></head><body><script>self.__next_f.push([1,${JSON.stringify(rscListPayload)}])</script></body></html>`;
+
+    const parsedHtml = parseMcpMarketHtml(leaderboardHtml);
+    expect(parsedHtml.items).toHaveLength(2);
+    expect(parsedHtml.items[0]).toMatchObject({
+      id: 'context7-1',
+      name: 'Context7',
+      slug: 'context7-1',
+      marketUrl: 'https://mcpmarket.com/zh/server/context7-1',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@upstash/context7-mcp'],
+      stars: 65791,
+      author: 'upstash',
+      npmPackage: '@upstash/context7-mcp',
+    });
+    expect(parsedHtml.items[1]).toMatchObject({
+      id: 'firecrawl',
+      slug: 'firecrawl',
+      category: 'web',
+      needsConfig: true,
+    });
+
+    const detailRsc =
+      '58:["$","$L5e",null,{"entityName":"Firecrawl","shareUrl":"https://mcpmarket.com/zh/server/firecrawl","githubUrl":"https://github.com/mendableai/firecrawl-mcp-server","npmUrl":"https://www.npmjs.com/package/firecrawl-mcp"}]';
+    const detailHtml =
+      `<html><head>` +
+      `<script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        name: 'Firecrawl',
+        description: 'Official Firecrawl MCP server for web scraping.',
+        url: 'https://firecrawl.dev',
+        featureList: ['Scrape URL', 'Crawl Site'],
+      })}</script>` +
+      `</head><body><script>self.__next_f.push([1,${JSON.stringify(detailRsc)}])</script></body></html>`;
+
+    const readmeMd =
+      '# Firecrawl MCP\n\nConfigure your agent:\n\n```json\n{\n  "mcpServers": {\n    "firecrawl": {\n      "command": "npx",\n      "args": ["-y", "firecrawl-mcp"],\n      "env": { "FIRECRAWL_API_KEY": "fc-xxx" }\n    }\n  }\n}\n```\n';
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://mcpmarket.com/zh/leaderboards') {
+        return new Response(leaderboardHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (url === 'https://mcpmarket.com/zh/server/firecrawl') {
+        return new Response(detailHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (url === 'https://raw.githubusercontent.com/mendableai/firecrawl-mcp-server/HEAD/README.md') {
+        return new Response(readmeMd, { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const online = await fetchOnlineMcpMarket({ force: true, fetchImpl: mockFetch });
+    expect(online.source).toBe('online');
+    expect(online.items[0]?.slug).toBe('context7-1');
+    expect(online.items[0]?.marketUrl).toBe('https://mcpmarket.com/zh/server/context7-1');
+
+    const detail = await fetchMcpMarketDetail({
+      id: 'firecrawl',
+      name: 'Firecrawl',
+      slug: 'firecrawl',
+      marketUrl: 'https://mcpmarket.com/zh/server/firecrawl',
+      transport: 'stdio',
+      needsConfig: true,
+      fetchImpl: mockFetch,
+    });
+    expect(detail.repositoryUrl).toBe('https://github.com/mendableai/firecrawl-mcp-server');
+    expect(detail.npmPackage).toBe('firecrawl-mcp');
+    expect(detail.websiteUrl).toBe('https://firecrawl.dev');
+    expect(detail.features).toEqual(['Scrape URL', 'Crawl Site']);
+    expect(detail.command).toBe('npx');
+    expect(detail.args).toEqual(['-y', 'firecrawl-mcp']);
+    expect(detail.installCommand).toBe('npx -y firecrawl-mcp');
+    expect(detail.markdown).toContain('# Firecrawl MCP');
   });
 });

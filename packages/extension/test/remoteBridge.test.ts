@@ -222,7 +222,10 @@ describe('HD-23 PairingManager / DeviceAuthStore / ScopeGuard / NetworkInterface
 
     expect(authorizeRemoteMessage('read-only', { type: 'ready', payload: {} }).ok).toBe(true);
     expect(authorizeRemoteMessage('read-only', { type: 'sendMessage', payload: { text: 'hi' } }).ok).toBe(false);
+    expect(authorizeRemoteMessage('read-only', { type: 'openProject', payload: { path: '/repo/beta', inPlace: true } }).ok).toBe(false);
     expect(authorizeRemoteMessage('operate', { type: 'sendMessage', payload: { text: 'hi' } }).ok).toBe(true);
+    expect(authorizeRemoteMessage('operate', { type: 'openProject', payload: { path: '/repo/beta', inPlace: true } }).ok).toBe(true);
+    expect(authorizeRemoteMessage('owner', { type: 'openProject', payload: { path: '/repo/beta', inPlace: true } }).ok).toBe(true);
     expect(authorizeRemoteMessage('operate', { type: 'installBackend', payload: { id: 'pi' } }).ok).toBe(false);
     expect(authorizeRemoteMessage('operate', { type: 'setPreferences', payload: { advanced: { backendTrace: true } } }).ok).toBe(false);
   });

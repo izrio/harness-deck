@@ -12,6 +12,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../ui/
 export interface AgentMultiSelectOption {
   readonly id: string;
   readonly name: string;
+  readonly disabled?: boolean;
+  readonly hint?: string;
 }
 
 export interface AgentMultiSelectProps {
@@ -21,6 +23,7 @@ export interface AgentMultiSelectProps {
   readonly variant?: 'icon' | 'pill';
   readonly allowEmpty?: boolean;
   readonly ariaLabel?: string;
+  readonly testId?: string;
   readonly testIdPrefix?: string;
   readonly className?: string;
   readonly emptyHint?: string;
@@ -47,14 +50,16 @@ export function AgentMultiSelect({
   variant = 'icon',
   allowEmpty = true,
   ariaLabel,
+  testId,
   testIdPrefix,
   className,
   emptyHint,
 }: AgentMultiSelectProps) {
   const selectedSet = new Set(value);
 
-  const handleToggle = (agentId: string) => {
-    const next = toggleAgentId(value, agentId, allowEmpty);
+  const handleToggle = (agent: AgentMultiSelectOption) => {
+    if (agent.disabled) return;
+    const next = toggleAgentId(value, agent.id, allowEmpty);
     if (next.length === value.length && next.every((id, idx) => id === value[idx])) return;
     onChange(next);
   };
@@ -65,21 +70,29 @@ export function AgentMultiSelect({
         className={cn('flex flex-wrap items-center gap-1.5', className)}
         role="group"
         aria-label={ariaLabel}
+        data-testid={testId}
       >
         {agents.map((agent) => {
-          const selected = selectedSet.has(agent.id);
+          const disabled = agent.disabled === true;
+          const selected = !disabled && selectedSet.has(agent.id);
+          const label = agent.hint ? `${agent.name} · ${agent.hint}` : agent.name;
           return (
             <button
               key={agent.id}
               type="button"
               data-testid={testIdPrefix ? `${testIdPrefix}-${agent.id}` : undefined}
+              aria-label={label}
               aria-pressed={selected}
-              onClick={() => handleToggle(agent.id)}
+              disabled={disabled}
+              title={label}
+              onClick={() => handleToggle(agent)}
               className={cn(
-                'inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
-                selected
-                  ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-brand/25'
-                  : 'bg-field/60 text-ink-2 hover:bg-hover hover:text-ink',
+                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
+                disabled
+                  ? 'cursor-not-allowed bg-field/40 text-ink-3 opacity-45 grayscale'
+                  : selected
+                    ? 'cursor-pointer bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-brand/25'
+                    : 'cursor-pointer bg-field/60 text-ink-2 hover:bg-hover hover:text-ink',
               )}
             >
               <BackendLogo backend={agent} size="sm" />
@@ -101,31 +114,43 @@ export function AgentMultiSelect({
         className={cn('flex flex-wrap items-center gap-1', className)}
         role="group"
         aria-label={ariaLabel}
+        data-testid={testId}
       >
         {agents.map((agent) => {
-          const selected = selectedSet.has(agent.id);
+          const disabled = agent.disabled === true;
+          const selected = !disabled && selectedSet.has(agent.id);
+          const label = agent.hint ? `${agent.name} · ${agent.hint}` : agent.name;
+          const button = (
+            <button
+              type="button"
+              data-testid={testIdPrefix ? `${testIdPrefix}-${agent.id}` : undefined}
+              aria-label={label}
+              aria-pressed={selected}
+              disabled={disabled}
+              title={label}
+              onClick={() => handleToggle(agent)}
+              className={cn(
+                'inline-flex size-7 items-center justify-center rounded-lg transition-all',
+                disabled
+                  ? 'cursor-not-allowed opacity-25 grayscale'
+                  : selected
+                    ? 'cursor-pointer bg-accent-tint ring-1 ring-inset ring-brand/25'
+                    : 'cursor-pointer opacity-40 grayscale hover:bg-canvas/75 hover:opacity-90 hover:grayscale-0 dark:hover:bg-page/50',
+              )}
+            >
+              <BackendLogo backend={agent} size="sm" />
+            </button>
+          );
           return (
             <Tooltip key={agent.id}>
               <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  data-testid={testIdPrefix ? `${testIdPrefix}-${agent.id}` : undefined}
-                  aria-label={agent.name}
-                  aria-pressed={selected}
-                  title={agent.name}
-                  onClick={() => handleToggle(agent.id)}
-                  className={cn(
-                    'inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-all',
-                    selected
-                      ? 'bg-accent-tint ring-1 ring-inset ring-brand/25'
-                      : 'opacity-40 grayscale hover:bg-canvas/75 hover:opacity-90 hover:grayscale-0 dark:hover:bg-page/50',
-                  )}
-                >
-                  <BackendLogo backend={agent} size="sm" />
-                </button>
+                {disabled ? <span className="inline-flex cursor-not-allowed">{button}</span> : button}
               </TooltipTrigger>
-              <TooltipContent side="top" className="px-2 py-1 text-[11px]">
-                {agent.name}
+              <TooltipContent side="top" className="max-w-64 px-2.5 py-1.5 text-[11px]">
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-medium">{agent.name}</span>
+                  {agent.hint ? <span className="opacity-80">{agent.hint}</span> : null}
+                </div>
               </TooltipContent>
             </Tooltip>
           );

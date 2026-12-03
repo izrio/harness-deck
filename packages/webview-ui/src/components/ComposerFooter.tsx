@@ -259,7 +259,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
               side="top"
               align="start"
               sideOffset={6}
-              className="w-72 p-1.5"
+              className="w-72 max-w-[calc(100vw-24px)] p-1.5"
               data-testid="composer-project-popover"
             >
               <ScrollArea className="max-h-72">

@@ -13,9 +13,12 @@ import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import {
+  DEFAULT_SESSION_EXPIRATION_DAYS,
   backendCapabilities,
   deriveTurns,
+  filterUnexpiredSessions,
   isProviderReadyForBackend,
+  normalizeSessionExpirationDays,
   type AccountAutomationConfig,
   type AccountConfig,
   type AccountLoginProgress,
@@ -50,6 +53,7 @@ import {
   type RemoteStorageAuthState,
   type RemoteStoragesState,
   type RuntimeStatus,
+  type SessionListItem,
   type SkillImportCandidate,
   type SkillMarketState,
   type TabsState,
@@ -184,7 +188,7 @@ import {
   syncInstalledSkill,
   updateSkillEntry,
 } from '../extensions/skillService.ts';
-import { fetchOnlineMcpMarket, fetchOnlineSkillMarket } from '../extensions/marketService.ts';
+import { fetchMcpMarketDetail, fetchOnlineMcpMarket, fetchOnlineSkillMarket, fetchSkillMarketDetail } from '../extensions/marketService.ts';
 import { UnattendedRunner, type SchedulePermissionPreset } from '../hub/UnattendedRunner.ts';
 import { WorkbenchHub } from '../hub/WorkbenchHub.ts';
 import { getLocale, resolveLocale, setLocale, t, type HostMessageKey } from '../i18n.ts';
@@ -328,6 +332,7 @@ const WORKBENCH_MESSAGE_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'startAgentSession',
   'delegateToAgent',
   'createTask',
+  'updateTask',
   'updateTaskStatus',
   'reorderTask',
   'deleteTask',
@@ -385,6 +390,7 @@ export function createHarnessHostRuntime(
   const clientRequestContext = new AsyncLocalStorage<{
     readonly clientId: string;
     readonly surface: ClientSurface;
+    readonly scope?: RemoteScope;
     readonly unicastSnapshot?: boolean;
   }>();
 
@@ -885,6 +891,17 @@ export function createHarnessHostRuntime(
         if (title && title !== newTitle) {
           unifiedTabs.updateCachedTitle(tab.backendId, tab.sessionId, title);
         }
+      } else if (managed) {
+        // 跨项目标签同样保持后台运行态与待审批提示，避免切换新会话项目后丢失其他标签的实时状态
+        const cross = managed.backend.controller.allWorkspaceSessions?.().find((s) => s.id === tab.sessionId);
+        if (cross) {
+          title = cross.title || tab.cachedTitle || newTitle;
+          running = cross.running;
+          needsAttention = cross.needsAttention === true;
+          if (title && title !== newTitle) {
+            unifiedTabs.updateCachedTitle(tab.backendId, tab.sessionId, title);
+          }
+        }
       }
       return {
         backendName,
@@ -895,6 +912,39 @@ export function createHarnessHostRuntime(
       };
     });
   };
+
+  const keepSessionIdsForBackend = (backendId: string, activeSessionId?: string): Set<string> => {
+    const keep = new Set<string>();
+    if (activeSessionId) keep.add(activeSessionId);
+    for (const tab of unifiedTabs.items) {
+      if (tab.backendId === backendId && tab.sessionId) keep.add(tab.sessionId);
+    }
+    return keep;
+  };
+
+  const activeSessionKeysForHub = (): Set<string> => {
+    const keys = new Set<string>();
+    for (const tab of unifiedTabs.items) {
+      if (tab.sessionId) keys.add(`${tab.backendId}:${tab.sessionId}`);
+    }
+    for (const [backendId, entry] of managedBackends) {
+      const sid = entry.backend.controller.peekSnapshot?.().session.id;
+      if (sid) keys.add(`${backendId}:${sid}`);
+    }
+    return keys;
+  };
+
+  const filterSessionsForBackend = (
+    backendId: string,
+    sessions: readonly SessionListItem[],
+    activeSessionId?: string,
+  ): SessionListItem[] =>
+    filterUnexpiredSessions(
+      sessions,
+      readSessionExpirationDays(),
+      Date.now(),
+      keepSessionIdsForBackend(backendId, activeSessionId),
+    );
 
   const withUnifiedTabs = (snapshot: HostSnapshot): HostSnapshot => {
     const curTab = unifiedTabs.current;
@@ -907,6 +957,7 @@ export function createHarnessHostRuntime(
     );
     return {
       ...snapshot,
+      sessions: filterSessionsForBackend(bid, snapshot.sessions, sid),
       session: {
         ...snapshot.session,
         channel: sessionChannel,
@@ -1116,6 +1167,11 @@ export function createHarnessHostRuntime(
 
   const isQuotaFetchEnabled = (): boolean => platform.settings.get<boolean>('quota.enabled', true);
 
+  const readSessionExpirationDays = (): number =>
+    normalizeSessionExpirationDays(
+      platform.settings.get<number>('sessions.expirationDays', DEFAULT_SESSION_EXPIRATION_DAYS),
+    );
+
   const readPreferences = (): PreferencesState => {
     const rawLang = platform.settings.get<string>('ui.language', 'auto');
     const language: PreferencesState['language'] = rawLang === 'zh' || rawLang === 'en' ? rawLang : 'auto';
@@ -1124,6 +1180,7 @@ export function createHarnessHostRuntime(
       includeActiveEditor: platform.settings.get<boolean>('context.includeActiveEditor', true),
       showTurnChanges: platform.settings.get<boolean>('ui.showTurnChanges', false),
       fetchQuota: isQuotaFetchEnabled(),
+      sessionExpirationDays: readSessionExpirationDays(),
       schedulePermission: readSchedulePermission(),
       notifications: readNotificationPreferences(),
       advanced: readAdvancedPreferences(),
@@ -2106,6 +2163,14 @@ export function createHarnessHostRuntime(
         pushAccounts();
       }
     }
+    if (patch.sessionExpirationDays !== undefined) {
+      const normalized = normalizeSessionExpirationDays(patch.sessionExpirationDays);
+      await writeSetting(
+        'sessions',
+        'expirationDays',
+        normalized === DEFAULT_SESSION_EXPIRATION_DAYS ? undefined : normalized,
+      );
+    }
     if (patch.schedulePermission !== undefined) {
       await writeSetting(
         'schedules',
@@ -2251,10 +2316,21 @@ export function createHarnessHostRuntime(
       pushUnifiedTabs();
       return;
     }
+    if (message.type === 'sessions') {
+      if (active?.backend.profile.id === backendId) {
+        const activeSessionId = active.backend.controller.peekSnapshot?.().session.id;
+        post({
+          type: 'sessions',
+          payload: filterSessionsForBackend(backendId, message.payload, activeSessionId),
+        });
+      }
+      pushUnifiedTabs();
+      return;
+    }
     if (active?.backend.profile.id === backendId || message.type === 'toast') {
       post(message);
     }
-    if (message.type === 'sessions' || message.type === 'interactions') {
+    if (message.type === 'interactions') {
       pushUnifiedTabs();
     }
   };
@@ -3402,6 +3478,8 @@ export function createHarnessHostRuntime(
     projects: projectsState,
     profiles,
     schedulePermission: readSchedulePermission,
+    sessionExpirationDays: readSessionExpirationDays,
+    activeSessionKeys: activeSessionKeysForHub,
     activeContext: () => (active ? contextForManaged(active) : undefined),
     liveContexts: () => [...managedBackends.values()].map(contextForManaged),
     backendContext: (backendId) => {
@@ -3703,6 +3781,17 @@ export function createHarnessHostRuntime(
         pushAccounts();
         pushPreferences();
       }
+      if (affects('sessions') || affects('sessions.expirationDays')) {
+        pushPreferences();
+        if (active && isAnyClientVisible()) {
+          const snap = active.backend.controller.peekSnapshot?.() ?? active.backend.controller.snapshot();
+          post({
+            type: 'sessions',
+            payload: filterSessionsForBackend(active.backend.profile.id, snap.sessions, snap.session.id),
+          });
+        }
+        hub?.pushNow();
+      }
       if (
         affects('notifications') ||
         affects('backendTrace') ||
@@ -3784,7 +3873,9 @@ export function createHarnessHostRuntime(
     'searchFiles',
     'loadImage',
     'fetchSkillMarket',
+    'fetchSkillMarketDetail',
     'fetchMcpMarket',
+    'fetchMcpMarketDetail',
   ]);
 
   const mergeCloudSnapshot = (remoteSnapshot: HostSnapshot): HostSnapshot => {
@@ -4013,6 +4104,7 @@ export function createHarnessHostRuntime(
       {
         clientId,
         surface,
+        ...(client?.scope ? { scope: client.scope } : {}),
         ...(message.type === 'ready' ? { unicastSnapshot: true } : {}),
       },
       () => dispatchWebviewMessage(message),
@@ -5221,15 +5313,24 @@ export function createHarnessHostRuntime(
           const prevOwner = currentSlotOwner(saved.backendId);
           const wasActiveSaved = active?.backend.profile.id === saved.backendId;
           clearQuotaCacheFor(quotaProviderFor(profiles().find((p) => p.id === saved.backendId)));
-          const nextChannels = setBackendChannelSetting(readBackendChannels(), saved.backendId, {
+          const nextBinding: BackendChannelBinding = {
             mode: 'official',
             accountId: saved.id,
-          });
-          await writeSetting(undefined, 'backendChannels', nextChannels);
+          };
           const managedSaved = managedBackends.get(saved.backendId);
-          if (managedSaved) {
-            managedSaved.boundProviderSignature = boundProviderSignatureFor(saved.backendId);
+          if (!managedSaved || !isBackendRunningTurn(managedSaved)) {
+            const activeRef = activeSessionRefFor(saved.backendId);
+            if (activeRef.sessionId) {
+              sessionChannels.setSessionChannel(saved.backendId, activeRef.sessionId, nextBinding);
+            } else if (activeRef.tabKey) {
+              sessionChannels.clearDraftTab(activeRef.tabKey);
+            }
           }
+          const nextChannels = setBackendChannelSetting(readBackendChannels(), saved.backendId, nextBinding);
+          if (managedSaved) {
+            managedSaved.boundProviderSignature = channelSignatureFor(saved.backendId, nextBinding);
+          }
+          await writeSetting(undefined, 'backendChannels', nextChannels);
           if (managedSaved || lowerSavedBackend === 'antigravity' || lowerSavedBackend === 'codebuddy') {
             void enqueueBackendTransition(async () => {
               if (managedBackends.has(saved.backendId)) {
@@ -5561,10 +5662,11 @@ export function createHarnessHostRuntime(
         const curTab = unifiedTabs.current;
         const targetSessionId =
           requestedSessionId?.trim() ||
-          (curTab?.backendId === backendId ? curTab.sessionId : undefined) ||
-          (active?.backend.profile.id === backendId
-            ? active.backend.controller.peekSnapshot?.().session.id
-            : undefined);
+          (curTab?.backendId === backendId
+            ? curTab.sessionId
+            : active?.backend.profile.id === backendId
+              ? active.backend.controller.peekSnapshot?.().session.id
+              : undefined);
         const targetTabKey =
           requestedTabKey?.trim() || (curTab?.backendId === backendId ? curTab.key : undefined);
         const perSessionProcess = isPerSessionProcessBackend(backendId);
@@ -5626,12 +5728,20 @@ export function createHarnessHostRuntime(
         clearQuotaCacheFor(quotaProviderFor(profile));
 
         if (isSessionScope) {
-          // 仅修改当前会话/标签的渠道绑定，不改动工具全局默认渠道，也不影响其他会话
+          // 修改当前会话/标签的渠道绑定，并同步持久化为该智能体的默认渠道（下次新建会话或退出重进后默认选中上次使用的账号）；
+          // 其他已提交的历史会话已在 sessionChannels 中保存各自快照，不会受影响。
           if (targetSessionId) {
             sessionChannels.setSessionChannel(backendId, targetSessionId, nextBinding);
           } else if (targetTabKey) {
             sessionChannels.setDraftTabChannel(targetTabKey, backendId, nextBinding);
           }
+          const nextChannels = setBackendChannelSetting(readBackendChannels(), backendId, nextBinding);
+          const existingManaged = managedBackends.get(backendId);
+          if (existingManaged) {
+            // 提前同步签名，避免写入 backendChannels 触发 onDidChangeConfiguration 导致二次重启
+            existingManaged.boundProviderSignature = channelSignatureFor(backendId, nextBinding);
+          }
+          await writeSetting(undefined, 'backendChannels', nextChannels);
           const needsSlotSwitch =
             nextBinding.mode === 'official' && (lowerBackend === 'antigravity' || lowerBackend === 'codebuddy');
           if (perSessionProcess) {
@@ -5645,24 +5755,22 @@ export function createHarnessHostRuntime(
               });
               if (sw.activated) lastActiveCodebuddyAccountId = targetAccountId;
             }
-            if (managed) {
-              managed.boundProviderSignature = boundProviderSignatureFor(backendId);
-              await managed.backend.controller.onSessionChannelChanged?.(targetSessionId);
+            if (existingManaged) {
+              existingManaged.boundProviderSignature = boundProviderSignatureFor(backendId);
+              await existingManaged.backend.controller.onSessionChannelChanged?.(targetSessionId);
             }
             pushAccounts();
             pushProviders();
+            pushBackends();
             if (wasActiveBackend && active) {
               const snap = withUnifiedTabs(active.backend.controller.peekSnapshot?.() ?? active.backend.controller.snapshot());
               post({ type: 'session', payload: snap.session });
               post({ type: 'models', payload: snap.models });
             }
           } else {
-            const existingManaged = managedBackends.get(backendId);
-            if (existingManaged) {
-              existingManaged.boundProviderSignature = channelSignatureFor(backendId, nextBinding);
-            }
             pushAccounts();
             pushProviders();
+            pushBackends();
             if (existingManaged || needsSlotSwitch) {
               void enqueueBackendTransition(async () => {
                 if (managedBackends.has(backendId)) {
@@ -5691,23 +5799,28 @@ export function createHarnessHostRuntime(
             }
           }
         } else {
-          // 设置页切换：修改该智能体的全局默认渠道（供新会话与未显式绑定渠道的会话使用）
-          const nextChannels = setBackendChannelSetting(readBackendChannels(), backendId, nextBinding);
-          await writeSetting(undefined, 'backendChannels', nextChannels);
+          // 设置页 / 命令面板切换：修改该智能体的全局默认渠道，并同步更新当前活动标签的渠道绑定，
+          // 确保当前会话立即生效且退出重进后保持选中；其他已提交的历史会话仍保持各自独立绑定。
           const activeRef = activeSessionRefFor(backendId);
-          const activeHasExplicitSessionChannel = sessionChannels.hasExplicitBinding(backendId, activeRef);
+          if (activeRef.sessionId) {
+            sessionChannels.setSessionChannel(backendId, activeRef.sessionId, nextBinding);
+          } else if (activeRef.tabKey) {
+            sessionChannels.clearDraftTab(activeRef.tabKey);
+          }
+          const nextChannels = setBackendChannelSetting(readBackendChannels(), backendId, nextBinding);
           const existingManaged = managedBackends.get(backendId);
           if (existingManaged) {
             // 提前同步签名，避免 onDidChangeConfiguration 重复触发一次并行重启
-            existingManaged.boundProviderSignature = boundProviderSignatureFor(backendId);
+            existingManaged.boundProviderSignature = channelSignatureFor(backendId, nextBinding);
           }
+          await writeSetting(undefined, 'backendChannels', nextChannels);
           pushAccounts();
           pushProviders();
+          pushBackends();
           const needsSlotSwitch =
-            !activeHasExplicitSessionChannel &&
             nextBinding.mode === 'official' &&
             (lowerBackend === 'antigravity' || lowerBackend === 'codebuddy');
-          if (!activeHasExplicitSessionChannel && perSessionProcess) {
+          if (perSessionProcess) {
             if (needsSlotSwitch && lowerBackend === 'codebuddy' && nextBinding.mode === 'official') {
               const targetAccountId = nextBinding.accountId ?? systemAccountId(backendId);
               const sw = await switchCodebuddyCredentialSlot({
@@ -5719,14 +5832,15 @@ export function createHarnessHostRuntime(
               if (sw.activated) lastActiveCodebuddyAccountId = targetAccountId;
             }
             if (existingManaged) {
-              await existingManaged.backend.controller.onSessionChannelChanged?.();
+              existingManaged.boundProviderSignature = boundProviderSignatureFor(backendId);
+              await existingManaged.backend.controller.onSessionChannelChanged?.(activeRef.sessionId);
             }
             if (wasActiveBackend && active) {
               const snap = withUnifiedTabs(active.backend.controller.peekSnapshot?.() ?? active.backend.controller.snapshot());
               post({ type: 'session', payload: snap.session });
               post({ type: 'models', payload: snap.models });
             }
-          } else if (!activeHasExplicitSessionChannel && (existingManaged || needsSlotSwitch)) {
+          } else if (existingManaged || needsSlotSwitch) {
             void enqueueBackendTransition(async () => {
               // 先彻底停止旧账号的底层进程，再切换磁盘凭据槽位，防止退出中的旧进程回写旧账号 token 覆盖新槽位
               if (managedBackends.has(backendId)) {
@@ -5753,12 +5867,16 @@ export function createHarnessHostRuntime(
                 }
               }
               if (wasActiveBackend) {
-                await activateBackend(backendId, false);
+                await activateBackend(
+                  backendId,
+                  false,
+                  activeRef.sessionId ? { targetSessionId: activeRef.sessionId } : undefined,
+                );
               } else {
                 pushBackends();
               }
             });
-          } else if (!activeHasExplicitSessionChannel) {
+          } else {
             syncManagedBackendsForChannelChange(backendId);
           }
         }
@@ -6090,16 +6208,27 @@ export function createHarnessHostRuntime(
     if (message.type === 'fetchSkillMarket') {
       void (async () => {
         const seq = ++skillMarketSeq;
+        const sort = message.payload.sort ?? skillMarket?.sort ?? 'all-time';
+        const page = message.payload.page ?? 0;
+        const query = message.payload.query?.trim() || undefined;
+        const isAppendPage = !query && page > 0 && skillMarket?.source === 'online' && (skillMarket.sort ?? 'all-time') === sort;
+        const baseItems = isAppendPage ? (skillMarket?.items ?? []) : (skillMarket?.items ?? []);
         skillMarket = {
-          items: skillMarket?.items ?? [],
+          items: baseItems,
           source: skillMarket?.source ?? 'fallback',
           loading: true,
-          ...(message.payload.query ? { query: message.payload.query } : {}),
+          sort,
+          page: isAppendPage ? (skillMarket?.page ?? 0) : page,
+          ...(query ? { query } : {}),
+          ...(skillMarket?.total !== undefined && isAppendPage ? { total: skillMarket.total } : {}),
+          ...(skillMarket?.hasMore !== undefined && isAppendPage ? { hasMore: skillMarket.hasMore } : {}),
           ...(skillMarket?.updatedAt ? { updatedAt: skillMarket.updatedAt } : {}),
         };
         pushExtensions();
         const next = await fetchOnlineSkillMarket({
-          query: message.payload.query,
+          query,
+          sort,
+          page,
           force: message.payload.force,
           getHttpProxy: () => platform.settings.getHttpProxy(),
         });
@@ -6107,8 +6236,44 @@ export function createHarnessHostRuntime(
         if (next.source === 'fallback' && next.error) {
           log(`在线技能市场请求失败，已回退离线精选：${next.error}`);
         }
-        skillMarket = next;
+        if (isAppendPage && next.source === 'online') {
+          const seen = new Set(baseItems.map((item) => `${item.repo.toLowerCase()}:${(item.skillId ?? item.name).toLowerCase()}`));
+          const appended = [...baseItems];
+          for (const item of next.items) {
+            const key = `${item.repo.toLowerCase()}:${(item.skillId ?? item.name).toLowerCase()}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            appended.push(item);
+          }
+          skillMarket = {
+            ...next,
+            items: appended,
+          };
+        } else if (isAppendPage && next.source === 'fallback') {
+          skillMarket = {
+            items: baseItems,
+            source: 'online',
+            sort,
+            page: skillMarket?.page ?? 0,
+            ...(skillMarket?.total !== undefined ? { total: skillMarket.total } : {}),
+            hasMore: false,
+            ...(skillMarket?.updatedAt ? { updatedAt: skillMarket.updatedAt } : {}),
+            ...(next.error ? { error: next.error } : {}),
+          };
+        } else {
+          skillMarket = next;
+        }
         pushExtensions();
+      })();
+      return;
+    }
+    if (message.type === 'fetchSkillMarketDetail') {
+      void (async () => {
+        const detail = await fetchSkillMarketDetail({
+          ...message.payload,
+          getHttpProxy: () => platform.settings.getHttpProxy(),
+        });
+        post({ type: 'skillMarketDetail', payload: detail });
       })();
       return;
     }
@@ -6134,6 +6299,16 @@ export function createHarnessHostRuntime(
         }
         mcpMarket = next;
         pushExtensions();
+      })();
+      return;
+    }
+    if (message.type === 'fetchMcpMarketDetail') {
+      void (async () => {
+        const detail = await fetchMcpMarketDetail({
+          ...message.payload,
+          getHttpProxy: () => platform.settings.getHttpProxy(),
+        });
+        post({ type: 'mcpMarketDetail', payload: detail });
       })();
       return;
     }
@@ -6193,10 +6368,27 @@ export function createHarnessHostRuntime(
       return;
     }
     if (message.type === 'openProject') {
+      const ctx = clientRequestContext.getStore();
+      const isMobileClient = ctx?.surface === 'mobile-web';
+      const isNonOwnerRemote = isMobileClient && ctx?.scope !== 'owner';
       void (async () => {
         const targetPath = normalizeProjectPath(message.payload.path) || message.payload.path;
         const matching = folders().find((f) => (normalizeProjectPath(f.path) || f.path) === targetPath);
-        if (message.payload.inPlace || matching) {
+        if (isNonOwnerRemote) {
+          const knownPaths = new Set<string>([
+            normalizeProjectPath(workspacePath) || workspacePath,
+            ...folders().map((f) => normalizeProjectPath(f.path) || f.path),
+            ...readRecentProjects().map((r) => normalizeProjectPath(r.path) || r.path),
+          ]);
+          if (!knownPaths.has(targetPath)) {
+            post({
+              type: 'toast',
+              payload: { level: 'error', text: t('project.remoteSwitchNotAllowed') },
+            });
+            return;
+          }
+        }
+        if (message.payload.inPlace || matching || isMobileClient) {
           await switchWorkspace(matching ? (normalizeProjectPath(matching.path) || matching.path) : targetPath);
         } else {
           await saveRecentProjectPath(targetPath);

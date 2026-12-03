@@ -275,6 +275,51 @@ describe('ACP 模式切换', () => {
     expect(c.snapshot().permissions.current).toBe('auto');
     c.dispose();
   });
+
+  it('ACP 代理静默推送 config_option_update / current_mode_update(default) 或切换模型时，不把已选权限跳回 default', async () => {
+    const { c } = setup();
+    const link = fakeLink();
+    c.setLink(link, { authMethods: [] });
+    await flush();
+
+    // 用户显式切到 acceptEdits（或 bypassPermissions）
+    await c.handle({ type: 'selectPermission', payload: { preset: 'bypassPermissions', confirmed: true } });
+    await flush();
+    expect(c.snapshot().permissions.current).toBe('bypassPermissions');
+
+    const sid = c.snapshot().session.id ?? 's1';
+    // 代理在用户什么都没动的情况下推送 config_option_update 把 mode 写成 default
+    c.onSessionUpdate({
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: [
+          {
+            id: 'mode',
+            category: 'mode',
+            currentValue: 'default',
+            options: [
+              { value: 'default', name: 'Default' },
+              { value: 'bypassPermissions', name: 'Bypass Permissions' },
+              { value: 'plan', name: 'Plan' },
+            ],
+          },
+        ],
+      },
+    });
+    await flush();
+    expect(c.snapshot().permissions.current).toBe('bypassPermissions');
+
+    // 代理再静默推送 current_mode_update=default 时同样不能回退
+    c.onSessionUpdate({
+      sessionId: sid,
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+    });
+    await flush();
+    expect(c.snapshot().permissions.current).toBe('bypassPermissions');
+
+    c.dispose();
+  });
 });
 
 describe('ACP 发送', () => {

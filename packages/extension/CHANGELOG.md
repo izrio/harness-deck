@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 0.22.0
+
+### 中文
+
+- **在线技能市场直连 `skills.sh` 并支持查看详情**：实时对接 `https://www.skills.sh/` 榜单（总榜 / 24h 趋势 / 热门飙升）、分页加载与模糊检索；点击技能卡片可查看完整 `SKILL.md` 文档（自动兼容自定义目录发现与页面回退）、安装命令、`skills.sh` 与源码链接并一键安装。
+- **在线 MCP 市场直连 `mcpmarket.com/zh` 并支持查看详情**：实时拉取 `https://mcpmarket.com/zh` 热门 MCP 列表（含 GitHub Star 与 NPM 包信息）；点击卡片可查看工具能力列表、GitHub `README.md` 文档、自动提取的启动配置与外链，并支持直接安装或预填配置。
+- **会话过期策略、定时任务编辑与移动端项目切换**：设置页新增会话过期策略（默认 7 天，自动隐藏超期历史会话）；任务看板已创建的任务与定时计划支持再次编辑；移动端远程网页支持原地切换项目。
+- **多会话隔离、权限防回跳与账号记忆**：新建会话切换项目不再停止已有标签页的运行中会话；修复对话过程中权限模式偶发自动回跳回 `default` 的问题（覆盖 Claude Code / CodeBuddy / ACP / Codex）；重启后默认恢复上次选中的账号，同时保持历史会话渠道隔离。
+- **运行时排序与服务商视觉升级**：全系统运行时顺序统一将 Claude Code、Codex 置顶排在第一、第二位；服务商预设全面换用各厂商官网离线品牌图标（火山方舟、智谱 GLM、阿里云百炼、Kimi、MiniMax、CLIProxyAPI、豆包），并将「给哪些 Agent 用」改为紧凑图标多选组件（悬停展示不可用原因与绑定信息）。
+
+### English
+
+- **Live `skills.sh` Marketplace & Skill Detail Modal**: Connected directly to `https://www.skills.sh/` leaderboards (All Time / Trending / Hot), pagination, and fuzzy search; clicking any skill card opens a full detail dialog rendering `SKILL.md` (with automatic GitHub tree discovery and `skills.sh` page fallback), CLI install command, external links, and one-click install.
+- **Live `mcpmarket.com/zh` Marketplace & Server Detail Modal**: Connected directly to `https://mcpmarket.com/zh` popular MCP listings (with GitHub stars and NPM metadata); clicking any server card opens a detail dialog displaying MCP tool capabilities, GitHub `README.md`, auto-extracted `mcpServers` launch config, external links, and install/configure actions.
+- **Session Expiration Policy, Scheduled Task Editing & Mobile Project Switching**: Added configurable session expiration policy (default 7 days) to keep session lists tidy; added editing support for existing Kanban tasks and scheduled plans; enabled in-place project switching on the mobile remote web client.
+- **Session Isolation, Permission Mode Stability & Last-Account Persistence**: Switching projects in a new session no longer stops active sessions in other tabs; fixed permission modes unexpectedly reverting to `default` across Claude Code, CodeBuddy, ACP, and Codex; persisted the last-selected account across restarts while keeping historical sessions isolated.
+- **Runtime Ordering & Provider Visual Polish**: Placed Claude Code and Codex first and second across all runtime selectors; replaced provider preset icons with authentic official vendor brand assets (Volcengine Ark, Zhipu GLM, Aliyun Bailian, Kimi, MiniMax, CLIProxyAPI, Doubao) and upgraded the provider Agent binding picker to the compact icon multi-select component with hover tooltips.
+
 ## 0.21.0
 
 ### 中文

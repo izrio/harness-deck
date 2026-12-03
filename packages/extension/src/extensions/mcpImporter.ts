@@ -559,6 +559,16 @@ export async function scanAgentMcpConfigs(options: ScanMcpConfigsOptions = {}): 
   const existingIds = options.existingIds ?? new Set<string>();
 
   const probes: SourceProbe[] = [
+    // Claude Code
+    { agentId: 'claude', agentName: 'Claude Code', path: join(home, '.claude.json') },
+    { agentId: 'claude', agentName: 'Claude Code', path: join(home, '.claude', 'mcp.json') },
+    { agentId: 'claude', agentName: 'Claude Code', path: join(home, '.claude', 'settings.json') },
+    ...(ws ? [{ agentId: 'claude', agentName: 'Claude Code', path: join(ws, '.mcp.json') }] : []),
+
+    // Codex
+    { agentId: 'codex', agentName: 'Codex', path: join(home, '.codex', 'config.toml') },
+    ...(ws ? [{ agentId: 'codex', agentName: 'Codex', path: join(ws, '.codex', 'config.toml') }] : []),
+
     // DeepSeek (dsh)
     { agentId: 'dsh', agentName: 'DeepSeek', path: join(dshHome, 'mcp-manager.json') },
     { agentId: 'dsh', agentName: 'DeepSeek', path: join(dshHome, 'mcp.json') },
@@ -570,12 +580,6 @@ export async function scanAgentMcpConfigs(options: ScanMcpConfigsOptions = {}): 
           { agentId: 'dsh', agentName: 'DeepSeek', path: join(ws, '.dsh', 'dshmm', 'mcp.json') },
         ]
       : []),
-
-    // Claude Code
-    { agentId: 'claude', agentName: 'Claude Code', path: join(home, '.claude.json') },
-    { agentId: 'claude', agentName: 'Claude Code', path: join(home, '.claude', 'mcp.json') },
-    { agentId: 'claude', agentName: 'Claude Code', path: join(home, '.claude', 'settings.json') },
-    ...(ws ? [{ agentId: 'claude', agentName: 'Claude Code', path: join(ws, '.mcp.json') }] : []),
 
     // Pi / oh-my-pi
     { agentId: 'pi', agentName: 'Pi', path: join(home, '.pi', 'agent', 'mcp.json') },
@@ -597,10 +601,6 @@ export async function scanAgentMcpConfigs(options: ScanMcpConfigsOptions = {}): 
           { agentId: 'codebuddy', agentName: 'CodeBuddy', path: join(ws, '.codebuddy', 'mcp.json') },
         ]
       : []),
-
-    // Codex
-    { agentId: 'codex', agentName: 'Codex', path: join(home, '.codex', 'config.toml') },
-    ...(ws ? [{ agentId: 'codex', agentName: 'Codex', path: join(ws, '.codex', 'config.toml') }] : []),
 
     // Gemini CLI
     { agentId: 'gemini', agentName: 'Gemini CLI', path: join(home, '.gemini', 'settings.json') },

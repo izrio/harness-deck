@@ -4,10 +4,9 @@
  * 将 API Key 安全保存在本机 SecretStorage，并支持一键绑定到底层 CLI Agent 与工作台智能体预设。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { PROVIDER_PRESETS, backendProtocolCapability, isProviderReadyForBackend, parseEffortsInput, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderProtocol, type ProviderView } from '@harness-deck/shared';
+import { PROVIDER_PRESETS, isProviderReadyForBackend, parseEffortsInput, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import type { MessageKey } from '../../i18n.ts';
 import { SettingsSection } from './SettingsSection.tsx';
 import { useT } from '../../i18n.ts';
 import { setProtocolGatewayLocal, useView } from '../../store.ts';
@@ -331,33 +330,6 @@ export function ProviderSettings() {
     return out;
   }, [editor]);
 
-  const compatibilitySummary = useMemo(() => {
-    if (!editor) return { missingHints: [] as string[], accountOnlyNames: [] as string[] };
-    const urls = {
-      anthropicUrl: editor.anthropicUrl,
-      openaiChatUrl: editor.openaiChatUrl,
-      openaiResponsesUrl: editor.openaiResponsesUrl,
-      convertOpenaiToAnthropic: editor.convertOpenaiToAnthropic,
-    };
-    const gatewayOpts = { protocolGatewayEnabled: protocolGatewayEnabled || editor.convertOpenaiToAnthropic };
-    const missingHints: string[] = [];
-    const accountOnlyNames: string[] = [];
-    const protocolLabel = (p: ProviderProtocol) => t(`settings.providers.protocol.${p}` as MessageKey);
-
-    for (const backend of backends) {
-      const cap = backendProtocolCapability(backend);
-      if (cap.kind === 'account-only') {
-        accountOnlyNames.push(backend.name);
-        continue;
-      }
-      if (!isProviderReadyForBackend(urls, backend, gatewayOpts)) {
-        const joined = cap.protocols.map(protocolLabel).join(t('settings.providers.protocolOr'));
-        missingHints.push(`${backend.name}（${joined}）`);
-      }
-    }
-    return { missingHints, accountOnlyNames };
-  }, [editor, backends, protocolGatewayEnabled, t]);
-
   const toggleProtocolGateway = (checked: boolean) => {
     setProtocolGatewayLocal(checked);
     postToHost({ type: 'setProtocolGateway', payload: { enabled: checked } });
@@ -449,7 +421,7 @@ export function ProviderSettings() {
 
       {/* 服务商新增 / 编辑弹窗 */}
       {editor ? (
-        <ProviderEditorForm locale={locale} protocolGatewayEnabled={protocolGatewayEnabled} backends={backends} workbenchAgents={workbenchAgents} editor={editor} setEditor={setEditor} detailsOpen={detailsOpen} setDetailsOpen={setDetailsOpen} batchOpen={batchOpen} setBatchOpen={setBatchOpen} batchText={batchText} setBatchText={setBatchText} formError={formError} pendingFetchId={pendingFetchId} fetchError={fetchError} boundOwnerByBackend={boundOwnerByBackend} boundOwnerByWbAgent={boundOwnerByWbAgent} closeEditor={closeEditor} selectPreset={selectPreset} updateModelRow={updateModelRow} addModelRow={addModelRow} removeModelRow={removeModelRow} applyBatchPaste={applyBatchPaste} triggerFetchModels={triggerFetchModels} toggleBackendBind={toggleBackendBind} toggleWbAgentBind={toggleWbAgentBind} saveProvider={saveProvider} validModelOptions={validModelOptions} compatibilitySummary={compatibilitySummary} hasAnyUrl={hasAnyUrl} />
+        <ProviderEditorForm locale={locale} protocolGatewayEnabled={protocolGatewayEnabled} backends={backends} workbenchAgents={workbenchAgents} editor={editor} setEditor={setEditor} detailsOpen={detailsOpen} setDetailsOpen={setDetailsOpen} batchOpen={batchOpen} setBatchOpen={setBatchOpen} batchText={batchText} setBatchText={setBatchText} formError={formError} pendingFetchId={pendingFetchId} fetchError={fetchError} boundOwnerByBackend={boundOwnerByBackend} boundOwnerByWbAgent={boundOwnerByWbAgent} closeEditor={closeEditor} selectPreset={selectPreset} updateModelRow={updateModelRow} addModelRow={addModelRow} removeModelRow={removeModelRow} applyBatchPaste={applyBatchPaste} triggerFetchModels={triggerFetchModels} toggleBackendBind={toggleBackendBind} toggleWbAgentBind={toggleWbAgentBind} saveProvider={saveProvider} validModelOptions={validModelOptions} hasAnyUrl={hasAnyUrl} />
       ) : null}
 
       <GatewayLogsDialog open={logsOpen} logs={gatewayLogs} onOpenChange={setLogsOpen} />

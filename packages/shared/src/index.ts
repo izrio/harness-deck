@@ -71,7 +71,9 @@ export type {
   InstalledSkillView,
   SkillImportCandidate,
   SkillMarketCategory,
+  SkillMarketDetail,
   SkillMarketItem,
+  SkillMarketSort,
   SkillMarketState,
   Item,
   KanbanTask,
@@ -80,6 +82,7 @@ export type {
   MarkdownPreviewData,
   McpImportCandidate,
   McpMarketCategory,
+  McpMarketDetail,
   McpMarketItem,
   McpMarketState,
   McpServerConfig,
@@ -192,3 +195,13 @@ export {
 } from './providers.ts';
 export { backendCapabilities, type BackendCapabilityInput } from './capabilities.ts';
 export { deriveTurns } from './turns.ts';
+export {
+  DEFAULT_SESSION_EXPIRATION_DAYS,
+  MAX_SESSION_EXPIRATION_DAYS,
+  SESSION_EXPIRATION_DAY_MS,
+  SESSION_EXPIRATION_PRESETS,
+  filterUnexpiredSessions,
+  isSessionExpired,
+  normalizeSessionExpirationDays,
+  type ExpirableSessionLike,
+} from './sessionExpiration.ts';

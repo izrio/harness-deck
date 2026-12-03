@@ -128,6 +128,10 @@ export interface CodebuddyControllerOptions extends ControllerHostOptions {
   readonly savePreferredModel?: (preferred: CodebuddyPreferredModel) => void;
   readonly loadSessionModels?: () => Readonly<Record<string, CodebuddyPreferredModel>> | undefined;
   readonly saveSessionModels?: (models: Readonly<Record<string, CodebuddyPreferredModel>>) => void;
+  readonly loadPreferredPermission?: () => string | undefined;
+  readonly savePreferredPermission?: (mode: string) => void;
+  readonly loadSessionPermissions?: () => Readonly<Record<string, string>> | undefined;
+  readonly saveSessionPermissions?: (modes: Readonly<Record<string, string>>) => void;
   readonly loadOpenTabs?: () => readonly string[] | undefined;
   readonly saveOpenTabs?: (sessionIds: readonly string[]) => void;
   readonly codebuddyConfigDir?: (sessionId?: string) => string | undefined;
@@ -210,6 +214,8 @@ export class CodebuddyController implements ChatBackendController {
   private workspacePath: string;
   private readonly projections = new Map<string, CodebuddySessionProjection>();
   private readonly links = new Map<string, CodebuddyLink>();
+  /** 每个会话启动或创建时绑定的工作区目录，供跨项目后台运行态上报使用。 */
+  private readonly sessionCwds = new Map<string, string>();
   private readonly historyLoaded = new Set<string>();
   private readonly loading = new Set<string>();
   private diskSessions: CodebuddyDiskSession[] = [];
@@ -219,6 +225,7 @@ export class CodebuddyController implements ChatBackendController {
   private draftCounter = 0;
   private selectedModel: CodebuddyPreferredModel | undefined;
   private readonly sessionModels = new Map<string, CodebuddyPreferredModel>();
+  private readonly sessionModes = new Map<string, string>();
   private readonly linkProviderSigs = new Map<string, string>();
   private draftMode = 'auto';
   /** 回复进行中用户切换的权限模式，延后到下一轮发送前生效。 */
@@ -243,6 +250,18 @@ export class CodebuddyController implements ChatBackendController {
       for (const [sid, model] of Object.entries(restoredSessionModels)) {
         if (sid && !sid.startsWith('pending:') && model?.provider && model?.model) {
           this.sessionModels.set(sid, model);
+        }
+      }
+    }
+    const savedPreferredPermission = options.loadPreferredPermission?.();
+    if (savedPreferredPermission && CODEBUDDY_MODES.some((m) => m.id === savedPreferredPermission)) {
+      this.draftMode = savedPreferredPermission;
+    }
+    const restoredSessionModes = options.loadSessionPermissions?.();
+    if (restoredSessionModes) {
+      for (const [sid, savedMode] of Object.entries(restoredSessionModes)) {
+        if (sid && !sid.startsWith('pending:') && CODEBUDDY_MODES.some((m) => m.id === savedMode)) {
+          this.sessionModes.set(sid, savedMode);
         }
       }
     }
@@ -341,6 +360,8 @@ export class CodebuddyController implements ChatBackendController {
         void link.dispose();
       }
       this.links.clear();
+      this.linkProviderSigs.clear();
+      this.sessionCwds.clear();
       this.interactions.clear();
     }
     this.spawner = spawner;
@@ -426,12 +447,24 @@ export class CodebuddyController implements ChatBackendController {
         byId.set(s.id, {
           id: s.id,
           title: s.title,
-          cwd: '',
+          cwd: this.sessionCwds.get(s.id) ?? '',
           updatedAt: s.updatedAt,
           running: this.projections.get(s.id)?.running ?? false,
           ...(waiting.has(s.id) ? { needsAttention: true } : {}),
         });
       }
+    }
+    for (const [id, proj] of this.projections) {
+      if (byId.has(id) || id.startsWith('pending:')) continue;
+      if (!proj.running && !waiting.has(id) && !this.links.has(id)) continue;
+      byId.set(id, {
+        id,
+        title: this.titleOf(id),
+        cwd: this.sessionCwds.get(id) ?? '',
+        updatedAt: Date.now(),
+        running: proj.running,
+        ...(waiting.has(id) ? { needsAttention: true } : {}),
+      });
     }
     return [...byId.values()].filter((s) => !this.options.isHiddenSession?.(s.id));
   }
@@ -516,6 +549,13 @@ export class CodebuddyController implements ChatBackendController {
     this.options.saveSessionModels(out);
   }
 
+  private persistSessionModes(): void {
+    if (!this.options.saveSessionPermissions) return;
+    const entries = [...this.sessionModes.entries()].filter(([sid]) => !sid.startsWith('pending:'));
+    const trimmed = entries.length > 200 ? entries.slice(-200) : entries;
+    this.options.saveSessionPermissions(Object.fromEntries(trimmed));
+  }
+
   isSessionRunning(sessionId?: string): boolean {
     const key = sessionId ?? this.activeId;
     if (!key) return false;
@@ -574,17 +614,11 @@ export class CodebuddyController implements ChatBackendController {
 
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
-    for (const link of this.links.values()) void link.dispose();
-    this.links.clear();
+    // 新会话切换项目与其他标签完全隔离：保留其他标签正在运行或存活的子进程、投影与待审批交互
     this.workspacePath = path;
     this.editorContext.clearPinned();
-    this.interactions.clear();
     this.stored = [...(this.options.loadSessions() ?? [])].filter((s) => !s.id.startsWith('pending:'));
-    this.diskSessions = [];
-    this.historyLoaded.clear();
-    this.loading.clear();
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
-    this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.spawner) {
       void this.refreshDiskSessions();
@@ -863,6 +897,11 @@ export class CodebuddyController implements ChatBackendController {
       this.links.delete(oldKey);
       this.links.set(realSessionId, link);
     }
+    const cwd = this.sessionCwds.get(oldKey);
+    if (cwd) {
+      this.sessionCwds.delete(oldKey);
+      this.sessionCwds.set(realSessionId, cwd);
+    }
     const linkSig = this.linkProviderSigs.get(oldKey);
     if (linkSig !== undefined) {
       this.linkProviderSigs.delete(oldKey);
@@ -875,6 +914,14 @@ export class CodebuddyController implements ChatBackendController {
         this.sessionModels.set(realSessionId, sessionModel);
       }
       this.persistSessionModels();
+    }
+    const sessionMode = this.sessionModes.get(oldKey) ?? projection?.mode;
+    if (sessionMode) {
+      this.sessionModes.delete(oldKey);
+      if (!this.sessionModes.has(realSessionId)) {
+        this.sessionModes.set(realSessionId, sessionMode);
+      }
+      this.persistSessionModes();
     }
     const queue = this.queues.get(oldKey);
     if (queue) {
@@ -918,7 +965,13 @@ export class CodebuddyController implements ChatBackendController {
     const chosenModel = modelState.current?.model;
     const chosenEffort = modelState.current?.reasoningEffort;
     const projection = this.projectionFor(currentKey);
-    const mode = projection.mode ?? this.draftMode;
+    const mode = projection.mode ?? this.sessionModes.get(currentKey) ?? this.draftMode;
+    // 启动前先锁定当前会话期望权限，避免恢复旧会话或 bypassPermissions(--permission-mode default) 收到 system.init 时被回退成 default
+    projection.mode = mode;
+    if (!this.sessionModes.has(currentKey)) {
+      this.sessionModes.set(currentKey, mode);
+      if (!currentKey.startsWith('pending:')) this.persistSessionModes();
+    }
     // bypassPermissions 通过客户端拦截器立即放行 can_use_tool，避免 HIGH/CRITICAL 或环境差异下仍拦截
     const cliMode = mode === 'bypassPermissions' ? 'default' : mode;
     const spawnProviderSig = this.boundProviderSig(currentKey);
@@ -1017,6 +1070,7 @@ export class CodebuddyController implements ChatBackendController {
     if (link.running) {
       this.links.set(currentKey, link);
       this.linkProviderSigs.set(currentKey, spawnProviderSig);
+      this.sessionCwds.set(currentKey, this.workspacePath);
     }
     // 发送 initialize 获取最新模型和命令列表（不阻塞错误）
     const initResp = await link
@@ -1089,6 +1143,7 @@ export class CodebuddyController implements ChatBackendController {
       const proj = this.projectionFor(sessionKey);
       proj.title = (prompt || t('acp.image')).replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE);
       proj.mode = this.draftMode;
+      this.sessionModes.set(sessionKey, this.draftMode);
     } else if (!this.sessionModels.has(sessionKey)) {
       const snapModel = this.buildModelState(sessionKey).current;
       if (snapModel) {
@@ -1330,7 +1385,11 @@ export class CodebuddyController implements ChatBackendController {
 
   private currentMode(): string {
     return (
-      (this.activeId ? (this.pendingModes.get(this.activeId) ?? this.projections.get(this.activeId)?.mode) : undefined) ??
+      (this.activeId
+        ? (this.pendingModes.get(this.activeId) ??
+          this.projections.get(this.activeId)?.mode ??
+          this.sessionModes.get(this.activeId))
+        : undefined) ??
       this.draftMode
     );
   }
@@ -1351,7 +1410,10 @@ export class CodebuddyController implements ChatBackendController {
       }
     }
     this.draftMode = mode;
+    this.options.savePreferredPermission?.(mode);
     if (this.activeId) {
+      this.sessionModes.set(this.activeId, mode);
+      if (!this.activeId.startsWith('pending:')) this.persistSessionModes();
       const projection = this.projectionFor(this.activeId);
       if (projection.running) {
         // 正在回复中：延后到下一轮发送前再通知底层，不打断当前回合

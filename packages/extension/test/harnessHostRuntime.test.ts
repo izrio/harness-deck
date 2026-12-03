@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WebSocket } from 'ws';
 import type { HostSnapshot, HostToWebview, RuntimeStatus } from '@harness-deck/shared';
 import { accountSlotSecretKey, systemAccountId } from '../src/accounts/AccountStore.ts';
 import { antigravityPrimaryTokenPath } from '../src/accounts/AccountIsolation.ts';
@@ -307,6 +308,8 @@ function createFakeBackendFactory() {
       snapshot: () => ({
         ...currentSnapshot,
         backends: host.controllerOptions().backends?.() ?? currentSnapshot.backends,
+        ...(host.controllerOptions().preferences ? { preferences: host.controllerOptions().preferences!() } : {}),
+        ...(host.controllerOptions().workbenchState ? { workbench: host.controllerOptions().workbenchState!() } : {}),
       }),
       peekSnapshot: () => ({
         ...currentSnapshot,
@@ -318,7 +321,12 @@ function createFakeBackendFactory() {
       workspaceChanged: () => undefined,
       localeChanged: () => undefined,
       appearanceChanged: () => undefined,
-      preferencesChanged: () => undefined,
+      preferencesChanged: () => {
+        const next = host.controllerOptions().preferences?.();
+        if (next) {
+          host.controllerOptions().post({ type: 'preferences', payload: next });
+        }
+      },
       backendsChanged: () => {
         const next = host.controllerOptions().backends?.();
         if (next) {
@@ -1268,5 +1276,376 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
 
     clearAntigravityQuotaCache();
     await rm(home, { recursive: true, force: true });
+  });
+
+  it('默认应用 7 天会话过期策略过滤 sessions 与 sessionGroups，并在设置修改后实时更新与恢复', async () => {
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const env = createFakePlatform();
+    const factory = createFakeBackendFactory();
+
+    const runtime = createHarnessHostRuntime(env.platform, {
+      createBackend: factory.createBackend,
+    });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const activeInst = factory.created[0]!;
+    env.posted.length = 0;
+    activeInst.emitSnapshot({
+      sessions: [
+        { id: 'sess-recent', title: '近期会话', updatedAt: now - 2 * DAY, running: false },
+        { id: 'sess-expired', title: '12天前会话', updatedAt: now - 12 * DAY, running: false },
+        { id: 'sess-active-old', title: '12天前但正在查看', updatedAt: now - 12 * DAY, running: false },
+      ],
+      session: {
+        id: 'sess-active-old',
+        title: '12天前但正在查看',
+        running: false,
+        hasOlder: false,
+        loadingOlder: false,
+        sync: 'idle',
+      },
+    });
+    activeInst.postDirect({ type: 'snapshot', payload: activeInst.backend.controller.snapshot() });
+    await flushAsync();
+
+    // 1. 首次快照：默认 sessionExpirationDays=7，sess-expired 被过滤，近期和正在查看的保留
+    const initSnap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(initSnap?.type).toBe('snapshot');
+    if (initSnap?.type === 'snapshot') {
+      expect(initSnap.payload.preferences?.sessionExpirationDays).toBe(7);
+      expect(initSnap.payload.sessions.map((s) => s.id)).toEqual(['sess-recent', 'sess-active-old']);
+      const groupIds = (initSnap.payload.workbench?.sessionGroups ?? []).flatMap((g) => g.sessions.map((s) => s.id));
+      expect(groupIds).toContain('sess-recent');
+      expect(groupIds).toContain('sess-active-old');
+      expect(groupIds).not.toContain('sess-expired');
+    }
+
+    // 2. 通过 setPreferences 设为 30 天：立刻推送更新后的 preferences、sessions 与 workbench（恢复展示 sess-expired）
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'setPreferences', payload: { sessionExpirationDays: 30 } });
+    await flushAsync();
+
+    expect(env.settings.get<number>('sessions.expirationDays', 7)).toBe(30);
+    const prefsMsg = [...env.posted].reverse().find((m) => m.type === 'preferences');
+    expect(prefsMsg?.type === 'preferences' && prefsMsg.payload.sessionExpirationDays).toBe(30);
+
+    const sessionsMsg = [...env.posted].reverse().find((m) => m.type === 'sessions');
+    expect(sessionsMsg?.type).toBe('sessions');
+    if (sessionsMsg?.type === 'sessions') {
+      expect(sessionsMsg.payload.map((s) => s.id)).toEqual(['sess-recent', 'sess-expired', 'sess-active-old']);
+    }
+    const wbMsg = [...env.posted].reverse().find((m) => m.type === 'workbench');
+    expect(wbMsg?.type).toBe('workbench');
+    if (wbMsg?.type === 'workbench') {
+      const groupIds = wbMsg.payload.sessionGroups.flatMap((g) => g.sessions.map((s) => s.id));
+      expect(groupIds).toContain('sess-expired');
+    }
+
+    // 3. 改回默认 7 天：设置恢复默认（undefined）且 sess-expired 再次从列表隐藏
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'setPreferences', payload: { sessionExpirationDays: 7 } });
+    await flushAsync();
+
+    expect(env.settings.get<number>('sessions.expirationDays', 7)).toBe(7);
+    const sessionsAfterReset = [...env.posted].reverse().find((m) => m.type === 'sessions');
+    expect(sessionsAfterReset?.type).toBe('sessions');
+    if (sessionsAfterReset?.type === 'sessions') {
+      expect(sessionsAfterReset.payload.map((s) => s.id)).toEqual(['sess-recent', 'sess-active-old']);
+    }
+
+    // 4. 增量 sessions 消息同样应用过期过滤
+    env.posted.length = 0;
+    activeInst.postDirect({
+      type: 'sessions',
+      payload: [
+        { id: 'sess-recent', title: '近期会话', updatedAt: now - 2 * DAY, running: false },
+        { id: 'sess-expired', title: '12天前会话', updatedAt: now - 12 * DAY, running: false },
+      ],
+    });
+    await flushAsync();
+    const filteredPush = [...env.posted].reverse().find((m) => m.type === 'sessions');
+    expect(filteredPush?.type).toBe('sessions');
+    if (filteredPush?.type === 'sessions') {
+      expect(filteredPush.payload.map((s) => s.id)).toEqual(['sess-recent']);
+    }
+  });
+
+  it('移动端远程 operate 客户端支持就地切换宿主机已知项目，并拒绝未授权路径且不拉起桌面新窗口', async () => {
+    const openWindowCalls: string[] = [];
+    const env = createFakePlatform({
+      initialGlobalState: {
+        'harnessDeck.recentProjects': [
+          { path: '/repo/alpha', name: 'alpha', lastOpenedAt: 200 },
+          { path: '/repo/beta', name: 'beta', lastOpenedAt: 100 },
+        ],
+      },
+    });
+    env.platform.openProjectWindow = async (path: string) => {
+      openWindowCalls.push(path);
+    };
+    const factory = createFakeBackendFactory();
+
+    const runtime = createHarnessHostRuntime(env.platform, {
+      createBackend: factory.createBackend,
+      remoteBindHost: '127.0.0.1',
+      remotePort: 0,
+    });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    // 开启远程桥接并签发 operate 一次性配对码
+    const paired = await runtime.generateRemotePairing!({ routeKind: 'lan', scope: 'operate' });
+    expect(paired.running).toBe(true);
+    expect(paired.port).toBeTruthy();
+    const pairCode = paired.pairing?.url.split('#code=')[1];
+    expect(pairCode).toBeTruthy();
+
+    // 换取设备 Cookie 并建立移动端 WebSocket
+    const pairRes = await fetch(`http://127.0.0.1:${paired.port}/api/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: pairCode, deviceName: 'Test Phone' }),
+    });
+    expect(pairRes.status).toBe(200);
+    const cookie = pairRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+    expect(cookie).toContain('hd_device_session=');
+
+    const wsMessages: HostToWebview[] = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${paired.port}/ws`, {
+      headers: { Cookie: cookie, Origin: `http://127.0.0.1:${paired.port}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.on('message', (data) => {
+      wsMessages.push(JSON.parse(String(data)) as HostToWebview);
+    });
+
+    try {
+      // 1. 切换到已知最近项目 /repo/beta（即使未显式传 inPlace，移动端也强制就地切换）
+      ws.send(JSON.stringify({ type: 'openProject', payload: { path: '/repo/beta' } }));
+      await flushAsync(80);
+
+      expect(openWindowCalls).toEqual([]);
+      const switchedProjects = [...wsMessages].reverse().find((m) => m.type === 'projects');
+      expect(switchedProjects?.type).toBe('projects');
+      if (switchedProjects?.type === 'projects') {
+        expect(switchedProjects.payload.currentPath).toBe('/repo/beta');
+      }
+
+      // 2. 尝试切换到宿主机未知路径 /etc：被宿主拦截并推送错误提示，不改变当前项目
+      wsMessages.length = 0;
+      ws.send(JSON.stringify({ type: 'openProject', payload: { path: '/etc', inPlace: true } }));
+      await flushAsync(60);
+
+      expect(openWindowCalls).toEqual([]);
+      const blockedToast = wsMessages.find((m) => m.type === 'toast' && m.payload.level === 'error');
+      expect(blockedToast).toBeTruthy();
+      expect(wsMessages.some((m) => m.type === 'projects' && m.payload.currentPath === '/etc')).toBe(false);
+    } finally {
+      ws.close();
+    }
+  });
+
+  it('在项目 A 会话运行中新建会话并切换项目 B 时，项目 A 标签在顶部标签栏持续保持 running 状态而不被中断', async () => {
+    const env = createFakePlatform({
+      initialGlobalState: {
+        'harnessDeck.recentProjects': [
+          { path: '/repo/alpha', name: 'alpha', lastOpenedAt: 200 },
+          { path: '/repo/beta', name: 'beta', lastOpenedAt: 100 },
+        ],
+      },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, {
+      createBackend: factory.createBackend,
+    });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const inst = factory.created[0]!;
+    // 覆写 allWorkspaceSessions 模拟多项目后台运行中会话
+    inst.backend.controller.allWorkspaceSessions = () => [
+      {
+        id: 'sess-alpha-run',
+        title: 'Alpha 运行中任务',
+        cwd: '/repo/alpha',
+        updatedAt: Date.now(),
+        running: true,
+      },
+    ];
+    inst.observe({ sessionId: 'sess-alpha-run', title: 'Alpha 运行中任务', running: true });
+    await flushAsync();
+
+    // 新建空会话标签并切换到项目 beta
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'openProject', payload: { path: '/repo/beta', inPlace: true } });
+    await flushAsync();
+
+    const tabsPush = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    expect(tabsPush?.type).toBe('tabs');
+    if (tabsPush?.type === 'tabs') {
+      const alphaTab = tabsPush.payload.items.find((t) => t.sessionId === 'sess-alpha-run');
+      const activeTab = tabsPush.payload.items.find((t) => t.key === tabsPush.payload.active);
+      expect(alphaTab?.projectPath).toBe('/repo/alpha');
+      expect(alphaTab?.running).toBe(true);
+      expect(activeTab?.sessionId).toBeUndefined();
+      expect(activeTab?.projectPath).toBe('/repo/beta');
+    }
+  });
+
+  it('在对话输入框切换账号（scope=session）后退出重进，默认选中上次使用的账号且不影响已提交的历史会话', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'claude',
+        accounts: [{ id: 'claude-acc-2', backendId: 'claude', label: '账号 2', createdAt: 2 }],
+        backendChannels: { claude: { mode: 'official', accountId: systemAccountId('claude') } },
+      },
+    });
+    const factory1 = createFakeBackendFactory();
+    const runtime1 = createHarnessHostRuntime(env.platform, { createBackend: factory1.createBackend });
+    runtimes.push(runtime1);
+    await flushAsync();
+
+    // 历史会话 sess-1 在账号 1 下提交
+    const inst1 = factory1.created[0]!;
+    inst1.observe({ sessionId: 'sess-1', title: '旧会话', running: false });
+    await flushAsync();
+
+    // 新建空标签并在输入框切换到账号 2（scope: 'session'）
+    runtime1.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    const blankTabsMsg = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    const blankTabKey = blankTabsMsg?.type === 'tabs' ? blankTabsMsg.payload.active : undefined;
+    expect(blankTabKey).toBeTruthy();
+
+    runtime1.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: 'claude',
+        mode: 'official',
+        accountId: 'claude-acc-2',
+        scope: 'session',
+        ...(blankTabKey ? { tabKey: blankTabKey } : {}),
+      },
+    });
+    await flushAsync();
+
+    // 退出并重新进入宿主运行时
+    await runtime1.dispose();
+    env.posted.length = 0;
+
+    const factory2 = createFakeBackendFactory();
+    const runtime2 = createHarnessHostRuntime(env.platform, { createBackend: factory2.createBackend });
+    runtimes.push(runtime2);
+    await flushAsync();
+    runtime2.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    const snap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(snap?.type).toBe('snapshot');
+    if (snap?.type === 'snapshot') {
+      expect(snap.payload.session.channel).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+      expect(snap.payload.backends.items.find((b) => b.id === 'claude')?.activeChannel).toEqual({
+        mode: 'official',
+        accountId: 'claude-acc-2',
+      });
+    }
+    const accountsMsg = [...env.posted].reverse().find((m) => m.type === 'accounts');
+    expect(accountsMsg?.type).toBe('accounts');
+    if (accountsMsg?.type === 'accounts') {
+      expect(accountsMsg.payload.channels.claude).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+    }
+
+    // 切回历史会话 sess-1 仍保留其独立绑定的账号 1
+    const inst2 = factory2.created[0]!;
+    env.posted.length = 0;
+    runtime2.handleWebviewMessage({ type: 'switchSession', payload: { sessionId: 'sess-1' } });
+    await flushAsync();
+    inst2.postDirect({
+      type: 'session',
+      payload: { id: 'sess-1', title: '旧会话', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
+    });
+    await flushAsync();
+    const oldSessionPush = [...env.posted].reverse().find((m) => m.type === 'session');
+    expect(oldSessionPush?.type).toBe('session');
+    if (oldSessionPush?.type === 'session') {
+      expect(oldSessionPush.payload.channel).toEqual({ mode: 'official', accountId: systemAccountId('claude') });
+    }
+
+    // 再新建空会话时依然默认选中上次使用的账号 2
+    env.posted.length = 0;
+    runtime2.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    inst2.postDirect({
+      type: 'session',
+      payload: { title: '新会话', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
+    });
+    await flushAsync();
+    const newSessionPush = [...env.posted].reverse().find((m) => m.type === 'session');
+    expect(newSessionPush?.type).toBe('session');
+    if (newSessionPush?.type === 'session') {
+      expect(newSessionPush.payload.channel).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+    }
+  });
+
+  it('在设置页切换账号后，当前空闲活动会话立即生效且退出重进后依然保持选中该账号', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'claude',
+        accounts: [{ id: 'claude-acc-2', backendId: 'claude', label: '账号 2', createdAt: 2 }],
+        backendChannels: { claude: { mode: 'official', accountId: systemAccountId('claude') } },
+      },
+    });
+    const factory1 = createFakeBackendFactory();
+    const runtime1 = createHarnessHostRuntime(env.platform, { createBackend: factory1.createBackend });
+    runtimes.push(runtime1);
+    await flushAsync();
+
+    // 当前活动会话 sess-active 最初在账号 1 下自动固化了会话绑定
+    const inst1 = factory1.created[0]!;
+    inst1.observe({ sessionId: 'sess-active', title: '活动会话', running: false });
+    await flushAsync();
+
+    // 用户到设置页点击使用账号 2（全局 setBackendChannel，不带 scope）
+    env.posted.length = 0;
+    runtime1.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: { backendId: 'claude', mode: 'official', accountId: 'claude-acc-2' },
+    });
+    await flushAsync();
+
+    const liveSessionPush = [...env.posted].reverse().find((m) => m.type === 'session');
+    expect(liveSessionPush?.type).toBe('session');
+    if (liveSessionPush?.type === 'session') {
+      expect(liveSessionPush.payload.channel).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+    }
+
+    // 退出并重新进入：恢复该活动会话时依然保持账号 2
+    await runtime1.dispose();
+    env.posted.length = 0;
+
+    const factory2 = createFakeBackendFactory();
+    const runtime2 = createHarnessHostRuntime(env.platform, { createBackend: factory2.createBackend });
+    runtimes.push(runtime2);
+    await flushAsync();
+    runtime2.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    const snap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(snap?.type).toBe('snapshot');
+    if (snap?.type === 'snapshot') {
+      expect(snap.payload.session.channel).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+    }
+    const accountsMsg = [...env.posted].reverse().find((m) => m.type === 'accounts');
+    expect(accountsMsg?.type).toBe('accounts');
+    if (accountsMsg?.type === 'accounts') {
+      expect(accountsMsg.payload.channels.claude).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+    }
   });
 });

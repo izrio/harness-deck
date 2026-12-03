@@ -3,8 +3,14 @@
  * - GeneralSettings（会话 -> 会话）：去线留白，无分割线开关列表
  * - AdvancedSettings（其他 -> 运行时与诊断）：按语义拆分为「默认行为 / 可执行路径双列网格 / 快捷操作」，消除 10 行堆叠横线
  */
-import { useEffect, useState } from 'react';
-import type { AdvancedPreferences, PreferencesState } from '@harness-deck/shared';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  DEFAULT_SESSION_EXPIRATION_DAYS,
+  SESSION_EXPIRATION_PRESETS,
+  normalizeSessionExpirationDays,
+  type AdvancedPreferences,
+  type PreferencesState,
+} from '@harness-deck/shared';
 import { useT } from '../../i18n.ts';
 import { setPreferencesLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
@@ -29,6 +35,25 @@ const DEFAULT_ADVANCED: AdvancedPreferences = {
 export function GeneralSettings() {
   const t = useT();
   const preferences = useView((s) => s.preferences);
+  const expirationDays = normalizeSessionExpirationDays(preferences.sessionExpirationDays);
+
+  const expirationOptions = useMemo(() => {
+    const presetList: number[] = [...SESSION_EXPIRATION_PRESETS];
+    if (!presetList.includes(expirationDays)) {
+      const positive = presetList.filter((d) => d > 0);
+      positive.push(expirationDays);
+      positive.sort((a, b) => a - b);
+      return [...positive, 0];
+    }
+    return presetList;
+  }, [expirationDays]);
+
+  const formatExpirationLabel = (days: number): string => {
+    if (days <= 0) return t('settings.sessionExpiration.never');
+    if (days === DEFAULT_SESSION_EXPIRATION_DAYS) return t('settings.sessionExpiration.daysDefault', days);
+    if (days === 1) return t('settings.sessionExpiration.day', days);
+    return t('settings.sessionExpiration.days', days);
+  };
 
   const updatePref = (patch: Partial<PreferencesState>) => {
     setPreferencesLocal({ ...preferences, ...patch });
@@ -38,6 +63,35 @@ export function GeneralSettings() {
   return (
     <SettingsSection title={t('settings.session.title')} testId="settings-preferences">
       <div className="flex flex-col divide-y divide-line/55 px-4">
+        <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-5 text-ink">{t('settings.sessionExpiration')}</div>
+            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.sessionExpirationHint')}</div>
+          </div>
+          <div className="w-44 shrink-0">
+            <Select
+              value={String(expirationDays)}
+              onValueChange={(value) => updatePref({ sessionExpirationDays: Number(value) })}
+            >
+              <SelectTrigger
+                size="sm"
+                className="w-full"
+                data-testid="pref-session-expiration"
+                aria-label={t('settings.sessionExpiration')}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {expirationOptions.map((days) => (
+                  <SelectItem key={days} value={String(days)}>
+                    {formatExpirationLabel(days)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+
         <div className="flex items-center justify-between gap-6 py-3.5">
           <div className="min-w-0 flex-1">
             <div className="text-[13px] leading-5 text-ink">{t('settings.includeActiveEditor')}</div>
@@ -164,6 +218,36 @@ export function AdvancedSettings() {
       {/* 2. 可执行文件路径（双列网格浅底卡片） */}
       <section className="grid grid-cols-1 gap-x-5 gap-y-4 rounded-2xl bg-field/55 p-5 sm:grid-cols-2 dark:bg-surface/65">
         <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.claudePath')}</span>
+          <Input
+            size="sm"
+            data-testid="adv-claude-path"
+            className="font-mono text-[12px]"
+            disabled={isMobileRemote}
+            value={claudePath}
+            placeholder={t('settings.advanced.claudePathPlaceholder')}
+            onChange={(e) => setClaudePath(e.target.value)}
+            onBlur={() => claudePath.trim() !== (advanced.claudePath ?? '') && updateAdvanced({ claudePath: claudePath.trim() })}
+            onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ claudePath: claudePath.trim() })}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.codexPath')}</span>
+          <Input
+            size="sm"
+            data-testid="adv-codex-path"
+            className="font-mono text-[12px]"
+            disabled={isMobileRemote}
+            value={codexPath}
+            placeholder={t('settings.advanced.codexPathPlaceholder')}
+            onChange={(e) => setCodexPath(e.target.value)}
+            onBlur={() => codexPath.trim() !== (advanced.codexPath ?? '') && updateAdvanced({ codexPath: codexPath.trim() })}
+            onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ codexPath: codexPath.trim() })}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5">
           <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.dshPath')}</span>
           <Input
             size="sm"
@@ -194,36 +278,6 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.zcodePath')}</span>
-          <Input
-            size="sm"
-            data-testid="adv-zcode-path"
-            className="font-mono text-[12px]"
-            disabled={isMobileRemote}
-            value={zcodePath}
-            placeholder={t('settings.advanced.zcodePathPlaceholder')}
-            onChange={(e) => setZcodePath(e.target.value)}
-            onBlur={() => zcodePath.trim() !== (advanced.zcodePath ?? '') && updateAdvanced({ zcodePath: zcodePath.trim() })}
-            onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ zcodePath: zcodePath.trim() })}
-          />
-        </label>
-
-        <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.claudePath')}</span>
-          <Input
-            size="sm"
-            data-testid="adv-claude-path"
-            className="font-mono text-[12px]"
-            disabled={isMobileRemote}
-            value={claudePath}
-            placeholder={t('settings.advanced.claudePathPlaceholder')}
-            onChange={(e) => setClaudePath(e.target.value)}
-            onBlur={() => claudePath.trim() !== (advanced.claudePath ?? '') && updateAdvanced({ claudePath: claudePath.trim() })}
-            onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ claudePath: claudePath.trim() })}
-          />
-        </label>
-
-        <label className="flex flex-col gap-1.5">
           <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.piPath')}</span>
           <Input
             size="sm"
@@ -239,21 +293,6 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.codexPath')}</span>
-          <Input
-            size="sm"
-            data-testid="adv-codex-path"
-            className="font-mono text-[12px]"
-            disabled={isMobileRemote}
-            value={codexPath}
-            placeholder={t('settings.advanced.codexPathPlaceholder')}
-            onChange={(e) => setCodexPath(e.target.value)}
-            onBlur={() => codexPath.trim() !== (advanced.codexPath ?? '') && updateAdvanced({ codexPath: codexPath.trim() })}
-            onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ codexPath: codexPath.trim() })}
-          />
-        </label>
-
-        <label className="flex flex-col gap-1.5">
           <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.codebuddyPath')}</span>
           <Input
             size="sm"
@@ -265,6 +304,21 @@ export function AdvancedSettings() {
             onChange={(e) => setCodebuddyPath(e.target.value)}
             onBlur={() => codebuddyPath.trim() !== (advanced.codebuddyPath ?? '') && updateAdvanced({ codebuddyPath: codebuddyPath.trim() })}
             onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ codebuddyPath: codebuddyPath.trim() })}
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.zcodePath')}</span>
+          <Input
+            size="sm"
+            data-testid="adv-zcode-path"
+            className="font-mono text-[12px]"
+            disabled={isMobileRemote}
+            value={zcodePath}
+            placeholder={t('settings.advanced.zcodePathPlaceholder')}
+            onChange={(e) => setZcodePath(e.target.value)}
+            onBlur={() => zcodePath.trim() !== (advanced.zcodePath ?? '') && updateAdvanced({ zcodePath: zcodePath.trim() })}
+            onKeyDown={(e) => e.key === 'Enter' && updateAdvanced({ zcodePath: zcodePath.trim() })}
           />
         </label>
       </section>

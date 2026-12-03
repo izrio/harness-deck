@@ -475,6 +475,12 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
 
     expect(screen.getByTestId('settings-preferences')).toBeTruthy();
     expect(screen.queryByTestId('rename-session-btn')).toBeNull();
+    expect(screen.getByText('会话过期策略')).toBeTruthy();
+    expect(screen.getByTestId('pref-session-expiration').textContent).toContain('7 天（默认）');
+    chooseSelectOption('pref-session-expiration', '30 天');
+    expect(posted).toContainEqual({ type: 'setPreferences', payload: { sessionExpirationDays: 30 } });
+    chooseSelectOption('pref-session-expiration', '永不过期');
+    expect(posted).toContainEqual({ type: 'setPreferences', payload: { sessionExpirationDays: 0 } });
     expect(screen.getByText('发送消息时自动附带选区或当前文件')).toBeTruthy();
     expect(screen.getByText('每轮回复结束后在对话流中列出改动文件')).toBeTruthy();
     expect(screen.getByText('关闭后不探测用量，也不调用任何额度接口')).toBeTruthy();
@@ -705,11 +711,15 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'setProtocolGateway', payload: { enabled: false } });
     fireEvent.click(screen.getByTestId('provider-add-btn'));
 
-    // 默认「自定义」下未填地址时展示缺地址提示与自有账号智能体提示
-    const hintText = screen.getByTestId('provider-compatibility-hint').textContent ?? '';
-    expect(hintText).toContain('还缺地址：');
-    expect(hintText).toContain('Claude Code（Anthropic 协议地址）');
-    expect(hintText).toContain('Cursor 用不了这个服务商的接口，只能用自己的账号。');
+    // 默认「自定义」下使用图标组件选择 Agent，不再平铺大段提示小字，缺地址与自有账号原因收进图标提示中
+    expect(screen.queryByTestId('provider-compatibility-hint')).toBeNull();
+    const claudeBindBtn = screen.getByTestId('provider-bind-backend-claude') as HTMLButtonElement;
+    expect(claudeBindBtn.disabled).toBe(true);
+    expect(claudeBindBtn.title).toContain('Anthropic 协议地址');
+    expect(claudeBindBtn.querySelector('img, svg')).toBeTruthy();
+    const cursorBindBtn = screen.getByTestId('provider-bind-backend-cursor-cli') as HTMLButtonElement;
+    expect(cursorBindBtn.disabled).toBe(true);
+    expect(cursorBindBtn.title).toContain('Cursor 用不了这个服务商的接口，只能用自己的账号。');
 
     // 选择「火山方舟」预设，自动填入 Coding Plan 接口地址与模型
     fireEvent.click(screen.getByTestId('provider-preset-volcengine-coding'));
@@ -1079,6 +1089,58 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
 
     fireEvent.click(screen.getByTestId('skill-market-cat-dev'));
     expect(screen.getByTestId('skill-market-item-mcp-builder')).toBeTruthy();
+
+    // 切换 skills.sh 榜单排序（24h 趋势）
+    fireEvent.click(screen.getByTestId('skill-market-sort-trending'));
+    expect(posted).toContainEqual({ type: 'fetchSkillMarket', payload: { sort: 'trending' } });
+
+    // 点击技能卡片打开详情弹窗并按需拉取 SKILL.md，支持跳转 skills.sh 与直接安装
+    fireEvent.click(screen.getByTestId('skill-market-item-mcp-builder'));
+    expect(screen.getByTestId('skill-market-detail-dialog')).toBeTruthy();
+    expect(posted).toContainEqual({
+      type: 'fetchSkillMarketDetail',
+      payload: expect.objectContaining({
+        id: 'anthropic:mcp-builder',
+        name: 'mcp-builder',
+        repo: 'anthropics/skills',
+      }),
+    });
+    host({
+      type: 'skillMarketDetail',
+      payload: {
+        id: 'anthropic:mcp-builder',
+        name: 'mcp-builder',
+        repo: 'anthropics/skills',
+        ref: 'main',
+        subpath: 'skills/mcp-builder',
+        skillId: 'mcp-builder',
+        url: 'https://skills.sh/anthropics/skills/mcp-builder',
+        repoUrl: 'https://github.com/anthropics/skills',
+        description: 'Build MCP servers cleanly',
+        markdown: '# MCP Builder\n\nStep-by-step instructions.',
+        installs: 25000,
+        isOfficial: true,
+        installCommand: 'npx skills add anthropics/skills --skill mcp-builder',
+      },
+    });
+    expect(screen.getByTestId('skill-market-detail-body').textContent).toContain('MCP Builder');
+    expect(screen.getByTestId('skill-market-detail-body').textContent).toContain('Step-by-step instructions.');
+    fireEvent.click(screen.getByTestId('skill-detail-open-skillssh'));
+    expect(posted).toContainEqual({
+      type: 'openExternal',
+      payload: { url: 'https://skills.sh/anthropics/skills/mcp-builder' },
+    });
+    fireEvent.click(screen.getByTestId('skill-detail-install'));
+    expect(posted).toContainEqual({
+      type: 'installGitSkills',
+      payload: {
+        repoUrl: 'anthropics/skills',
+        ref: 'main',
+        subpath: 'skills/mcp-builder',
+      },
+    });
+    fireEvent.click(screen.getByTestId('skill-detail-close'));
+
     fireEvent.click(screen.getByTestId('skill-market-install-mcp-builder'));
     expect(posted).toContainEqual({
       type: 'installGitSkills',
@@ -1259,8 +1321,54 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     });
     expect(screen.getByTestId('mcp-market-source').textContent).toBe('在线');
 
+    fireEvent.click(screen.getByTestId('mcp-market-open-home'));
+    expect(posted).toContainEqual({
+      type: 'openExternal',
+      payload: { url: 'https://mcpmarket.com/zh' },
+    });
+
     fireEvent.click(screen.getByTestId('mcp-market-cat-web'));
     expect(screen.getByTestId('mcp-market-item-playwright')).toBeTruthy();
+
+    // 点击 MCP 市场卡片打开详情弹窗，按需拉取 mcpmarket.com 详情与 README
+    fireEvent.click(screen.getByTestId('mcp-market-item-playwright'));
+    expect(screen.getByTestId('mcp-market-detail-dialog')).toBeTruthy();
+    expect(posted).toContainEqual({
+      type: 'fetchMcpMarketDetail',
+      payload: expect.objectContaining({
+        id: 'playwright',
+        name: 'playwright',
+        transport: 'stdio',
+      }),
+    });
+    host({
+      type: 'mcpMarketDetail',
+      payload: {
+        id: 'playwright',
+        name: 'playwright',
+        slug: 'playwright',
+        marketUrl: 'https://mcpmarket.com/zh/server/playwright',
+        repositoryUrl: 'https://github.com/microsoft/playwright-mcp',
+        npmPackage: '@playwright/mcp',
+        stars: 31200,
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@playwright/mcp@latest'],
+        description: 'Browser automation',
+        features: ['Navigate URL', 'Take Screenshot'],
+        markdown: '# Playwright MCP\n\nAutomate browsers with accessibility snapshots.',
+        installCommand: 'npx -y @playwright/mcp@latest',
+      },
+    });
+    expect(screen.getByTestId('mcp-detail-features').textContent).toContain('Navigate URL');
+    expect(screen.getByTestId('mcp-market-detail-body').textContent).toContain('Playwright MCP');
+    fireEvent.click(screen.getByTestId('mcp-detail-open-market'));
+    expect(posted).toContainEqual({
+      type: 'openExternal',
+      payload: { url: 'https://mcpmarket.com/zh/server/playwright' },
+    });
+    fireEvent.click(screen.getByTestId('mcp-detail-close'));
+
     fireEvent.click(screen.getByTestId('mcp-market-install-playwright'));
     expect(posted).toContainEqual({
       type: 'upsertMcpServer',

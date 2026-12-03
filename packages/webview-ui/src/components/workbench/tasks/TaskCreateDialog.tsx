@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Dispatch, type KeyboardEvent, type SetStateAction } from 'react';
-import type { AgentProfile, BackendsState, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
+import type { AgentProfile, BackendsState, ImageView, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -17,7 +17,7 @@ import { postToHost } from '../../../vscode.ts';
 import { BackendLogo } from '../../BackendLogo.tsx';
 import { focusActiveMenuRow, GlideMenu } from '../../beautifului/index.ts';
 import { Completion, type CompletionItem } from '../../Completion.tsx';
-import { CheckIcon, ChecklistIcon, ChevronDownIcon, PaperclipIcon, PlayIcon, PlusIcon } from '../../icons.tsx';
+import { CheckIcon, ChecklistIcon, ChevronDownIcon, CloseIcon, ImageIcon, PaperclipIcon, PlayIcon, PlusIcon } from '../../icons.tsx';
 import { ImageThumb } from '../../Images.tsx';
 import { ModelPicker, type ModelPickerSelection } from '../../ModelPicker.tsx';
 import { PermissionPicker } from '../../PermissionPicker.tsx';
@@ -37,10 +37,13 @@ function formatPickedMention(path: string): string {
 }
 
 export function TaskCreateDialog({
+  mode = 'create',
   agents,
   backends,
   prompt,
   setPrompt,
+  existingImages = [],
+  onRemoveExistingImage,
   images,
   setImages,
   title,
@@ -79,10 +82,13 @@ export function TaskCreateDialog({
   modelOptions,
   handleCreateTask,
 }: {
+  mode?: 'create' | 'edit';
   agents: readonly AgentProfile[];
   backends: BackendsState;
   prompt: string;
   setPrompt: (v: string) => void;
+  existingImages?: readonly ImageView[];
+  onRemoveExistingImage?: (localId: string) => void;
   images: readonly PromptImage[];
   setImages: Dispatch<SetStateAction<PromptImage[]>>;
   title: string;
@@ -130,8 +136,8 @@ export function TaskCreateDialog({
   const handledFilesRef = useRef(pendingTaskFiles.n);
   const createOpenRef = useRef(createOpen);
   createOpenRef.current = createOpen;
-  const imagesCountRef = useRef(images.length);
-  imagesCountRef.current = images.length;
+  const imagesCountRef = useRef(existingImages.length + images.length);
+  imagesCountRef.current = existingImages.length + images.length;
   const [caret, setCaret] = useState(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [dismissedFor, setDismissedFor] = useState<string | undefined>();
@@ -249,7 +255,8 @@ export function TaskCreateDialog({
     if (files.length === 0) return;
     const added = await preparePromptImages(files, imagesCountRef.current, t);
     if (!added.length || !createOpenRef.current) return;
-    setImages((current) => [...current, ...added].slice(0, MAX_IMAGES));
+    const maxNew = Math.max(0, MAX_IMAGES - existingImages.length);
+    setImages((current) => [...current, ...added].slice(0, maxNew));
   };
 
   const handlePaste = (event: ClipboardEvent) => {
@@ -261,7 +268,8 @@ export function TaskCreateDialog({
     void addImages(files);
   };
 
-  const canSubmit = prompt.trim().length > 0 || images.length > 0;
+  const canSubmit = prompt.trim().length > 0 || images.length > 0 || existingImages.length > 0;
+  const isEdit = mode === 'edit';
 
   const runtimeItems = useMemo(
     () => (backends.items.length > 0 ? backends.items : [{ id: 'dsh', name: 'DeepSeek' }]),
@@ -296,7 +304,7 @@ export function TaskCreateDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[14px]">
             <ChecklistIcon className="size-4 text-accent-ink" data-testid="task-dialog-icon" />
-            <span>{t('wb.tasks.new')}</span>
+            <span>{t(isEdit ? 'wb.tasks.edit' : 'wb.tasks.new')}</span>
           </DialogTitle>
           <DialogDescription className="sr-only">{t('wb.tasks.subtitle')}</DialogDescription>
         </DialogHeader>
@@ -342,8 +350,32 @@ export function TaskCreateDialog({
                   void addImages(files);
                 }}
               >
-                {images.length > 0 ? (
-                  <div className="composer__images flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="task-composer-images">
+                {existingImages.length > 0 || images.length > 0 ? (
+                  <div className="composer__images flex flex-wrap items-center gap-1.5 px-2 pt-1.5" data-testid="task-composer-images">
+                    {existingImages.map((image, idx) => {
+                      const key = image.localId ?? `existing-${idx}`;
+                      const label = image.name || `image-${idx + 1}`;
+                      return (
+                        <span
+                          key={key}
+                          data-testid={`task-existing-image-${key}`}
+                          className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-line/80 bg-field/70 px-2 py-1 text-[11.5px] text-ink-2"
+                        >
+                          <ImageIcon className="size-3.5 shrink-0 text-ink-3" />
+                          <span className="truncate">{label}</span>
+                          {image.localId && onRemoveExistingImage ? (
+                            <button
+                              type="button"
+                              aria-label={t('image.remove', label)}
+                              onClick={() => onRemoveExistingImage(image.localId!)}
+                              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+                            >
+                              <CloseIcon className="size-3" />
+                            </button>
+                          ) : null}
+                        </span>
+                      );
+                    })}
                     {images.map((image) => (
                       <ImageThumb
                         key={image.localId}
@@ -679,27 +711,42 @@ export function TaskCreateDialog({
           <Button type="button" variant="outline" size="sm" data-testid="task-cancel-btn" onClick={closeCreateModal}>
             {t('common.cancel')}
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="task-create-run-btn"
-            disabled={!canSubmit}
-            onClick={() => handleCreateTask(true)}
-          >
-            <PlayIcon className="size-3" />
-            <span>{t('wb.tasks.runNow')}</span>
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            data-testid="task-create-btn"
-            disabled={!canSubmit}
-            onClick={() => handleCreateTask(false)}
-          >
-            <PlusIcon className="size-3" />
-            <span>{t('wb.tasks.add')}</span>
-          </Button>
+          {isEdit ? (
+            <Button
+              type="button"
+              size="sm"
+              data-testid="task-save-btn"
+              disabled={!canSubmit}
+              onClick={() => handleCreateTask(false)}
+            >
+              <CheckIcon className="size-3" />
+              <span>{t('common.save')}</span>
+            </Button>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="task-create-run-btn"
+                disabled={!canSubmit}
+                onClick={() => handleCreateTask(true)}
+              >
+                <PlayIcon className="size-3" />
+                <span>{t('wb.tasks.runNow')}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                data-testid="task-create-btn"
+                disabled={!canSubmit}
+                onClick={() => handleCreateTask(false)}
+              >
+                <PlusIcon className="size-3" />
+                <span>{t('wb.tasks.add')}</span>
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

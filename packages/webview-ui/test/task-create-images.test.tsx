@@ -135,4 +135,92 @@ describe('新增任务对话框粘贴图片与卡片图片标识', () => {
     expect(screen.getByTestId('task-images-badge-task-img-1').textContent).toContain('2 张图片');
     unmount();
   });
+
+  it('已添加到看板的定时任务支持点击编辑，完整回填并提交 updateTask（执行中任务不显示编辑按钮）', () => {
+    const scheduledTask: KanbanTask = {
+      id: 'task-sched-1',
+      title: '每日巡检',
+      prompt: '检查线上日志并汇总异常',
+      images: [{ localId: 'img-a', mediaType: 'image/png', name: 'log.png' }],
+      status: 'todo',
+      projectPath: '/repo/demo',
+      projectName: 'demo',
+      backendId: 'dsh',
+      useWorktree: true,
+      worktreeBranch: 'chore/audit',
+      schedule: { kind: 'daily', time: '09:30' },
+      scheduledAt: Date.now() + 3600_000,
+      createdAt: Date.now(),
+    };
+    const runningTask: KanbanTask = {
+      id: 'task-running-1',
+      title: '运行中任务',
+      prompt: '正在执行',
+      status: 'in_progress',
+      projectPath: '/repo/demo',
+      projectName: 'demo',
+      backendId: 'dsh',
+      createdAt: Date.now(),
+    };
+
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          locale: 'zh',
+          workbench: makeWorkbench([scheduledTask, runningTask]),
+        }),
+      });
+    });
+
+    const { unmount } = render(<TasksView />);
+
+    // 执行中任务不展示编辑按钮，待执行定时任务展示编辑按钮
+    expect(screen.queryByTestId('task-edit-task-running-1')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-edit-task-sched-1'));
+
+    // 校验弹窗处于编辑模式并完整回填标题、内容、已有图片、Worktree 与定时设置
+    expect(screen.getByTestId('kanban-task-creator').textContent).toContain('编辑任务');
+    expect((screen.getByTestId('task-input-title') as HTMLInputElement).value).toBe('每日巡检');
+    expect((screen.getByTestId('task-input-prompt') as HTMLTextAreaElement).value).toBe('检查线上日志并汇总异常');
+    expect(screen.getByTestId('task-existing-image-img-a')).toBeTruthy();
+    expect(screen.getByTestId('task-worktree-toggle').getAttribute('aria-checked')).toBe('true');
+    expect((screen.getByTestId('task-worktree-branch') as HTMLInputElement).value).toBe('chore/audit');
+    expect(screen.getByTestId('task-schedule-toggle').getAttribute('aria-checked')).toBe('true');
+    expect((screen.getByTestId('task-schedule-time') as HTMLInputElement).value).toBe('09:30');
+    expect(screen.queryByTestId('task-create-btn')).toBeNull();
+
+    // 修改定时时间为 11:15，修改提示词并保存
+    fireEvent.change(screen.getByTestId('task-schedule-time'), { target: { value: '11:15' } });
+    fireEvent.change(screen.getByTestId('task-input-prompt'), { target: { value: '检查线上日志与慢查询' } });
+    fireEvent.click(screen.getByTestId('task-save-btn'));
+
+    const updated = vscode.posted.find(
+      (msg): msg is Extract<WebviewToHost, { type: 'updateTask' }> => msg.type === 'updateTask',
+    );
+    expect(updated).toBeTruthy();
+    expect(updated?.payload).toMatchObject({
+      id: 'task-sched-1',
+      title: '每日巡检',
+      prompt: '检查线上日志与慢查询',
+      keepImageLocalIds: ['img-a'],
+      projectPath: '/repo/demo',
+      backendId: 'dsh',
+      useWorktree: true,
+      worktreeBranch: 'chore/audit',
+      schedule: { kind: 'daily', time: '11:15' },
+    });
+
+    // 再次打开编辑并关闭定时开关 -> schedule 传 null
+    vscode.reset();
+    fireEvent.click(screen.getByTestId('task-edit-task-sched-1'));
+    fireEvent.click(screen.getByTestId('task-schedule-toggle'));
+    fireEvent.click(screen.getByTestId('task-save-btn'));
+    const cleared = vscode.posted.find(
+      (msg): msg is Extract<WebviewToHost, { type: 'updateTask' }> => msg.type === 'updateTask',
+    );
+    expect(cleared?.payload.schedule).toBeNull();
+
+    unmount();
+  });
 });

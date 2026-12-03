@@ -187,8 +187,8 @@ function flattenLeaves(obj: Record<string, unknown>, prefix = '', out = new Map<
   for (const [k, v] of Object.entries(obj)) {
     const full = prefix ? `${prefix}.${k}` : k;
     if (v && typeof v === 'object' && !Array.isArray(v)) {
-      // projects 是 map<projectPath, config>，顶层应视作整个 `projects` 设置项
-      if (full === 'projects') {
+      // projects / backendChannels 是 map 结构，顶层应视作整个设置项
+      if (full === 'projects' || full === 'backendChannels') {
         out.set(full, JSON.stringify(v));
       } else {
         flattenLeaves(v as Record<string, unknown>, full, out);

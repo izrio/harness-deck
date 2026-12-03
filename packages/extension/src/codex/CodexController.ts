@@ -77,6 +77,10 @@ export interface CodexControllerOptions extends ControllerHostOptions {
   readonly savePreferredModel?: (preferred: CodexPreferredModel) => void;
   readonly loadSessionModels?: () => Readonly<Record<string, CodexPreferredModel>> | undefined;
   readonly saveSessionModels?: (models: Readonly<Record<string, CodexPreferredModel>>) => void;
+  readonly loadPreferredPermission?: () => string | undefined;
+  readonly savePreferredPermission?: (mode: string) => void;
+  readonly loadSessionPermissions?: () => Readonly<Record<string, string>> | undefined;
+  readonly saveSessionPermissions?: (modes: Readonly<Record<string, string>>) => void;
   readonly loadOpenTabs?: () => readonly string[] | undefined;
   readonly saveOpenTabs?: (sessionIds: readonly string[]) => void;
   readonly signInHint?: string;
@@ -170,6 +174,7 @@ export class CodexController implements ChatBackendController {
   private activeId: string | undefined;
   private workspacePath: string;
   private readonly projections = new Map<string, CodexSessionProjection>();
+  private readonly sessionCwds = new Map<string, string>();
   private readonly resumed = new Set<string>();
   private readonly loading = new Set<string>();
   private readonly threadModes = new Map<string, CodexPermissionMode>();
@@ -199,6 +204,18 @@ export class CodexController implements ChatBackendController {
       for (const [sid, model] of Object.entries(restoredSessionModels)) {
         if (sid && model?.provider && model?.model) {
           this.sessionModels.set(sid, model);
+        }
+      }
+    }
+    const savedPreferredPermission = options.loadPreferredPermission?.();
+    if (savedPreferredPermission) {
+      this.draftMode = codexPermissionConfig(savedPreferredPermission).id;
+    }
+    const restoredSessionModes = options.loadSessionPermissions?.();
+    if (restoredSessionModes) {
+      for (const [sid, savedMode] of Object.entries(restoredSessionModes)) {
+        if (sid && typeof savedMode === 'string' && savedMode.trim()) {
+          this.threadModes.set(sid, codexPermissionConfig(savedMode).id);
         }
       }
     }
@@ -369,12 +386,24 @@ export class CodexController implements ChatBackendController {
         byId.set(s.id, {
           id: s.id,
           title: s.title,
-          cwd: '',
+          cwd: this.sessionCwds.get(s.id) ?? '',
           updatedAt: s.updatedAt,
           running: this.projections.get(s.id)?.running ?? false,
           ...(waiting.has(s.id) ? { needsAttention: true } : {}),
         });
       }
+    }
+    for (const [id, proj] of this.projections) {
+      if (byId.has(id)) continue;
+      if (!proj.running && !waiting.has(id)) continue;
+      byId.set(id, {
+        id,
+        title: this.titleOf(id),
+        cwd: this.sessionCwds.get(id) ?? '',
+        updatedAt: Date.now(),
+        running: proj.running,
+        ...(waiting.has(id) ? { needsAttention: true } : {}),
+      });
     }
     return [...byId.values()].filter((s) => !this.options.isHiddenSession?.(s.id));
   }
@@ -478,15 +507,11 @@ export class CodexController implements ChatBackendController {
 
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
+    // 切换项目不影响其他标签正在运行的 thread：保留其投影、已恢复状态与待审批交互
     this.workspacePath = path;
     this.editorContext.clearPinned();
-    this.interactions.clear();
     this.stored = [...(this.options.loadSessions() ?? [])];
-    this.listed = [];
-    this.loading.clear();
-    this.resumed.clear();
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
-    this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.link) {
       void this.refreshCatalogs();
@@ -843,6 +868,12 @@ export class CodexController implements ChatBackendController {
       threadId = await this.createBackendThread(link, this.draftMode);
       if (!threadId) return false;
       this.activeId = threadId;
+      this.threadModes.set(threadId, this.draftMode);
+      if (this.options.saveSessionPermissions) {
+        const entries = [...this.threadModes.entries()];
+        const trimmed = entries.length > 200 ? entries.slice(-200) : entries;
+        this.options.saveSessionPermissions(Object.fromEntries(trimmed));
+      }
       this.options.saveActiveSessionId(threadId);
       this.tabs.setCurrentSession(threadId);
       this.remember(threadId, prompt || t('acp.image'));
@@ -1095,8 +1126,14 @@ export class CodexController implements ChatBackendController {
       }
     }
     this.draftMode = cfg.id;
+    this.options.savePreferredPermission?.(cfg.id);
     if (this.activeId) {
       this.threadModes.set(this.activeId, cfg.id);
+      if (this.options.saveSessionPermissions) {
+        const entries = [...this.threadModes.entries()];
+        const trimmed = entries.length > 200 ? entries.slice(-200) : entries;
+        this.options.saveSessionPermissions(Object.fromEntries(trimmed));
+      }
       if (this.projections.get(this.activeId)?.running) {
         this.toast('info', t('permission.nextTurn', displayName));
       }
@@ -1348,6 +1385,7 @@ export class CodexController implements ChatBackendController {
     if (!p) {
       p = new CodexSessionProjection(this.workspacePath);
       this.projections.set(threadId, p);
+      if (!this.sessionCwds.has(threadId)) this.sessionCwds.set(threadId, this.workspacePath);
     }
     return p;
   }

@@ -63,6 +63,8 @@ const WATCHED_SETTING_KEYS = [
   'ui.terminalLineHeight',
   'ui.showTurnChanges',
   'quota.enabled',
+  'sessions',
+  'sessions.expirationDays',
   'ui.language',
   'notifications',
   'backendTrace',

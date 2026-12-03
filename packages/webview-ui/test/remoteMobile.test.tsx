@@ -863,4 +863,81 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
       payload: { webhook: { chatId: '-10012345' } },
     });
   });
+
+  it('移动端远程网页在 operate 权限下支持从底部切换器与「设置 -> 项目」切换项目，read-only 权限下禁用切换', () => {
+    const { unmount } = render(<App />);
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          locale: 'zh',
+          clientSurface: 'mobile-web',
+          clientScope: 'operate',
+          projects: {
+            currentPath: '/repo/alpha',
+            recent: [
+              { path: '/repo/alpha', name: 'alpha', lastOpenedAt: 200, isCurrent: true },
+              { path: '/repo/beta', name: 'beta', lastOpenedAt: 100 },
+            ],
+            configs: {},
+          },
+          remote: {
+            enabled: true,
+            running: true,
+            bindHost: '0.0.0.0',
+            scope: 'operate',
+            interfaces: [],
+            devices: [],
+            connectedClients: 1,
+          },
+        }),
+      }),
+    );
+
+    // 1. 通过对话底部项目切换器切换项目
+    const trigger = screen.getByTestId('composer-project-trigger') as HTMLButtonElement;
+    expect(trigger.disabled).toBe(false);
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId('composer-project-item-beta'));
+    expect(vscode.posted).toContainEqual({
+      type: 'openProject',
+      payload: { path: '/repo/beta', inPlace: true },
+    });
+
+    // 2. 通过「设置 -> 项目」切换项目
+    vscode.reset();
+    fireEvent.click(screen.getByTestId('settings-button'));
+    fireEvent.click(screen.getByTestId('settings-tab-projects'));
+    expect(screen.queryByTestId('project-mobile-open-0')).toBeNull();
+    fireEvent.click(screen.getByTestId('project-mobile-open-1'));
+    expect(vscode.posted).toContainEqual({
+      type: 'openProject',
+      payload: { path: '/repo/beta', inPlace: true },
+    });
+
+    // 3. 切到 read-only 作用域后禁用项目切换
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          locale: 'zh',
+          clientSurface: 'mobile-web',
+          clientScope: 'read-only',
+          projects: {
+            currentPath: '/repo/alpha',
+            recent: [
+              { path: '/repo/alpha', name: 'alpha', lastOpenedAt: 200, isCurrent: true },
+              { path: '/repo/beta', name: 'beta', lastOpenedAt: 100 },
+            ],
+            configs: {},
+          },
+        }),
+      }),
+    );
+    expect(screen.queryByTestId('project-mobile-open-1')).toBeNull();
+    fireEvent.click(screen.getByTestId('settings-back'));
+    expect((screen.getByTestId('composer-project-trigger') as HTMLButtonElement).disabled).toBe(true);
+
+    unmount();
+  });
 });

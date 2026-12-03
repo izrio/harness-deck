@@ -18,6 +18,7 @@ import type {
   FileCandidate,
   Item,
   MarkdownPreviewData,
+  McpMarketDetail,
   ModelState,
   PendingInteraction,
   PermissionState,
@@ -33,6 +34,7 @@ import type {
   RemoteStoragesState,
   SessionHeader,
   SessionListItem,
+  SkillMarketDetail,
   SourceControlCommitDetailView,
   SourceControlCommitFileView,
   SourceControlCommitView,
@@ -648,6 +650,7 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       includeActiveEditor: z.boolean().optional(),
       showTurnChanges: z.boolean().optional(),
       fetchQuota: z.boolean().optional(),
+      sessionExpirationDays: z.number().int().min(0).max(3650).optional(),
       schedulePermission: z.enum(['danger-full-access', 'workspace-write', 'read-only']).optional(),
       notifications: z
         .object({
@@ -839,6 +842,37 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       .refine((payload) => payload.prompt.trim().length > 0 || (payload.images?.length ?? 0) > 0, { message: 'empty task' }),
   }),
   z.object({
+    type: z.literal('updateTask'),
+    payload: z
+      .object({
+        id: z.string().min(1).max(100),
+        title: z.string().max(240).optional(),
+        prompt: z.string().max(50_000),
+        /** 保留的原有图片 localId；省略且未传 images 时保留全部原有图片，传入时按该列表保留并与新增 images 合并。 */
+        keepImageLocalIds: z.array(z.string().min(1).max(120)).max(MAX_IMAGES).optional(),
+        /** 编辑时新粘贴或拖入的图片（base64，不带 data: 前缀）。 */
+        images: z.array(imageSchema).max(MAX_IMAGES).optional(),
+        projectPath: z.string().min(1).max(4_096),
+        backendId: z.string().min(1).max(100),
+        provider: z.string().max(100).optional(),
+        model: z.string().max(200).optional(),
+        reasoningEffort: z.string().max(100).optional(),
+        agentId: z.string().min(1).max(100).optional(),
+        permissionPreset: z.string().min(1).max(100).optional(),
+        useWorktree: z.boolean().optional(),
+        worktreeBranch: z.string().max(200).optional(),
+        /** 定时规则；传 null 或省略表示关闭定时并清除 scheduledAt。 */
+        schedule: scheduleFrequencySchema.nullable().optional(),
+      })
+      .refine(
+        (payload) =>
+          payload.prompt.trim().length > 0 ||
+          (payload.images?.length ?? 0) > 0 ||
+          (payload.keepImageLocalIds?.length ?? 0) > 0,
+        { message: 'empty task' },
+      ),
+  }),
+  z.object({
     type: z.literal('pickTaskFiles'),
     payload: z.object({ projectPath: z.string().max(4_096).optional() }),
   }),
@@ -915,7 +949,24 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     type: z.literal('fetchSkillMarket'),
     payload: z.object({
       query: z.string().max(200).optional(),
+      sort: z.enum(['all-time', 'trending', 'hot']).optional(),
+      page: z.number().int().min(0).max(50).optional(),
       force: z.boolean().optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('fetchSkillMarketDetail'),
+    payload: z.object({
+      id: z.string().min(1).max(300),
+      name: z.string().min(1).max(200),
+      repo: z.string().min(1).max(200),
+      ref: z.string().max(120).optional(),
+      subpath: z.string().max(300).optional(),
+      skillId: z.string().max(200).optional(),
+      url: z.string().max(500).optional(),
+      installs: z.number().int().nonnegative().optional(),
+      isOfficial: z.boolean().optional(),
+      description: z.string().max(1000).optional(),
     }),
   }),
   z.object({
@@ -951,6 +1002,27 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     payload: z.object({
       query: z.string().max(200).optional(),
       force: z.boolean().optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('fetchMcpMarketDetail'),
+    payload: z.object({
+      id: z.string().min(1).max(200),
+      name: z.string().min(1).max(200),
+      slug: z.string().max(200).optional(),
+      marketUrl: z.string().max(500).optional(),
+      repositoryUrl: z.string().max(500).optional(),
+      npmPackage: z.string().max(200).optional(),
+      author: z.string().max(120).optional(),
+      stars: z.number().int().nonnegative().optional(),
+      version: z.string().max(100).optional(),
+      transport: mcpTransportSchema,
+      command: z.string().max(1_000).optional(),
+      args: z.array(z.string().max(1_000)).max(100).optional(),
+      envKeys: z.array(z.string().max(200)).max(100).optional(),
+      url: z.string().max(2_000).optional(),
+      needsConfig: z.boolean().optional(),
+      description: z.string().max(1_000).optional(),
     }),
   }),
   z.object({
@@ -1591,6 +1663,8 @@ export type HostToWebview =
         readonly items: readonly string[];
       };
     }
+  | { readonly type: 'skillMarketDetail'; readonly payload: SkillMarketDetail }
+  | { readonly type: 'mcpMarketDetail'; readonly payload: McpMarketDetail }
   | { readonly type: 'sessionCheckpoints'; readonly payload: { readonly sessionId: string; readonly turns: readonly number[] } };
 
 /**

@@ -2,7 +2,7 @@
   "name": "harness-deck",
   "displayName": "Halo",
   "description": "%extension.description%",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "publisher": "izrio",
   "icon": "media/icon.png",
   "private": true,
@@ -166,6 +166,18 @@
           "scope": "machine",
           "markdownDescription": "%config.defaultBackend%"
         },
+        "harnessDeck.claude.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.claude.path%"
+        },
+        "harnessDeck.codex.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.codex.path%"
+        },
         "harnessDeck.dsh.path": {
           "type": "string",
           "default": "",
@@ -177,35 +189,23 @@
           "default": "web",
           "markdownDescription": "%config.runtime.profile%"
         },
-        "harnessDeck.zcode.path": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "%config.zcode.path%"
-        },
-        "harnessDeck.claude.path": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "%config.claude.path%"
-        },
         "harnessDeck.pi.path": {
           "type": "string",
           "default": "",
           "scope": "machine",
           "markdownDescription": "%config.pi.path%"
         },
-        "harnessDeck.codex.path": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "%config.codex.path%"
-        },
         "harnessDeck.codebuddy.path": {
           "type": "string",
           "default": "",
           "scope": "machine",
           "markdownDescription": "%config.codebuddy.path%"
+        },
+        "harnessDeck.zcode.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.zcode.path%"
         },
         "harnessDeck.backends": {
           "type": "array",
@@ -342,6 +342,13 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "%config.quota.enabled%"
+        },
+        "harnessDeck.sessions.expirationDays": {
+          "type": "integer",
+          "default": 7,
+          "minimum": 0,
+          "maximum": 3650,
+          "markdownDescription": "%config.sessions.expirationDays%"
         },
         "harnessDeck.ui.theme": {
           "type": "string",

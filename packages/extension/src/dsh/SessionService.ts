@@ -42,6 +42,7 @@ export interface SessionServiceOptions {
 const LIST_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'api-session/activity'];
 
 export class SessionService {
+  private workspacePath: string;
   private workspaceId: string | undefined;
   private summaries: SessionSummaryWire[] = [];
   private allSummaries: SessionSummaryWire[] = [];
@@ -56,7 +57,27 @@ export class SessionService {
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private ready = false;
 
-  constructor(private readonly options: SessionServiceOptions) {}
+  constructor(private readonly options: SessionServiceOptions) {
+    this.workspacePath = options.workspacePath;
+  }
+
+  /** 就地切换当前视图过滤与新建会话使用的工作区目录，不断开既有连接与其他会话的后台流。 */
+  setWorkspacePath(path: string): void {
+    if (path === this.workspacePath) return;
+    this.workspacePath = path;
+    this.workspaceId = undefined;
+    this.summaries = this.allSummaries.filter((summary) => isInside(this.workspacePath, summary.cwd));
+    this.options.onChange();
+    void this.client
+      .ensureWorkspace(this.workspacePath)
+      .then(({ workspaceId }) => {
+        if (this.workspacePath === path && !this.abort.signal.aborted) {
+          this.workspaceId = workspaceId;
+        }
+      })
+      .catch(() => undefined);
+    void this.refreshList();
+  }
 
   /** init 已完成：会话列表和模型目录可用。 */
   get initialized(): boolean {
@@ -104,7 +125,7 @@ export class SessionService {
   }
 
   async init(): Promise<void> {
-    const { workspaceId } = await this.client.ensureWorkspace(this.options.workspacePath);
+    const { workspaceId } = await this.client.ensureWorkspace(this.workspacePath);
     this.workspaceId = workspaceId;
     for (const event of LIST_EVENTS) {
       this.disposers.push(this.client.events.onEmit(event, () => this.scheduleRefresh()));
@@ -163,7 +184,7 @@ export class SessionService {
   }
 
   async createSession(): Promise<string> {
-    const sessionId = await this.client.createSession({ ...(this.workspaceId ? { workspaceId: this.workspaceId } : { cwd: this.options.workspacePath }) });
+    const sessionId = await this.client.createSession({ ...(this.workspaceId ? { workspaceId: this.workspaceId } : { cwd: this.workspacePath }) });
     this.scheduleRefresh();
     return sessionId;
   }
@@ -242,13 +263,13 @@ export class SessionService {
       const all = await this.client.listSessions(this.abort.signal);
       const isHidden = this.options.isHiddenSession;
       this.children = new Map(
-        all.filter((summary) => summary.parentSessionId && isInside(this.options.workspacePath, summary.cwd)).map((summary) => [summary.sessionId, summary.parentSessionId!]),
+        all.filter((summary) => summary.parentSessionId && isInside(this.workspacePath, summary.cwd)).map((summary) => [summary.sessionId, summary.parentSessionId!]),
       );
       const visibleTopLevel = all
         .filter((summary) => !summary.blank && summary.origin !== 'subagent' && !summary.parentSessionId && !isHidden?.(summary.sessionId))
         .sort((a, b) => b.updatedAt - a.updatedAt);
       this.allSummaries = visibleTopLevel;
-      this.summaries = visibleTopLevel.filter((summary) => isInside(this.options.workspacePath, summary.cwd));
+      this.summaries = visibleTopLevel.filter((summary) => isInside(this.workspacePath, summary.cwd));
       for (const summary of visibleTopLevel) {
         const values = projectionValuesOf(summary.projections);
         // 列表里的是缓存值，只补充缺失的键，不覆盖实时投影

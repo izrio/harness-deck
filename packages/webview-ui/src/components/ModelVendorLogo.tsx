@@ -1,13 +1,19 @@
 /**
  * 模型厂商图标：根据模型 ID、显示名、服务商或分组识别厂商并渲染对应离线矢量徽标，
- * 无法识别时回退到通用 SparkleIcon。所有图标均为本地静态资源或内联品牌矢量，零网络请求。
+ * 无法识别时回退到通用 SparkleIcon。所有图标均为本地静态离线 Iconify / 官方品牌矢量，零网络请求。
  */
 import { useId } from 'react';
 import { cn } from '../lib/utils.ts';
 import claudeLogo from '../assets/backends/claude.svg?inline';
 import codebuddyLogo from '../assets/backends/codebuddy.svg?inline';
 import deepseekLogo from '../assets/backends/deepseek.svg?inline';
-import volcengineLogo from '../assets/backends/volcengine.png?inline';
+import bailianLogo from '../assets/providers/bailian.png?inline';
+import doubaoLogo from '../assets/providers/doubao.png?inline';
+import kimiLogo from '../assets/providers/kimi.png?inline';
+import minimaxLogo from '../assets/providers/minimax.svg?inline';
+import qwenLogo from '../assets/providers/qwen.svg?inline';
+import volcengineLogo from '../assets/providers/volcengine.png?inline';
+import zhipuLogo from '../assets/providers/zhipu.png?inline';
 import { SparkleIcon } from './icons.tsx';
 
 export type ModelVendor =
@@ -114,75 +120,6 @@ function OpenAiMark({ className }: { readonly className?: string }) {
   );
 }
 
-function ZhipuMark({ className }: { readonly className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false" className={className} data-vendor="zhipu">
-      <path d="M12.42 4.98l-1.15 1.65c-.18.25-.48.41-.8.41H4.16V4.98h8.26zm7.84 0L10.35 19.02H3.74L13.65 4.98h6.61zm-8.68 14.04l1.16-1.65c.18-.26.48-.42.8-.42h6.3v2.07h-8.26z" />
-    </svg>
-  );
-}
-
-function QwenMark({ className }: { readonly className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className={className} data-vendor="qwen">
-      <path
-        fill="#6950EF"
-        d="M23.919 14.545 20.817 9.17l1.47-2.544a.56.56 0 0 0 0-.566l-1.633-2.83a.57.57 0 0 0-.49-.283h-6.207L12.487.402a.57.57 0 0 0-.49-.284H8.732a.56.56 0 0 0-.49.284L5.139 5.775h-2.94a.56.56 0 0 0-.49.284L.077 8.887a.56.56 0 0 0 0 .567L3.18 14.83l-1.47 2.545a.56.56 0 0 0 0 .566l1.634 2.83a.57.57 0 0 0 .49.283h6.205l1.47 2.545a.57.57 0 0 0 .49.284h3.266a.57.57 0 0 0 .49-.284l3.104-5.375h2.94a.57.57 0 0 0 .49-.283l1.634-2.828a.55.55 0 0 0-.004-.568M8.733.686l1.634 2.828-1.634 2.828H21.8L20.164 9.17H7.425L5.63 6.06Zm1.306 19.801-6.205-.002 1.634-2.83h3.265L2.201 6.344h3.267q3.182 5.517 6.367 11.032zm10.124-5.66L18.53 12l-6.532 11.315-1.634-2.83c2.129-3.673 4.25-7.351 6.373-11.028h3.592l3.102 5.374z"
-      />
-    </svg>
-  );
-}
-
-function AliyunMark({ className }: { readonly className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className={className} data-vendor="aliyun">
-      <path
-        fill="#FF6A00"
-        d="M3.996 4.517h5.291L8.01 6.324 4.153 7.506a1.668 1.668 0 0 0-1.165 1.601v5.786a1.668 1.668 0 0 0 1.165 1.6l3.857 1.183 1.277 1.807H3.996A3.996 3.996 0 0 1 0 15.487V8.513a3.996 3.996 0 0 1 3.996-3.996m16.008 0h-5.291l1.277 1.807 3.857 1.182c.715.227 1.17.889 1.165 1.601v5.786a1.668 1.668 0 0 1-1.165 1.6l-3.857 1.183-1.277 1.807h5.291A3.996 3.996 0 0 0 24 15.487V8.513a3.996 3.996 0 0 0-3.996-3.996m-4.007 8.345H8.002v-1.804h7.995Z"
-      />
-    </svg>
-  );
-}
-
-function KimiMark({ className }: { readonly className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className={className} data-vendor="kimi">
-      <path
-        fill="currentColor"
-        d="M21.765.351C22.998.351 24 1.353 24 2.586S22.998 4.82 21.765 4.82h-1.974c-.15 0-.26-.12-.26-.26V2.586A2.237 2.237 0 0 1 21.765.35M9.41 13.388l8.447-8.377c.16-.16.07-.471-.14-.471h-4.55s-.1.02-.14.06l-9.099 9.029c-.14.14-.35.02-.35-.21V4.81c0-.15-.1-.27-.221-.27H.22c-.12 0-.22.12-.22.27v18.57c0 .15.1.27.22.27h3.137c.12 0 .22-.12.22-.27v-3.79c0-.08.03-.16.08-.21l2.826-2.796c.07-.07.16-.08.241-.03l7.546 5.551a8.9 8.9 0 0 0 4.018 1.493c.12.01.23-.11.23-.27V19.76c0-.14-.08-.25-.19-.26a5.8 5.8 0 0 1-2.355-.942l-6.533-4.73c-.14-.09-.15-.32-.03-.441"
-      />
-    </svg>
-  );
-}
-
-function DoubaoMark({ className }: { readonly className?: string }) {
-  const id = useId().replace(/:/gu, '');
-  const gradId = `${id}-doubao`;
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className={className} data-vendor="doubao">
-      <defs>
-        <linearGradient id={gradId} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#00C6FF" />
-          <stop offset="100%" stopColor="#2D68FF" />
-        </linearGradient>
-      </defs>
-      <path d="M12 2.5L21 7.7V16.3L12 21.5L3 16.3V7.7L12 2.5Z" fill={`url(#${gradId})`} />
-      <path d="M12 6.8L16.6 15.2H7.4L12 6.8Z" fill="#FFFFFF" />
-    </svg>
-  );
-}
-
-function MiniMaxMark({ className }: { readonly className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className={className} data-vendor="minimax">
-      <path
-        fill="#E73562"
-        d="M11.43 3.92a.86.86 0 1 0-1.718 0v14.236a1.999 1.999 0 0 1-3.997 0V9.022a.86.86 0 1 0-1.718 0v3.87a1.999 1.999 0 0 1-3.997 0V11.49a.57.57 0 0 1 1.139 0v1.404a.86.86 0 0 0 1.719 0V9.022a1.999 1.999 0 0 1 3.997 0v9.134a.86.86 0 0 0 1.719 0V3.92a1.998 1.998 0 1 1 3.996 0v11.788a.57.57 0 1 1-1.139 0zm10.572 3.105a2 2 0 0 0-1.999 1.997v7.63a.86.86 0 0 1-1.718 0V3.923a1.999 1.999 0 0 0-3.997 0v16.16a.86.86 0 0 1-1.719 0V18.08a.57.57 0 1 0-1.138 0v2a1.998 1.998 0 0 0 3.996 0V3.92a.86.86 0 0 1 1.719 0v12.73a1.999 1.999 0 0 0 3.996 0V9.023a.86.86 0 1 1 1.72 0v6.686a.57.57 0 0 0 1.138 0V9.022a2 2 0 0 0-1.998-1.997"
-      />
-    </svg>
-  );
-}
-
 function GrokMark({ className }: { readonly className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false" className={className} data-vendor="grok">
@@ -233,7 +170,15 @@ const IMAGE_LOGOS: Readonly<Partial<Record<ModelVendor, string>>> = {
   deepseek: deepseekLogo,
   codebuddy: codebuddyLogo,
   volcengine: volcengineLogo,
+  doubao: doubaoLogo,
+  zhipu: zhipuLogo,
+  aliyun: bailianLogo,
+  qwen: qwenLogo,
+  kimi: kimiLogo,
+  minimax: minimaxLogo,
 };
+
+const ROUNDED_TILE_VENDORS = new Set<ModelVendor>(['codebuddy', 'kimi', 'zhipu', 'minimax']);
 
 export function ModelVendorLogo({
   provider,
@@ -256,7 +201,11 @@ export function ModelVendorLogo({
         draggable={false}
         aria-hidden="true"
         data-vendor={vendor}
-        className={cn('inline-block shrink-0 object-contain', vendor === 'codebuddy' && 'rounded-[3px]', className)}
+        className={cn(
+          'inline-block shrink-0 object-contain',
+          ROUNDED_TILE_VENDORS.has(vendor) && 'rounded-[3px]',
+          className,
+        )}
       />
     );
   }
@@ -265,18 +214,6 @@ export function ModelVendorLogo({
       return <GeminiMark className={className} />;
     case 'openai':
       return <OpenAiMark className={className} />;
-    case 'zhipu':
-      return <ZhipuMark className={className} />;
-    case 'qwen':
-      return <QwenMark className={className} />;
-    case 'aliyun':
-      return <AliyunMark className={className} />;
-    case 'kimi':
-      return <KimiMark className={className} />;
-    case 'doubao':
-      return <DoubaoMark className={className} />;
-    case 'minimax':
-      return <MiniMaxMark className={className} />;
     case 'grok':
       return <GrokMark className={className} />;
     case 'mistral':

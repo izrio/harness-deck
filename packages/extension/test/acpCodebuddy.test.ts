@@ -101,13 +101,13 @@ describe('Edit 片段的整文件 Diff', () => {
 describe('内置底层', () => {
   const builtins = builtinProfiles((id) => `install ${id}`);
 
-  it('dsh、原生智能体和内置 ACP 代理总在列表里，设置里的项追加在后面', () => {
+  it('Claude Code、Codex 排前两位，其余内置底层随后，设置里的项追加在后面', () => {
     expect(parseProfiles([{ name: 'Gemini CLI', command: 'gemini' }], undefined, builtins).map((p) => p.id)).toEqual([
+      'claude',
+      'codex',
       'dsh',
       'pi',
       'codebuddy',
-      'claude',
-      'codex',
       'opencode',
       'antigravity',
       'zcode',
@@ -118,7 +118,7 @@ describe('内置底层', () => {
 
   it('设置里 id 相同的项替换内置 ACP 项，位置不变；没写安装提示时沿用内置的', () => {
     const profiles = parseProfiles([{ id: 'opencode', name: 'OpenCode', command: '/opt/oc/bin/opencode', args: ['acp'], env: { FOO: '1' } }], undefined, builtins);
-    expect(profiles.map((p) => p.id)).toEqual(['dsh', 'pi', 'codebuddy', 'claude', 'codex', 'opencode', 'antigravity', 'zcode']);
+    expect(profiles.map((p) => p.id)).toEqual(['claude', 'codex', 'dsh', 'pi', 'codebuddy', 'opencode', 'antigravity', 'zcode']);
     expect(profiles[5]).toMatchObject({ command: '/opt/oc/bin/opencode', env: { FOO: '1' }, installHint: 'install opencode' });
   });
 

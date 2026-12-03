@@ -370,4 +370,49 @@ rl.on('line', (line) => {
       output: 'Pi 定时巡检通过。',
     });
   });
+
+  it('Pi 有会话正在运行时切换项目（setWorkspace）不立即重启子进程，等运行结束后再对准新目录', async () => {
+    let restartCount = 0;
+    const controller = new PiController({
+      workspacePath: '/repo/alpha',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => {
+        restartCount += 1;
+      },
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      piAgentDir: () => '/nonexistent-pi-dir',
+      renderDelayMs: 0,
+    });
+
+    const fakeLink: PiLink = {
+      running: true,
+      request: async <T = unknown>(command: string): Promise<T> => {
+        if (command === 'new_session') return { cancelled: false } as T;
+        if (command === 'get_state') return { sessionId: 'pi-alpha-1' } as T;
+        return {} as T;
+      },
+      sendUiResponse: () => undefined,
+      dispose: async () => undefined,
+    };
+    controller.setLink(fakeLink, { sessionId: 'pi-alpha-1' });
+    expect(await controller.send('分析 alpha')).toBe(true);
+    controller.onEvent({ type: 'agent_start' });
+
+    // 运行中切项目：绝不立即重启子进程
+    controller.setWorkspace('/repo/beta', { skipAutoOpen: true });
+    expect(restartCount).toBe(0);
+    expect(controller.allWorkspaceSessions().find((s) => s.id === 'pi-alpha-1')?.running).toBe(true);
+
+    // 等旧会话收到 agent_end 后才自动重启对准新目录
+    controller.onEvent({ type: 'agent_end' });
+    expect(restartCount).toBe(1);
+
+    controller.dispose();
+  });
 });

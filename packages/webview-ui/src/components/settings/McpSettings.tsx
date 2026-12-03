@@ -4,14 +4,16 @@
  * 选择启动时交给哪些 Agent，并支持从本机与工作区各 Agent 配置文件一键导入。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { McpImportCandidate, McpServerConfig } from '@harness-deck/shared';
+import type { McpImportCandidate, McpMarketDetail, McpServerConfig } from '@harness-deck/shared';
 import { useT, type MessageKey } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
-import { setExtensionsLocal, useView } from '../../store.ts';
+import { closeMcpMarketDetail, requestMcpMarketDetail, setExtensionsLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import {
   CheckIcon,
   DownloadIcon,
+  ExternalLinkIcon,
+  GlobeIcon,
   PlusIcon,
   RefreshIcon,
   SearchIcon,
@@ -37,6 +39,13 @@ import { MCP_MARKET_CATALOG, type McpMarketCategory, type McpMarketEntry } from 
 import { McpServerCard } from './mcp/McpServerCard.tsx';
 import { McpImportDialog } from './mcp/McpImportDialog.tsx';
 import { McpFormDialog } from './mcp/McpFormDialog.tsx';
+import { McpMarketDetailDialog } from './mcp/McpMarketDetailDialog.tsx';
+
+function formatStars(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/u, '')}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/u, '')}k`;
+  return String(count);
+}
 
 const MCP_MARKET_CATEGORIES: readonly { readonly id: 'all' | McpMarketCategory; readonly labelKey: MessageKey }[] = [
   { id: 'all', labelKey: 'settings.mcp.market.catAll' },
@@ -50,6 +59,7 @@ export function McpSettings() {
   const t = useT();
   const locale = useView((s) => s.locale);
   const extensions = useView((s) => s.extensions);
+  const mcpMarketDetail = useView((s) => s.mcpMarketDetail);
   const backendItems = useView((s) => s.backends.items);
   const agents = backendItems.length > 0 ? backendItems : FALLBACK_BACKENDS;
   const { mcp } = extensions;
@@ -324,7 +334,7 @@ export function McpSettings() {
     });
   }, [marketCategory, marketItems, marketQuery, mcp.market?.query, mcp.market?.source]);
 
-  const installFromMarket = (entry: McpMarketEntry) => {
+  const installFromMarket = (entry: Pick<McpMarketEntry, 'id' | 'name' | 'transport' | 'command' | 'args' | 'envKeys' | 'url' | 'needsConfig'>) => {
     const defaultAgentIds = agents.map((a) => a.id);
     if (entry.needsConfig) {
       setFormError(undefined);
@@ -394,6 +404,11 @@ export function McpSettings() {
               importedFrom: 'Marketplace',
             },
     });
+  };
+
+  const installFromDetail = (detail: McpMarketDetail) => {
+    closeMcpMarketDetail();
+    installFromMarket(detail);
   };
 
   return (
@@ -507,6 +522,18 @@ export function McpSettings() {
                 />
               </div>
               <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="mcp-market-open-home"
+                  className="font-mono text-ink-3 hover:text-ink"
+                  onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://mcpmarket.com/zh' } })}
+                >
+                  <GlobeIcon className="size-3" />
+                  <span>mcpmarket.com</span>
+                  <ExternalLinkIcon className="size-2.5" />
+                </Button>
                 {marketSource && !marketLoading ? (
                   <span
                     data-testid="mcp-market-source"
@@ -575,15 +602,27 @@ export function McpSettings() {
                   return (
                     <div
                       key={entry.id}
+                      role="button"
+                      tabIndex={0}
                       data-testid={`mcp-market-item-${entry.id}`}
-                      className="flex flex-col justify-between gap-3 rounded-2xl bg-field/55 p-4 transition-colors hover:bg-field/85 dark:bg-surface/65 dark:hover:bg-surface/90"
+                      onClick={() => requestMcpMarketDetail(entry)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          requestMcpMarketDetail(entry);
+                        }
+                      }}
+                      className="flex cursor-pointer flex-col justify-between gap-3 rounded-2xl bg-field/55 p-4 text-left transition-colors hover:bg-field/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 dark:bg-surface/65 dark:hover:bg-surface/90"
                     >
                       <div className="min-w-0">
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate font-mono text-[12.5px] font-semibold text-ink">
                             {entry.name}
                           </span>
-                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-ink-3">
+                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-ink-3 tabular-nums">
+                            {entry.stars !== undefined && entry.stars > 0 ? (
+                              <span>★ {formatStars(entry.stars)}</span>
+                            ) : null}
                             {entry.version ? <span>v{entry.version}</span> : null}
                             <span className={cn('uppercase', entry.transport !== 'stdio' && 'text-accent-ink')}>
                               {entry.transport}
@@ -597,9 +636,12 @@ export function McpSettings() {
                         </p>
                       </div>
 
-                      <div className="flex items-center justify-end gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-mono text-[10.5px] text-ink-3">
+                          {entry.author ? `@${entry.author}` : entry.npmPackage ?? ''}
+                        </span>
                         {installed ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-green">
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-green">
                             <CheckIcon className="size-3" />
                             <span>{t('settings.mcp.market.installed')}</span>
                           </span>
@@ -608,8 +650,12 @@ export function McpSettings() {
                             type="button"
                             variant="secondary"
                             size="xs"
+                            className="shrink-0"
                             data-testid={`mcp-market-install-${entry.id}`}
-                            onClick={() => installFromMarket(entry)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              installFromMarket(entry);
+                            }}
                           >
                             {entry.needsConfig ? (
                               <SlidersIcon className="size-3" />
@@ -638,6 +684,18 @@ export function McpSettings() {
 
       {/* 从各 Agent 配置导入弹窗 */}
       <McpImportDialog agents={agents} mcp={mcp} importOpen={importOpen} setImportOpen={setImportOpen} selectedCandidateKeys={selectedCandidateKeys} setSelectedCandidateKeys={setSelectedCandidateKeys} importAgents={importAgents} setImportAgents={setImportAgents} toggleCandidate={toggleCandidate} candidates={candidates} selectedCandidates={selectedCandidates} submitImport={submitImport} />
+
+      {/* MCP 市场服务器详情弹窗 */}
+      <McpMarketDetailDialog
+        detail={mcpMarketDetail}
+        installed={Boolean(
+          mcpMarketDetail &&
+            (installedServerKeys.has(mcpMarketDetail.id.toLowerCase()) ||
+              installedServerKeys.has(mcpMarketDetail.name.toLowerCase())),
+        )}
+        onClose={closeMcpMarketDetail}
+        onInstall={installFromDetail}
+      />
     </div>
   );
 }

@@ -65,6 +65,10 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     savePreferredModel: (preferred) => void host.globalState.update(`harnessDeck.acp.${profile.id}.model`, preferred),
     loadSessionModels: () => host.globalState.get<Record<string, PreferredModel>>(`harnessDeck.sessionModels.${profile.id}`),
     saveSessionModels: (models) => void host.globalState.update(`harnessDeck.sessionModels.${profile.id}`, models),
+    loadPreferredPermission: () => host.globalState.get<string>(`harnessDeck.acp.${profile.id}.permission`),
+    savePreferredPermission: (mode) => void host.globalState.update(`harnessDeck.acp.${profile.id}.permission`, mode),
+    loadSessionPermissions: () => host.globalState.get<Record<string, string>>(`harnessDeck.sessionPermissions.${profile.id}`),
+    saveSessionPermissions: (modes) => void host.globalState.update(`harnessDeck.sessionPermissions.${profile.id}`, modes),
     loadOpenTabs: () => state.get<string[]>(key('openTabs')),
     saveOpenTabs: (ids) => void state.update(key('openTabs'), [...ids]),
     authenticate: (methods, run) =>

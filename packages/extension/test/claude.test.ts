@@ -492,4 +492,171 @@ rl.on('line', (line) => {
     await conn.start();
     await conn.dispose();
   });
+
+  it('新会话切换项目（setWorkspace）绝不停止其他项目正在运行的会话进程或丢失其输出', async () => {
+    interface SpawnedFake {
+      readonly cwd: string;
+      disposed: boolean;
+      emit: (event: Record<string, unknown>) => void;
+    }
+    const spawned: SpawnedFake[] = [];
+    const controller = new ClaudeController({
+      workspacePath: '/repo/alpha',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      claudeConfigDir: () => '/nonexistent-claude-dir',
+      renderDelayMs: 0,
+    });
+
+    controller.setSpawner(async (params) => {
+      const record: SpawnedFake = {
+        cwd: params.cwd,
+        disposed: false,
+        emit: params.onEvent,
+      };
+      spawned.push(record);
+      const link: ClaudeLink = {
+        get running() {
+          return !record.disposed;
+        },
+        sendUserMessage: () => undefined,
+        sendControlRequest: async <T = unknown>() => ({}) as T,
+        dispose: async () => {
+          record.disposed = true;
+        },
+      };
+      return link;
+    });
+
+    // 1. 在项目 alpha 启动会话 1 并保持运行中
+    expect(await controller.send('分析 alpha 项目')).toBe(true);
+    expect(spawned).toHaveLength(1);
+    const linkAlpha = spawned[0]!;
+    expect(linkAlpha.cwd).toBe('/repo/alpha');
+    linkAlpha.emit({ type: 'system', subtype: 'init', session_id: 'claude-alpha-1' });
+    linkAlpha.emit({
+      type: 'stream_event',
+      session_id: 'claude-alpha-1',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '正在分析 alpha…' } },
+    });
+
+    // 2. 新会话切换到项目 beta 并发送消息
+    controller.setWorkspace('/repo/beta', { skipAutoOpen: true });
+    await controller.handle({ type: 'newSession', payload: {} });
+    expect(linkAlpha.disposed).toBe(false);
+
+    expect(await controller.send('分析 beta 项目')).toBe(true);
+    expect(spawned).toHaveLength(2);
+    const linkBeta = spawned[1]!;
+    expect(linkBeta.cwd).toBe('/repo/beta');
+    linkBeta.emit({ type: 'system', subtype: 'init', session_id: 'claude-beta-1' });
+    linkBeta.emit({ type: 'result', subtype: 'success', is_error: false, session_id: 'claude-beta-1' });
+
+    // 3. 项目 alpha 的会话进程未被销毁，仍在后台运行并通过 allWorkspaceSessions 上报 running=true
+    expect(linkAlpha.disposed).toBe(false);
+    const crossAlpha = controller.allWorkspaceSessions().find((s) => s.id === 'claude-alpha-1');
+    expect(crossAlpha?.running).toBe(true);
+    expect(crossAlpha?.cwd).toBe('/repo/alpha');
+
+    // 4. 后台继续输出并切回 alpha 标签，输出与运行态完整保留
+    linkAlpha.emit({
+      type: 'stream_event',
+      session_id: 'claude-alpha-1',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '完成！' } },
+    });
+    controller.setWorkspace('/repo/alpha', { skipAutoOpen: true });
+    await controller.handle({ type: 'switchSession', payload: { sessionId: 'claude-alpha-1' } });
+    const snapAlpha = controller.snapshot();
+    expect(snapAlpha.session.id).toBe('claude-alpha-1');
+    expect(snapAlpha.session.running).toBe(true);
+    expect(snapAlpha.items.some((i) => i.kind === 'assistant' && i.markdown === '正在分析 alpha…完成！')).toBe(true);
+
+    controller.dispose();
+  });
+
+  it('恢复旧会话或历史回放包含 permissionMode=default 时不会静默跳回 default，且重启后保留已选权限', async () => {
+    // 1. 历史 .jsonl 回放中的 system.init(permissionMode=default) 不能覆盖会话权限
+    const replayProj = new ClaudeSessionProjection('/repo');
+    replayProj.applyHistoryRecords([
+      { type: 'system', subtype: 'init', session_id: 'sess-disk', permissionMode: 'default' },
+      { type: 'user', message: { role: 'user', content: '你好' } },
+    ]);
+    expect(replayProj.mode).toBeUndefined();
+
+    // 2. 控制器持久化偏好权限与会话权限；重启恢复旧会话并发消息收到 init(default) 时不回退
+    let savedPreferred: string | undefined;
+    let savedSessions: Record<string, string> = {};
+    const makeController = (activeId?: string) =>
+      new ClaudeController({
+        workspacePath: '/repo/alpha',
+        post: () => undefined,
+        log: () => undefined,
+        openExternal: () => undefined,
+        showLogs: () => undefined,
+        restartRuntime: () => undefined,
+        loadActiveSessionId: () => activeId,
+        saveActiveSessionId: () => undefined,
+        loadSessions: () => (activeId ? [{ id: activeId, title: '旧会话', updatedAt: 1 }] : []),
+        saveSessions: () => undefined,
+        loadPreferredPermission: () => savedPreferred,
+        savePreferredPermission: (m) => {
+          savedPreferred = m;
+        },
+        loadSessionPermissions: () => savedSessions,
+        saveSessionPermissions: (m) => {
+          savedSessions = { ...m };
+        },
+        claudeConfigDir: () => '/nonexistent-claude-dir',
+        renderDelayMs: 0,
+      });
+
+    const c1 = makeController();
+    let emit1: ((ev: Record<string, unknown>) => void) | undefined;
+    c1.setSpawner(async (params) => {
+      emit1 = params.onEvent;
+      return {
+        running: true,
+        sendUserMessage: () => undefined,
+        sendControlRequest: async <T = unknown>() => ({}) as T,
+        dispose: async () => undefined,
+      };
+    });
+    await c1.handle({ type: 'selectPermission', payload: { preset: 'bypassPermissions', confirmed: true } });
+    expect(await c1.send('第一轮')).toBe(true);
+    emit1?.({ type: 'system', subtype: 'init', session_id: 'claude-keep-1', permissionMode: 'default' });
+    emit1?.({ type: 'result', subtype: 'success', is_error: false, session_id: 'claude-keep-1' });
+    expect(c1.snapshot().permissions.current).toBe('bypassPermissions');
+    expect(savedPreferred).toBe('bypassPermissions');
+    expect(savedSessions['claude-keep-1']).toBe('bypassPermissions');
+    c1.dispose();
+
+    // 重启控制器恢复该会话并继续发消息，即使 CLI init 回报 default 也仍保持 bypassPermissions
+    const c2 = makeController('claude-keep-1');
+    let emit2: ((ev: Record<string, unknown>) => void) | undefined;
+    let controlReqHandler: ((id: string, req: Record<string, unknown>) => Promise<Record<string, unknown>>) | undefined;
+    c2.setSpawner(async (params) => {
+      emit2 = params.onEvent;
+      controlReqHandler = params.onControlRequest;
+      return {
+        running: true,
+        sendUserMessage: () => undefined,
+        sendControlRequest: async <T = unknown>() => ({}) as T,
+        dispose: async () => undefined,
+      };
+    });
+    expect(c2.snapshot().permissions.current).toBe('bypassPermissions');
+    expect(await c2.send('继续执行')).toBe(true);
+    emit2?.({ type: 'system', subtype: 'init', session_id: 'claude-keep-1', permissionMode: 'default' });
+    expect(c2.snapshot().permissions.current).toBe('bypassPermissions');
+    const decision = await controlReqHandler?.('req-1', { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } });
+    expect(decision).toMatchObject({ behavior: 'allow' });
+    c2.dispose();
+  });
 });

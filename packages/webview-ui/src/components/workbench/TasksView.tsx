@@ -6,7 +6,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { TASK_COLUMNS, type TaskColumn } from '@harness-deck/shared/limits';
-import type { KanbanTask, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
+import type { ImageView, KanbanTask, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
 import { useT, type MessageKey } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { consumePendingCreateTask, useView } from '../../store.ts';
@@ -22,10 +22,14 @@ import { TaskCreateDialog } from './tasks/TaskCreateDialog.tsx';
 
 let nextBackendModelFetchId = 1;
 
-function defaultOnceDateTime(): string {
-  const d = new Date(Date.now() + 60 * 60_000);
+function formatDateTimeLocal(ms: number): string {
+  const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function defaultOnceDateTime(): string {
+  return formatDateTimeLocal(Date.now() + 60 * 60_000);
 }
 
 function resolveDefaultPermission(perms?: PermissionState): string {
@@ -56,7 +60,9 @@ export function TasksView() {
   const defaultProject = projects.currentPath ?? projects.recent[0]?.path ?? '';
 
   const [prompt, setPrompt] = useState('');
+  const [existingImages, setExistingImages] = useState<readonly ImageView[]>([]);
   const [images, setImages] = useState<PromptImage[]>([]);
+  const [editingTask, setEditingTask] = useState<KanbanTask | undefined>(undefined);
   const [title, setTitle] = useState('');
   const [projectPath, setProjectPath] = useState(defaultProject);
   const [backendId, setBackendId] = useState(backends.active || 'dsh');
@@ -88,8 +94,10 @@ export function TasksView() {
 
   const resetCreateForm = () => {
     const initBackend = backends.active || 'dsh';
+    setEditingTask(undefined);
     setTitle('');
     setPrompt('');
+    setExistingImages([]);
     setImages([]);
     setProjectPath(defaultProject);
     setBackendId(initBackend);
@@ -119,12 +127,80 @@ export function TasksView() {
     setCreateOpen(true);
   };
 
+  const openEditModal = (task: KanbanTask) => {
+    setEditingTask(task);
+    setTitle(task.title);
+    setPrompt(task.prompt);
+    setExistingImages(task.images ?? []);
+    setImages([]);
+    setProjectPath(task.projectPath || defaultProject);
+    setBackendId(task.backendId || backends.active || 'dsh');
+    setSelectedModel(
+      task.model
+        ? {
+            ...(task.provider ? { provider: task.provider } : {}),
+            model: task.model,
+            ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {}),
+          }
+        : undefined,
+    );
+    setPermissionPreset(task.permissionPreset ?? resolveDefaultPermission(permissions));
+    setAgentId(task.agentId ?? '');
+    setUseWorktree(Boolean(task.useWorktree));
+    setWorktreeBranch(task.worktreeBranch ?? '');
+    if (task.schedule) {
+      setScheduleEnabled(true);
+      setFreqKind(task.schedule.kind);
+      if (task.schedule.kind === 'daily') {
+        setTimeHm(task.schedule.time);
+        setWeekDays([1, 3, 5]);
+        setIntervalMinutes(60);
+        setOnceDateTime(defaultOnceDateTime());
+      } else if (task.schedule.kind === 'weekly') {
+        setTimeHm(task.schedule.time);
+        setWeekDays(task.schedule.days.length > 0 ? [...task.schedule.days] : [1]);
+        setIntervalMinutes(60);
+        setOnceDateTime(defaultOnceDateTime());
+      } else if (task.schedule.kind === 'interval') {
+        setTimeHm('09:00');
+        setWeekDays([1, 3, 5]);
+        setIntervalMinutes(task.schedule.minutes);
+        setOnceDateTime(defaultOnceDateTime());
+      } else {
+        setTimeHm('09:00');
+        setWeekDays([1, 3, 5]);
+        setIntervalMinutes(60);
+        setOnceDateTime(formatDateTimeLocal(task.schedule.runAt));
+      }
+    } else {
+      setScheduleEnabled(false);
+      setFreqKind('once');
+      setTimeHm('09:00');
+      setWeekDays([1, 3, 5]);
+      setIntervalMinutes(60);
+      setOnceDateTime(defaultOnceDateTime());
+    }
+    if (task.backendId && task.backendId !== backends.active) {
+      requestBackendModels(task.backendId);
+    } else {
+      setPendingFetch(undefined);
+    }
+    setCreateOpen(true);
+  };
+
   const closeCreateModal = () => {
     setCreateOpen(false);
+    setEditingTask(undefined);
     setPendingFetch(undefined);
   };
 
-  const projectOptions = getProjectOptions(projects);
+  const projectOptions = useMemo(() => {
+    const base = getProjectOptions(projects);
+    if (editingTask?.projectPath && !base.some(([path]) => path === editingTask.projectPath)) {
+      return [[editingTask.projectPath, editingTask.projectName || editingTask.projectPath] as [string, string], ...base];
+    }
+    return base;
+  }, [projects, editingTask]);
 
   const cachedForBackend = backendId === backends.active ? undefined : backendModelsCache[backendId];
   const modelsLoading = Boolean(
@@ -171,6 +247,9 @@ export function TasksView() {
     setPendingFetch(undefined);
     const fetchedModels = cachedForBackend.models;
     setSelectedModel((prev) => {
+      if (editingTask && editingTask.backendId === backendId && prev) {
+        return prev;
+      }
       if (prev && pickerModelOptions.some((o) => (prev.provider ? o.provider === prev.provider : true) && o.model === prev.model)) {
         return prev;
       }
@@ -180,9 +259,12 @@ export function TasksView() {
     });
     if (cachedForBackend.permissions && cachedForBackend.permissions.options.length > 0) {
       const nextPerms = cachedForBackend.permissions;
-      setPermissionPreset((prev) => (nextPerms.options.includes(prev) ? prev : resolveDefaultPermission(nextPerms)));
+      setPermissionPreset((prev) => {
+        if (editingTask && editingTask.backendId === backendId && prev) return prev;
+        return nextPerms.options.includes(prev) ? prev : resolveDefaultPermission(nextPerms);
+      });
     }
-  }, [createOpen, pendingFetch, backendId, cachedForBackend, pickerModelOptions]);
+  }, [createOpen, pendingFetch, backendId, cachedForBackend, pickerModelOptions, editingTask]);
 
   const handleSelectBackend = (nextBackendId: string, explicitModel?: ModelPickerSelection) => {
     setBackendId(nextBackendId);
@@ -230,28 +312,58 @@ export function TasksView() {
   const handleCreateTask = (autoStart = false) => {
     const cleanPrompt = prompt.trim();
     const targetProject = projectPath || defaultProject || '/';
-    if (!cleanPrompt && images.length === 0) return;
+    if (!cleanPrompt && images.length === 0 && existingImages.length === 0) return;
     const schedule = buildSchedule();
 
-    postToHost({
-      type: 'createTask',
-      payload: {
-        ...(title.trim() ? { title: title.trim() } : {}),
-        prompt: cleanPrompt,
-        ...(images.length > 0 ? { images } : {}),
-        projectPath: targetProject,
-        backendId: backendId || 'dsh',
-        ...(selectedModel?.provider ? { provider: selectedModel.provider } : {}),
-        ...(selectedModel?.model ? { model: selectedModel.model } : {}),
-        ...(selectedModel?.reasoningEffort ? { reasoningEffort: selectedModel.reasoningEffort } : {}),
-        ...(agentId ? { agentId } : {}),
-        ...(permissionPreset ? { permissionPreset } : {}),
-        ...(useWorktree ? { useWorktree: true, ...(worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}) } : {}),
-        ...(schedule ? { schedule } : {}),
-        ...(autoStart ? { autoStart: true } : {}),
-      },
-    });
+    if (editingTask) {
+      const hadExistingImages = (editingTask.images?.length ?? 0) > 0;
+      const keepImageLocalIds = existingImages
+        .map((img) => img.localId)
+        .filter((id): id is string => Boolean(id));
+      postToHost({
+        type: 'updateTask',
+        payload: {
+          id: editingTask.id,
+          ...(title.trim() ? { title: title.trim() } : {}),
+          prompt: cleanPrompt,
+          ...(hadExistingImages || images.length > 0 ? { keepImageLocalIds } : {}),
+          ...(images.length > 0 ? { images } : {}),
+          projectPath: targetProject,
+          backendId: backendId || 'dsh',
+          ...(selectedModel?.provider ? { provider: selectedModel.provider } : {}),
+          ...(selectedModel?.model ? { model: selectedModel.model } : {}),
+          ...(selectedModel?.reasoningEffort ? { reasoningEffort: selectedModel.reasoningEffort } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(permissionPreset ? { permissionPreset } : {}),
+          ...(useWorktree
+            ? { useWorktree: true, ...(worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}) }
+            : { useWorktree: false }),
+          schedule: schedule ?? null,
+        },
+      });
+    } else {
+      postToHost({
+        type: 'createTask',
+        payload: {
+          ...(title.trim() ? { title: title.trim() } : {}),
+          prompt: cleanPrompt,
+          ...(images.length > 0 ? { images } : {}),
+          projectPath: targetProject,
+          backendId: backendId || 'dsh',
+          ...(selectedModel?.provider ? { provider: selectedModel.provider } : {}),
+          ...(selectedModel?.model ? { model: selectedModel.model } : {}),
+          ...(selectedModel?.reasoningEffort ? { reasoningEffort: selectedModel.reasoningEffort } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(permissionPreset ? { permissionPreset } : {}),
+          ...(useWorktree ? { useWorktree: true, ...(worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}) } : {}),
+          ...(schedule ? { schedule } : {}),
+          ...(autoStart ? { autoStart: true } : {}),
+        },
+      });
+    }
+    setEditingTask(undefined);
     setPrompt('');
+    setExistingImages([]);
     setImages([]);
     setTitle('');
     setCreateOpen(false);
@@ -319,12 +431,15 @@ export function TasksView() {
         </div>
       </div>
 
-      {/* 新增任务模态弹窗 */}
+      {/* 新增 / 编辑任务模态弹窗 */}
       <TaskCreateDialog
+        mode={editingTask ? 'edit' : 'create'}
         agents={agents}
         backends={backends}
         prompt={prompt}
         setPrompt={setPrompt}
+        existingImages={existingImages}
+        onRemoveExistingImage={(localId) => setExistingImages((prev) => prev.filter((img) => img.localId !== localId))}
         images={images}
         setImages={setImages}
         title={title}
@@ -411,6 +526,7 @@ export function TasksView() {
                         backends={backends}
                         agents={agents}
                         projects={projects}
+                        onEdit={openEditModal}
                       />
                     ))}
                   </div>

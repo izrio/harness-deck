@@ -35,6 +35,25 @@ export interface CreateTaskInput {
   readonly schedule?: ScheduleFrequency;
 }
 
+export interface UpdateTaskInput {
+  readonly id: string;
+  readonly title?: string;
+  readonly prompt: string;
+  /** 最终保存的轻量图片元数据（省略时保留原任务图片，传空数组时清空）。 */
+  readonly images?: readonly ImageView[];
+  readonly projectPath: string;
+  readonly backendId: string;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly agentId?: string;
+  readonly permissionPreset?: string;
+  readonly useWorktree?: boolean;
+  readonly worktreeBranch?: string;
+  /** 新的定时计划；传 null 或 undefined 表示取消定时并清除 scheduledAt。 */
+  readonly schedule?: ScheduleFrequency | null;
+}
+
 function sanitizeImageViews(raw: unknown): readonly ImageView[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const list: ImageView[] = [];
@@ -174,6 +193,63 @@ export function createKanbanTask(
   return {
     board: { ...board, items: [...board.items, task].slice(-MAX_KANBAN_TASKS) },
     task,
+  };
+}
+
+/** 更新已有任务的内容、运行配置或定时计划（执行中的任务不允许编辑）。 */
+export function updateKanbanTask(
+  board: TaskBoardState,
+  input: UpdateTaskInput,
+  nowMs: number,
+): { readonly board: TaskBoardState; readonly task: KanbanTask | undefined } {
+  const existing = board.items.find((item) => item.id === input.id);
+  if (!existing || existing.status === 'in_progress') {
+    return { board, task: undefined };
+  }
+  const prompt = input.prompt.trim();
+  const images = input.images === undefined ? existing.images : sanitizeImageViews(input.images);
+  const projectPath = normalizeProjectPath(input.projectPath) || input.projectPath;
+  const schedule = input.schedule ?? undefined;
+  const scheduledAt = schedule ? computeNextRunAt(schedule, nowMs) : undefined;
+  const useWorktree = input.useWorktree === true;
+  const keepWorktreePath =
+    useWorktree && existing.projectPath === projectPath && existing.worktreePath ? existing.worktreePath : undefined;
+
+  const updated: KanbanTask = {
+    id: existing.id,
+    title: deriveTaskTitle(prompt, input.title, images),
+    prompt,
+    ...(images ? { images } : {}),
+    status: existing.status,
+    projectPath,
+    projectName: basename(projectPath) || projectPath,
+    backendId: input.backendId,
+    ...(input.provider?.trim() ? { provider: input.provider.trim() } : {}),
+    ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+    ...(input.reasoningEffort?.trim() ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
+    ...(input.agentId?.trim() ? { agentId: input.agentId.trim() } : {}),
+    ...(input.permissionPreset?.trim() ? { permissionPreset: input.permissionPreset.trim() } : {}),
+    ...(useWorktree ? { useWorktree: true } : {}),
+    ...(useWorktree && input.worktreeBranch?.trim() ? { worktreeBranch: input.worktreeBranch.trim() } : {}),
+    ...(keepWorktreePath ? { worktreePath: keepWorktreePath } : {}),
+    ...(schedule ? { schedule } : {}),
+    ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+    ...(existing.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+    ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
+    createdAt: existing.createdAt,
+    ...(existing.startedAt !== undefined ? { startedAt: existing.startedAt } : {}),
+    ...(existing.completedAt !== undefined ? { completedAt: existing.completedAt } : {}),
+    ...(existing.summary ? { summary: existing.summary } : {}),
+    ...(existing.error ? { error: existing.error } : {}),
+    ...(existing.unread ? { unread: true } : {}),
+  };
+
+  return {
+    board: {
+      ...board,
+      items: board.items.map((item) => (item.id === updated.id ? updated : item)),
+    },
+    task: updated,
   };
 }
 

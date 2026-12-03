@@ -151,9 +151,14 @@ export class PiController implements ChatBackendController {
   private readonly interactions: PiInteractionManager;
   private readonly publisher: ViewPublisher;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 当前已连接的 `pi --mode rpc` 子进程启动时的工作区目录。 */
+  private linkWorkspacePath: string;
+  /** 切项目时若仍有其他标签的会话正在运行，延后重启到运行结束后再对准新目录。 */
+  private pendingWorkspaceRestart = false;
 
   constructor(private readonly options: PiControllerOptions) {
     this.workspacePath = options.workspacePath;
+    this.linkWorkspacePath = options.workspacePath;
     this.activeId = options.loadActiveSessionId();
     this.stored = [...(options.loadSessions() ?? [])];
     this.selectedModel = options.loadPreferredModel?.();
@@ -189,6 +194,10 @@ export class PiController implements ChatBackendController {
 
   setLink(link: PiLink | undefined, initialState?: PiRpcState): void {
     this.link = link;
+    if (link) {
+      this.linkWorkspacePath = this.workspacePath;
+      this.pendingWorkspaceRestart = false;
+    }
     this.connection = link ? 'connected' : 'idle';
     this.options.post({ type: 'connection', payload: this.connection });
     this.rpcSessionId = initialState?.sessionId;
@@ -225,6 +234,10 @@ export class PiController implements ChatBackendController {
     if (wasRunning && !projection.running && event.type === 'agent_end') {
       void this.refreshDiskSessions();
       void this.drainQueue(targetSessionId);
+      if (this.pendingWorkspaceRestart && !this.hasRunningSession() && this.linkWorkspacePath !== this.workspacePath) {
+        this.pendingWorkspaceRestart = false;
+        this.options.restartRuntime();
+      }
     }
     this.scheduleRender();
   }
@@ -316,6 +329,18 @@ export class PiController implements ChatBackendController {
           ...(waiting.has(s.id) ? { needsAttention: true } : {}),
         });
       }
+    }
+    for (const [id, proj] of this.projections) {
+      if (byId.has(id)) continue;
+      if (!proj.running && !waiting.has(id)) continue;
+      byId.set(id, {
+        id,
+        title: this.titleOf(id),
+        cwd: this.linkWorkspacePath,
+        updatedAt: Date.now(),
+        running: proj.running,
+        ...(waiting.has(id) ? { needsAttention: true } : {}),
+      });
     }
     return [...byId.values()].filter((s) => !this.options.isHiddenSession?.(s.id));
   }
@@ -409,19 +434,34 @@ export class PiController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  private hasRunningSession(): boolean {
+    for (const proj of this.projections.values()) {
+      if (proj.running) return true;
+    }
+    return false;
+  }
+
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
-    this.interactions.clear();
     this.stored = [...(this.options.loadSessions() ?? [])];
-    this.diskSessions = [];
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
+    this.tabs.restore(this.activeId);
+    if (this.hasRunningSession()) {
+      // 有其他标签会话正在运行时绝不强制重启子进程，等运行结束后再对准新目录
+      this.pendingWorkspaceRestart = this.linkWorkspacePath !== path;
+      void this.refreshDiskSessions();
+      if (this.activeId) void this.openExisting(this.activeId);
+      this.scheduleRender();
+      return;
+    }
+    this.pendingWorkspaceRestart = false;
+    this.interactions.clear();
     this.loadedSessions.clear();
     this.loading.clear();
-    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.projections.clear();
-    this.tabs.restore(this.activeId);
-    // 工作区目录变更时重启 `pi --mode rpc` 子进程使其 cwd 对准新目录
+    // 空闲时重启 `pi --mode rpc` 子进程使其 cwd 对准新目录
     this.options.restartRuntime();
     this.scheduleRender();
   }

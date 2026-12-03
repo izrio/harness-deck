@@ -65,6 +65,7 @@ export function ProjectSettings() {
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
   const isMobileRemote = clientSurface === 'mobile-web';
+  const remoteReadOnly = isMobileRemote && clientScope === 'read-only';
   const canManageCloud = !isMobileRemote || clientScope === 'owner';
   const folder = useView((s) => s.session.folder);
   const [createWtOpen, setCreateWtOpen] = useState(false);
@@ -262,6 +263,18 @@ export function ProjectSettings() {
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </div>
+                  ) : !remoteReadOnly && !project.isCurrent ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="shrink-0 text-ink-2 hover:text-ink"
+                      data-testid={`project-mobile-open-${index}`}
+                      onClick={() => postToHost({ type: 'openProject', payload: { path: project.path, inPlace: true } })}
+                    >
+                      <FolderOpenIcon className="size-3.5" />
+                      <span>{t('settings.projects.open')}</span>
+                    </Button>
                   ) : null}
                 </div>
               );

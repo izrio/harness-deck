@@ -2,14 +2,14 @@ import type { BackendView, ModelState, ProjectsState, ProviderView } from '@harn
 
 /** 没有从 Host 拿到智能体列表时使用的兜底清单。 */
 export const FALLBACK_BACKENDS: readonly Pick<BackendView, 'id' | 'name'>[] = [
-  { id: 'dsh', name: 'DeepSeek' },
-  { id: 'zcode', name: 'ZCode' },
-  { id: 'pi', name: 'Pi' },
-  { id: 'codebuddy', name: 'CodeBuddy' },
   { id: 'claude', name: 'Claude Code' },
   { id: 'codex', name: 'Codex' },
+  { id: 'dsh', name: 'DeepSeek' },
+  { id: 'pi', name: 'Pi' },
+  { id: 'codebuddy', name: 'CodeBuddy' },
   { id: 'opencode', name: 'OpenCode' },
   { id: 'antigravity', name: 'Antigravity' },
+  { id: 'zcode', name: 'ZCode' },
 ];
 
 /** 项目下拉选项：当前工作区优先，其后是最近项目（按路径去重）。返回 `[path, name]`。 */

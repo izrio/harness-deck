@@ -1015,3 +1015,225 @@ describe('带定时设置的看板任务调度', () => {
     hub.dispose();
   });
 });
+
+describe('会话过期策略（默认 7 天）', () => {
+  it('默认隐藏超过 7 天未活跃的历史会话，豁免运行中/待确认/已打开会话，调大天数或设为 0 后立即恢复', async () => {
+    const DAY = 86_400_000;
+    const store = new MemoryStore();
+    let nowMs = new Date('2026-12-10T12:00:00Z').getTime();
+    let expirationDays = 7;
+    const activeKeys = new Set<string>(['dsh:s-open-old']);
+    const posted: HostToWebview[] = [];
+
+    const snapshot = makeBaseSnapshot({
+      sessions: [
+        { id: 's-fresh', title: '3天前活跃', updatedAt: nowMs - 3 * DAY, running: false },
+        { id: 's-stale', title: '10天前历史', updatedAt: nowMs - 10 * DAY, running: false },
+        { id: 's-running-old', title: '10天前但运行中', updatedAt: nowMs - 10 * DAY, running: true },
+        { id: 's-attn-old', title: '10天前但待确认', updatedAt: nowMs - 10 * DAY, running: false, needsAttention: true },
+        { id: 's-open-old', title: '10天前但标签已打开', updatedAt: nowMs - 10 * DAY, running: false },
+      ],
+      session: { id: 's-open-old', title: '10天前但标签已打开', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
+    });
+    const projects: ProjectsState = {
+      currentPath: '/repo/alpha',
+      recent: [{ path: '/repo/alpha', name: 'alpha', lastOpenedAt: nowMs, isCurrent: true }],
+      configs: {},
+    };
+
+    const hub = new WorkbenchHub({
+      globalState: store,
+      runner: { run: async () => ({ status: 'failed', output: '' }) } as unknown as UnattendedRunner,
+      locale: () => 'zh',
+      isWorkspaceTrusted: () => true,
+      isWebviewVisible: () => true,
+      workspacePath: () => '/repo/alpha',
+      projects: () => projects,
+      profiles: () => [{ id: 'dsh', kind: 'dsh', name: 'DeepSeek' }],
+      schedulePermission: () => 'workspace-write',
+      sessionExpirationDays: () => expirationDays,
+      activeSessionKeys: () => activeKeys,
+      activeContext: () => ({
+        backendId: 'dsh',
+        backendName: 'DeepSeek',
+        workspacePath: '/repo/alpha',
+        snapshot,
+        crossProjectSessions: [],
+        latestAssistantText: () => undefined,
+      }),
+      switchProjectAndBackend: async () => undefined,
+      startProgrammaticSession: async () => undefined,
+      switchSessionInActive: async () => undefined,
+      openNewSessionInActive: async () => undefined,
+      post: (m) => posted.push(m),
+      focusView: async () => undefined,
+      openPanel: () => undefined,
+      log: () => undefined,
+      now: () => nowMs,
+      enableTimer: false,
+    });
+
+    const visibleIds = () => hub.state().sessionGroups.flatMap((g) => g.sessions.map((s) => s.id));
+
+    // 默认 7 天：s-stale 被隐藏，其余 4 个（3天前、运行中、待确认、当前打开）均保留
+    expect(visibleIds()).toEqual(['s-fresh', 's-running-old', 's-attn-old', 's-open-old']);
+
+    // 调大为 30 天：s-stale 立刻重新出现（不删除注册表记录）
+    expirationDays = 30;
+    expect(visibleIds()).toContain('s-stale');
+
+    // 调小为 1 天：s-fresh（3天前）和 s-stale 均被隐藏，豁免项仍保留
+    expirationDays = 1;
+    expect(visibleIds()).toEqual(['s-running-old', 's-attn-old', 's-open-old']);
+
+    // 设为 0（永不过期）：所有会话全部展示
+    expirationDays = 0;
+    expect(visibleIds()).toHaveLength(5);
+
+    // 时间推进后跨过 7 天边界，tickSchedules 自动触发刷新并隐藏刚过期的 s-fresh
+    expirationDays = 7;
+    expect(visibleIds()).toContain('s-fresh');
+    nowMs += 5 * DAY; // s-fresh 现在距今 8 天
+    await hub.tickSchedules();
+    expect(visibleIds()).not.toContain('s-fresh');
+
+    hub.dispose();
+  });
+});
+
+describe('编辑已有任务与定时计划（updateTask）', () => {
+  it('支持编辑任务内容、定时频率、关闭定时以及更新图片附件，同时拒绝修改执行中任务', async () => {
+    const store = new MemoryStore();
+    const nowMs = new Date('2026-05-04T08:00:00').getTime(); // 周一 08:00
+    const projects: ProjectsState = {
+      currentPath: '/repo/alpha',
+      recent: [
+        { path: '/repo/alpha', name: 'alpha', lastOpenedAt: nowMs, isCurrent: true },
+        { path: '/repo/beta', name: 'beta', lastOpenedAt: nowMs - 1000 },
+      ],
+      configs: {},
+    };
+    const hub = new WorkbenchHub({
+      globalState: store,
+      runner: { run: async () => ({ status: 'failed', output: '' }) } as unknown as UnattendedRunner,
+      locale: () => 'zh',
+      isWorkspaceTrusted: () => true,
+      isWebviewVisible: () => true,
+      workspacePath: () => '/repo/alpha',
+      projects: () => projects,
+      profiles: () => [
+        { id: 'dsh', kind: 'dsh', name: 'DeepSeek' },
+        { id: 'claude', kind: 'claude', name: 'Claude Code' },
+      ],
+      schedulePermission: () => 'workspace-write',
+      activeContext: () => ({
+        backendId: 'dsh',
+        backendName: 'DeepSeek',
+        workspacePath: '/repo/alpha',
+        snapshot: makeBaseSnapshot(),
+        crossProjectSessions: [],
+        latestAssistantText: () => undefined,
+      }),
+      switchProjectAndBackend: async () => undefined,
+      startProgrammaticSession: async () => undefined,
+      switchSessionInActive: async () => undefined,
+      openNewSessionInActive: async () => undefined,
+      post: () => undefined,
+      focusView: async () => undefined,
+      openPanel: () => undefined,
+      log: () => undefined,
+      now: () => nowMs,
+      enableTimer: false,
+    });
+
+    // 关闭 autoRun 方便先检验编辑逻辑
+    await hub.handleMessage({ type: 'setTaskQueueAutoRun', payload: { autoRun: false } });
+
+    // 1. 创建一个每天 09:00 的定时任务（附带 2 张图片）
+    await hub.handleMessage({
+      type: 'createTask',
+      payload: {
+        title: '每日巡检',
+        prompt: '检查构建产物',
+        images: [
+          { localId: 'img-1', mediaType: 'image/png', data: 'AAAA', name: 'a.png' },
+          { localId: 'img-2', mediaType: 'image/png', data: 'BBBB', name: 'b.png' },
+        ],
+        projectPath: '/repo/alpha',
+        backendId: 'dsh',
+        schedule: { kind: 'daily', time: '09:00' },
+      },
+    });
+    const created = hub.state().tasks.items[0]!;
+    expect(created.schedule).toEqual({ kind: 'daily', time: '09:00' });
+    expect(created.scheduledAt).toBe(new Date('2026-05-04T09:00:00').getTime());
+    expect(created.images?.map((i) => i.localId)).toEqual(['img-1', 'img-2']);
+
+    // 2. 编辑任务：修改标题、内容、定时计划改为每周三 10:30、切换项目与运行时、仅保留 img-2 并追加 img-3
+    await hub.handleMessage({
+      type: 'updateTask',
+      payload: {
+        id: created.id,
+        title: '周三深度巡检',
+        prompt: '检查构建产物与依赖漏洞',
+        keepImageLocalIds: ['img-2'],
+        images: [{ localId: 'img-3', mediaType: 'image/png', data: 'CCCC', name: 'c.png' }],
+        projectPath: '/repo/beta',
+        backendId: 'claude',
+        model: 'claude-sonnet-4-5',
+        useWorktree: true,
+        worktreeBranch: 'chore/weekly-audit',
+        schedule: { kind: 'weekly', days: [3], time: '10:30' },
+      },
+    });
+    const edited = hub.state().tasks.items[0]!;
+    expect(edited.id).toBe(created.id);
+    expect(edited.title).toBe('周三深度巡检');
+    expect(edited.prompt).toBe('检查构建产物与依赖漏洞');
+    expect(edited.projectPath).toBe('/repo/beta');
+    expect(edited.projectName).toBe('beta');
+    expect(edited.backendId).toBe('claude');
+    expect(edited.model).toBe('claude-sonnet-4-5');
+    expect(edited.useWorktree).toBe(true);
+    expect(edited.worktreeBranch).toBe('chore/weekly-audit');
+    expect(edited.schedule).toEqual({ kind: 'weekly', days: [3], time: '10:30' });
+    expect(edited.scheduledAt).toBe(new Date('2026-05-06T10:30:00').getTime());
+    expect(edited.images?.map((i) => i.localId)).toEqual(['img-2', 'img-3']);
+
+    // 3. 关闭定时计划（schedule: null）：清除 schedule 与 scheduledAt，未传图片字段时原图片保持不变
+    await hub.handleMessage({
+      type: 'updateTask',
+      payload: {
+        id: created.id,
+        title: '即时巡检',
+        prompt: '立刻检查构建产物',
+        projectPath: '/repo/beta',
+        backendId: 'claude',
+        schedule: null,
+      },
+    });
+    const unscheduled = hub.state().tasks.items[0]!;
+    expect(unscheduled.schedule).toBeUndefined();
+    expect(unscheduled.scheduledAt).toBeUndefined();
+    expect(unscheduled.images?.map((i) => i.localId)).toEqual(['img-2', 'img-3']);
+
+    // 4. 将任务置为 in_progress 后，updateTask 被忽略不篡改
+    await hub.handleMessage({ type: 'updateTaskStatus', payload: { id: created.id, status: 'in_progress' } });
+    await hub.handleMessage({
+      type: 'updateTask',
+      payload: {
+        id: created.id,
+        title: '不应生效的标题',
+        prompt: '不应生效的内容',
+        projectPath: '/repo/alpha',
+        backendId: 'dsh',
+        schedule: { kind: 'interval', minutes: 15 },
+      },
+    });
+    const runningTask = hub.state().tasks.items[0]!;
+    expect(runningTask.title).toBe('即时巡检');
+    expect(runningTask.schedule).toBeUndefined();
+
+    hub.dispose();
+  });
+});

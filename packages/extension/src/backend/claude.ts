@@ -33,6 +33,8 @@ export function createClaudeBackend(
   const legacyKey = (name: string) => host.stateKey(`acp.claude.${name}`);
   const modelKey = `harnessDeck.${profile.id}.model`;
   const sessionModelsKey = `harnessDeck.sessionModels.${profile.id}`;
+  const permissionKey = `harnessDeck.${profile.id}.permission`;
+  const sessionPermissionsKey = `harnessDeck.sessionPermissions.${profile.id}`;
   let status: RuntimeStatus = { kind: 'idle' };
   let generation = 0;
   let currentClaudeConfigDir: string | undefined;
@@ -50,6 +52,10 @@ export function createClaudeBackend(
     savePreferredModel: (preferred) => void host.globalState.update(modelKey, preferred),
     loadSessionModels: () => host.globalState.get<Record<string, ClaudePreferredModel>>(sessionModelsKey),
     saveSessionModels: (models) => void host.globalState.update(sessionModelsKey, models),
+    loadPreferredPermission: () => host.globalState.get<string>(permissionKey),
+    savePreferredPermission: (mode) => void host.globalState.update(permissionKey, mode),
+    loadSessionPermissions: () => host.globalState.get<Record<string, string>>(sessionPermissionsKey),
+    saveSessionPermissions: (modes) => void host.globalState.update(sessionPermissionsKey, modes),
     loadOpenTabs: () => state.get<string[]>(key('openTabs')) ?? state.get<string[]>(legacyKey('openTabs')),
     saveOpenTabs: (ids) => void state.update(key('openTabs'), [...ids]),
     claudeConfigDir: (sessionId) =>

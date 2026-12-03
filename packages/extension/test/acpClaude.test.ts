@@ -70,14 +70,14 @@ describe('Claude 的 ACP 帧', () => {
 });
 
 describe('Claude 底层', () => {
-  it('内置在 CodeBuddy 后面，原生以 claude -p 运行，带安装提示和登录说明', () => {
+  it('内置排在第一位（Codex 第二），原生以 claude -p 运行，带安装提示和登录说明', () => {
     const builtins = builtinProfiles((id) => `hint:${id}`);
     expect(parseProfiles([], undefined, builtins).map((p) => p.id)).toEqual([
+      'claude',
+      'codex',
       'dsh',
       'pi',
       'codebuddy',
-      'claude',
-      'codex',
       'opencode',
       'antigravity',
       'zcode',

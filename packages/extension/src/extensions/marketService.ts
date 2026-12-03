@@ -1,33 +1,45 @@
 /**
  * 在线扩展市场服务（MCP 市场 + Agent 技能市场）：
- * - MCP 市场：实时对接官方 MCP Registry API（https://registry.modelcontextprotocol.io/v0.1/servers，兼容 v0），
- *   解析 remotes（Streamable HTTP / SSE）与 packages（npm / pypi / oci），通过代理感知 fetch 发起请求，带 TTL 缓存与离线精选兜底。
- * - 技能市场：实时对接 skills.sh 在线搜索市场与官方开源 SKILL.md 仓库树（anthropics/skills、vercel-labs/agent-skills），
- *   支持在线关键词检索与安装热度排序，通过代理感知 fetch 发起请求，带 TTL 缓存与离线精选兜底。
+ * - MCP 市场：实时对接 https://mcpmarket.com/zh（榜单与服务器详情页 + GitHub README），
+ *   并在需要时兼容官方 MCP Registry API（https://registry.modelcontextprotocol.io/v0.1/servers）与离线精选兜底；
+ *   所有外网请求均通过代理感知 fetch 发起，兼容 WSL2 与系统代理。
+ * - 技能市场：实时对接 https://www.skills.sh/ 榜单 API（all-time / trending / hot）与在线模糊检索，
+ *   并支持点击按需拉取 SKILL.md 与 skills.sh 详情；通过代理感知 fetch 发起请求，带 TTL 缓存与离线精选兜底。
  */
 import type {
   McpMarketCategory,
+  McpMarketDetail,
   McpMarketItem,
   McpMarketState,
   McpTransport,
   SkillMarketCategory,
+  SkillMarketDetail,
   SkillMarketItem,
+  SkillMarketSort,
   SkillMarketState,
 } from '@harness-deck/shared';
 import { createProxyAwareFetch, describeFetchError, type FetchLike } from '../providers/proxyFetch.ts';
 import { parseSkillMarkdown } from './skillService.ts';
 
+const MCP_MARKET_ORIGIN = 'https://mcpmarket.com';
+const MCP_MARKET_ZH_URL = `${MCP_MARKET_ORIGIN}/zh`;
+const MCP_MARKET_LEADERBOARD_URL = `${MCP_MARKET_ORIGIN}/zh/leaderboards`;
+const MCP_MARKET_SERVERS_URL = `${MCP_MARKET_ORIGIN}/zh/server`;
 const MCP_REGISTRY_ENDPOINTS = [
   'https://registry.modelcontextprotocol.io/v0.1/servers',
   'https://registry.modelcontextprotocol.io/v0/servers',
 ] as const;
-const SKILLS_SH_SEARCH_ENDPOINT = 'https://skills.sh/api/search';
+const SKILLS_SH_ORIGIN = 'https://skills.sh';
+const SKILLS_SH_SEARCH_ENDPOINT = `${SKILLS_SH_ORIGIN}/api/search`;
+const SKILLS_SH_LEADERBOARD_ENDPOINT = `${SKILLS_SH_ORIGIN}/api/skills`;
 const MCP_MARKET_CACHE_TTL_MS = 5 * 60 * 1000;
+const MCP_DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
 const SKILL_MARKET_CACHE_TTL_MS = 10 * 60 * 1000;
+const SKILL_DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 12_000;
-const SKILL_MD_FETCH_TIMEOUT_MS = 4_000;
+const SKILL_MD_FETCH_TIMEOUT_MS = 4_500;
 const MAX_RESPONSE_BYTES = 1_500_000;
-const USER_AGENT = 'Halo-IDE-Extension/1.0';
+const USER_AGENT = 'Mozilla/5.0 (compatible; Halo-IDE-Extension/1.0)';
 
 interface SkillRepoSource {
   readonly repo: string;
@@ -337,18 +349,27 @@ export const BUILTIN_MCP_MARKET: readonly McpMarketItem[] = [
 ];
 
 const BUILTIN_SKILL_BY_KEY = new Map<string, SkillMarketItem>(
-  BUILTIN_SKILL_MARKET.map((item) => [`${item.repo.toLowerCase()}:${item.subpath.toLowerCase()}`, item]),
+  BUILTIN_SKILL_MARKET.flatMap((item): [string, SkillMarketItem][] => [
+    [`${item.repo.toLowerCase()}:${item.subpath.toLowerCase()}`, item],
+    [`${item.repo.toLowerCase()}:${item.name.toLowerCase()}`, item],
+  ]),
 );
 const BUILTIN_MCP_BY_NAME = new Map<string, McpMarketItem>(
   BUILTIN_MCP_MARKET.map((item) => [item.name.toLowerCase(), item]),
 );
 
 const mcpMarketCache = new Map<string, { readonly expiresAt: number; readonly state: McpMarketState }>();
+let mcpMarketCatalogCache: { readonly expiresAt: number; readonly items: readonly McpMarketItem[]; readonly total?: number } | undefined;
+const mcpDetailCache = new Map<string, { readonly expiresAt: number; readonly detail: McpMarketDetail }>();
 const skillMarketCache = new Map<string, { readonly expiresAt: number; readonly state: SkillMarketState }>();
+const skillDetailCache = new Map<string, { readonly expiresAt: number; readonly detail: SkillMarketDetail }>();
 
 export function clearMarketCacheForTests(): void {
   mcpMarketCache.clear();
+  mcpMarketCatalogCache = undefined;
+  mcpDetailCache.clear();
   skillMarketCache.clear();
+  skillDetailCache.clear();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -554,6 +575,264 @@ export function parseMcpRegistryPayload(payload: unknown): McpMarketItem[] {
   return [...deduped.values()];
 }
 
+function mapMcpMarketCategory(categorySlug: string | undefined, name: string, description: string): McpMarketCategory {
+  const slug = (categorySlug ?? '').toLowerCase();
+  if (/(?:^|-)(web-scraping|scraping|browser|search|crawl|network|fetch)(?:-|$)/u.test(slug)) return 'web';
+  if (/(?:^|-)(developer|api|devops|deployment|security|testing|code|cli|version-control)(?:-|$)/u.test(slug)) return 'dev';
+  if (/(?:^|-)(data|database|databases|analytics|monitoring|finance|ml|ai|memory|storage)(?:-|$)/u.test(slug)) return 'data';
+  if (/(?:^|-)(productivity|workflow|content|learning|documentation|communication|design|collab|marketing|social)(?:-|$)/u.test(slug)) return 'collab';
+  return inferMcpCategory(name, description);
+}
+
+function extractNextRscText(html: string): string {
+  const chunks: string[] = [];
+  const re = /self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/gu;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    try {
+      const parsed: unknown = JSON.parse(`"${m[1]!}"`);
+      if (typeof parsed === 'string') chunks.push(parsed);
+    } catch {
+      // 忽略无法解析的片段
+    }
+  }
+  return chunks.join('');
+}
+
+function extractBalancedJsonObject(text: string, openBraceIdx: number): { readonly raw: string; readonly endIdx: number } | undefined {
+  if (text[openBraceIdx] !== '{') return undefined;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBraceIdx; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return { raw: text.slice(openBraceIdx, i + 1), endIdx: i + 1 };
+      }
+    }
+  }
+  return undefined;
+}
+
+function convertRawMcpMarketTool(raw: Record<string, unknown>): McpMarketItem | undefined {
+  const slug = typeof raw.slug === 'string' ? raw.slug.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!slug || !name) return undefined;
+
+  const id = normalizeMarketId(slug);
+  const baseSlug = slug.replace(/-\d+$/u, '').toLowerCase();
+  const builtin =
+    BUILTIN_MCP_BY_NAME.get(name.toLowerCase()) ??
+    BUILTIN_MCP_BY_NAME.get(id) ??
+    BUILTIN_MCP_BY_NAME.get(baseSlug);
+
+  const rawDesc = typeof raw.description === 'string' ? raw.description.trim() : '';
+  const description = rawDesc || builtin?.description || name;
+  const categorySlug = typeof raw.categorySlug === 'string' ? raw.categorySlug.trim() : undefined;
+  const stars =
+    typeof raw.github_stars === 'number' && Number.isFinite(raw.github_stars) && raw.github_stars >= 0
+      ? Math.round(raw.github_stars)
+      : undefined;
+  const npmPackage = typeof raw.npm_package === 'string' && raw.npm_package.trim() ? raw.npm_package.trim() : undefined;
+  const rawMcpUrl = typeof raw.mcpUrl === 'string' ? raw.mcpUrl.trim() : '';
+  const validMcpUrl = /^https?:\/\/\S+/iu.test(rawMcpUrl) ? rawMcpUrl : undefined;
+  const owner = isRecord(raw.owner) ? raw.owner : undefined;
+  const author = typeof owner?.name === 'string' && owner.name.trim() ? owner.name.trim() : undefined;
+  const rawGithub = typeof raw.github === 'string' ? raw.github.trim() : '';
+  const repositoryUrl = /^https?:\/\/github\.com\/[^/\s]+\/[^/\s]+/iu.test(rawGithub)
+    ? rawGithub
+    : builtin?.repositoryUrl;
+  const marketUrl = `${MCP_MARKET_ORIGIN}/zh/server/${encodeURIComponent(slug)}`;
+
+  let transport: McpTransport = 'stdio';
+  let command: string | undefined;
+  let args: readonly string[] | undefined;
+  let url: string | undefined;
+  let envKeys: readonly string[] | undefined;
+  let needsConfig = false;
+
+  if (validMcpUrl) {
+    transport = 'http';
+    url = validMcpUrl;
+  } else if (npmPackage) {
+    transport = 'stdio';
+    command = 'npx';
+    args = ['-y', npmPackage];
+    if (builtin?.envKeys && builtin.envKeys.length > 0) {
+      envKeys = builtin.envKeys;
+      needsConfig = true;
+    }
+  } else if (builtin) {
+    transport = builtin.transport;
+    command = builtin.command;
+    args = builtin.args;
+    url = builtin.url;
+    envKeys = builtin.envKeys;
+    needsConfig = Boolean(builtin.needsConfig);
+  } else {
+    transport = 'stdio';
+    needsConfig = true;
+  }
+
+  return {
+    id,
+    name,
+    slug,
+    marketUrl,
+    transport,
+    ...(command ? { command } : {}),
+    ...(args && args.length > 0 ? { args } : {}),
+    ...(envKeys && envKeys.length > 0 ? { envKeys } : {}),
+    ...(url ? { url } : {}),
+    ...(needsConfig ? { needsConfig: true } : {}),
+    category: builtin?.category ?? mapMcpMarketCategory(categorySlug, name, description),
+    description,
+    ...(builtin?.descZh ? { descZh: builtin.descZh } : {}),
+    ...(rawDesc ? { descEn: rawDesc } : builtin?.descEn ? { descEn: builtin.descEn } : {}),
+    ...(repositoryUrl ? { repositoryUrl } : {}),
+    ...(author ? { author } : {}),
+    ...(stars !== undefined ? { stars } : {}),
+    ...(npmPackage ? { npmPackage } : {}),
+  };
+}
+
+/** 从 https://mcpmarket.com/zh 页面（榜单或服务器目录）的 Next.js RSC 数据中解析 MCP 服务器列表。 */
+export function parseMcpMarketHtml(html: string): { readonly items: McpMarketItem[]; readonly total?: number } {
+  const rsc = extractNextRscText(html);
+  const scanTarget = rsc.length > 0 ? rsc : html;
+  const totalMatch = /"totalItems"\s*:\s*(\d+)/u.exec(scanTarget);
+  const total = totalMatch ? Number(totalMatch[1]) : undefined;
+
+  const deduped = new Map<string, McpMarketItem>();
+  const addCandidate = (raw: unknown) => {
+    if (!isRecord(raw)) return;
+    const item = convertRawMcpMarketTool(raw);
+    if (!item || deduped.has(item.id)) return;
+    deduped.set(item.id, item);
+  };
+
+  // 1. 优先解析 /zh/leaderboards 中的 {"tool":{...}} 条目（含 npm_package 与 github_stars）
+  let cursor = 0;
+  while (cursor < scanTarget.length) {
+    const idx = scanTarget.indexOf('"tool":{', cursor);
+    if (idx < 0) break;
+    const obj = extractBalancedJsonObject(scanTarget, idx + 7);
+    if (!obj) {
+      cursor = idx + 8;
+      continue;
+    }
+    try {
+      addCandidate(JSON.parse(obj.raw));
+    } catch {
+      // 跳过非标准 JSON 片段
+    }
+    cursor = obj.endIdx;
+  }
+
+  // 2. 兼容 /zh/server 目录页的 tools 数组条目（包含 "type":"server"）
+  if (deduped.size === 0) {
+    const serverRe = /\{"id":\d+,"name":"(?:[^"\\]|\\.)+","slug":"(?:[^"\\]|\\.)+"/gu;
+    let m: RegExpExecArray | null;
+    while ((m = serverRe.exec(scanTarget)) !== null) {
+      const obj = extractBalancedJsonObject(scanTarget, m.index);
+      if (!obj) continue;
+      try {
+        const parsed: unknown = JSON.parse(obj.raw);
+        if (isRecord(parsed) && (parsed.type === 'server' || typeof parsed.github_stars === 'number')) {
+          addCandidate(parsed);
+        }
+      } catch {
+        // 忽略
+      }
+      serverRe.lastIndex = obj.endIdx;
+    }
+  }
+
+  return {
+    items: [...deduped.values()],
+    ...(total !== undefined && Number.isFinite(total) ? { total } : {}),
+  };
+}
+
+function filterMcpItemsByQuery(items: readonly McpMarketItem[], query: string): McpMarketItem[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...items];
+  return items.filter(
+    (entry) =>
+      entry.name.toLowerCase().includes(q) ||
+      entry.id.toLowerCase().includes(q) ||
+      (entry.slug?.toLowerCase().includes(q) ?? false) ||
+      entry.description.toLowerCase().includes(q) ||
+      (entry.descZh?.toLowerCase().includes(q) ?? false) ||
+      (entry.descEn?.toLowerCase().includes(q) ?? false) ||
+      (entry.author?.toLowerCase().includes(q) ?? false) ||
+      (entry.npmPackage?.toLowerCase().includes(q) ?? false),
+  );
+}
+
+async function fetchMcpMarketCatalogFromSite(fetchImpl: FetchLike): Promise<{
+  readonly items: McpMarketItem[];
+  readonly total?: number;
+  readonly registryJsonFallback?: McpMarketItem[];
+}> {
+  const urls = [MCP_MARKET_LEADERBOARD_URL, MCP_MARKET_SERVERS_URL];
+  let lastError: unknown;
+  for (const targetUrl of urls) {
+    try {
+      const raw = await fetchTextCapped(targetUrl, fetchImpl, 'text/html,application/xhtml+xml,application/json');
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('{')) {
+        // 兼容直接返回官方 Registry JSON 的测试桩或镜像
+        const registryItems = parseMcpRegistryPayload(JSON.parse(trimmed));
+        if (registryItems.length > 0) {
+          return { items: registryItems, registryJsonFallback: registryItems };
+        }
+      }
+      const parsed = parseMcpMarketHtml(raw);
+      if (parsed.items.length > 0) {
+        return parsed;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'mcpmarket.com unavailable'));
+}
+
+async function fetchMcpRegistryFallback(query: string, fetchImpl: FetchLike): Promise<McpMarketItem[]> {
+  let lastError: unknown;
+  for (const endpoint of MCP_REGISTRY_ENDPOINTS) {
+    const url = new URL(endpoint);
+    url.searchParams.set('limit', '40');
+    if (query) {
+      url.searchParams.set('search', query);
+    }
+    try {
+      const raw = await fetchTextCapped(url.toString(), fetchImpl);
+      return parseMcpRegistryPayload(JSON.parse(raw));
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'MCP registry unavailable'));
+}
+
 export async function fetchOnlineMcpMarket(options?: {
   readonly query?: string;
   readonly force?: boolean;
@@ -571,48 +850,99 @@ export async function fetchOnlineMcpMarket(options?: {
   }
 
   const fetchImpl: FetchLike = options?.fetchImpl ?? createProxyAwareFetch(options?.getHttpProxy);
+  const errors: string[] = [];
+
   try {
-    let raw: string | undefined;
-    let lastError: unknown;
-    for (const endpoint of MCP_REGISTRY_ENDPOINTS) {
-      const url = new URL(endpoint);
-      url.searchParams.set('limit', '40');
-      if (cleanQuery) {
-        url.searchParams.set('search', cleanQuery);
-      }
+    let catalogItems: readonly McpMarketItem[] = [];
+    let catalogTotal: number | undefined;
+    let wasRegistryJson = false;
+    let anyUpstreamSucceeded = false;
+
+    if (!options?.force && mcpMarketCatalogCache && mcpMarketCatalogCache.expiresAt > now) {
+      catalogItems = mcpMarketCatalogCache.items;
+      catalogTotal = mcpMarketCatalogCache.total;
+      anyUpstreamSucceeded = true;
+    } else {
       try {
-        raw = await fetchTextCapped(url.toString(), fetchImpl);
-        break;
+        const siteRes = await fetchMcpMarketCatalogFromSite(fetchImpl);
+        catalogItems = siteRes.items;
+        catalogTotal = siteRes.total;
+        wasRegistryJson = Boolean(siteRes.registryJsonFallback);
+        anyUpstreamSucceeded = true;
+        if (!wasRegistryJson) {
+          mcpMarketCatalogCache = {
+            expiresAt: now + MCP_MARKET_CACHE_TTL_MS,
+            items: catalogItems,
+            ...(catalogTotal !== undefined ? { total: catalogTotal } : {}),
+          };
+        }
       } catch (err) {
-        lastError = err;
+        errors.push(describeFetchError(err));
       }
     }
-    if (raw === undefined) {
-      throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'MCP registry unavailable'));
-    }
-    const parsed = parseMcpRegistryPayload(JSON.parse(raw));
-    // 无搜索词时把离线精选里的核心常用项合并到前部去重，保证常用服务器始终一触即达
-    const merged: McpMarketItem[] = [];
-    const seen = new Set<string>();
-    if (!cleanQuery) {
-      for (const item of parsed) {
+
+    let items: McpMarketItem[] = [];
+    if (wasRegistryJson) {
+      items = [...catalogItems];
+    } else if (cleanQuery) {
+      const matched = filterMcpItemsByQuery(catalogItems, cleanQuery);
+      items = [...matched];
+      // 榜单前 100 项未充分命中时补充检索官方 MCP Registry，确保长尾 MCP 也能搜到
+      if (items.length < 5) {
+        try {
+          const extra = await fetchMcpRegistryFallback(cleanQuery, fetchImpl);
+          anyUpstreamSucceeded = true;
+          const seen = new Set(items.map((it) => it.id));
+          for (const it of extra) {
+            if (seen.has(it.id)) continue;
+            seen.add(it.id);
+            items.push(it);
+          }
+        } catch (err) {
+          errors.push(describeFetchError(err));
+        }
+      }
+    } else if (catalogItems.length > 0) {
+      const seen = new Set<string>();
+      for (const item of catalogItems) {
         if (seen.has(item.id)) continue;
         seen.add(item.id);
-        merged.push(item);
+        items.push(item);
+      }
+      for (const item of BUILTIN_MCP_MARKET) {
+        const already =
+          seen.has(item.id) ||
+          items.some((existing) => existing.name.toLowerCase() === item.name.toLowerCase());
+        if (already) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+    } else {
+      // mcpmarket.com 不可用时回退官方 MCP Registry
+      const registryItems = await fetchMcpRegistryFallback(cleanQuery, fetchImpl);
+      anyUpstreamSucceeded = true;
+      const seen = new Set<string>();
+      for (const item of registryItems) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
       }
       for (const item of BUILTIN_MCP_MARKET) {
         if (seen.has(item.id)) continue;
         seen.add(item.id);
-        merged.push(item);
+        items.push(item);
       }
-    } else {
-      merged.push(...parsed);
+    }
+
+    if (!anyUpstreamSucceeded && errors.length > 0) {
+      throw new Error(errors.join('; '));
     }
 
     const state: McpMarketState = {
-      items: merged,
+      items,
       source: 'online',
       ...(cleanQuery ? { query: cleanQuery } : {}),
+      ...(catalogTotal !== undefined && !cleanQuery ? { total: catalogTotal } : {}),
       updatedAt: now,
     };
     mcpMarketCache.set(cacheKey, { expiresAt: now + MCP_MARKET_CACHE_TTL_MS, state });
@@ -629,7 +959,319 @@ export async function fetchOnlineMcpMarket(options?: {
   }
 }
 
-/** 解析 skills.sh 在线搜索 API 返回的 JSON 为统一的 SkillMarketItem 列表。 */
+/** 从 mcpmarket.com 服务器详情页 HTML 中提取 GitHub 仓库、NPM 包名、官网、功能清单与 FAQ。 */
+export function parseMcpMarketDetailHtml(html: string): {
+  readonly githubUrl?: string;
+  readonly npmPackage?: string;
+  readonly websiteUrl?: string;
+  readonly description?: string;
+  readonly features?: readonly string[];
+  readonly faqMarkdown?: string;
+} {
+  const rsc = extractNextRscText(html);
+  const scan = rsc.length > 0 ? rsc : html;
+
+  const ghMatch = /"githubUrl"\s*:\s*"(https:\/\/github\.com\/[^"]+)"/u.exec(scan);
+  const githubUrl = ghMatch?.[1]?.trim();
+
+  const npmMatch = /"npmUrl"\s*:\s*"https:\/\/www\.npmjs\.com\/package\/([^"]+)"/u.exec(scan);
+  let npmPackage: string | undefined;
+  if (npmMatch?.[1]) {
+    try {
+      npmPackage = decodeURIComponent(npmMatch[1]).trim() || undefined;
+    } catch {
+      npmPackage = npmMatch[1].trim() || undefined;
+    }
+  }
+
+  let websiteUrl: string | undefined;
+  let description: string | undefined;
+  let features: string[] | undefined;
+  const faqLines: string[] = [];
+
+  const ldRe = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/giu;
+  let ldMatch: RegExpExecArray | null;
+  while ((ldMatch = ldRe.exec(html)) !== null) {
+    try {
+      const json: unknown = JSON.parse(ldMatch[1]!);
+      if (!isRecord(json)) continue;
+      if (json['@type'] === 'SoftwareApplication') {
+        if (typeof json.description === 'string' && json.description.trim()) {
+          description = json.description.trim();
+        }
+        if (typeof json.url === 'string' && /^https?:\/\//iu.test(json.url.trim())) {
+          websiteUrl = json.url.trim();
+        }
+        if (Array.isArray(json.featureList)) {
+          const list = json.featureList
+            .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+            .map((f) => f.trim());
+          if (list.length > 0) features = list;
+        }
+      } else if (json['@type'] === 'FAQPage' && Array.isArray(json.mainEntity)) {
+        for (const q of json.mainEntity) {
+          if (!isRecord(q) || typeof q.name !== 'string') continue;
+          const answer = isRecord(q.acceptedAnswer) && typeof q.acceptedAnswer.text === 'string'
+            ? q.acceptedAnswer.text.trim()
+            : '';
+          if (answer) {
+            faqLines.push(`### ${q.name.trim()}\n\n${answer}`);
+          }
+        }
+      }
+    } catch {
+      // 忽略无效 JSON-LD
+    }
+  }
+
+  return {
+    ...(githubUrl ? { githubUrl } : {}),
+    ...(npmPackage ? { npmPackage } : {}),
+    ...(websiteUrl ? { websiteUrl } : {}),
+    ...(description ? { description } : {}),
+    ...(features ? { features } : {}),
+    ...(faqLines.length > 0 ? { faqMarkdown: faqLines.join('\n\n') } : {}),
+  };
+}
+
+/** 尝试从 GitHub README.md 的 mcpServers JSON 代码块中提取启动命令 / 远程 URL / 环境变量。 */
+export function extractMcpConfigFromReadme(markdown: string): {
+  readonly transport?: McpTransport;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly url?: string;
+  readonly envKeys?: readonly string[];
+} {
+  const codeBlockRe = /```(?:json|jsonc)?\s*\n([\s\S]*?)```/giu;
+  let m: RegExpExecArray | null;
+  while ((m = codeBlockRe.exec(markdown)) !== null) {
+    const rawBlock = m[1]?.trim();
+    if (!rawBlock || !rawBlock.includes('mcpServers')) continue;
+    // 清理常见尾逗号与单行注释以便 JSON.parse
+    const cleaned = rawBlock
+      .replace(/^\s*\/\/.*$/gmu, '')
+      .replace(/,\s*([}\]])/gu, '$1');
+    try {
+      const parsed: unknown = JSON.parse(cleaned);
+      if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) continue;
+      for (const entry of Object.values(parsed.mcpServers)) {
+        if (!isRecord(entry)) continue;
+        const rawUrl =
+          typeof entry.url === 'string'
+            ? entry.url.trim()
+            : typeof entry.serverUrl === 'string'
+              ? entry.serverUrl.trim()
+              : '';
+        if (/^https?:\/\/\S+/iu.test(rawUrl)) {
+          const rawType = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
+          return {
+            transport: rawType === 'sse' ? 'sse' : 'http',
+            url: rawUrl,
+          };
+        }
+        if (typeof entry.command === 'string' && entry.command.trim()) {
+          const args = Array.isArray(entry.args)
+            ? entry.args.filter((a): a is string => typeof a === 'string')
+            : [];
+          const envKeys = isRecord(entry.env)
+            ? Object.keys(entry.env).filter((k) => k.trim().length > 0)
+            : [];
+          return {
+            transport: 'stdio',
+            command: entry.command.trim(),
+            ...(args.length > 0 ? { args } : {}),
+            ...(envKeys.length > 0 ? { envKeys } : {}),
+          };
+        }
+      }
+    } catch {
+      // 跳过非合法 JSON 块
+    }
+  }
+  return {};
+}
+
+export interface FetchMcpMarketDetailOptions {
+  readonly id: string;
+  readonly name: string;
+  readonly slug?: string;
+  readonly marketUrl?: string;
+  readonly repositoryUrl?: string;
+  readonly npmPackage?: string;
+  readonly author?: string;
+  readonly stars?: number;
+  readonly version?: string;
+  readonly transport: McpTransport;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly envKeys?: readonly string[];
+  readonly url?: string;
+  readonly needsConfig?: boolean;
+  readonly description?: string;
+  readonly force?: boolean;
+  readonly fetchImpl?: FetchLike;
+  readonly getHttpProxy?: () => string | undefined;
+}
+
+/** 按需拉取 mcpmarket.com 服务器详情页与 GitHub README，自动补全安装命令与配置说明。 */
+export async function fetchMcpMarketDetail(
+  options: FetchMcpMarketDetailOptions,
+): Promise<McpMarketDetail> {
+  const slug = options.slug?.trim();
+  const marketUrl =
+    options.marketUrl?.trim() ||
+    (slug ? `${MCP_MARKET_ORIGIN}/zh/server/${encodeURIComponent(slug)}` : MCP_MARKET_ZH_URL);
+  const cacheKey = `${(slug || options.id).toLowerCase()}:${marketUrl.toLowerCase()}`;
+  const now = Date.now();
+  if (!options.force) {
+    const cached = mcpDetailCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return {
+        ...cached.detail,
+        id: options.id,
+        ...(options.stars !== undefined ? { stars: options.stars } : {}),
+      };
+    }
+  }
+
+  const fetchImpl: FetchLike = options.fetchImpl ?? createProxyAwareFetch(options.getHttpProxy);
+  const errors: string[] = [];
+
+  let repositoryUrl = options.repositoryUrl?.trim();
+  let npmPackage = options.npmPackage?.trim();
+  let websiteUrl: string | undefined;
+  let description = options.description?.trim() ?? '';
+  let features: readonly string[] | undefined;
+  let faqMarkdown: string | undefined;
+
+  // 1. 拉取 mcpmarket.com 详情页（含 GitHub / NPM / 工具清单 / FAQ）
+  if (slug || marketUrl.startsWith(`${MCP_MARKET_ORIGIN}/`)) {
+    try {
+      const html = await fetchTextCapped(marketUrl, fetchImpl, 'text/html,application/xhtml+xml', FETCH_TIMEOUT_MS);
+      const parsed = parseMcpMarketDetailHtml(html);
+      if (parsed.githubUrl) repositoryUrl = parsed.githubUrl;
+      if (parsed.npmPackage) npmPackage = parsed.npmPackage;
+      if (parsed.websiteUrl) websiteUrl = parsed.websiteUrl;
+      if (parsed.description && (!description || description === options.name)) {
+        description = parsed.description;
+      }
+      if (parsed.features) features = parsed.features;
+      if (parsed.faqMarkdown) faqMarkdown = parsed.faqMarkdown;
+    } catch (err) {
+      errors.push(describeFetchError(err));
+    }
+  }
+
+  // 2. 拉取 GitHub README.md 作为完整详情文档
+  let markdown: string | undefined;
+  const ghRepoMatch = repositoryUrl
+    ? /^https?:\/\/github\.com\/([^/\s]+\/[^/\s#?]+)/iu.exec(repositoryUrl.replace(/\.git$/iu, ''))
+    : undefined;
+  if (ghRepoMatch?.[1]) {
+    const repoPath = ghRepoMatch[1].replace(/\/+$/gu, '');
+    const candidates = [
+      `https://raw.githubusercontent.com/${repoPath}/HEAD/README.md`,
+      `https://raw.githubusercontent.com/${repoPath}/main/README.md`,
+      `https://raw.githubusercontent.com/${repoPath}/master/README.md`,
+    ];
+    for (const rawUrl of candidates) {
+      try {
+        const md = await fetchTextCapped(rawUrl, fetchImpl, 'text/plain', SKILL_MD_FETCH_TIMEOUT_MS);
+        if (md.trim()) {
+          markdown = md.trim().slice(0, 120_000);
+          break;
+        }
+      } catch (err) {
+        const msg = describeFetchError(err);
+        if (!msg.includes('HTTP 404')) {
+          errors.push(msg);
+          break;
+        }
+      }
+    }
+  }
+
+  if (!markdown && faqMarkdown) {
+    markdown = faqMarkdown;
+  }
+
+  let transport: McpTransport = options.transport;
+  let command = options.command?.trim();
+  let args = options.args ? [...options.args] : undefined;
+  let url = options.url?.trim();
+  let envKeys = options.envKeys ? [...options.envKeys] : undefined;
+  let needsConfig = options.needsConfig;
+
+  // 若列表阶段缺少启动命令/地址，利用详情页发现的 npmPackage 或 README mcpServers 配置自动补齐
+  if (!command && !url && npmPackage) {
+    transport = 'stdio';
+    command = 'npx';
+    args = ['-y', npmPackage];
+    needsConfig = Boolean(envKeys && envKeys.length > 0);
+  }
+  if (!command && !url && markdown) {
+    const extracted = extractMcpConfigFromReadme(markdown);
+    if (extracted.transport) transport = extracted.transport;
+    if (extracted.command) {
+      command = extracted.command;
+      args = extracted.args ? [...extracted.args] : undefined;
+      envKeys = extracted.envKeys ? [...extracted.envKeys] : envKeys;
+      needsConfig = Boolean(envKeys && envKeys.length > 0);
+    } else if (extracted.url) {
+      url = extracted.url;
+      needsConfig = /\{[^}]+\}/u.test(extracted.url);
+    }
+  }
+
+  const installCommand =
+    command
+      ? [command, ...(args ?? [])].join(' ')
+      : npmPackage
+        ? `npx -y ${npmPackage}`
+        : url || undefined;
+
+  const detail: McpMarketDetail = {
+    id: options.id,
+    name: options.name,
+    ...(slug ? { slug } : {}),
+    marketUrl,
+    ...(repositoryUrl ? { repositoryUrl } : {}),
+    ...(websiteUrl ? { websiteUrl } : {}),
+    ...(npmPackage ? { npmPackage } : {}),
+    ...(options.author ? { author: options.author } : {}),
+    ...(options.stars !== undefined ? { stars: options.stars } : {}),
+    ...(options.version ? { version: options.version } : {}),
+    transport,
+    ...(command ? { command } : {}),
+    ...(args && args.length > 0 ? { args } : {}),
+    ...(envKeys && envKeys.length > 0 ? { envKeys } : {}),
+    ...(url ? { url } : {}),
+    ...(needsConfig ? { needsConfig: true } : {}),
+    description: description || options.name,
+    ...(features && features.length > 0 ? { features } : {}),
+    ...(markdown ? { markdown } : {}),
+    ...(installCommand ? { installCommand } : {}),
+    ...(!markdown && errors.length > 0 ? { error: errors[0] } : {}),
+  };
+
+  if (markdown || repositoryUrl || npmPackage) {
+    mcpDetailCache.set(cacheKey, { expiresAt: now + MCP_DETAIL_CACHE_TTL_MS, detail });
+  }
+  return detail;
+}
+
+function buildSkillsShUrl(repo: string, skillId: string): string {
+  const cleanRepo = repo.replace(/^https?:\/\/github\.com\//iu, '').replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '');
+  const cleanSkill = skillId.trim().replace(/^\/+|\/+$/gu, '');
+  return cleanSkill ? `${SKILLS_SH_ORIGIN}/${cleanRepo}/${encodeURIComponent(cleanSkill)}` : `${SKILLS_SH_ORIGIN}/${cleanRepo}`;
+}
+
+function buildGithubRepoUrl(repo: string): string {
+  if (/^https?:\/\//iu.test(repo)) return repo;
+  return `https://github.com/${repo.replace(/^\/+|\/+$/gu, '')}`;
+}
+
+/** 解析 skills.sh 在线搜索或榜单 API 返回的 JSON 为统一的 SkillMarketItem 列表。 */
 export function parseSkillsShPayload(payload: unknown): SkillMarketItem[] {
   if (!isRecord(payload) || !Array.isArray(payload.skills)) return [];
   const items: SkillMarketItem[] = [];
@@ -640,15 +1282,23 @@ export function parseSkillsShPayload(payload: unknown): SkillMarketItem[] {
     const skillId = typeof raw.skillId === 'string' ? raw.skillId.trim() : '';
     const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : skillId;
     if (!source || !name || !/^[^/\s]+\/[^/\s]+$/u.test(source)) continue;
-    const dedupeKey = `${source.toLowerCase()}:${name.toLowerCase()}`;
+    const slug = skillId || name;
+    const dedupeKey = `${source.toLowerCase()}:${slug.toLowerCase()}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const subpath = skillId ? `skills/${skillId}` : '';
-    const builtin = BUILTIN_SKILL_BY_KEY.get(`${source.toLowerCase()}:${subpath.toLowerCase()}`);
+    const subpath = slug ? `skills/${slug}` : '';
+    const builtin =
+      BUILTIN_SKILL_BY_KEY.get(`${source.toLowerCase()}:${subpath.toLowerCase()}`) ??
+      BUILTIN_SKILL_BY_KEY.get(`${source.toLowerCase()}:${name.toLowerCase()}`);
     const installs =
       typeof raw.installs === 'number' && Number.isFinite(raw.installs) && raw.installs >= 0
         ? Math.round(raw.installs)
+        : undefined;
+    const isOfficial = raw.isOfficial === true ? true : undefined;
+    const weeklyInstalls =
+      Array.isArray(raw.weeklyInstalls) && raw.weeklyInstalls.every((v) => typeof v === 'number' && Number.isFinite(v))
+        ? raw.weeklyInstalls.map((v) => Math.round(v))
         : undefined;
     const desc =
       (typeof raw.description === 'string' && raw.description.trim()) ||
@@ -656,19 +1306,56 @@ export function parseSkillsShPayload(payload: unknown): SkillMarketItem[] {
       `${source} · ${name}`;
 
     items.push({
-      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `${source}:${name}`,
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `${source}/${slug}`,
       name,
       repo: source,
       ref: 'main',
       subpath: builtin?.subpath ?? subpath,
+      skillId: slug,
+      url: buildSkillsShUrl(source, slug),
       category: builtin?.category ?? inferSkillCategory(name, desc),
       description: desc,
       ...(builtin?.descZh ? { descZh: builtin.descZh } : {}),
       ...(builtin?.descEn ? { descEn: builtin.descEn } : {}),
       ...(installs !== undefined ? { installs } : {}),
+      ...(isOfficial ? { isOfficial } : {}),
+      ...(weeklyInstalls && weeklyInstalls.length > 0 ? { weeklyInstalls } : {}),
     });
   }
   return items;
+}
+
+interface SkillsShLeaderboardResult {
+  readonly items: SkillMarketItem[];
+  readonly total?: number;
+  readonly hasMore?: boolean;
+  readonly page?: number;
+}
+
+/** 解析 skills.sh 榜单接口（/api/skills/{all-time|trending|hot}/{page}）返回结果。 */
+export function parseSkillsShLeaderboardPayload(payload: unknown): SkillsShLeaderboardResult {
+  const items = parseSkillsShPayload(payload);
+  if (!isRecord(payload)) return { items };
+  const total = typeof payload.total === 'number' && Number.isFinite(payload.total) ? Math.round(payload.total) : undefined;
+  const hasMore = typeof payload.hasMore === 'boolean' ? payload.hasMore : undefined;
+  const page = typeof payload.page === 'number' && Number.isFinite(payload.page) ? Math.round(payload.page) : undefined;
+  return {
+    items,
+    ...(total !== undefined ? { total } : {}),
+    ...(hasMore !== undefined ? { hasMore } : {}),
+    ...(page !== undefined ? { page } : {}),
+  };
+}
+
+async function fetchSkillsShLeaderboard(
+  sort: SkillMarketSort,
+  page: number,
+  fetchImpl: FetchLike,
+): Promise<SkillsShLeaderboardResult> {
+  const safePage = Math.max(0, Math.floor(page));
+  const url = `${SKILLS_SH_LEADERBOARD_ENDPOINT}/${encodeURIComponent(sort)}/${String(safePage)}`;
+  const raw = await fetchTextCapped(url, fetchImpl);
+  return parseSkillsShLeaderboardPayload(JSON.parse(raw));
 }
 
 async function fetchSkillsShSearch(
@@ -735,6 +1422,8 @@ async function fetchRepoSkills(
           repo: source.repo,
           ref: source.ref,
           subpath: entry.subpath,
+          skillId: entry.folderName,
+          url: buildSkillsShUrl(source.repo, entry.folderName),
           category: builtin?.category ?? inferSkillCategory(name, desc),
           description: desc,
           ...(builtin?.descZh ? { descZh: builtin.descZh } : {}),
@@ -753,12 +1442,16 @@ async function fetchRepoSkills(
 
 export async function fetchOnlineSkillMarket(options?: {
   readonly query?: string;
+  readonly sort?: SkillMarketSort;
+  readonly page?: number;
   readonly force?: boolean;
   readonly fetchImpl?: FetchLike;
   readonly getHttpProxy?: () => string | undefined;
 }): Promise<SkillMarketState> {
   const cleanQuery = options?.query?.trim() ?? '';
-  const cacheKey = cleanQuery.toLowerCase();
+  const sort: SkillMarketSort = options?.sort ?? 'all-time';
+  const page = Math.max(0, Math.floor(options?.page ?? 0));
+  const cacheKey = `${sort}:${String(page)}:${cleanQuery.toLowerCase()}`;
   const now = Date.now();
   if (!options?.force) {
     const cached = skillMarketCache.get(cacheKey);
@@ -772,11 +1465,14 @@ export async function fetchOnlineSkillMarket(options?: {
   // 带关键词（>=2 字符）时直接调用 skills.sh 在线模糊检索
   if (cleanQuery.length >= 2) {
     try {
-      const searched = await fetchSkillsShSearch(cleanQuery, 40, fetchImpl);
+      const searched = await fetchSkillsShSearch(cleanQuery, 60, fetchImpl);
       const state: SkillMarketState = {
         items: searched,
         source: 'online',
+        sort,
         query: cleanQuery,
+        page: 0,
+        hasMore: false,
         updatedAt: now,
       };
       skillMarketCache.set(cacheKey, { expiresAt: now + SKILL_MARKET_CACHE_TTL_MS, state });
@@ -786,14 +1482,52 @@ export async function fetchOnlineSkillMarket(options?: {
       return {
         items: BUILTIN_SKILL_MARKET,
         source: 'fallback',
+        sort,
         query: cleanQuery,
+        page: 0,
+        hasMore: false,
         updatedAt: now,
         error: detail,
       };
     }
   }
 
-  // 默认浏览态：并发拉取官方 GitHub 仓库（完整 SKILL.md 简介与精确 subpath）+ skills.sh 热门在线技能，任一成功即在线态
+  const errors: string[] = [];
+
+  // 优先实时对接 https://www.skills.sh/ 榜单 API（all-time / trending / hot）
+  try {
+    const leaderboard = await fetchSkillsShLeaderboard(sort, page, fetchImpl);
+    if (leaderboard.items.length > 0) {
+      const state: SkillMarketState = {
+        items: leaderboard.items,
+        source: 'online',
+        sort,
+        page: leaderboard.page ?? page,
+        ...(leaderboard.total !== undefined ? { total: leaderboard.total } : {}),
+        ...(leaderboard.hasMore !== undefined ? { hasMore: leaderboard.hasMore } : {}),
+        updatedAt: now,
+      };
+      skillMarketCache.set(cacheKey, { expiresAt: now + SKILL_MARKET_CACHE_TTL_MS, state });
+      return state;
+    }
+  } catch (error) {
+    errors.push(describeFetchError(error));
+  }
+
+  // 分页追加请求失败时不回退静态列表，保留报错
+  if (page > 0) {
+    return {
+      items: [],
+      source: 'fallback',
+      sort,
+      page,
+      hasMore: false,
+      updatedAt: now,
+      ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+    };
+  }
+
+  // skills.sh 榜单接口不可用时回退拉取官方 GitHub 技能仓库树 + skills.sh 搜索接口
   const [repoSettled, shSettled] = await Promise.all([
     Promise.allSettled(OFFICIAL_SKILL_REPOS.map((repo) => fetchRepoSkills(repo, fetchImpl))),
     Promise.allSettled([
@@ -803,7 +1537,6 @@ export async function fetchOnlineSkillMarket(options?: {
   ]);
 
   const byRepoName = new Map<string, SkillMarketItem>();
-  const errors: string[] = [];
 
   for (const res of repoSettled) {
     if (res.status === 'fulfilled') {
@@ -841,6 +1574,9 @@ export async function fetchOnlineSkillMarket(options?: {
     return {
       items: BUILTIN_SKILL_MARKET,
       source: 'fallback',
+      sort,
+      page: 0,
+      hasMore: false,
       ...(cleanQuery ? { query: cleanQuery } : {}),
       updatedAt: now,
       ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
@@ -850,9 +1586,248 @@ export async function fetchOnlineSkillMarket(options?: {
   const state: SkillMarketState = {
     items: collected,
     source: 'online',
+    sort,
+    page: 0,
+    hasMore: false,
     ...(cleanQuery ? { query: cleanQuery } : {}),
     updatedAt: now,
   };
   skillMarketCache.set(cacheKey, { expiresAt: now + SKILL_MARKET_CACHE_TTL_MS, state });
   return state;
+}
+
+function stripSkillFrontmatter(markdown: string, fallbackName: string): {
+  readonly description?: string;
+  readonly body: string;
+} {
+  const meta = parseSkillMarkdown(markdown, fallbackName);
+  const normalized = markdown.replace(/^\uFEFF/u, '');
+  const match = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u.exec(normalized);
+  const body = (match ? normalized.slice(match[0].length) : normalized).trim();
+  return {
+    ...(meta.description ? { description: meta.description } : {}),
+    body,
+  };
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/gu, '&')
+    .replace(/&lt;/gu, '<')
+    .replace(/&gt;/gu, '>')
+    .replace(/&quot;/gu, '"')
+    .replace(/&#39;|&#x27;/giu, "'")
+    .replace(/&nbsp;/gu, ' ');
+}
+
+/** 从 skills.sh 详情页 HTML 中提取摘要与 SKILL.md 渲染正文作为回退 Markdown。 */
+export function extractSkillsShPageContent(html: string): {
+  readonly description?: string;
+  readonly markdown?: string;
+} {
+  const descMatch =
+    /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/iu.exec(html) ??
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/iu.exec(html);
+  const description = descMatch?.[1] ? decodeHtmlEntities(descMatch[1]).trim() : undefined;
+
+  const proseOpen = /<div[^>]+class=["'][^"']*\bprose\b[^"']*["'][^>]*>/iu.exec(html);
+  if (!proseOpen) {
+    return { ...(description ? { description } : {}) };
+  }
+  const start = proseOpen.index + proseOpen[0].length;
+  // 按 <div> 嵌套深度查找匹配的闭合标签
+  let depth = 1;
+  let cursor = start;
+  const tagRe = /<\/?div\b[^>]*>/giu;
+  tagRe.lastIndex = start;
+  let end = -1;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(html)) !== null) {
+    if (m[0].startsWith('</')) {
+      depth--;
+      if (depth === 0) {
+        end = m.index;
+        break;
+      }
+    } else if (!m[0].endsWith('/>')) {
+      depth++;
+    }
+    cursor = tagRe.lastIndex;
+  }
+  const inner = end > start ? html.slice(start, end) : html.slice(start, Math.min(html.length, cursor + 8000));
+  const converted = decodeHtmlEntities(
+    inner
+      .replace(/<script[\s\S]*?<\/script>/giu, '')
+      .replace(/<style[\s\S]*?<\/style>/giu, '')
+      .replace(/<pre[^>]*>\s*<code[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/giu, '\n```\n$1\n```\n')
+      .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/giu, '\n# $1\n')
+      .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/giu, '\n## $1\n')
+      .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/giu, '\n### $1\n')
+      .replace(/<h4[^>]*>([\s\S]*?)<\/h4>/giu, '\n#### $1\n')
+      .replace(/<li[^>]*>([\s\S]*?)<\/li>/giu, '\n- $1')
+      .replace(/<code[^>]*>([\s\S]*?)<\/code>/giu, '`$1`')
+      .replace(/<br\s*\/?>/giu, '\n')
+      .replace(/<\/(?:p|div|ul|ol|blockquote|table|tr)>/giu, '\n\n')
+      .replace(/<[^>]+>/gu, ''),
+  )
+    .replace(/\r\n/gu, '\n')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+
+  return {
+    ...(description ? { description } : {}),
+    ...(converted ? { markdown: converted } : {}),
+  };
+}
+
+export interface FetchSkillMarketDetailOptions {
+  readonly id: string;
+  readonly name: string;
+  readonly repo: string;
+  readonly ref?: string;
+  readonly subpath?: string;
+  readonly skillId?: string;
+  readonly url?: string;
+  readonly installs?: number;
+  readonly isOfficial?: boolean;
+  readonly description?: string;
+  readonly force?: boolean;
+  readonly fetchImpl?: FetchLike;
+  readonly getHttpProxy?: () => string | undefined;
+}
+
+/** 按需拉取 skills.sh 单个技能的完整 SKILL.md 与仓库详情。 */
+export async function fetchSkillMarketDetail(
+  options: FetchSkillMarketDetailOptions,
+): Promise<SkillMarketDetail> {
+  const repo = options.repo.trim();
+  const ref = options.ref?.trim() || 'main';
+  const skillSlug = options.skillId?.trim() || options.name.trim();
+  const initialSubpath = (options.subpath ?? '').trim().replace(/^\/+|\/+$/gu, '');
+  const url = options.url?.trim() || buildSkillsShUrl(repo, skillSlug);
+  const repoUrl = buildGithubRepoUrl(repo);
+  const installCommand = `npx skills add ${repo} --skill ${skillSlug}`;
+
+  const cacheKey = `${repo.toLowerCase()}:${skillSlug.toLowerCase()}:${initialSubpath.toLowerCase()}`;
+  const now = Date.now();
+  if (!options.force) {
+    const cached = skillDetailCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return {
+        ...cached.detail,
+        id: options.id,
+        ...(options.installs !== undefined ? { installs: options.installs } : {}),
+        ...(options.isOfficial !== undefined ? { isOfficial: options.isOfficial } : {}),
+      };
+    }
+  }
+
+  const fetchImpl: FetchLike = options.fetchImpl ?? createProxyAwareFetch(options.getHttpProxy);
+  const isGithubRepo = /^[^/\s]+\/[^/\s]+$/u.test(repo);
+  const errors: string[] = [];
+  let resolvedSubpath = initialSubpath || `skills/${skillSlug}`;
+  let resolvedDescription = options.description?.trim() ?? '';
+  let resolvedMarkdown: string | undefined;
+
+  if (isGithubRepo) {
+    // 1. 优先尝试常见 raw.githubusercontent.com 路径（单次命中速度快）
+    const candidateSubpaths = [
+      ...new Set([initialSubpath, `skills/${skillSlug}`, skillSlug, ''].map((s) => s.replace(/^\/+|\/+$/gu, ''))),
+    ];
+    for (const candidate of candidateSubpaths) {
+      const filePath = candidate ? `${candidate}/SKILL.md` : 'SKILL.md';
+      const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/${filePath}`;
+      try {
+        const md = await fetchTextCapped(rawUrl, fetchImpl, 'text/plain', SKILL_MD_FETCH_TIMEOUT_MS);
+        const parsed = stripSkillFrontmatter(md, options.name);
+        resolvedSubpath = candidate;
+        if (parsed.description) resolvedDescription = parsed.description;
+        resolvedMarkdown = parsed.body || md.trim();
+        break;
+      } catch (err) {
+        const msg = describeFetchError(err);
+        if (!msg.includes('HTTP 404')) {
+          errors.push(msg);
+        }
+      }
+    }
+
+    // 2. 常见路径未命中（例如位于自定义目录或默认分支为 master）时，查询 GitHub 仓库树精确定位 SKILL.md
+    if (!resolvedMarkdown) {
+      try {
+        const treeUrl = `https://api.github.com/repos/${repo}/git/trees/HEAD?recursive=1`;
+        const rawTree = await fetchTextCapped(treeUrl, fetchImpl, 'application/vnd.github+json', FETCH_TIMEOUT_MS);
+        const treeJson: unknown = JSON.parse(rawTree);
+        if (isRecord(treeJson) && Array.isArray(treeJson.tree)) {
+          const allSkillFiles: { readonly subpath: string; readonly rawPath: string; readonly folder: string }[] = [];
+          for (const node of treeJson.tree) {
+            if (!isRecord(node) || node.type !== 'blob' || typeof node.path !== 'string') continue;
+            if (/^SKILL\.md$/iu.test(node.path)) {
+              allSkillFiles.push({ subpath: '', rawPath: node.path, folder: '' });
+              continue;
+            }
+            const m = /^(.+)\/SKILL\.md$/iu.exec(node.path);
+            if (!m) continue;
+            const sp = m[1]!;
+            const folder = sp.split('/').pop() ?? sp;
+            allSkillFiles.push({ subpath: sp, rawPath: node.path, folder });
+          }
+          const lowerSlug = skillSlug.toLowerCase();
+          const lowerName = options.name.toLowerCase();
+          const matched =
+            allSkillFiles.find((f) => f.folder.toLowerCase() === lowerSlug || f.folder.toLowerCase() === lowerName) ??
+            allSkillFiles.find((f) => f.subpath.toLowerCase().endsWith(`/${lowerSlug}`)) ??
+            (allSkillFiles.length === 1 ? allSkillFiles[0] : undefined);
+          if (matched) {
+            const rawUrl = `https://raw.githubusercontent.com/${repo}/HEAD/${matched.rawPath}`;
+            const md = await fetchTextCapped(rawUrl, fetchImpl, 'text/plain', SKILL_MD_FETCH_TIMEOUT_MS);
+            const parsed = stripSkillFrontmatter(md, options.name);
+            resolvedSubpath = matched.subpath;
+            if (parsed.description) resolvedDescription = parsed.description;
+            resolvedMarkdown = parsed.body || md.trim();
+          }
+        }
+      } catch (err) {
+        errors.push(describeFetchError(err));
+      }
+    }
+  }
+
+  // 3. GitHub 限流或非标准目录时，回退抓取 skills.sh 详情页提取简介与渲染正文
+  if (!resolvedMarkdown) {
+    try {
+      const html = await fetchTextCapped(url, fetchImpl, 'text/html,application/xhtml+xml', FETCH_TIMEOUT_MS);
+      const extracted = extractSkillsShPageContent(html);
+      if (extracted.description && (!resolvedDescription || resolvedDescription === `${repo} · ${options.name}`)) {
+        resolvedDescription = extracted.description;
+      }
+      if (extracted.markdown) {
+        resolvedMarkdown = extracted.markdown;
+      }
+    } catch (err) {
+      errors.push(describeFetchError(err));
+    }
+  }
+
+  const detail: SkillMarketDetail = {
+    id: options.id,
+    name: options.name,
+    repo,
+    ref,
+    subpath: resolvedSubpath,
+    skillId: skillSlug,
+    url,
+    repoUrl,
+    description: resolvedDescription || `${repo} · ${options.name}`,
+    ...(resolvedMarkdown ? { markdown: resolvedMarkdown } : {}),
+    ...(options.installs !== undefined ? { installs: options.installs } : {}),
+    ...(options.isOfficial ? { isOfficial: true } : {}),
+    installCommand,
+    ...(!resolvedMarkdown && errors.length > 0 ? { error: errors[0] } : {}),
+  };
+
+  if (resolvedMarkdown) {
+    skillDetailCache.set(cacheKey, { expiresAt: now + SKILL_DETAIL_CACHE_TTL_MS, detail });
+  }
+  return detail;
 }

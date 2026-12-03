@@ -684,6 +684,8 @@ export interface PreferencesState {
   readonly showTurnChanges: boolean;
   /** 是否自动探测并展示官方订阅用量/额度（默认开启；关闭后不调用额度接口）。 */
   readonly fetchQuota?: boolean;
+  /** 会话列表过期天数（默认 7 天；超过此天数未活跃的会话不展示，0 表示永不过期）。 */
+  readonly sessionExpirationDays?: number;
   /** 定时任务无人值守默认权限（默认 danger-full-access「全部放行」）。 */
   readonly schedulePermission?: 'danger-full-access' | 'workspace-write' | 'read-only';
   readonly notifications?: NotificationPreferences;
@@ -814,7 +816,9 @@ export interface SkillImportCandidate {
 
 export type SkillMarketCategory = 'dev' | 'frontend' | 'docs' | 'design';
 
-/** 技能市场中的单个可安装技能条目（支持宿主在线实时拉取与离线精选兜底）。 */
+export type SkillMarketSort = 'all-time' | 'trending' | 'hot';
+
+/** 技能市场中的单个可安装技能条目（实时对接 skills.sh 榜单与检索，支持离线精选兜底）。 */
 export interface SkillMarketItem {
   readonly id: string;
   readonly name: string;
@@ -825,16 +829,47 @@ export interface SkillMarketItem {
   readonly description: string;
   readonly descZh?: string;
   readonly descEn?: string;
+  /** skills.sh 技能 slug（用于拼接 https://skills.sh/<repo>/<skillId> 详情地址）。 */
+  readonly skillId?: string;
+  /** skills.sh 详情页地址。 */
+  readonly url?: string;
   /** 来自在线市场（如 skills.sh）的安装热度统计。 */
   readonly installs?: number;
+  /** skills.sh 官方认证发布者标记。 */
+  readonly isOfficial?: boolean;
+  /** skills.sh 近几周安装趋势。 */
+  readonly weeklyInstalls?: readonly number[];
 }
 
 export interface SkillMarketState {
   readonly items: readonly SkillMarketItem[];
   readonly loading?: boolean;
   readonly source: 'online' | 'fallback';
+  readonly sort?: SkillMarketSort;
   readonly query?: string;
+  readonly page?: number;
+  readonly total?: number;
+  readonly hasMore?: boolean;
   readonly updatedAt?: number;
+  readonly error?: string;
+}
+
+/** 技能市场单个条目的完整详情（点击技能卡片时按需拉取 SKILL.md 与仓库元信息）。 */
+export interface SkillMarketDetail {
+  readonly id: string;
+  readonly name: string;
+  readonly repo: string;
+  readonly ref: string;
+  readonly subpath: string;
+  readonly skillId?: string;
+  readonly url: string;
+  readonly repoUrl: string;
+  readonly description: string;
+  readonly markdown?: string;
+  readonly installs?: number;
+  readonly isOfficial?: boolean;
+  readonly installCommand: string;
+  readonly loading?: boolean;
   readonly error?: string;
 }
 
@@ -900,7 +935,7 @@ export interface McpImportCandidate {
 
 export type McpMarketCategory = 'dev' | 'web' | 'data' | 'collab';
 
-/** MCP 市场中的单个服务器条目（来自官方 MCP Registry 实时拉取或离线精选兜底）。 */
+/** MCP 市场中的单个服务器条目（实时对接 https://mcpmarket.com/zh，支持官方 Registry 与离线精选兜底）。 */
 export interface McpMarketItem {
   readonly id: string;
   readonly name: string;
@@ -916,6 +951,16 @@ export interface McpMarketItem {
   readonly descEn?: string;
   readonly version?: string;
   readonly repositoryUrl?: string;
+  /** mcpmarket.com 详情 slug（如 context7-1）。 */
+  readonly slug?: string;
+  /** mcpmarket.com 详情页地址（如 https://mcpmarket.com/zh/server/context7-1）。 */
+  readonly marketUrl?: string;
+  /** 作者 / 组织名称（如 upstash）。 */
+  readonly author?: string;
+  /** GitHub Star 热度。 */
+  readonly stars?: number;
+  /** NPM 包名（如 @upstash/context7-mcp）。 */
+  readonly npmPackage?: string;
 }
 
 export interface McpMarketState {
@@ -923,7 +968,34 @@ export interface McpMarketState {
   readonly loading?: boolean;
   readonly source: 'online' | 'fallback';
   readonly query?: string;
+  readonly total?: number;
   readonly updatedAt?: number;
+  readonly error?: string;
+}
+
+/** MCP 市场单个服务器的完整详情（点击卡片时按需拉取 mcpmarket.com 详情页与 GitHub README）。 */
+export interface McpMarketDetail {
+  readonly id: string;
+  readonly name: string;
+  readonly slug?: string;
+  readonly marketUrl: string;
+  readonly repositoryUrl?: string;
+  readonly websiteUrl?: string;
+  readonly npmPackage?: string;
+  readonly author?: string;
+  readonly stars?: number;
+  readonly version?: string;
+  readonly transport: McpTransport;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly envKeys?: readonly string[];
+  readonly url?: string;
+  readonly needsConfig?: boolean;
+  readonly description: string;
+  readonly features?: readonly string[];
+  readonly markdown?: string;
+  readonly installCommand?: string;
+  readonly loading?: boolean;
   readonly error?: string;
 }
 

@@ -1,5 +1,6 @@
 /**
- * 底层配置：dsh，内置的 ACP 代理（Pi、CodeBuddy、Claude Code），加上设置 `harnessDeck.backends` 里的 ACP 代理。
+ * 底层配置：内置智能体按优先级排序（Claude Code、Codex 排第一、第二，其余 DeepSeek、Pi、CodeBuddy、OpenCode、Antigravity、ZCode 依次排列），
+ * 加上设置 `harnessDeck.backends` 里的 ACP 代理。
  * 设置里和内置项 id 相同的一项覆盖内置项（例如改成完整路径），其余追加在后面。
  * 纯函数，便于测试；extension.ts 负责读设置。
  */
@@ -45,14 +46,14 @@ export const CODEBUDDY_PROFILE: Extract<BackendProfile, { kind: 'codebuddy' }> =
 type AcpProfile = Extract<BackendProfile, { kind: 'acp' }>;
 
 export type BuiltinHintId =
-  | 'pi'
-  | 'pi-sign-in'
-  | 'codebuddy'
-  | 'codebuddy-sign-in'
   | 'claude'
   | 'claude-sign-in'
   | 'codex'
   | 'codex-sign-in'
+  | 'pi'
+  | 'pi-sign-in'
+  | 'codebuddy'
+  | 'codebuddy-sign-in'
   | 'opencode'
   | 'opencode-sign-in'
   | 'antigravity'
@@ -61,20 +62,21 @@ export type BuiltinHintId =
   | 'zcode-sign-in';
 
 /**
- * 内置的智能体（原生 Pi / CodeBuddy / Claude Code / Codex / ZCode 与内置 ACP 代理）。
+ * 内置的智能体（原生 Claude Code / Codex / Pi / CodeBuddy / ZCode 与内置 ACP 代理）。
+ * 排序约定：Claude Code 第一、Codex 第二，其余依次排在后面（DeepSeek 在 parseProfiles 中排在 Codex 之后）。
  * 不放在设置的默认值里：用户改过 `harnessDeck.backends` 后，设置的默认值就不再生效，新加的内置项会看不到。
  * @param hint - 安装与登录提示的文案（Host 侧 i18n）。
  */
 export function builtinProfiles(hint: (id: BuiltinHintId) => string): BackendProfile[] {
   return [
-    // Pi 原生通过 `pi --mode rpc` NDJSON 双向协议接入
-    { ...PI_PROFILE, installHint: hint('pi'), signInHint: hint('pi-sign-in') },
-    // CodeBuddy 原生通过 `codebuddy -p` 流式 JSON 协议接入（按会话独立进程，支持多开并发）
-    { ...CODEBUDDY_PROFILE, installHint: hint('codebuddy'), signInHint: hint('codebuddy-sign-in') },
     // Claude Code 原生通过 `claude -p` 流式 JSON 协议接入
     { ...CLAUDE_PROFILE, installHint: hint('claude'), signInHint: hint('claude-sign-in') },
     // OpenAI Codex 原生通过 `codex app-server --listen stdio://` JSON-RPC 双向协议接入
     { ...CODEX_PROFILE, installHint: hint('codex'), signInHint: hint('codex-sign-in') },
+    // Pi 原生通过 `pi --mode rpc` NDJSON 双向协议接入
+    { ...PI_PROFILE, installHint: hint('pi'), signInHint: hint('pi-sign-in') },
+    // CodeBuddy 原生通过 `codebuddy -p` 流式 JSON 协议接入（按会话独立进程，支持多开并发）
+    { ...CODEBUDDY_PROFILE, installHint: hint('codebuddy'), signInHint: hint('codebuddy-sign-in') },
     // OpenCode 原生内置 ACP 子命令（opencode acp）
     { id: 'opencode', kind: 'acp', name: 'OpenCode', command: 'opencode', args: ['acp'], env: {}, installHint: hint('opencode'), signInHint: hint('opencode-sign-in') },
     // Google Antigravity 原生内置 ACP 子命令（agy acp）
@@ -84,30 +86,40 @@ export function builtinProfiles(hint: (id: BuiltinHintId) => string): BackendPro
   ];
 }
 
+/** 排在 DeepSeek (dsh) 之前的高优先级内置运行时（固定第一、第二位）。 */
+const PRIORITY_BUILTIN_IDS: readonly string[] = [CLAUDE_PROFILE.id, CODEX_PROFILE.id];
+
 /**
  * 解析设置里的 ACP 底层。缺少名称或命令的项跳过；id 默认取名称，重复时只保留第一个。
  * @param log - 跳过的项写日志。
- * @param builtins - 内置的智能体：ACP 项在 id 和设置里某一项相同时用设置里的那项（位置不变）。
+ * @param builtins - 内置的智能体：Claude Code、Codex 排在最前，随后是 DeepSeek 与其余内置项；ACP 项在 id 和设置里某一项相同时用设置里的那项（位置不变）。
  */
 export function parseProfiles(raw: unknown, log: (line: string) => void = () => undefined, builtins: readonly BackendProfile[] = []): BackendProfile[] {
   const fromSettings = parseSettings(raw, log);
   const overrides = new Map(fromSettings.map((p) => [p.id, p]));
   const builtinIds = new Set(builtins.map((p) => p.id));
+  const resolvedBuiltins = builtins.map((builtin) => {
+    if (builtin.kind !== 'acp') return builtin;
+    const override = overrides.get(builtin.id);
+    // 覆盖时没写安装提示，沿用内置的
+    if (!override) return builtin;
+    return {
+      ...override,
+      ...(override.installHint || !builtin.installHint ? {} : { installHint: builtin.installHint }),
+      // 代理本身的限制：覆盖命令路径时沿用，除非明确写了 false
+      ...(override.singleSession === undefined && builtin.singleSession ? { singleSession: true } : {}),
+      ...(builtin.signInHint ? { signInHint: builtin.signInHint } : {}),
+    };
+  });
+  const prioritySet = new Set(PRIORITY_BUILTIN_IDS);
+  const leading = PRIORITY_BUILTIN_IDS
+    .map((id) => resolvedBuiltins.find((p) => p.id === id))
+    .filter((p): p is BackendProfile => p !== undefined);
+  const trailing = resolvedBuiltins.filter((p) => !prioritySet.has(p.id) && p.id !== DSH_PROFILE.id);
   return [
+    ...leading,
     DSH_PROFILE,
-    ...builtins.map((builtin) => {
-      if (builtin.kind !== 'acp') return builtin;
-      const override = overrides.get(builtin.id);
-      // 覆盖时没写安装提示，沿用内置的
-      if (!override) return builtin;
-      return {
-        ...override,
-        ...(override.installHint || !builtin.installHint ? {} : { installHint: builtin.installHint }),
-        // 代理本身的限制：覆盖命令路径时沿用，除非明确写了 false
-        ...(override.singleSession === undefined && builtin.singleSession ? { singleSession: true } : {}),
-        ...(builtin.signInHint ? { signInHint: builtin.signInHint } : {}),
-      };
-    }),
+    ...trailing,
     ...fromSettings.filter((p) => !builtinIds.has(p.id)),
   ];
 }
@@ -159,11 +171,11 @@ function parseSettings(raw: unknown, log: (line: string) => void): AcpProfile[] 
 
 /** 内置底层对应的 npm 包名（用于设置页点击安装、卸载、切换版本）。 */
 export const BACKEND_NPM_PACKAGES: Readonly<Record<string, string>> = {
+  claude: '@anthropic-ai/claude-code',
+  codex: '@openai/codex',
   dsh: '@deepseek-ai/dsh',
   pi: '@earendil-works/pi-coding-agent',
   codebuddy: '@tencent-ai/codebuddy-code',
-  claude: '@anthropic-ai/claude-code',
-  codex: '@openai/codex',
   opencode: 'opencode-ai',
   zcode: 'zcode-app-cli',
 };
@@ -185,11 +197,11 @@ export function nativeInstallerFor(id: string): 'install-only' | 'install-and-up
 
 /** 内置底层的安装命令（供复制和提示）。 */
 const INSTALL_COMMANDS: Readonly<Record<string, string>> = {
+  claude: 'npm install -g @anthropic-ai/claude-code',
+  codex: 'npm install -g @openai/codex',
   dsh: 'npm install -g @deepseek-ai/dsh',
   pi: 'npm install -g @earendil-works/pi-coding-agent',
   codebuddy: 'npm install -g @tencent-ai/codebuddy-code',
-  claude: 'npm install -g @anthropic-ai/claude-code',
-  codex: 'npm install -g @openai/codex',
   opencode: 'npm install -g opencode-ai',
   zcode: 'npm install -g zcode-app-cli',
 };

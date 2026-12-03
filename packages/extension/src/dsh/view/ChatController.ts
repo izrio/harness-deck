@@ -256,6 +256,16 @@ export class ChatController implements ChatBackendController {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
     this.editorContext.clearPinned();
+    if (this.service && this.client) {
+      // 就地切换工作区目录：保留后台标签的跟随流与挂起审批，绝不中断其他标签会话
+      this.parkStream();
+      this.service.setWorkspacePath(path);
+      this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
+      this.tabs.restore(this.activeId);
+      this.openStream();
+      this.scheduleRender();
+      return;
+    }
     this.changes.clear();
     this.turnDiffs.clear();
     this.subagentParents.clear();
@@ -609,6 +619,7 @@ export class ChatController implements ChatBackendController {
       case 'startAgentSession':
       case 'delegateToAgent':
       case 'createTask':
+      case 'updateTask':
       case 'updateTaskStatus':
       case 'reorderTask':
       case 'deleteTask':
@@ -626,6 +637,7 @@ export class ChatController implements ChatBackendController {
       case 'scanAgentSkills':
       case 'pickLocalSkillDir':
       case 'fetchSkillMarket':
+      case 'fetchSkillMarketDetail':
       case 'importLocalSkills':
       case 'upsertMcpServer':
       case 'toggleMcpServer':
@@ -633,6 +645,7 @@ export class ChatController implements ChatBackendController {
       case 'scanAgentMcpConfigs':
       case 'pickMcpConfigFile':
       case 'fetchMcpMarket':
+      case 'fetchMcpMarketDetail':
       case 'importMcpServers':
       case 'upsertProvider':
       case 'deleteProvider':

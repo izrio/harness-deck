@@ -42,7 +42,9 @@ describe('getMergedModels', () => {
 });
 
 describe('FALLBACK_BACKENDS', () => {
-  it('包含 dsh 作为首个兜底', () => {
-    expect(FALLBACK_BACKENDS[0]?.id).toBe('dsh');
+  it('按默认顺序将 claude 与 codex 排在前两位并包含 dsh', () => {
+    expect(FALLBACK_BACKENDS[0]?.id).toBe('claude');
+    expect(FALLBACK_BACKENDS[1]?.id).toBe('codex');
+    expect(FALLBACK_BACKENDS.some((b) => b.id === 'dsh')).toBe(true);
   });
 });

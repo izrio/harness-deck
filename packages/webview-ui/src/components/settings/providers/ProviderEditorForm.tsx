@@ -1,4 +1,4 @@
-import { PROVIDER_PRESETS, isProviderReadyForBackend, type AgentProfile, type BackendView, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
+import { PROVIDER_PRESETS, backendProtocolCapability, isProviderReadyForBackend, type AgentProfile, type BackendView, type ProviderPreset, type ProviderProtocol, type ProviderView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
@@ -13,19 +13,55 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '../../../lib/utils.ts';
 import { ChevronDownIcon, ChevronRightIcon } from '../../icons.tsx';
+import { AgentMultiSelect, type AgentMultiSelectOption } from '../AgentMultiSelect.tsx';
 import { ProviderModelTable } from './ProviderModelTable.tsx';
 import { ProviderVendorIcon } from './ProviderVendorIcon.tsx';
 import type { Dispatch, SetStateAction } from 'react';
 import type { EditableModelRow, ProviderEditorState } from './providerEditor.ts';
-import { useT } from '../../../i18n.ts';
+import { useT, type MessageKey } from '../../../i18n.ts';
 
 const MODEL_UNSET_VALUE = '__unset__';
 
-export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, workbenchAgents, editor, setEditor, detailsOpen, setDetailsOpen, batchOpen, setBatchOpen, batchText, setBatchText, formError, pendingFetchId, fetchError, boundOwnerByBackend, boundOwnerByWbAgent, closeEditor, selectPreset, updateModelRow, addModelRow, removeModelRow, applyBatchPaste, triggerFetchModels, toggleBackendBind, toggleWbAgentBind, saveProvider, validModelOptions, compatibilitySummary, hasAnyUrl }: { locale: 'zh' | 'en'; protocolGatewayEnabled: boolean; backends: readonly BackendView[]; workbenchAgents: readonly AgentProfile[]; editor: ProviderEditorState; setEditor: Dispatch<SetStateAction<ProviderEditorState | undefined>>; detailsOpen: boolean; setDetailsOpen: Dispatch<SetStateAction<boolean>>; batchOpen: boolean; setBatchOpen: Dispatch<SetStateAction<boolean>>; batchText: string; setBatchText: (text: string) => void; formError: string | undefined; pendingFetchId: number | undefined; fetchError: string | undefined; boundOwnerByBackend: ReadonlyMap<string, ProviderView>; boundOwnerByWbAgent: ReadonlyMap<string, ProviderView>; closeEditor: () => void; selectPreset: (preset: ProviderPreset) => void; updateModelRow: (rowKey: number, patch: Partial<EditableModelRow>) => void; addModelRow: () => void; removeModelRow: (rowKey: number) => void; applyBatchPaste: () => void; triggerFetchModels: () => void; toggleBackendBind: (backendId: string, checked: boolean) => void; toggleWbAgentBind: (agentId: string, checked: boolean) => void; saveProvider: () => void; validModelOptions: readonly { readonly id: string; readonly label: string }[]; compatibilitySummary: { readonly missingHints: readonly string[]; readonly accountOnlyNames: readonly string[] }; hasAnyUrl: boolean }) {
+export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, workbenchAgents, editor, setEditor, detailsOpen, setDetailsOpen, batchOpen, setBatchOpen, batchText, setBatchText, formError, pendingFetchId, fetchError, boundOwnerByBackend, boundOwnerByWbAgent, closeEditor, selectPreset, updateModelRow, addModelRow, removeModelRow, applyBatchPaste, triggerFetchModels, toggleBackendBind, toggleWbAgentBind, saveProvider, validModelOptions, hasAnyUrl }: { locale: 'zh' | 'en'; protocolGatewayEnabled: boolean; backends: readonly BackendView[]; workbenchAgents: readonly AgentProfile[]; editor: ProviderEditorState; setEditor: Dispatch<SetStateAction<ProviderEditorState | undefined>>; detailsOpen: boolean; setDetailsOpen: Dispatch<SetStateAction<boolean>>; batchOpen: boolean; setBatchOpen: Dispatch<SetStateAction<boolean>>; batchText: string; setBatchText: (text: string) => void; formError: string | undefined; pendingFetchId: number | undefined; fetchError: string | undefined; boundOwnerByBackend: ReadonlyMap<string, ProviderView>; boundOwnerByWbAgent: ReadonlyMap<string, ProviderView>; closeEditor: () => void; selectPreset: (preset: ProviderPreset) => void; updateModelRow: (rowKey: number, patch: Partial<EditableModelRow>) => void; addModelRow: () => void; removeModelRow: (rowKey: number) => void; applyBatchPaste: () => void; triggerFetchModels: () => void; toggleBackendBind: (backendId: string, checked: boolean) => void; toggleWbAgentBind: (agentId: string, checked: boolean) => void; saveProvider: () => void; validModelOptions: readonly { readonly id: string; readonly label: string }[]; hasAnyUrl: boolean }) {
   const t = useT();
   const titleText = editor.editingId
     ? t('settings.providers.editTitle', editor.name || editor.editingId)
     : t('settings.providers.addTitle');
+
+  const urls = {
+    anthropicUrl: editor.anthropicUrl,
+    openaiChatUrl: editor.openaiChatUrl,
+    openaiResponsesUrl: editor.openaiResponsesUrl,
+    convertOpenaiToAnthropic: editor.convertOpenaiToAnthropic,
+  };
+  const gatewayOpts = {
+    protocolGatewayEnabled: protocolGatewayEnabled || editor.convertOpenaiToAnthropic,
+  };
+  const protocolLabel = (p: ProviderProtocol) => t(`settings.providers.protocol.${p}` as MessageKey);
+  const backendOptions: AgentMultiSelectOption[] = backends.map((backend) => {
+    const cap = backendProtocolCapability(backend);
+    const ready = isProviderReadyForBackend(urls, backend, gatewayOpts);
+    const currentOwner = boundOwnerByBackend.get(backend.id);
+    const ownedByOther = currentOwner && currentOwner.id !== editor.editingId;
+    let hint: string | undefined;
+    if (cap.kind === 'account-only') {
+      hint = t('settings.providers.bindAccountOnly', backend.name);
+    } else if (!ready) {
+      const joined = cap.protocols.map(protocolLabel).join(t('settings.providers.protocolOr'));
+      hint = t('settings.providers.bindMissingUrls', joined);
+    } else if (ownedByOther) {
+      hint = t('settings.providers.boundElsewhere', currentOwner.name);
+    }
+    return {
+      id: backend.id,
+      name: backend.name,
+      disabled: !ready,
+      ...(hint ? { hint } : {}),
+    };
+  });
+  const readyBoundBackendIds = backendOptions
+    .filter((opt) => !opt.disabled && editor.boundBackendIds.includes(opt.id))
+    .map((opt) => opt.id);
 
   return (
     <Dialog open onOpenChange={(open) => !open && closeEditor()}>
@@ -280,61 +316,25 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
         <div className="flex flex-col gap-2.5">
           <span className="text-[12px] font-semibold text-ink">{t('settings.providers.bindTitle')}</span>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid="provider-bind-backends">
-            {backends.map((backend) => {
-              const urls = {
-                anthropicUrl: editor.anthropicUrl,
-                openaiChatUrl: editor.openaiChatUrl,
-                openaiResponsesUrl: editor.openaiResponsesUrl,
-                convertOpenaiToAnthropic: editor.convertOpenaiToAnthropic,
-              };
-              const ready = isProviderReadyForBackend(urls, backend, {
-                protocolGatewayEnabled: protocolGatewayEnabled || editor.convertOpenaiToAnthropic,
-              });
-              const checked = ready && editor.boundBackendIds.includes(backend.id);
-              const currentOwner = boundOwnerByBackend.get(backend.id);
-              const ownedByOther = currentOwner && currentOwner.id !== editor.editingId;
-              return (
-                <label
-                  key={backend.id}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 text-[12.5px]',
-                    ready ? 'cursor-pointer text-ink' : 'cursor-not-allowed text-ink-3 opacity-55',
-                  )}
-                >
-                  <Checkbox
-                    data-testid={`provider-bind-backend-${backend.id}`}
-                    disabled={!ready}
-                    checked={checked}
-                    onCheckedChange={(val) => toggleBackendBind(backend.id, val === true)}
-                  />
-                  <span>{backend.name}</span>
-                  {ownedByOther ? (
-                    <span className="text-[11px] text-ink-3">
-                      ({t('settings.providers.boundElsewhere', currentOwner.name)})
-                    </span>
-                  ) : null}
-                </label>
-              );
-            })}
-          </div>
-
-          {(compatibilitySummary.missingHints.length > 0 || compatibilitySummary.accountOnlyNames.length > 0) ? (
-            <p
-              className="m-0 text-[11.5px] leading-relaxed text-ink-3"
-              data-testid="provider-compatibility-hint"
-            >
-              {compatibilitySummary.missingHints.length > 0
-                ? t('settings.providers.bindMissingUrls', compatibilitySummary.missingHints.join('、'))
-                : ''}
-              {compatibilitySummary.missingHints.length > 0 && compatibilitySummary.accountOnlyNames.length > 0
-                ? ' '
-                : ''}
-              {compatibilitySummary.accountOnlyNames.length > 0
-                ? t('settings.providers.bindAccountOnly', compatibilitySummary.accountOnlyNames.join('、'))
-                : ''}
-            </p>
-          ) : null}
+          <AgentMultiSelect
+            agents={backendOptions}
+            value={readyBoundBackendIds}
+            variant="icon"
+            ariaLabel={t('settings.providers.bindTitle')}
+            testId="provider-bind-backends"
+            testIdPrefix="provider-bind-backend"
+            className="gap-1.5"
+            onChange={(nextIds) => {
+              const prevSet = new Set(readyBoundBackendIds);
+              const nextSet = new Set(nextIds);
+              for (const id of nextIds) {
+                if (!prevSet.has(id)) toggleBackendBind(id, true);
+              }
+              for (const id of readyBoundBackendIds) {
+                if (!nextSet.has(id)) toggleBackendBind(id, false);
+              }
+            }}
+          />
 
           {workbenchAgents.length > 0 ? (
             <div className="mt-1 flex flex-col gap-2 rounded-xl bg-canvas/70 p-3 dark:bg-page/45">

@@ -117,6 +117,10 @@ export interface AcpControllerOptions extends ControllerHostOptions {
   readonly savePreferredModel?: (preferred: PreferredModel) => void;
   readonly loadSessionModels?: () => Readonly<Record<string, PreferredModel>> | undefined;
   readonly saveSessionModels?: (models: Readonly<Record<string, PreferredModel>>) => void;
+  readonly loadPreferredPermission?: () => string | undefined;
+  readonly savePreferredPermission?: (mode: string) => void;
+  readonly loadSessionPermissions?: () => Readonly<Record<string, string>> | undefined;
+  readonly saveSessionPermissions?: (modes: Readonly<Record<string, string>>) => void;
   /** 打开的标签（会话 id，按顺序）；新对话的标签不保存。 */
   readonly loadOpenTabs?: () => readonly string[] | undefined;
   readonly saveOpenTabs?: (sessionIds: readonly string[]) => void;
@@ -187,6 +191,7 @@ export class AcpController implements ChatBackendController {
   /** 回复进行中用户切换的权限模式，延后到下一轮发送前生效。 */
   private readonly pendingModes = new Map<string, string>();
   private readonly projections = new Map<string, AcpSessionProjection>();
+  private readonly sessionCwds = new Map<string, string>();
   private readonly loading = new Set<string>();
   private listed: { id: string; cwd?: string; updatedAt: number; title?: string }[] = [];
   private stored: StoredSession[];
@@ -211,6 +216,12 @@ export class AcpController implements ChatBackendController {
   private readonly skillCatalogInjected = new Set<string>();
   /** 按会话隔离保存的模型/思考档位（特别用于绑定第三方服务商或延迟加载会话）。 */
   private readonly sessionModels = new Map<string, PreferredModel>();
+  /** 按会话隔离保存的用户已选权限模式，防止代理重连、load 或 config_option_update 静默回退到 default。 */
+  private readonly sessionModes = new Map<string, string>();
+  /** 正在静默向底层回写权限模式的会话集合（避免重入循环）。 */
+  private readonly resyncingModes = new Set<string>();
+  /** 用户上次主动选择的默认权限模式（跨项目 / 重启持久化）。 */
+  private preferredMode: string | undefined;
   private workspacePath: string;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly publisher: ViewPublisher;
@@ -224,6 +235,15 @@ export class AcpController implements ChatBackendController {
       for (const [sid, model] of Object.entries(restoredSessionModels)) {
         if (sid && model?.model) {
           this.sessionModels.set(sid, model);
+        }
+      }
+    }
+    this.preferredMode = options.loadPreferredPermission?.()?.trim() || undefined;
+    const restoredSessionModes = options.loadSessionPermissions?.();
+    if (restoredSessionModes) {
+      for (const [sid, savedMode] of Object.entries(restoredSessionModes)) {
+        if (sid && typeof savedMode === 'string' && savedMode.trim()) {
+          this.sessionModes.set(sid, savedMode.trim());
         }
       }
     }
@@ -288,7 +308,34 @@ export class AcpController implements ChatBackendController {
     const { sessionId, update } = (params ?? {}) as { sessionId?: string; update?: Record<string, unknown> };
     if (!sessionId || !update) return;
     const projection = this.projectionFor(sessionId);
+    const prevMode = this.modeOption(projection)?.currentValue;
     projection.apply(update);
+    if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
+      const desiredMode = this.sessionModes.get(sessionId);
+      const nextModeOpt = this.modeOption(projection);
+      const nextMode = nextModeOpt?.currentValue;
+      const isPlanExitDuringTurn = prevMode === 'plan' && projection.running && nextMode !== 'plan';
+      if (
+        desiredMode &&
+        !isPlanExitDuringTurn &&
+        nextModeOpt &&
+        nextMode !== desiredMode &&
+        (!nextModeOpt.options?.length || nextModeOpt.options.some((o) => o.value === desiredMode))
+      ) {
+        projection.updateOptionValue(nextModeOpt.id, desiredMode);
+        if (this.link && !this.resyncingModes.has(sessionId)) {
+          this.resyncingModes.add(sessionId);
+          void this.setOption(sessionId, nextModeOpt.id, desiredMode, true)
+            .catch(() => undefined)
+            .finally(() => {
+              this.resyncingModes.delete(sessionId);
+            });
+        }
+      } else if (isPlanExitDuringTurn && nextMode) {
+        this.sessionModes.set(sessionId, nextMode);
+        this.persistSessionModes();
+      }
+    }
     this.cacheProjectionDefaults(projection);
     if (update.sessionUpdate === 'session_info_update' && projection.title) this.remember(sessionId, projection.title);
     this.scheduleRender();
@@ -359,17 +406,31 @@ export class AcpController implements ChatBackendController {
 
   allWorkspaceSessions(): readonly CrossProjectSession[] {
     const waiting = new Set([...this.permissions.values()].map((p) => p.sessionId));
-    return this.compute().sessions.map((s) => {
+    const byId = new Map<string, CrossProjectSession>();
+    for (const s of this.compute().sessions) {
       const listedItem = this.listed.find((l) => l.id === s.id);
-      return {
+      byId.set(s.id, {
         id: s.id,
         title: s.title,
-        cwd: listedItem?.cwd ?? '',
+        cwd: listedItem?.cwd ?? this.sessionCwds.get(s.id) ?? '',
         updatedAt: s.updatedAt,
         running: s.running,
         ...(waiting.has(s.id) ? { needsAttention: true } : {}),
-      };
-    });
+      });
+    }
+    for (const [id, proj] of this.projections) {
+      if (byId.has(id) || id === this.draftId || this.options.isHiddenSession?.(id)) continue;
+      if (!proj.running && !waiting.has(id)) continue;
+      byId.set(id, {
+        id,
+        title: this.titleOf(id),
+        cwd: this.sessionCwds.get(id) ?? '',
+        updatedAt: Date.now(),
+        running: proj.running,
+        ...(waiting.has(id) ? { needsAttention: true } : {}),
+      });
+    }
+    return [...byId.values()];
   }
 
   async startProgrammaticSession(req: ProgrammaticSessionRequest): Promise<string | undefined> {
@@ -488,17 +549,13 @@ export class AcpController implements ChatBackendController {
 
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
+    // 切换项目与其他标签完全隔离：绝不取消其他运行中会话的权限请求或清空其投影
     this.workspacePath = path;
     this.editorContext.clearPinned();
-    this.cancelPermissions();
     this.stored = [...(this.options.loadSessions() ?? [])];
-    this.listed = [];
-    this.loading.clear();
     this.creatingDraft = undefined;
-    this.bound = undefined;
-    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.draftId = undefined;
-    this.projections.clear();
+    this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
     if (this.link) {
       void this.refreshList();
@@ -680,6 +737,7 @@ export class AcpController implements ChatBackendController {
       case 'startAgentSession':
       case 'delegateToAgent':
       case 'createTask':
+      case 'updateTask':
       case 'updateTaskStatus':
       case 'reorderTask':
       case 'deleteTask':
@@ -697,6 +755,7 @@ export class AcpController implements ChatBackendController {
       case 'scanAgentSkills':
       case 'pickLocalSkillDir':
       case 'fetchSkillMarket':
+      case 'fetchSkillMarketDetail':
       case 'importLocalSkills':
       case 'upsertMcpServer':
       case 'toggleMcpServer':
@@ -704,6 +763,7 @@ export class AcpController implements ChatBackendController {
       case 'scanAgentMcpConfigs':
       case 'pickMcpConfigFile':
       case 'fetchMcpMarket':
+      case 'fetchMcpMarketDetail':
       case 'importMcpServers':
       case 'upsertProvider':
       case 'deleteProvider':
@@ -802,6 +862,17 @@ export class AcpController implements ChatBackendController {
         }
       }
       projection.setSessionMeta(result);
+      const savedMode = this.sessionModes.get(sessionId);
+      if (savedMode) {
+        const modeOpt = this.modeOption(projection);
+        if (
+          modeOpt &&
+          modeOpt.currentValue !== savedMode &&
+          (!modeOpt.options?.length || modeOpt.options.some((o) => o.value === savedMode))
+        ) {
+          await this.setOption(sessionId, modeOpt.id, savedMode, true).catch(() => undefined);
+        }
+      }
       this.cacheProjectionDefaults(projection);
       // 新进程里第一个加载的会话收到实时更新
       if (this.options.singleSession && this.link === link && this.bound === undefined) this.bound = sessionId;
@@ -931,6 +1002,7 @@ export class AcpController implements ChatBackendController {
     if (!projection) {
       projection = new AcpSessionProjection(this.workspacePath);
       this.projections.set(sessionId, projection);
+      if (!this.sessionCwds.has(sessionId)) this.sessionCwds.set(sessionId, this.workspacePath);
     }
     return projection;
   }
@@ -1024,6 +1096,7 @@ export class AcpController implements ChatBackendController {
       this.options.saveActiveSessionId(sessionId);
       this.tabs.setCurrentSession(sessionId);
       this.remember(sessionId, prompt || t('acp.image'));
+      if (this.sessionModes.has(sessionId)) this.persistSessionModes();
     }
     const projection = this.projectionFor(sessionId);
     const images = options.images ?? [];
@@ -1198,6 +1271,13 @@ export class AcpController implements ChatBackendController {
     this.options.saveSessionModels(Object.fromEntries(this.sessionModels.entries()));
   }
 
+  private persistSessionModes(): void {
+    if (!this.options.saveSessionPermissions) return;
+    const entries = [...this.sessionModes.entries()];
+    const trimmed = entries.length > 200 ? entries.slice(-200) : entries;
+    this.options.saveSessionPermissions(Object.fromEntries(trimmed));
+  }
+
   private modelsOf(projection: AcpSessionProjection | undefined): ModelState {
     const bound = this.options.boundProvider?.();
     const model = this.modelOption(projection);
@@ -1329,7 +1409,7 @@ export class AcpController implements ChatBackendController {
     }
   }
 
-  /** 新对话（草稿会话）若代理提供安全的 `auto` 权限模式，则默认切到 `auto`；若用户已显式挑选模式则优先应用。 */
+  /** 新对话（草稿会话）优先套用用户显式挑选或上次持久化的权限模式，否则若代理提供安全的 `auto` 则默认切到 `auto`。 */
   private async applyDefaultMode(sessionId: string, silent = false): Promise<void> {
     const projection = this.projections.get(sessionId);
     if (!projection || projection.snapshotItems().length > 0) return;
@@ -1337,12 +1417,15 @@ export class AcpController implements ChatBackendController {
     if (!modeOpt?.options?.length) return;
     const explicitMode = this.pendingDraftMode;
     this.pendingDraftMode = undefined;
-    const targetOpt = explicitMode
-      ? modeOpt.options.find((o) => o.value === explicitMode)
+    const preferred = explicitMode ?? this.preferredMode;
+    const targetOpt = preferred
+      ? modeOpt.options.find((o) => o.value === preferred)
       : modeOpt.options.find(
           (o) => o.value.toLowerCase() === 'auto' && !isUnrestrictedMode(o.value, o.name),
         );
-    if (!targetOpt || modeOpt.currentValue === targetOpt.value) return;
+    if (!targetOpt) return;
+    this.sessionModes.set(sessionId, targetOpt.value);
+    if (modeOpt.currentValue === targetOpt.value) return;
     try {
       await this.setOption(sessionId, modeOpt.id, targetOpt.value, silent);
     } catch (error) {
@@ -1357,6 +1440,8 @@ export class AcpController implements ChatBackendController {
       const name = target?.name ?? mode;
       if (!(await this.workbench.confirm(t('acp.dangerTitle', name), t('acp.dangerDetail', this.agentName(), name), t('acp.dangerAllow', name)))) return;
     }
+    this.preferredMode = mode;
+    this.options.savePreferredPermission?.(mode);
     if (!this.currentId()) {
       this.pendingDraftMode = mode;
       this.scheduleRender();
@@ -1364,6 +1449,8 @@ export class AcpController implements ChatBackendController {
     const sessionId = this.currentId() ?? (await this.ensureDraft());
     const option = this.modeOption();
     if (!sessionId || !option) return;
+    this.sessionModes.set(sessionId, mode);
+    this.persistSessionModes();
     const currentEffective = this.pendingModes.get(sessionId) ?? option.currentValue;
     if (currentEffective === mode) return;
     if (this.projections.get(sessionId)?.running) {
@@ -1385,6 +1472,8 @@ export class AcpController implements ChatBackendController {
   private async setOption(sessionId: string, configId: string, value: string, silent = false): Promise<void> {
     const projection = this.projectionFor(sessionId);
     const currentOpt = this.effectiveOptions(projection).find((o) => o.id === configId || o.category === configId);
+    const isModeChange = currentOpt?.category === 'mode' || currentOpt?.id === 'mode' || configId === 'mode';
+    const preservedMode = !isModeChange ? (this.sessionModes.get(sessionId) ?? this.modeOption(projection)?.currentValue) : undefined;
     if (currentOpt?.legacyMethod === 'session/set_model') {
       const result = await this.link?.request<AcpSessionMeta | null>('session/set_model', { sessionId, modelId: value });
       projection.updateOptionValue('model', value);
@@ -1397,6 +1486,12 @@ export class AcpController implements ChatBackendController {
       const result = await this.link?.request<AcpSessionMeta | null>('session/set_config_option', { sessionId, configId, value });
       projection.updateOptionValue(configId, value);
       projection.setSessionMeta(result);
+    }
+    if (preservedMode) {
+      const modeOptAfter = this.modeOption(projection);
+      if (modeOptAfter && modeOptAfter.currentValue !== preservedMode) {
+        projection.updateOptionValue(modeOptAfter.id, preservedMode);
+      }
     }
     if (!silent) {
       this.cacheProjectionDefaults(projection);

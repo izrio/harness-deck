@@ -114,6 +114,7 @@ export class ZcodeController implements ChatBackendController {
   private activeId: string | undefined;
   private workspacePath: string;
   private readonly projections = new Map<string, ZcodeSessionProjection>();
+  private readonly sessionCwds = new Map<string, string>();
   private readonly subscribed = new Set<string>();
   private readonly loading = new Set<string>();
   private listed: ListedSession[] = [];
@@ -303,12 +304,24 @@ export class ZcodeController implements ChatBackendController {
         byId.set(s.id, {
           id: s.id,
           title: s.title,
-          cwd: '',
+          cwd: this.sessionCwds.get(s.id) ?? '',
           updatedAt: s.updatedAt,
           running: this.projections.get(s.id)?.running ?? false,
           ...(waiting.has(s.id) ? { needsAttention: true } : {}),
         });
       }
+    }
+    for (const [id, proj] of this.projections) {
+      if (byId.has(id)) continue;
+      if (!proj.running && !waiting.has(id)) continue;
+      byId.set(id, {
+        id,
+        title: this.titleOf(id),
+        cwd: this.sessionCwds.get(id) ?? '',
+        updatedAt: Date.now(),
+        running: proj.running,
+        ...(waiting.has(id) ? { needsAttention: true } : {}),
+      });
     }
     return [...byId.values()].filter((s) => !this.options.isHiddenSession?.(s.id));
   }
@@ -410,15 +423,11 @@ export class ZcodeController implements ChatBackendController {
 
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
+    // 切换项目不影响其他标签正在运行的会话：保留其投影、订阅与待审批交互
     this.workspacePath = path;
     this.editorContext.clearPinned();
-    this.interactions.clear();
     this.stored = [...(this.options.loadSessions() ?? [])];
-    this.listed = [];
-    this.loading.clear();
-    this.subscribed.clear();
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
-    this.projections.clear();
     this.tabs.restore(this.activeId);
     if (this.link) {
       void this.refreshList();
@@ -1383,6 +1392,7 @@ export class ZcodeController implements ChatBackendController {
     if (!p) {
       p = new ZcodeSessionProjection(this.workspacePath);
       this.projections.set(sessionId, p);
+      if (!this.sessionCwds.has(sessionId)) this.sessionCwds.set(sessionId, this.workspacePath);
     }
     return p;
   }

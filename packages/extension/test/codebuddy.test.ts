@@ -571,6 +571,56 @@ describe('CodebuddyController 多标签并发会话', () => {
     controller.dispose();
   });
 
+  it('新会话切换项目（setWorkspace）绝不停止其他项目正在运行的 CodeBuddy 会话进程', async () => {
+    const spawned: FakeCodebuddyLink[] = [];
+    const spawnedCwds: string[] = [];
+    const controller = new CodebuddyController({
+      workspacePath: '/repo/alpha',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      codebuddyConfigDir: () => '/nonexistent-codebuddy-dir',
+      renderDelayMs: 0,
+    });
+
+    controller.setSpawner(async (params) => {
+      const link = new FakeCodebuddyLink(params);
+      spawned.push(link);
+      spawnedCwds.push(params.cwd);
+      return link;
+    });
+
+    expect(await controller.send('alpha 任务')).toBe(true);
+    const linkAlpha = spawned[0]!;
+    expect(spawnedCwds[0]).toBe('/repo/alpha');
+    linkAlpha.emit({ type: 'system', subtype: 'init', session_id: 'cb-alpha-1' });
+    linkAlpha.emit({
+      type: 'stream_event',
+      session_id: 'cb-alpha-1',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'alpha 还在跑' } },
+    });
+
+    controller.setWorkspace('/repo/beta', { skipAutoOpen: true });
+    await controller.handle({ type: 'newSession', payload: {} });
+    expect(linkAlpha.disposed).toBe(false);
+
+    expect(await controller.send('beta 任务')).toBe(true);
+    expect(spawnedCwds[1]).toBe('/repo/beta');
+    expect(linkAlpha.disposed).toBe(false);
+
+    const crossAlpha = controller.allWorkspaceSessions().find((s) => s.id === 'cb-alpha-1');
+    expect(crossAlpha?.running).toBe(true);
+    expect(crossAlpha?.cwd).toBe('/repo/alpha');
+
+    controller.dispose();
+  });
+
   it('bypassPermissions 模式下仍将 ask_user_question / ExitPlanMode 交给交互卡片处理', async () => {
     const spawned: FakeCodebuddyLink[] = [];
     const controller = new CodebuddyController({
