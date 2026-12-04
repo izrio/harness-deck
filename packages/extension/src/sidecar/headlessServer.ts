@@ -13,7 +13,7 @@ import { noWorkbench } from '../vm/workbench.ts';
 import { FileKeyValueStore, FileSettingsStore, workspaceStateFilePath } from './fileStores.ts';
 import { acquireSchedulerLock } from './schedulerLock.ts';
 
-export type HeadlessTunnelMode = 'none' | 'quick' | 'tailscale';
+export type HeadlessTunnelMode = 'none' | 'quick' | 'tailscale' | 'relay';
 
 export interface HeadlessServerOptions {
   readonly configRoot: string;
@@ -28,6 +28,12 @@ export interface HeadlessServerOptions {
   readonly tunnel?: HeadlessTunnelMode;
   /** 自定义公网入口 URL（如 Named Cloudflare Tunnel / frp / 反代域名）。 */
   readonly publicUrl?: string;
+  /** 自建中转服务地址（如 https://halo.example.com）。 */
+  readonly relayUrl?: string;
+  /** 自建中转服务接入密钥（也可通过环境变量 `HALO_RELAY_TOKEN` 提供）。 */
+  readonly relayToken?: string;
+  /** 自建中转可选隧道 ID（多机子域名模式）。 */
+  readonly relayTunnelId?: string;
   readonly log?: (line: string) => void;
 }
 
@@ -189,6 +195,24 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
       activeRouteKind = 'tailscale';
     } else {
       log(`tailscale serve unavailable (${ts?.error ?? 'failed'}), falling back to ${activeRouteKind}`);
+    }
+  } else if (options.tunnel === 'relay' || options.relayUrl?.trim()) {
+    const relayUrl = options.relayUrl?.trim();
+    const relayToken = options.relayToken?.trim() ?? process.env.HALO_RELAY_TOKEN?.trim();
+    const relayTunnelId = options.relayTunnelId?.trim();
+    if (relayUrl || relayToken !== undefined || relayTunnelId !== undefined) {
+      await runtime.updateRemoteRelayConfig?.({
+        ...(relayUrl ? { serverUrl: relayUrl } : {}),
+        ...(relayToken !== undefined ? { token: relayToken } : {}),
+        ...(relayTunnelId !== undefined ? { tunnelId: relayTunnelId } : {}),
+      });
+    }
+    const relayView = await runtime.setRemoteRelayEnabled?.(true);
+    if (relayView?.status === 'connected' && relayView.publicUrl) {
+      activeRouteKind = 'relay';
+      log(`self-hosted relay connected: ${relayView.publicUrl}`);
+    } else {
+      log(`self-hosted relay unavailable (${relayView?.error ?? 'failed'}), falling back to ${activeRouteKind}`);
     }
   }
 

@@ -62,6 +62,7 @@ import {
   QrCodeIcon,
   QuestionIcon,
   RefreshIcon,
+  ServerIcon,
   ShieldIcon,
   ShieldOffIcon,
   SmartphoneIcon,
@@ -77,7 +78,11 @@ import { isWebhookChannelConfigured, validateWebhookDraft } from './webhookChann
 
 type RemoteSubTab = 'web' | 'imbot' | 'push';
 
-const ROUTE_KINDS: readonly RemoteRouteKind[] = ['lan', 'quick-tunnel', 'tailscale', 'tunnel'];
+const ROUTE_KINDS: readonly RemoteRouteKind[] = ['lan', 'quick-tunnel', 'tailscale', 'relay', 'tunnel'];
+
+const RELAY_DEPLOY_SNIPPET = `export RELAY_TOKEN="$(openssl rand -hex 24)"
+export RELAY_PUBLIC_URL="https://halo.example.com"
+docker compose -f packages/relay/docker-compose.yml up -d --build`;
 
 const IM_BOT_PLATFORMS: readonly ImBotPlatform[] = ['wecom', 'feishu', 'dingtalk', 'telegram'];
 
@@ -129,6 +134,7 @@ function formatScopeLabel(scope: RemoteScope, t: ReturnType<typeof useT>): strin
 }
 
 function detectPreferredRoute(remote: RemoteState | undefined): RemoteRouteKind {
+  if (remote?.relay?.status === 'connected' && remote.relay.publicUrl) return 'relay';
   if (remote?.quickTunnel?.status === 'running' && remote.quickTunnel.url) return 'quick-tunnel';
   if (remote?.tailscale?.serveEnabled && remote.tailscale.serveUrl) return 'tailscale';
   if (remote?.tunnelUrl) return 'tunnel';
@@ -143,6 +149,8 @@ function isRouteReady(kind: RemoteRouteKind, remote: RemoteState | undefined): b
       return Boolean(remote?.quickTunnel?.status === 'running' && remote.quickTunnel.url);
     case 'tailscale':
       return Boolean(remote?.tailscale?.serveEnabled && remote.tailscale.serveUrl);
+    case 'relay':
+      return Boolean(remote?.relay?.status === 'connected' && remote.relay.publicUrl);
     case 'tunnel':
       return Boolean(remote?.tunnelUrl);
   }
@@ -285,6 +293,9 @@ function IdeRemoteSettingsPanel() {
   const [routeKind, setRouteKind] = useState<RemoteRouteKind>(() => detectPreferredRoute(remote));
   const [pairScope, setPairScope] = useState<RemoteScope>(remote?.scope ?? 'operate');
   const [tunnelDraft, setTunnelDraft] = useState(remote?.tunnelUrl ?? '');
+  const [relayUrlDraft, setRelayUrlDraft] = useState(remote?.relay?.serverUrl ?? '');
+  const [relayTunnelIdDraft, setRelayTunnelIdDraft] = useState(remote?.relay?.tunnelId ?? '');
+  const [relayTokenDraft, setRelayTokenDraft] = useState('');
   const [webhookUrlDraft, setWebhookUrlDraft] = useState(remote?.push?.webhook.url ?? '');
   const [webhookSecretDraft, setWebhookSecretDraft] = useState(remote?.push?.webhook.secret ?? '');
   const [webhookChatIdDraft, setWebhookChatIdDraft] = useState(remote?.push?.webhook.chatId ?? '');
@@ -293,26 +304,34 @@ function IdeRemoteSettingsPanel() {
   const [copiedPairing, setCopiedPairing] = useState(false);
   const [copiedWslCmd, setCopiedWslCmd] = useState(false);
   const [copiedQuickTunnel, setCopiedQuickTunnel] = useState(false);
+  const [copiedRelayUrl, setCopiedRelayUrl] = useState(false);
+  const [copiedRelayCmd, setCopiedRelayCmd] = useState(false);
   const [renamingDevice, setRenamingDevice] = useState<RemoteDeviceView | undefined>();
   const [renameDraft, setRenameDraft] = useState('');
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const copyWslTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const copyQtTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const copyRelayUrlTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const copyRelayCmdTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // 自动跟随新就绪的外网入口（例如刚开启公网临时隧道、Tailscale Serve 或保存自定义隧道）
+  // 自动跟随新就绪的外网入口（例如刚开启公网临时隧道、Tailscale Serve、自建中转或保存自定义隧道）
   const prevExternalReadyRef = useRef({
     quickTunnel: Boolean(remote?.quickTunnel?.status === 'running' && remote.quickTunnel.url),
     tailscale: Boolean(remote?.tailscale?.serveEnabled && remote.tailscale.serveUrl),
+    relay: Boolean(remote?.relay?.status === 'connected' && remote.relay.publicUrl),
     tunnel: Boolean(remote?.tunnelUrl),
   });
 
   useEffect(() => {
     const qtReady = Boolean(remote?.quickTunnel?.status === 'running' && remote.quickTunnel.url);
     const tsReady = Boolean(remote?.tailscale?.serveEnabled && remote.tailscale.serveUrl);
+    const relayReady = Boolean(remote?.relay?.status === 'connected' && remote.relay.publicUrl);
     const byoReady = Boolean(remote?.tunnelUrl);
     const prev = prevExternalReadyRef.current;
 
-    if (qtReady && !prev.quickTunnel) {
+    if (relayReady && !prev.relay) {
+      setRouteKind('relay');
+    } else if (qtReady && !prev.quickTunnel) {
       setRouteKind('quick-tunnel');
     } else if (tsReady && !prev.tailscale) {
       setRouteKind('tailscale');
@@ -320,14 +339,24 @@ function IdeRemoteSettingsPanel() {
       setRouteKind('tunnel');
     }
 
-    prevExternalReadyRef.current = { quickTunnel: qtReady, tailscale: tsReady, tunnel: byoReady };
-  }, [remote?.quickTunnel?.status, remote?.quickTunnel?.url, remote?.tailscale?.serveEnabled, remote?.tailscale?.serveUrl, remote?.tunnelUrl]);
+    prevExternalReadyRef.current = { quickTunnel: qtReady, tailscale: tsReady, relay: relayReady, tunnel: byoReady };
+  }, [
+    remote?.quickTunnel?.status,
+    remote?.quickTunnel?.url,
+    remote?.tailscale?.serveEnabled,
+    remote?.tailscale?.serveUrl,
+    remote?.relay?.status,
+    remote?.relay?.publicUrl,
+    remote?.tunnelUrl,
+  ]);
 
   useEffect(
     () => () => {
       clearTimeout(copyTimerRef.current);
       clearTimeout(copyWslTimerRef.current);
       clearTimeout(copyQtTimerRef.current);
+      clearTimeout(copyRelayUrlTimerRef.current);
+      clearTimeout(copyRelayCmdTimerRef.current);
     },
     [],
   );
@@ -339,6 +368,14 @@ function IdeRemoteSettingsPanel() {
   useEffect(() => {
     setTunnelDraft(remote?.tunnelUrl ?? '');
   }, [remote?.tunnelUrl]);
+
+  useEffect(() => {
+    setRelayUrlDraft(remote?.relay?.serverUrl ?? '');
+  }, [remote?.relay?.serverUrl]);
+
+  useEffect(() => {
+    setRelayTunnelIdDraft(remote?.relay?.tunnelId ?? '');
+  }, [remote?.relay?.tunnelId]);
 
   useEffect(() => {
     setWebhookUrlDraft(remote?.push?.webhook.url ?? '');
@@ -360,6 +397,7 @@ function IdeRemoteSettingsPanel() {
   const pairing = remote?.pairing;
   const tailscale = remote?.tailscale;
   const quickTunnel = remote?.quickTunnel;
+  const relay = remote?.relay;
   const push = remote?.push ?? {
     webPushEnabled: true,
     suppressWhenFocused: true,
@@ -414,6 +452,60 @@ function IdeRemoteSettingsPanel() {
     setCopiedQuickTunnel(true);
     clearTimeout(copyQtTimerRef.current);
     copyQtTimerRef.current = setTimeout(() => setCopiedQuickTunnel(false), 1_500);
+  };
+
+  const copyRelayPublicUrl = () => {
+    if (!relay?.publicUrl) return;
+    void navigator.clipboard?.writeText(relay.publicUrl).catch(() => undefined);
+    setCopiedRelayUrl(true);
+    clearTimeout(copyRelayUrlTimerRef.current);
+    copyRelayUrlTimerRef.current = setTimeout(() => setCopiedRelayUrl(false), 1_500);
+  };
+
+  const copyRelayDeployCmd = () => {
+    void navigator.clipboard?.writeText(RELAY_DEPLOY_SNIPPET).catch(() => undefined);
+    setCopiedRelayCmd(true);
+    clearTimeout(copyRelayCmdTimerRef.current);
+    copyRelayCmdTimerRef.current = setTimeout(() => setCopiedRelayCmd(false), 1_500);
+  };
+
+  const saveRelayConfig = () => {
+    const trimmedToken = relayTokenDraft.trim();
+    postToHost({
+      type: 'setRemoteRelayConfig',
+      payload: {
+        serverUrl: relayUrlDraft.trim(),
+        tunnelId: relayTunnelIdDraft.trim(),
+        ...(trimmedToken ? { token: trimmedToken } : {}),
+      },
+    });
+    if (trimmedToken) {
+      setRelayTokenDraft('');
+    }
+  };
+
+  const toggleRelayEnabled = (checked: boolean) => {
+    if (checked) {
+      const trimmedUrl = relayUrlDraft.trim();
+      const trimmedTid = relayTunnelIdDraft.trim();
+      const trimmedTok = relayTokenDraft.trim();
+      const dirty =
+        trimmedUrl !== (relay?.serverUrl ?? '') ||
+        trimmedTid !== (relay?.tunnelId ?? '') ||
+        trimmedTok.length > 0;
+      if (dirty) {
+        postToHost({
+          type: 'setRemoteRelayConfig',
+          payload: {
+            serverUrl: trimmedUrl,
+            tunnelId: trimmedTid,
+            ...(trimmedTok ? { token: trimmedTok } : {}),
+          },
+        });
+        if (trimmedTok) setRelayTokenDraft('');
+      }
+    }
+    postToHost({ type: 'setRemoteRelayEnabled', payload: { enabled: checked } });
   };
 
   const submitDeviceRename = () => {
@@ -495,6 +587,46 @@ function IdeRemoteSettingsPanel() {
           icon: <ShieldIcon className="size-3.5 shrink-0" />,
           ready: false,
           statusText: t('remote.routeStatus.off'),
+          dotClass: 'bg-ink-4/60',
+        };
+      }
+      case 'relay': {
+        if (relay?.status === 'connected' && relay.publicUrl) {
+          return {
+            icon: <ServerIcon className="size-3.5 shrink-0" />,
+            ready: true,
+            statusText: t('remote.routeStatus.active'),
+            dotClass: 'bg-green',
+          };
+        }
+        if (relay?.status === 'connecting') {
+          return {
+            icon: <ServerIcon className="size-3.5 shrink-0" />,
+            ready: false,
+            statusText: t('remote.routeStatus.starting'),
+            dotClass: 'bg-orange',
+          };
+        }
+        if (relay?.status === 'reconnecting') {
+          return {
+            icon: <ServerIcon className="size-3.5 shrink-0" />,
+            ready: false,
+            statusText: t('remote.routeStatus.reconnecting'),
+            dotClass: 'bg-orange',
+          };
+        }
+        if (relay?.status === 'error') {
+          return {
+            icon: <ServerIcon className="size-3.5 shrink-0" />,
+            ready: false,
+            statusText: t('remote.routeStatus.error'),
+            dotClass: 'bg-red',
+          };
+        }
+        return {
+          icon: <ServerIcon className="size-3.5 shrink-0" />,
+          ready: false,
+          statusText: relay?.serverUrl ? t('remote.routeStatus.off') : t('remote.routeStatus.notConfigured'),
           dotClass: 'bg-ink-4/60',
         };
       }
@@ -633,8 +765,8 @@ function IdeRemoteSettingsPanel() {
             testId="remote-network-section"
           >
             <div className="flex flex-col divide-y divide-line/55 px-4">
-              {/* 4 种入口方式选择网格 */}
-              <div className="grid grid-cols-2 gap-2 py-4 sm:grid-cols-4" role="radiogroup" aria-label={t('remote.pairingRoute')}>
+              {/* 5 种入口方式选择网格 */}
+              <div className="grid grid-cols-2 gap-2 py-4 sm:grid-cols-3 lg:grid-cols-5" role="radiogroup" aria-label={t('remote.pairingRoute')}>
                 {ROUTE_KINDS.map((kind) => {
                   const active = routeKind === kind;
                   const meta = routeCardMeta(kind);
@@ -869,6 +1001,194 @@ function IdeRemoteSettingsPanel() {
                       />
                     </div>
                   )}
+                </div>
+              ) : null}
+
+              {routeKind === 'relay' ? (
+                <div className="flex flex-col gap-3 py-4" data-testid="remote-route-panel-relay">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="text-[13px] leading-5 font-medium text-ink">{t('remote.relayTitle')}</span>
+                      {relay?.status === 'connecting' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-accent-ink">
+                          <SpinnerIcon className="size-3" />
+                          <span>{t('remote.relayConnecting')}</span>
+                        </span>
+                      ) : relay?.status === 'reconnecting' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-orange">
+                          <SpinnerIcon className="size-3" />
+                          <span>{t('remote.relayReconnecting')}</span>
+                        </span>
+                      ) : relay?.status === 'connected' ? (
+                        <span className="text-[11px] font-normal text-green tabular-nums">
+                          {relay.latencyMs !== undefined
+                            ? t('remote.relayConnectedLatency', relay.latencyMs)
+                            : t('remote.relayConnected')}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Popover>
+                        <PopoverTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="text-ink-3 hover:text-ink"
+                            aria-label={t('remote.relayDeployGuideTitle')}
+                            data-testid="remote-relay-guide-btn"
+                          >
+                            <QuestionIcon className="size-3.5" />
+                          </Button>
+                        </PopoverTrigger>
+                        <PopoverContent align="end" className="w-80 p-3.5">
+                          <div className="flex flex-col gap-2">
+                            <span className="text-[12.5px] font-medium text-ink">{t('remote.relayDeployGuideTitle')}</span>
+                            <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.relayDeployGuideDesc')}</p>
+                            <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-[10.5px] leading-relaxed text-ink dark:bg-surface/80">
+                              {RELAY_DEPLOY_SNIPPET}
+                            </pre>
+                            <div className="flex justify-end">
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="xs"
+                                data-testid="remote-relay-copy-cmd-btn"
+                                onClick={copyRelayDeployCmd}
+                              >
+                                {copiedRelayCmd ? <CheckIcon className="size-3 text-green" /> : <CopyIcon className="size-3" />}
+                                <span>{t('remote.relayDeployCopyCmd')}</span>
+                              </Button>
+                            </div>
+                          </div>
+                        </PopoverContent>
+                      </Popover>
+                      <Switch
+                        data-testid="remote-relay-switch"
+                        aria-label={t('remote.relayToggle')}
+                        disabled={
+                          relay?.status === 'connecting' ||
+                          (!relay?.enabled && !relay?.serverUrl && !relayUrlDraft.trim())
+                        }
+                        checked={
+                          relay?.enabled === true ||
+                          relay?.status === 'connecting' ||
+                          relay?.status === 'connected' ||
+                          relay?.status === 'reconnecting'
+                        }
+                        onCheckedChange={toggleRelayEnabled}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2.5">
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[12px] font-medium text-ink-2">{t('remote.relayServerUrl')}</span>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          size="sm"
+                          data-testid="remote-relay-url-input"
+                          className="flex-1 font-mono"
+                          value={relayUrlDraft}
+                          placeholder={t('remote.relayServerUrlPlaceholder')}
+                          onChange={(e) => setRelayUrlDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') saveRelayConfig();
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          data-testid="remote-relay-save-btn"
+                          onClick={saveRelayConfig}
+                        >
+                          {t('remote.relaySave')}
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12px] font-medium text-ink-2">{t('remote.relayToken')}</span>
+                          {relay?.hasToken ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              className="text-ink-3 hover:text-ink"
+                              data-testid="remote-relay-clear-token-btn"
+                              onClick={() => {
+                                setRelayTokenDraft('');
+                                postToHost({ type: 'setRemoteRelayConfig', payload: { token: '' } });
+                              }}
+                            >
+                              <span>{t('remote.relayTokenClear')}</span>
+                            </Button>
+                          ) : null}
+                        </div>
+                        <Input
+                          size="sm"
+                          type="password"
+                          autoComplete="off"
+                          data-testid="remote-relay-token-input"
+                          className="font-mono"
+                          value={relayTokenDraft}
+                          placeholder={
+                            relay?.hasToken
+                              ? t('remote.relayTokenSavedPlaceholder')
+                              : t('remote.relayTokenPlaceholder')
+                          }
+                          onChange={(e) => setRelayTokenDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') saveRelayConfig();
+                          }}
+                        />
+                      </div>
+
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[12px] font-medium text-ink-2">{t('remote.relayTunnelId')}</span>
+                        <Input
+                          size="sm"
+                          data-testid="remote-relay-tunnel-id-input"
+                          className="font-mono"
+                          value={relayTunnelIdDraft}
+                          placeholder={t('remote.relayTunnelIdPlaceholder')}
+                          onChange={(e) => setRelayTunnelIdDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') saveRelayConfig();
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.relayHint')}</p>
+                  </div>
+
+                  {relay?.publicUrl ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl bg-canvas/80 px-3 py-2 dark:bg-page/55">
+                      <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink" data-testid="remote-relay-public-url">
+                        {relay.publicUrl}
+                      </code>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="xs"
+                        data-testid="remote-relay-copy-btn"
+                        onClick={copyRelayPublicUrl}
+                      >
+                        {copiedRelayUrl ? <CheckIcon className="size-3 text-green" /> : <CopyIcon className="size-3" />}
+                        <span>{t('remote.relayCopyUrl')}</span>
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  {relay?.error ? (
+                    <p className="m-0 rounded-xl bg-red-tint px-3 py-2 text-[12px] text-red" data-testid="remote-relay-error">
+                      {relay.error}
+                    </p>
+                  ) : null}
                 </div>
               ) : null}
 

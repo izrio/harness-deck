@@ -10,10 +10,13 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  normalizeRelayServerUrl,
+  normalizeRelayTunnelId,
   parseWebviewMessage,
   type HostIdeKind,
   type HostToWebview,
   type RemoteQuickTunnelView,
+  type RemoteRelayView,
   type RemoteRouteKind,
   type RemoteScope,
   type RemoteState,
@@ -22,7 +25,7 @@ import {
   type WebviewToHost,
 } from '@harness-deck/shared';
 import type { ClientHub } from '../host/ClientHub.ts';
-import type { KeyValueStore } from '../host/HostPlatform.ts';
+import type { KeyValueStore, SecretStore } from '../host/HostPlatform.ts';
 import { isWslEnvironment } from '../runtime/wsl.ts';
 import {
   DeviceAuthStore,
@@ -41,6 +44,7 @@ import {
 import { HandoffManager, PairingManager } from './PairingManager.ts';
 import type { PushService } from './PushService.ts';
 import { QuickTunnelManager, type QuickTunnelExec, type QuickTunnelSpawn } from './QuickTunnelService.ts';
+import { RelayTunnelClient } from './RelayTunnelClient.ts';
 import { authorizeRemoteMessage, isAllowedHostHeader, isAllowedOriginHeader } from './ScopeGuard.ts';
 import {
   configureTailscaleServe,
@@ -50,6 +54,7 @@ import {
 } from './TailscaleService.ts';
 
 const REMOTE_CONFIG_KEY = 'harnessDeck.remote.config';
+const RELAY_TOKEN_SECRET_KEY = 'harnessDeck.remote.relayToken';
 export const DEFAULT_REMOTE_PORT = 37890;
 const MAX_PAIR_BODY_BYTES = 16 * 1024;
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -62,6 +67,9 @@ interface StoredRemoteConfig {
   readonly tunnelUrl?: string;
   readonly tailscaleDnsName?: string;
   readonly tailscaleServeUrl?: string;
+  readonly relayEnabled?: boolean;
+  readonly relayServerUrl?: string;
+  readonly relayTunnelId?: string;
 }
 
 function parseRemoteConfig(raw: unknown): StoredRemoteConfig {
@@ -73,6 +81,10 @@ function parseRemoteConfig(raw: unknown): StoredRemoteConfig {
     typeof obj.port === 'number' && Number.isInteger(obj.port) && obj.port >= 1024 && obj.port <= 65535
       ? obj.port
       : undefined;
+  const relayServerUrl =
+    typeof obj.relayServerUrl === 'string' ? normalizeRelayServerUrl(obj.relayServerUrl) : undefined;
+  const relayTunnelId =
+    typeof obj.relayTunnelId === 'string' ? normalizeRelayTunnelId(obj.relayTunnelId) : undefined;
   return {
     enabled: obj.enabled === true,
     ...(port !== undefined ? { port } : {}),
@@ -89,6 +101,9 @@ function parseRemoteConfig(raw: unknown): StoredRemoteConfig {
     ...(typeof obj.tailscaleServeUrl === 'string' && normalizeTunnelUrl(obj.tailscaleServeUrl)
       ? { tailscaleServeUrl: normalizeTunnelUrl(obj.tailscaleServeUrl) }
       : {}),
+    ...(obj.relayEnabled === true ? { relayEnabled: true } : {}),
+    ...(relayServerUrl ? { relayServerUrl } : {}),
+    ...(relayTunnelId ? { relayTunnelId } : {}),
   };
 }
 
@@ -210,6 +225,7 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 export interface RemoteBridgeServerOptions {
   readonly hostKind: HostIdeKind;
   readonly globalState: KeyValueStore;
+  readonly secrets?: SecretStore;
   readonly clientHub: ClientHub;
   readonly deviceAuth: DeviceAuthStore;
   readonly pushService: PushService;
@@ -223,6 +239,7 @@ export interface RemoteBridgeServerOptions {
   readonly tailscaleExec?: TailscaleExec;
   readonly quickTunnelExec?: QuickTunnelExec;
   readonly quickTunnelSpawn?: QuickTunnelSpawn;
+  readonly createWebSocket?: (url: string, headers?: Record<string, string>) => WebSocket;
   readonly wslNetworkProbe?: WslHostNetworkProbe;
   readonly now?: () => number;
 }
@@ -231,7 +248,10 @@ export class RemoteBridgeServer {
   private readonly pairing: PairingManager;
   private readonly handoffs: HandoffManager;
   private readonly quickTunnel: QuickTunnelManager;
+  private readonly relayClient: RelayTunnelClient;
   private config: StoredRemoteConfig;
+  private relayHasToken = false;
+  private relayTokenCache: string | undefined;
   private server: Server | undefined;
   private wss: WebSocketServer | undefined;
   private listeningPort: number | undefined;
@@ -250,7 +270,22 @@ export class RemoteBridgeServer {
       onStateChange: () => options.onStateChange(),
       log: options.log,
     });
+    this.relayClient = new RelayTunnelClient({
+      getLocalTarget: () => {
+        if (!this.listeningPort) return undefined;
+        const bindHost = this.options.bindHost;
+        const host =
+          bindHost && bindHost !== '0.0.0.0' && bindHost !== '::'
+            ? bindHost
+            : '127.0.0.1';
+        return { host, port: this.listeningPort };
+      },
+      ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
+      onStateChange: () => options.onStateChange(),
+      log: options.log,
+    });
     this.config = parseRemoteConfig(options.globalState.get<unknown>(REMOTE_CONFIG_KEY));
+    void this.syncRelayTokenState();
     // WSL 环境下后台静默预探测一次 Windows 宿主机局域网网卡（不阻塞扩展激活；单测绑定 loopback 时跳过）
     const bindHost = this.options.bindHost;
     const isLoopbackBind = bindHost === '127.0.0.1' || bindHost === '::1';
@@ -272,8 +307,12 @@ export class RemoteBridgeServer {
   }
 
   async restoreIfEnabled(): Promise<void> {
+    await this.syncRelayTokenState();
     if (this.config.enabled) {
       await this.start();
+      if (this.isRunning && this.config.relayEnabled && this.config.relayServerUrl) {
+        void this.connectRelayFromConfig();
+      }
     }
   }
 
@@ -432,6 +471,152 @@ export class RemoteBridgeServer {
     return await this.quickTunnel.start(port);
   }
 
+  private async syncRelayTokenState(): Promise<string | undefined> {
+    if (!this.options.secrets) {
+      this.relayHasToken = Boolean(this.relayTokenCache);
+      return this.relayTokenCache;
+    }
+    try {
+      const secret = (await this.options.secrets.get(RELAY_TOKEN_SECRET_KEY))?.trim() || undefined;
+      const changed = this.relayHasToken !== Boolean(secret);
+      this.relayTokenCache = secret;
+      this.relayHasToken = Boolean(secret);
+      if (changed) {
+        this.options.onStateChange();
+      }
+      return secret;
+    } catch {
+      return this.relayTokenCache;
+    }
+  }
+
+  private async connectRelayFromConfig(): Promise<RemoteRelayView> {
+    const serverUrl = this.config.relayServerUrl;
+    if (!serverUrl) {
+      return this.getRelayView();
+    }
+    const token = await this.syncRelayTokenState();
+    await this.relayClient.connect({
+      serverUrl,
+      ...(this.config.relayTunnelId ? { tunnelId: this.config.relayTunnelId } : {}),
+      ...(token ? { token } : {}),
+    });
+    return this.getRelayView();
+  }
+
+  getRelayView(): RemoteRelayView {
+    return this.relayClient.getView({
+      enabled: this.config.relayEnabled === true,
+      ...(this.config.relayServerUrl ? { serverUrl: this.config.relayServerUrl } : {}),
+      ...(this.config.relayTunnelId ? { tunnelId: this.config.relayTunnelId } : {}),
+      hasToken: this.relayHasToken,
+    });
+  }
+
+  async updateRelayConfig(patch: {
+    readonly serverUrl?: string;
+    readonly tunnelId?: string;
+    readonly token?: string;
+  }): Promise<{ readonly ok: true; readonly state: RemoteState } | { readonly ok: false; readonly error: string }> {
+    let nextServerUrl = this.config.relayServerUrl;
+    if (patch.serverUrl !== undefined) {
+      const trimmed = patch.serverUrl.trim();
+      if (!trimmed) {
+        nextServerUrl = undefined;
+      } else {
+        const normalized = normalizeRelayServerUrl(trimmed);
+        if (!normalized) {
+          return { ok: false, error: 'Invalid relay server URL (must start with https:// or http://)' };
+        }
+        nextServerUrl = normalized;
+      }
+    }
+
+    let nextTunnelId = this.config.relayTunnelId;
+    if (patch.tunnelId !== undefined) {
+      const trimmed = patch.tunnelId.trim();
+      if (!trimmed) {
+        nextTunnelId = undefined;
+      } else {
+        const normalized = normalizeRelayTunnelId(trimmed);
+        if (!normalized) {
+          return { ok: false, error: 'Invalid tunnel ID (use 1-32 lowercase letters, digits, or hyphens)' };
+        }
+        nextTunnelId = normalized;
+      }
+    }
+
+    if (patch.token !== undefined) {
+      const trimmed = patch.token.trim();
+      if (!trimmed) {
+        this.relayTokenCache = undefined;
+        this.relayHasToken = false;
+        if (this.options.secrets) {
+          await this.options.secrets.delete(RELAY_TOKEN_SECRET_KEY);
+        }
+      } else {
+        this.relayTokenCache = trimmed;
+        this.relayHasToken = true;
+        if (this.options.secrets) {
+          await this.options.secrets.store(RELAY_TOKEN_SECRET_KEY, trimmed);
+        }
+      }
+    }
+
+    const { relayServerUrl: _oldUrl, relayTunnelId: _oldTid, relayEnabled: _oldEnabled, ...rest } = this.config;
+    const keepEnabled = Boolean(this.config.relayEnabled && nextServerUrl);
+    this.config = {
+      ...rest,
+      ...(keepEnabled ? { relayEnabled: true } : {}),
+      ...(nextServerUrl ? { relayServerUrl: nextServerUrl } : {}),
+      ...(nextTunnelId ? { relayTunnelId: nextTunnelId } : {}),
+    };
+    await this.persistConfig();
+
+    if (keepEnabled && this.isRunning) {
+      await this.connectRelayFromConfig();
+    } else if (!keepEnabled && this.relayClient.currentStatus !== 'stopped') {
+      await this.relayClient.stop(false);
+    }
+    this.options.onStateChange();
+    return { ok: true, state: this.getState() };
+  }
+
+  async setRelayEnabled(enabled: boolean): Promise<RemoteRelayView> {
+    if (!enabled) {
+      const { relayEnabled: _omit, ...rest } = this.config;
+      this.config = rest;
+      await this.persistConfig();
+      await this.relayClient.stop(true);
+      return this.getRelayView();
+    }
+
+    if (!this.config.relayServerUrl) {
+      return {
+        ...this.getRelayView(),
+        status: 'error',
+        error: 'Relay server URL is not configured',
+      };
+    }
+
+    if (!this.config.enabled) {
+      await this.setEnabled(true);
+    } else if (!this.isRunning) {
+      await this.start();
+    }
+    if (!this.isRunning) {
+      return {
+        ...this.getRelayView(),
+        status: 'error',
+        error: this.errorMessage || 'Remote bridge is not running',
+      };
+    }
+
+    this.config = { ...this.config, relayEnabled: true };
+    await this.persistConfig();
+    return await this.connectRelayFromConfig();
+  }
+
   async probeTailscale(): Promise<RemoteTailscaleView> {
     this.tailscale = await probeTailscaleStatus(this.options.tailscaleExec);
     if (this.tailscale.dnsName || this.tailscale.serveUrl) {
@@ -509,6 +694,10 @@ export class RemoteBridgeServer {
     if (this.tailscale?.serveUrl && this.tailscale.serveEnabled) {
       routes.push({ kind: 'tailscale', url: this.tailscale.serveUrl });
     }
+    const relayUrl = this.relayClient.getPublicUrl();
+    if (relayUrl) {
+      routes.push({ kind: 'relay', url: relayUrl });
+    }
     if (this.config.tunnelUrl) {
       routes.push({ kind: 'tunnel', url: this.config.tunnelUrl });
     }
@@ -519,6 +708,7 @@ export class RemoteBridgeServer {
   buildSessionUrl(sessionId?: string): string | undefined {
     if (!this.isRunning) return undefined;
     const base =
+      this.relayClient.getPublicUrl() ??
       this.quickTunnel.getUrl() ??
       (this.tailscale?.serveEnabled ? this.tailscale.serveUrl : undefined) ??
       this.config.tunnelUrl ??
@@ -551,6 +741,7 @@ export class RemoteBridgeServer {
       ...(pairing ? { pairing } : {}),
       ...(this.tailscale ? { tailscale: this.tailscale } : {}),
       ...(quickTunnel ? { quickTunnel } : {}),
+      relay: this.getRelayView(),
       ...(this.config.tunnelUrl ? { tunnelUrl: this.config.tunnelUrl } : {}),
       push: this.options.pushService.getConfig(),
       ...(wslNat ? { wslNat } : {}),
@@ -624,6 +815,7 @@ export class RemoteBridgeServer {
     this.pairing.clear();
     this.handoffs.clear();
     await this.quickTunnel.stop(false);
+    await this.relayClient.stop(false);
     if (this.pairingExpiryTimer) {
       clearTimeout(this.pairingExpiryTimer);
       this.pairingExpiryTimer = undefined;
@@ -661,6 +853,9 @@ export class RemoteBridgeServer {
     }
     if (routeKind === 'tailscale' && this.tailscale?.serveUrl) {
       return this.tailscale.serveUrl;
+    }
+    if (routeKind === 'relay' && this.relayClient.getPublicUrl()) {
+      return this.relayClient.getPublicUrl()!;
     }
     if (routeKind === 'tunnel' && this.config.tunnelUrl) {
       return this.config.tunnelUrl;
@@ -726,6 +921,16 @@ export class RemoteBridgeServer {
     if (quickTunnelUrl) {
       try {
         const parsed = new URL(quickTunnelUrl);
+        hosts.add(parsed.hostname.toLowerCase());
+        origins.add(parsed.origin.toLowerCase());
+      } catch {
+        // ignore
+      }
+    }
+    for (const relayCandidate of [this.relayClient.getPublicUrl(), this.config.relayServerUrl]) {
+      if (!relayCandidate) continue;
+      try {
+        const parsed = new URL(relayCandidate);
         hosts.add(parsed.hostname.toLowerCase());
         origins.add(parsed.origin.toLowerCase());
       } catch {

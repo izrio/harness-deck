@@ -43,6 +43,7 @@ const PACKAGE_LABEL = {
   'packages/extension': 'extension',
   'packages/webview-ui': 'webview-ui',
   'packages/desktop': 'desktop',
+  'packages/relay': 'relay',
 };
 
 function affectedPackages(files) {
@@ -58,7 +59,7 @@ function affectedPackages(files) {
     }
   }
   if (all || affected.has('shared')) {
-    return ['shared', 'extension', 'webview-ui'];
+    return ['shared', 'extension', 'webview-ui', 'relay'];
   }
   return [...affected];
 }

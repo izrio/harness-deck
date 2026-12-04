@@ -1630,7 +1630,7 @@ export interface AccountsState {
 
 export type ClientSurface = 'ide' | 'mobile-web';
 export type RemoteScope = 'read-only' | 'operate' | 'owner';
-export type RemoteRouteKind = 'lan' | 'tailscale' | 'quick-tunnel' | 'tunnel';
+export type RemoteRouteKind = 'lan' | 'tailscale' | 'quick-tunnel' | 'relay' | 'tunnel';
 export type RemoteWebhookPreset =
   | 'bark'
   | 'ntfy'
@@ -1647,6 +1647,24 @@ export interface RemoteQuickTunnelView {
   readonly status: 'stopped' | 'starting' | 'running' | 'error';
   readonly version?: string;
   readonly url?: string;
+  readonly error?: string;
+}
+
+export type RemoteRelayStatus = 'stopped' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+
+export interface RemoteRelayView {
+  readonly enabled: boolean;
+  readonly status: RemoteRelayStatus;
+  /** 自建中转服务器地址（如 https://halo.example.com）。 */
+  readonly serverUrl?: string;
+  /** 连接成功后由中转服务分配的手机端访问公网根地址。 */
+  readonly publicUrl?: string;
+  /** 可选隧道 ID（用于多开发机子域名路由，如 dev1 → https://dev1.halo.example.com）。 */
+  readonly tunnelId?: string;
+  /** 本机安全凭据存储中是否已保存接入密钥（明文绝不下发到 Webview）。 */
+  readonly hasToken: boolean;
+  /** 最近一次隧道心跳往返延迟（毫秒）。 */
+  readonly latencyMs?: number;
   readonly error?: string;
 }
 
@@ -1791,6 +1809,7 @@ export interface RemoteState {
   readonly pairing?: RemotePairingView;
   readonly tailscale?: RemoteTailscaleView;
   readonly quickTunnel?: RemoteQuickTunnelView;
+  readonly relay?: RemoteRelayView;
   readonly tunnelUrl?: string;
   readonly push?: RemotePushConfig;
   readonly bots?: ImBotsState;

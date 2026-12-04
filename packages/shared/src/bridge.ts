@@ -1225,7 +1225,7 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     type: z.literal('generateRemotePairing'),
     payload: z.object({
       scope: z.enum(['read-only', 'operate', 'owner']).optional(),
-      routeKind: z.enum(['lan', 'tailscale', 'quick-tunnel', 'tunnel']).optional(),
+      routeKind: z.enum(['lan', 'tailscale', 'quick-tunnel', 'relay', 'tunnel']).optional(),
     }),
   }),
   z.object({ type: z.literal('clearRemotePairing'), payload: empty }),
@@ -1244,6 +1244,16 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('configureTailscaleServe'), payload: z.object({ enabled: z.boolean() }) }),
   z.object({ type: z.literal('probeQuickTunnel'), payload: empty }),
   z.object({ type: z.literal('setQuickTunnelEnabled'), payload: z.object({ enabled: z.boolean() }) }),
+  z.object({
+    type: z.literal('setRemoteRelayConfig'),
+    payload: z.object({
+      serverUrl: z.string().max(2_000).optional(),
+      tunnelId: z.string().max(64).optional(),
+      /** undefined 保留原密钥；空字符串清除密钥；非空字符串写入本机 SecretStorage。 */
+      token: z.string().max(2_000).optional(),
+    }),
+  }),
+  z.object({ type: z.literal('setRemoteRelayEnabled'), payload: z.object({ enabled: z.boolean() }) }),
   z.object({
     type: z.literal('setRemotePushConfig'),
     payload: z.object({

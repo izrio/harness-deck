@@ -314,13 +314,16 @@ function IdeRemoteQuickPopover() {
   const connectedCount = remote?.connectedClients ?? 0;
   const pairing = remote?.pairing;
 
-  const preferredRoute: RemoteRouteKind = remote?.quickTunnel?.url
-    ? 'quick-tunnel'
-    : remote?.tailscale?.serveEnabled && remote.tailscale.serveUrl
-      ? 'tailscale'
-      : remote?.tunnelUrl
-        ? 'tunnel'
-        : 'lan';
+  const preferredRoute: RemoteRouteKind =
+    remote?.relay?.status === 'connected' && remote.relay.publicUrl
+      ? 'relay'
+      : remote?.quickTunnel?.url
+        ? 'quick-tunnel'
+        : remote?.tailscale?.serveEnabled && remote.tailscale.serveUrl
+          ? 'tailscale'
+          : remote?.tunnelUrl
+            ? 'tunnel'
+            : 'lan';
 
   const copyPairing = () => {
     if (!pairing?.url) return;

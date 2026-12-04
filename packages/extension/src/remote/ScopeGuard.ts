@@ -88,6 +88,8 @@ const REMOTE_BLOCKED_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'configureTailscaleServe',
   'probeQuickTunnel',
   'setQuickTunnelEnabled',
+  'setRemoteRelayConfig',
+  'setRemoteRelayEnabled',
   'setRemotePushConfig',
   'testRemotePush',
   'updateImBotChannel',

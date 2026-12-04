@@ -1,0 +1,20 @@
+services:
+  halo-relay:
+    build:
+      context: ../..
+      dockerfile: packages/relay/Dockerfile
+    image: halo-relay:latest
+    container_name: halo-relay
+    restart: unless-stopped
+    ports:
+      - "${RELAY_PORT:-8787}:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      # 强烈建议设置强随机接入密钥（例如 openssl rand -hex 24）
+      RELAY_TOKEN: "${RELAY_TOKEN:?Please set RELAY_TOKEN before starting}"
+      # 规范公网根地址（推荐配置 HTTPS 反向代理域名，如 https://halo.example.com）
+      RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-}"
+      # 可选：启用多开发机子域名模式（例如 halo.example.com，配合 *.halo.example.com 泛解析）
+      RELAY_BASE_DOMAIN: "${RELAY_BASE_DOMAIN:-}"
+      RELAY_REQUEST_TIMEOUT_MS: "${RELAY_REQUEST_TIMEOUT_MS:-30000}"

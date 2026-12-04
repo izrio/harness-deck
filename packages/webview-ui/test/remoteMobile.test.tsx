@@ -519,6 +519,106 @@ describe('HD-23 本地 QR 编码与远程互通设置页', () => {
     expect(screen.getByTestId('settings-remote')).toBeTruthy();
   });
 
+  it('RemoteSettings 与顶栏支持自建中转服务配置、开关连接与配对路由同步', () => {
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          remote: {
+            enabled: true,
+            running: true,
+            port: 37890,
+            bindHost: '0.0.0.0',
+            interfaces: [{ name: 'eth0', address: '192.168.1.10' }],
+            selectedHost: '192.168.1.10',
+            scope: 'operate',
+            connectedClients: 0,
+            devices: [],
+            relay: {
+              enabled: false,
+              status: 'stopped',
+              hasToken: false,
+            },
+          },
+        }),
+      }),
+    );
+
+    render(<RemoteSettings />);
+    fireEvent.click(screen.getByTestId('remote-route-card-relay'));
+    expect(screen.getByTestId('remote-route-panel-relay')).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId('remote-relay-url-input'), {
+      target: { value: 'https://halo.example.com' },
+    });
+    fireEvent.change(screen.getByTestId('remote-relay-token-input'), {
+      target: { value: 'secret-123' },
+    });
+    fireEvent.change(screen.getByTestId('remote-relay-tunnel-id-input'), {
+      target: { value: 'macbook' },
+    });
+    fireEvent.click(screen.getByTestId('remote-relay-save-btn'));
+
+    expect(vscode.posted).toContainEqual({
+      type: 'setRemoteRelayConfig',
+      payload: {
+        serverUrl: 'https://halo.example.com',
+        tunnelId: 'macbook',
+        token: 'secret-123',
+      },
+    });
+
+    fireEvent.click(screen.getByTestId('remote-relay-switch'));
+    expect(vscode.posted).toContainEqual({
+      type: 'setRemoteRelayEnabled',
+      payload: { enabled: true },
+    });
+
+    // 中转连接就绪后自动同步步骤 2 配对入口，并可生成 relay 路由配对码
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          remote: {
+            enabled: true,
+            running: true,
+            port: 37890,
+            bindHost: '0.0.0.0',
+            interfaces: [{ name: 'eth0', address: '192.168.1.10' }],
+            selectedHost: '192.168.1.10',
+            scope: 'operate',
+            connectedClients: 0,
+            devices: [],
+            relay: {
+              enabled: true,
+              status: 'connected',
+              serverUrl: 'https://halo.example.com',
+              publicUrl: 'https://macbook.halo.example.com',
+              tunnelId: 'macbook',
+              hasToken: true,
+              latencyMs: 18,
+            },
+          },
+        }),
+      }),
+    );
+
+    expect(screen.getByTestId('remote-relay-public-url').textContent).toBe('https://macbook.halo.example.com');
+    expect(screen.getByTestId('remote-pairing-active-route').textContent).toContain('自建中转');
+
+    fireEvent.click(screen.getByTestId('remote-generate-pairing-btn'));
+    expect(vscode.posted).toContainEqual({
+      type: 'generateRemotePairing',
+      payload: { scope: 'operate', routeKind: 'relay' },
+    });
+
+    fireEvent.click(screen.getByTestId('remote-relay-clear-token-btn'));
+    expect(vscode.posted).toContainEqual({
+      type: 'setRemoteRelayConfig',
+      payload: { token: '' },
+    });
+  });
+
   it('RemoteSettings 在 WSL2 NAT 模式下展示 Windows 端口转发命令与刷新入口', () => {
     act(() =>
       applyHostMessage({

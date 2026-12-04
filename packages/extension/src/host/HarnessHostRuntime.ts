@@ -47,6 +47,7 @@ import {
   type ProvidersState,
   type RecentProject,
   type RemoteQuickTunnelView,
+  type RemoteRelayView,
   type RemoteRouteKind,
   type RemoteScope,
   type RemoteState,
@@ -358,6 +359,12 @@ export interface HarnessHostRuntime {
     readonly tunnelUrl?: string;
   }): Promise<RemoteState>;
   setQuickTunnelEnabled?(enabled: boolean): Promise<RemoteQuickTunnelView>;
+  updateRemoteRelayConfig?(patch: {
+    readonly serverUrl?: string;
+    readonly tunnelId?: string;
+    readonly token?: string;
+  }): Promise<{ readonly ok: true; readonly state: RemoteState } | { readonly ok: false; readonly error: string }>;
+  setRemoteRelayEnabled?(enabled: boolean): Promise<RemoteRelayView>;
   configureTailscaleServe?(
     enabled: boolean,
   ): Promise<{ readonly ok: boolean; readonly manualCommand: string; readonly error?: string }>;
@@ -3602,6 +3609,7 @@ export function createHarnessHostRuntime(
   const remoteBridge = new RemoteBridgeServer({
     hostKind: platform.hostKind,
     globalState: platform.globalState,
+    secrets: platform.secrets,
     clientHub,
     deviceAuth: deviceAuthStore,
     pushService,
@@ -3613,6 +3621,7 @@ export function createHarnessHostRuntime(
     onStateChange: () => pushRemote(),
     log,
     ...(runtimeOptions.tailscaleExec ? { tailscaleExec: runtimeOptions.tailscaleExec } : {}),
+    createWebSocket: createProxyAwareWebSocket(() => platform.settings.getHttpProxy()),
   });
   remoteBridgeBox.current = remoteBridge;
 
@@ -3858,6 +3867,8 @@ export function createHarnessHostRuntime(
     'configureTailscaleServe',
     'probeQuickTunnel',
     'setQuickTunnelEnabled',
+    'setRemoteRelayConfig',
+    'setRemoteRelayEnabled',
     'setRemotePushConfig',
     'testRemotePush',
     'updateImBotChannel',
@@ -7232,6 +7243,43 @@ export function createHarnessHostRuntime(
       });
       return;
     }
+    if (message.type === 'setRemoteRelayConfig') {
+      void remoteBridge.updateRelayConfig(message.payload).then((res) => {
+        if (!res.ok) {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('remote.relayConfigInvalid', res.error) },
+          });
+        } else {
+          post({
+            type: 'toast',
+            payload: { level: 'info', text: t('remote.relayConfigSaved') },
+          });
+        }
+      });
+      return;
+    }
+    if (message.type === 'setRemoteRelayEnabled') {
+      void remoteBridge.setRelayEnabled(message.payload.enabled).then((view) => {
+        if (message.payload.enabled && view.status === 'error') {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('remote.relayFailed', view.error ?? 'unknown') },
+          });
+        } else if (message.payload.enabled && view.publicUrl) {
+          post({
+            type: 'toast',
+            payload: { level: 'info', text: t('remote.relayConnected', view.publicUrl) },
+          });
+        } else if (!message.payload.enabled) {
+          post({
+            type: 'toast',
+            payload: { level: 'info', text: t('remote.relayStopped') },
+          });
+        }
+      });
+      return;
+    }
     if (message.type === 'setRemotePushConfig') {
       void pushService.updateConfig(message.payload).then(() => pushRemote());
       return;
@@ -7578,6 +7626,8 @@ export function createHarnessHostRuntime(
     generateRemotePairing: (opts) => remoteBridge.generatePairing(opts),
     updateRemoteConfig: (patch) => remoteBridge.updateConfig(patch),
     setQuickTunnelEnabled: (enabled) => remoteBridge.setQuickTunnelEnabled(enabled),
+    updateRemoteRelayConfig: (patch) => remoteBridge.updateRelayConfig(patch),
+    setRemoteRelayEnabled: (enabled) => remoteBridge.setRelayEnabled(enabled),
     configureTailscaleServe: (enabled) => remoteBridge.configureTailscaleServe(enabled),
     dispose: async () => {
       activeGoogleAuthHandle?.cancel();

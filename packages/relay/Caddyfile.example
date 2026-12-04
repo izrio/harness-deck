@@ -1,0 +1,14 @@
+# Caddy 自动 HTTPS 反向代理示例（方案 A：单机根路径直出）
+# 将域名替换为你自己的公网域名即可，Caddy 会自动申请并续期 TLS 证书并透传 WebSocket / X-Forwarded-Proto。
+
+halo.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+
+# 如需多开发机子域名路由（需同时在 halo-relay 设置 RELAY_BASE_DOMAIN=halo.example.com，并配置 *.halo.example.com 泛解析与 DNS-01 证书）：
+# *.halo.example.com {
+#     tls {
+#         dns cloudflare {env.CF_API_TOKEN}
+#     }
+#     reverse_proxy 127.0.0.1:8787
+# }

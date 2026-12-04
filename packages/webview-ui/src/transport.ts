@@ -445,6 +445,7 @@ export function loadKnownRoutes(): readonly RemoteRouteEntry[] {
         ((item as RemoteRouteEntry).kind === 'lan' ||
           (item as RemoteRouteEntry).kind === 'tailscale' ||
           (item as RemoteRouteEntry).kind === 'quick-tunnel' ||
+          (item as RemoteRouteEntry).kind === 'relay' ||
           (item as RemoteRouteEntry).kind === 'tunnel') &&
         typeof (item as RemoteRouteEntry).url === 'string',
     );
@@ -456,8 +457,9 @@ export function loadKnownRoutes(): readonly RemoteRouteEntry[] {
 const ROUTE_PRIORITY: Readonly<Record<RemoteRouteKind, number>> = {
   lan: 0,
   tailscale: 1,
-  'quick-tunnel': 2,
-  tunnel: 3,
+  relay: 2,
+  'quick-tunnel': 3,
+  tunnel: 4,
 };
 
 /** 按 LAN -> Tailscale -> 自定义隧道 顺序探测除当前入口外首个可达的备用路由（HD-26）。 */

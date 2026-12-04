@@ -120,6 +120,8 @@ export type {
   RemotePairingView,
   RemotePushConfig,
   RemoteQuickTunnelView,
+  RemoteRelayStatus,
+  RemoteRelayView,
   RemoteRouteKind,
   RemoteScope,
   RemoteState,
@@ -205,3 +207,17 @@ export {
   normalizeSessionExpirationDays,
   type ExpirableSessionLike,
 } from './sessionExpiration.ts';
+export {
+  DEFAULT_RELAY_TUNNEL_ID,
+  RELAY_CONNECT_PATH,
+  RELAY_HEALTH_PATH,
+  RELAY_PROTOCOL_VERSION,
+  buildRelayConnectWsUrl,
+  normalizeRelayServerUrl,
+  normalizeRelayTunnelId,
+  parseRelayFrame,
+  type RelayHeaderValue,
+  type RelayHeaders,
+  type RelayHostFrame,
+  type RelayServerFrame,
+} from './relayProtocol.ts';

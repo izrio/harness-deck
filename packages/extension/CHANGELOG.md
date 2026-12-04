@@ -1,5 +1,19 @@
 # 更新记录 / Changelog
 
+## 0.23.0
+
+### 中文
+
+- **远程互通新增自部署中转服务（Self-hosted Relay）与 Docker 部署**：新增零数据库轻量反向隧道服务端 `@harness-deck/relay`（`packages/relay/`），提供 `Dockerfile`、`docker-compose.yml`、单文件零依赖构建产物 `halo-relay.cjs` 以及 Caddy / Nginx HTTPS 反代示例；支持 `RELAY_TOKEN` 鉴权、单机根路径直出以及可选 `RELAY_BASE_DOMAIN` 多开发机子域名隔离。
+- **插件内嵌出站反向隧道客户端**：开发机宿主通过 `createProxyAwareWebSocket` 主动出站连向自建中转服务器（自动兼容企业 HTTP/SOCKS5 代理与 WSL2 NAT/Mirrored），支持心跳延迟测速、指数退避自动重连及 `SecretStorage` 密钥安全存储；一次性二维码配对、`HttpOnly` 设备 Cookie 与 `ScopeGuard` 权限边界仍全部保留在开发机本地。
+- **设置页、顶栏与无头守护全入口打通**：「设置 → 远程互通 → 手机网页」新增「自建中转」入口卡片与一键复制 Docker 部署命令的帮助弹窗，连接就绪后自动同步配对路由、顶栏快捷入口、移动端跨入口漫游与推送深链；独立守护进程 `--headless-server` 同步支持 `--tunnel relay`、`--relay-url`、`--relay-token`、`--relay-tunnel-id`。
+
+### English
+
+- **Self-Hosted Relay Server & Docker Deployment for Mobile Web**: Added the lightweight, database-free reverse-tunnel relay server `@harness-deck/relay` (`packages/relay/`) with `Dockerfile`, `docker-compose.yml`, single-file zero-dependency bundle `halo-relay.cjs`, and Caddy/Nginx HTTPS reverse-proxy templates; supports `RELAY_TOKEN` auth, single-host root-path serving, and optional `RELAY_BASE_DOMAIN` multi-host subdomain routing.
+- **Built-in Outbound Tunnel Client**: Halo host connects outbound via `createProxyAwareWebSocket` (compatible with HTTP/SOCKS5 proxies and WSL2 NAT/Mirrored) with heartbeat RTT measurement, exponential-backoff reconnect, and `SecretStorage` token protection, while keeping QR pairing, `HttpOnly` device cookies, and `ScopeGuard` enforcement strictly local on the dev machine.
+- **Unified Settings, Header & Headless Integration**: Added the Self-hosted Relay route card and Docker quick-deploy popover in Settings → Remote Interop → Mobile Web, automatic route sync for QR pairing, top-bar quick access, mobile roaming, and push deep links, plus `--tunnel relay` / `--relay-url` / `--relay-token` / `--relay-tunnel-id` flags for `--headless-server`.
+
 ## 0.22.0
 
 ### 中文

@@ -157,10 +157,11 @@ OpenCode 支持 Build / Plan 模式与模型切换；Antigravity 只能用账号
 - **Claude 提示需要登录**：在终端运行 `claude` 并输入 `/login`，或给内置的 `claude` 配置 `ANTHROPIC_API_KEY`（见上面的「用 Claude」）。
 - **CodeBuddy 登录**：取消了登录方式选择或进度，下次发消息时会再问。浏览器登录不方便时用 `CODEBUDDY_API_KEY`（见上面的「用 CodeBuddy」）。
 
-## 手机端远程互通（PWA + 局域网 / 快速公网 / Tailscale / 隧道）
+## 手机端远程互通（PWA + 局域网 / 快速公网 / Tailscale / 自建中转 / 隧道）
 
 - **开启与扫码自动配对**：在「设置 → 远程互通」、顶部标题栏远程快捷入口或命令面板（「Halo: 开启/关闭手机端远程互通」）启用宿主内嵌 HTTP/WS 桥接（默认关闭）；扫码打开后自动完成配对，一次性短效配对码通过 URL `#fragment` 传递并在换取 `HttpOnly` 设备 Cookie 后立即作废。
-- **跨网、公网与无缝切换**：支持局域网多网卡选择、一键启动本机 `cloudflared` 临时公网 HTTPS 隧道（`*.trycloudflare.com`，零账号开箱即用）、`tailscale serve` MagicDNS HTTPS 或自带 HTTPS 隧道；手机端在不同入口间切换时通过 90 秒一次性 `#handoff=` 票据自动续签登录态，无需重新扫码。
+- **跨网、公网与无缝切换**：支持局域网多网卡选择、一键启动本机 `cloudflared` 临时公网 HTTPS 隧道（`*.trycloudflare.com`，零账号开箱即用）、`tailscale serve` MagicDNS HTTPS、**自部署中转服务**或自带 HTTPS 隧道；手机端在不同入口间切换时通过 90 秒一次性 `#handoff=` 票据自动续签登录态，无需重新扫码。
+- **自部署中转服务（Self-hosted Relay，Docker / Node）**：仓库内置轻量零数据库反向隧道服务端（`packages/relay`，含 `Dockerfile`、`docker-compose.yml` 与 Caddy/Nginx HTTPS 示例）。在自有服务器启动中转并设置 `RELAY_TOKEN` 后，在 Halo「设置 → 远程互通 → 手机网页 → 自建中转」填入服务器地址与密钥即可出站建连（兼容企业代理与 WSL2）；默认支持单机根路径直出，设置 `RELAY_BASE_DOMAIN` 后也支持多开发机按子域名隔离，配对码、设备 Cookie 与 `ScopeGuard` 安全边界仍完全留在开发机本地。
 - **权限、设备管理与安全边界**：支持 `read-only`（只读查看会话与 Diff）和 `operate`（对话、审批、Git 提交/推送/PR）两种作用域，已配对设备支持随时重命名、实时切换权限（立即对活跃 WebSocket 生效）及单独吊销或全部断开；安装底层、修改服务商/MCP/技能/远程管理等高危操作在远程默认屏蔽。
 - **离线容错与主流 IM 推送**：内置断网/切后台幂等消息暂存队列（重连后按序自动补发）、响应式布局、PWA 主屏安装、内嵌 Diff 审阅、本地 VAPID Web Push，以及飞书、企业微信、钉钉、Telegram、Slack、Discord、Bark、ntfy 与自定义 Webhook 推送（携带可直达对应会话的完整链接，桌面 IDE 聚焦时默认静默）。
 - **独立守护进程与云端开发环境（Google Colab / 远端 Linux）**：

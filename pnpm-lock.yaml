@@ -67,6 +67,22 @@ importers:
         specifier: ^0.25.0
         version: 0.25.12
 
+  packages/relay:
+    dependencies:
+      '@harness-deck/shared':
+        specifier: workspace:*
+        version: link:../shared
+      ws:
+        specifier: ^8.18.0
+        version: 8.22.1
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.0
+        version: 8.18.2
+      esbuild:
+        specifier: ^0.25.0
+        version: 0.25.12
+
   packages/shared:
     dependencies:
       zod:

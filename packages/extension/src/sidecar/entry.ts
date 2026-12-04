@@ -19,12 +19,18 @@ function parseHeadlessServerFlags(args: readonly string[]): {
   readonly scope?: RemoteScope;
   readonly tunnel?: HeadlessTunnelMode;
   readonly publicUrl?: string;
+  readonly relayUrl?: string;
+  readonly relayToken?: string;
+  readonly relayTunnelId?: string;
 } {
   let port: number | undefined;
   let bindHost: string | undefined;
   let scope: RemoteScope | undefined;
   let tunnel: HeadlessTunnelMode | undefined;
   let publicUrl: string | undefined;
+  let relayUrl: string | undefined;
+  let relayToken: string | undefined;
+  let relayTunnelId: string | undefined;
   let cloudPreset = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -52,12 +58,27 @@ function parseHeadlessServerFlags(args: readonly string[]): {
     }
     if (token === '--tunnel' && args[i + 1]) {
       const next = args[i + 1]!;
-      if (next === 'none' || next === 'quick' || next === 'tailscale') tunnel = next;
+      if (next === 'none' || next === 'quick' || next === 'tailscale' || next === 'relay') tunnel = next;
       i += 1;
       continue;
     }
     if (token === '--public-url' && args[i + 1]) {
       publicUrl = args[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (token === '--relay-url' && args[i + 1]) {
+      relayUrl = args[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (token === '--relay-token' && args[i + 1]) {
+      relayToken = args[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (token === '--relay-tunnel-id' && args[i + 1]) {
+      relayTunnelId = args[i + 1]!;
       i += 1;
       continue;
     }
@@ -70,7 +91,7 @@ function parseHeadlessServerFlags(args: readonly string[]): {
 
   if (cloudPreset) {
     scope ??= 'owner';
-    if (!publicUrl && !tunnel) {
+    if (!publicUrl && !tunnel && !relayUrl) {
       tunnel = 'quick';
     }
   }
@@ -81,6 +102,9 @@ function parseHeadlessServerFlags(args: readonly string[]): {
     ...(scope ? { scope } : {}),
     ...(tunnel ? { tunnel } : {}),
     ...(publicUrl ? { publicUrl } : {}),
+    ...(relayUrl ? { relayUrl } : {}),
+    ...(relayToken ? { relayToken } : {}),
+    ...(relayTunnelId ? { relayTunnelId } : {}),
   };
 }
 
