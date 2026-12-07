@@ -78,7 +78,7 @@ export const CodeBlock = memo(function CodeBlock({
                 style={{ gridTemplateColumns: `${gutterWidth}px minmax(0,1fr)` }}
                 key={i}
               >
-                <span className="select-none pr-2.5 text-right text-[11px] text-ink-3 tabular-nums">{i + 1}</span>
+                <span className="select-none pr-2.5 text-right text-caption text-ink-3 tabular-nums">{i + 1}</span>
                 <span className="pr-3 pl-3 whitespace-pre">
                   {line.length === 0
                     ? '\u200b'
@@ -96,7 +96,7 @@ export const CodeBlock = memo(function CodeBlock({
                 style={{ gridTemplateColumns: `${gutterWidth}px minmax(0,1fr)` }}
                 key={i}
               >
-                <span className="select-none pr-2.5 text-right text-[11px] text-ink-3 tabular-nums">{i + 1}</span>
+                <span className="select-none pr-2.5 text-right text-caption text-ink-3 tabular-nums">{i + 1}</span>
                 <span className="pr-3 pl-3 whitespace-pre">{line || '\u200b'}</span>
               </div>
             ))}
@@ -114,7 +114,7 @@ export const CodeBlock = memo(function CodeBlock({
 
   return (
     <div className="code-block my-2.5 w-full overflow-hidden rounded-xl border border-line bg-inset/70 dark:bg-surface">
-      <div className="flex h-8 items-center gap-2 border-b border-line/70 px-3 text-[12px]">
+      <div className="flex h-ctl-sm items-center gap-2 border-b border-line/70 px-3 text-body-sm">
         <span className="inline-flex min-w-0 items-center gap-2 text-ink">
           <CodeIcon width={14} height={14} strokeWidth={1.8} className="shrink-0 text-ink-3" />
           <span className="truncate font-mono leading-none text-ink-2">{lang ?? t('code.plainLabel')}</span>
@@ -125,7 +125,7 @@ export const CodeBlock = memo(function CodeBlock({
           aria-label={t('code.copy')}
           title={copied ? t('code.copied') : t('code.copyShort')}
           className={cn(
-            '-mr-1 ml-auto flex h-6 items-center gap-1 rounded-chip px-1.5 text-[12px] font-medium transition-colors duration-100 hover:bg-hover',
+            '-mr-1 ml-auto flex h-6 items-center gap-1 rounded-chip px-1.5 text-body-sm font-medium transition-colors duration-100 hover:bg-hover',
             copied ? 'text-green' : 'text-ink-3 hover:text-ink',
           )}
         >

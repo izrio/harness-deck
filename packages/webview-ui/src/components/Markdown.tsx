@@ -109,7 +109,7 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
       {isMd ? (
         <button
           type="button"
-          className="inline-flex size-4.5 items-center justify-center rounded-[4px] text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
+          className="inline-flex size-4.5 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
           title={t('markdown.preview', file.path)}
           aria-label={t('markdown.preview', file.path)}
           data-testid={`preview-md-${file.path}`}

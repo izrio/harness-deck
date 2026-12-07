@@ -945,7 +945,11 @@ export class ChatController implements ChatBackendController {
       }
       return projectEvents({ events, workspacePath: this.workspacePath, changes: () => undefined }).turnOpen;
     }
-    return this.service?.sessions.find((s) => s.sessionId === sessionId)?.running ?? false;
+    return this.service?.allSessions.find((s) => s.sessionId === sessionId)?.running ?? false;
+  }
+
+  hasRunningSession(): boolean {
+    return this.isSessionRunning(this.activeId) || (this.service?.allSessions.some((s) => s.running) ?? false);
   }
 
   private async flushPendingPermission(service: SessionService, sessionId: string): Promise<void> {

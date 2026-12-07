@@ -112,8 +112,8 @@ function SwitchRow({
       aria-disabled={disabled}
     >
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] leading-5 text-ink">{label}</div>
-        <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{hint}</div>
+        <div className="text-body leading-5 text-ink">{label}</div>
+        <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{hint}</div>
       </div>
       <Switch
         data-testid={testId}

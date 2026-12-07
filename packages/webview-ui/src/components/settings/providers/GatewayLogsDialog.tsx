@@ -28,7 +28,7 @@ export function GatewayLogsDialog({
         <div className="flex max-h-[55vh] min-w-0 flex-col gap-2 overflow-y-auto pr-1">
           {logs.length === 0 ? (
             <div
-              className="rounded-xl bg-field/60 px-3 py-8 text-center text-[12px] text-ink-3"
+              className="rounded-xl bg-field/60 px-3 py-8 text-center text-body-sm text-ink-3"
               data-testid="provider-gateway-logs-empty"
             >
               {t('settings.providers.gatewayLogsEmpty')}
@@ -51,41 +51,41 @@ export function GatewayLogsDialog({
                 <div
                   key={entry.id}
                   data-testid={`provider-gateway-log-${entry.id}`}
-                  className="flex min-w-0 flex-col gap-1 rounded-xl bg-field/60 px-3.5 py-2.5 text-[11.5px]"
+                  className="flex min-w-0 flex-col gap-1 rounded-xl bg-field/60 px-3.5 py-2.5 text-caption"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-[10.5px] text-ink-3">
+                    <span className="font-mono text-micro text-ink-3">
                       {new Date(entry.timestamp).toLocaleTimeString()}
                     </span>
-                    <ValuePill tone={tone} className="font-mono text-[10px]">
+                    <ValuePill tone={tone} className="font-mono text-micro">
                       {entry.status !== undefined ? `HTTP ${entry.status}` : entry.level.toUpperCase()}
                     </ValuePill>
-                    <ValuePill tone={entry.converted ? 'accent' : 'neutral'} className="text-[10px]">
+                    <ValuePill tone={entry.converted ? 'accent' : 'neutral'} className="text-micro">
                       {entry.converted
                         ? t('settings.providers.gatewayLogsConverted')
                         : t('settings.providers.gatewayLogsDirect')}
                     </ValuePill>
                     <span className="font-medium text-ink">{entry.providerName ?? entry.providerId}</span>
                     {entry.durationMs !== undefined ? (
-                      <span className="ml-auto font-mono text-[10.5px] text-ink-3">{entry.durationMs}ms</span>
+                      <span className="ml-auto font-mono text-micro text-ink-3">{entry.durationMs}ms</span>
                     ) : null}
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-ink-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-caption text-ink-2">
                     <span>
                       {entry.method} {entry.path}
                     </span>
                     {modelText ? <span className="text-accent-ink">[{modelText}]</span> : null}
                   </div>
                   {entry.targetUrl ? (
-                    <div className="truncate font-mono text-[10.5px] text-ink-3" title={entry.targetUrl}>
+                    <div className="truncate font-mono text-micro text-ink-3" title={entry.targetUrl}>
                       {entry.targetUrl}
                     </div>
                   ) : null}
-                  <div className={cn('text-[11.5px] leading-snug', entry.level === 'error' ? 'text-destructive' : 'text-ink')}>
+                  <div className={cn('text-caption leading-snug', entry.level === 'error' ? 'text-destructive' : 'text-ink')}>
                     {entry.message}
                   </div>
                   {entry.detail ? (
-                    <pre className="m-0 max-h-24 overflow-auto rounded bg-inset px-2 py-1 font-mono text-[10.5px] whitespace-pre-wrap break-all text-ink-2">
+                    <pre className="m-0 max-h-24 overflow-auto rounded bg-inset px-2 py-1 font-mono text-micro whitespace-pre-wrap break-all text-ink-2">
                       {entry.detail}
                     </pre>
                   ) : null}

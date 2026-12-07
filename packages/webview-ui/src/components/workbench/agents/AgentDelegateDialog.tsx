@@ -171,7 +171,7 @@ export function AgentDelegateDialog({
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent data-testid="agent-delegate-dialog" aria-modal="true" className="sm:max-w-[560px]">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-[14px]">
+          <DialogTitle className="flex items-center gap-2 text-heading-sm">
             <AgentIcon className="size-4 text-accent-ink" />
             <span>{t('wb.agents.delegate')}</span>
             <span className="truncate text-ink-3">{agent.name}</span>
@@ -204,7 +204,7 @@ export function AgentDelegateDialog({
                 aria-label={t('wb.agents.delegatePromptPlaceholder')}
                 aria-autocomplete="list"
                 aria-expanded={menuOpen}
-                className="composer__input block max-h-72 min-h-36 w-full resize-none overflow-y-auto border-0 bg-transparent px-2 pt-1.5 pb-1 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-ink-3"
+                className="composer__input block max-h-72 min-h-36 w-full resize-none overflow-y-auto border-0 bg-transparent px-2 pt-1.5 pb-1 text-body leading-[1.5] text-ink outline-none placeholder:text-ink-3"
                 onChange={(e) => {
                   setPrompt(e.target.value);
                   setCaret(e.target.selectionStart);

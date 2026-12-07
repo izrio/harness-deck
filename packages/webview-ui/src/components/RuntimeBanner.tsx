@@ -18,9 +18,8 @@ export function RuntimeBanner({ status, connection }: { status: RuntimeStatus; c
   return (
     <div className="content-column mt-2 mb-1">
       <section
-        className="banner surface-glass overflow-hidden rounded-xl border border-line shadow-xs"
+        className="banner surface-glass animate-fade-up-strong overflow-hidden rounded-xl border border-line shadow-xs"
         role="status"
-        style={{ animation: 'fade-up 240ms var(--ease-out-strong) both' }}
       >
       <div className={cn('primitive-card-bar flex items-center gap-2', (view.detail || view.actions) && 'border-b border-line')}>
         {warn ? (
@@ -30,7 +29,7 @@ export function RuntimeBanner({ status, connection }: { status: RuntimeStatus; c
         ) : (
           <LoaderGrid />
         )}
-        <p className="banner__title m-0 min-w-0 flex-1 text-[13px] font-medium text-ink">
+        <p className="banner__title m-0 min-w-0 flex-1 text-body font-medium text-ink">
           {warn ? view.title : <Shimmer>{view.title}</Shimmer>}
         </p>
       </div>
@@ -73,9 +72,9 @@ function BannerDetail({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   const first = text.split('\n', 1)[0] ?? '';
   const summary = first.length > SUMMARY_LIMIT ? `${first.slice(0, SUMMARY_LIMIT)}…` : first;
-  if (summary === text) return <p className="m-0 text-[12.5px] leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{text}</p>;
+  if (summary === text) return <p className="m-0 text-body-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{text}</p>;
   return (
-    <div className="text-[12.5px] text-ink-2 [overflow-wrap:anywhere]">
+    <div className="text-body-sm text-ink-2 [overflow-wrap:anywhere]">
       {open ? (
         <pre className="terminal-surface m-0 mb-1.5 max-h-40 overflow-auto rounded-control bg-field px-3 py-2 whitespace-pre-wrap text-ink shadow-hairline [overflow-wrap:anywhere]">
           {text}

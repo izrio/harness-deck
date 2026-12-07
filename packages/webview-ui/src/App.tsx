@@ -228,7 +228,7 @@ export function App() {
     if (transport.status === 'checking') {
       return (
         <div className="app flex min-h-dvh items-center justify-center bg-canvas" data-testid="mobile-checking">
-          <div className="flex items-center gap-2 text-[13px] text-ink-2">
+          <div className="flex items-center gap-2 text-body text-ink-2">
             <LoaderGrid />
             <Shimmer>{t('mobile.pair.connecting')}</Shimmer>
           </div>
@@ -278,14 +278,14 @@ export function App() {
           type="button"
           data-testid="mobile-route-fallback-banner"
           onClick={() => void navigateToRemoteRoute(transport.suggestedRoute!.url)}
-          className="block w-full shrink-0 border-b border-line bg-accent-tint px-3 py-1.5 text-center text-[12px] font-medium text-accent-ink hover:underline"
+          className="block w-full shrink-0 border-b border-line bg-accent-tint px-3 py-1.5 text-center text-body-sm font-medium text-accent-ink hover:underline"
         >
           {t('mobile.conn.switchRoute', t(`remote.route.${transport.suggestedRoute.kind}` as MessageKey))}
         </button>
       ) : null}
       {clientSurface === 'mobile-web' && clientScope === 'read-only' ? (
         <div
-          className="shrink-0 border-b border-line bg-field px-3 py-1 text-center text-[11.5px] text-ink-2"
+          className="shrink-0 border-b border-line bg-field px-3 py-1 text-center text-caption text-ink-2"
           data-testid="mobile-readonly-banner"
         >
           {t('mobile.readOnlyBanner')}
@@ -343,7 +343,7 @@ export function App() {
             {ready && !needsRuntimeSetup ? <RuntimeBanner status={runtime} connection={connection} /> : null}
             {failure && !needsRuntimeSetup ? (
               <div className="content-column mt-2">
-                <div className="banner flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-[12.5px] text-ink-2 shadow-card">
+                <div className="banner flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-body-sm text-ink-2 shadow-card">
                   <span className="size-2 shrink-0 rounded-full bg-orange" />
                   <span>{t('session.failed', failure)}</span>
                 </div>
@@ -430,8 +430,8 @@ function EmptyState() {
         >
           <KeyIcon className="size-5" />
         </div>
-        <p className="mt-0 mb-1.5 text-[16px] font-semibold tracking-tight text-ink">{t('apiKey.title')}</p>
-        <p className="mx-auto my-0 max-w-72 text-[13px] leading-relaxed text-ink-2">{t('apiKey.hint')}</p>
+        <p className="mt-0 mb-1.5 text-heading font-semibold tracking-tight text-ink">{t('apiKey.title')}</p>
+        <p className="mx-auto my-0 max-w-72 text-body leading-relaxed text-ink-2">{t('apiKey.hint')}</p>
         <div className="mt-4 flex flex-wrap justify-center gap-2">
           <Button type="button" size="sm" onClick={() => postToHost({ type: 'configureApiKey', payload: {} })}>
             <KeyIcon className="size-3.5" />
@@ -462,7 +462,7 @@ function Home() {
   const changesCount = sourceControl?.available ? sourceControl.files.length : dirtyFiles;
 
   const kbdClass =
-    'inline-flex min-w-[1.5em] items-center justify-center rounded-[5px] border border-line/80 bg-surface/80 px-1.5 py-0.5 text-center font-mono text-[10.5px] leading-none text-ink-2 shadow-[0_1px_0_var(--line)]';
+    'inline-flex min-w-[1.5em] items-center justify-center rounded-tight border border-line/80 bg-surface/80 px-1.5 py-0.5 text-center font-mono text-micro leading-none text-ink-2 shadow-[0_1px_0_var(--line)]';
 
   return (
     <div className="empty relative flex min-h-0 flex-1 flex-col justify-center overflow-y-auto px-5 py-8 text-center">
@@ -473,11 +473,11 @@ function Home() {
         <div className="relative mb-4 flex items-center justify-center" aria-hidden="true">
           <div className="home-emblem-glow pointer-events-none absolute -inset-4 rounded-full blur-md" />
           <div className="relative flex size-13 items-center justify-center rounded-2xl border border-line/70 bg-surface/85 p-1 shadow-raised backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/8%)]">
-            <HarnessDeckLogo className="size-10 rounded-[11px]" />
+            <HarnessDeckLogo className="size-10 rounded-card" />
           </div>
         </div>
 
-        <h1 className="m-0 text-[22px] leading-tight font-semibold tracking-[-0.025em] text-balance text-ink">
+        <h1 className="m-0 text-display leading-tight font-semibold tracking-[-0.025em] text-balance text-ink">
           {t('empty.title')}
         </h1>
 
@@ -489,7 +489,7 @@ function Home() {
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    className="home__chip inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-ink transition-colors duration-150 hover:bg-hover"
+                    className="home__chip inline-flex items-center gap-1.5 px-3 py-1.5 text-body-sm font-medium text-ink transition-colors duration-150 hover:bg-hover"
                     data-testid="home-backend"
                     title={t('home.switchBackend')}
                   >
@@ -504,7 +504,7 @@ function Home() {
                     <DropdownMenuItem
                       key={backend.id}
                       data-testid={`home-backend-${backend.id}`}
-                      className="gap-2 text-[12px]"
+                      className="gap-2 text-body-sm"
                       onSelect={() => {
                         if (backend.id !== backends.active) postToHost({ type: 'selectBackend', payload: { id: backend.id } });
                       }}
@@ -517,7 +517,7 @@ function Home() {
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : current ? (
-              <span className="home__chip inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-ink" data-testid="home-backend">
+              <span className="home__chip inline-flex items-center gap-1.5 px-3 py-1.5 text-body-sm font-medium text-ink" data-testid="home-backend">
                 <BackendLogo backend={current} size="sm" />
                 <span className="truncate">{current.name}</span>
                 {current.available === false ? <span className="size-1.5 rounded-full bg-orange" title={t('backend.missing')} /> : null}
@@ -525,7 +525,7 @@ function Home() {
             ) : null}
 
             {folder ? (
-              <span className="home__chip inline-flex max-w-44 items-center gap-1.5 px-3 py-1.5 font-mono text-[11.5px] text-ink-2" title={folder}>
+              <span className="home__chip inline-flex max-w-44 items-center gap-1.5 px-3 py-1.5 font-mono text-caption text-ink-2" title={folder}>
                 <FolderIcon className="size-3.5 shrink-0 text-ink-3" />
                 <span className="truncate">{folder}</span>
               </span>
@@ -534,7 +534,7 @@ function Home() {
             {branch ? (
               <button
                 type="button"
-                className="home__chip inline-flex max-w-44 items-center gap-1.5 px-3 py-1.5 font-mono text-[11.5px] text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink"
+                className="home__chip inline-flex max-w-44 items-center gap-1.5 px-3 py-1.5 font-mono text-caption text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink"
                 title={branch}
                 onClick={() => {
                   setRightPanelTab('git');
@@ -544,7 +544,7 @@ function Home() {
                 <GitBranchIcon className="size-3 shrink-0 text-ink-3" />
                 <span className="truncate">{branch}</span>
                 {changesCount > 0 ? (
-                  <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-orange-tint px-1.5 py-0.5 text-[10px] leading-none font-semibold text-orange tabular-nums">
+                  <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-orange-tint px-1.5 py-0.5 text-micro leading-none font-semibold text-orange tabular-nums">
                     {changesCount}
                   </span>
                 ) : null}
@@ -569,10 +569,10 @@ function Home() {
                 {icon}
               </span>
               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="truncate text-[12.5px] leading-snug font-medium text-ink">
+                <span className="truncate text-body-sm leading-snug font-medium text-ink">
                   {t(`empty.suggest.${key}` as MessageKey)}
                 </span>
-                <span className="truncate text-[11.5px] leading-snug text-ink-3">
+                <span className="truncate text-caption leading-snug text-ink-3">
                   {t(`empty.suggest.${key}Desc` as MessageKey)}
                 </span>
               </span>
@@ -582,7 +582,7 @@ function Home() {
         </div>
 
         {/* 键帽快捷键提示 */}
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11.5px] text-ink-3" aria-hidden="true">
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-caption text-ink-3" aria-hidden="true">
           <span className="inline-flex items-center gap-1.5">
             <kbd className={kbdClass}>@</kbd>
             <span>{t('home.tips.mention')}</span>
@@ -615,7 +615,7 @@ function SessionLoading() {
   const t = useT();
   return (
     <div className="content-column flex flex-1 flex-col gap-3 py-4" role="status" aria-label={t('thread.opening')} data-testid="session-loading">
-      <div className="flex items-center gap-2 text-[12.5px]">
+      <div className="flex items-center gap-2 text-body-sm">
         <LoaderGrid />
         <Shimmer>{t('thread.opening')}</Shimmer>
       </div>

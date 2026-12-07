@@ -83,24 +83,25 @@ function readXtermTheme(): Record<string, string> {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return { background: '#1b1d24', foreground: '#eef1f7', cursor: '#346bf1' };
   }
+  const dark = document.documentElement.classList.contains('dark');
   const style = getComputedStyle(document.documentElement);
   const get = (name: string, fallback: string) =>
     resolveCssColorForXterm(style.getPropertyValue(name), fallback);
-  const dark = document.documentElement.classList.contains('dark');
+  // ANSI 基础色走主题 `--ansi-*`，跟随浅/深色与高对比度预设；CSS 变量未解析时按明暗模式回退
   return {
     background: get('--canvas', dark ? '#1b1d24' : '#fcfcfc'),
     foreground: get('--ink', dark ? '#eef1f7' : '#27272a'),
-    cursor: get('--accent', '#346bf1'),
+    cursor: get('--accent', dark ? '#346bf1' : '#1b4ed8'),
     cursorAccent: get('--canvas', dark ? '#1b1d24' : '#fcfcfc'),
-    selectionBackground: get('--accent-tint', 'rgba(52,107,241,0.22)'),
-    black: dark ? '#27272a' : '#18181b',
-    red: '#ef4444',
-    green: '#22c55e',
-    yellow: '#eab308',
-    blue: '#3b82f6',
-    magenta: '#a855f7',
-    cyan: '#06b6d4',
-    white: dark ? '#e4e4e7' : '#52525b',
+    selectionBackground: get('--accent-tint', dark ? 'rgba(52,107,241,0.22)' : 'rgba(27,78,216,0.14)'),
+    black: get('--ansi-black', dark ? '#27272a' : '#18181b'),
+    red: get('--ansi-red', dark ? '#ef4444' : '#dc2626'),
+    green: get('--ansi-green', dark ? '#22c55e' : '#15803d'),
+    yellow: get('--ansi-yellow', dark ? '#eab308' : '#a16207'),
+    blue: get('--ansi-blue', dark ? '#3b82f6' : '#1d4ed8'),
+    magenta: get('--ansi-magenta', dark ? '#a855f7' : '#9333ea'),
+    cyan: get('--ansi-cyan', dark ? '#06b6d4' : '#0e7490'),
+    white: get('--ansi-white', dark ? '#e4e4e7' : '#52525b'),
   };
 }
 
@@ -232,8 +233,8 @@ export default function TerminalView() {
           <TerminalIcon className="size-5" />
         </div>
         <div className="space-y-1">
-          <p className="text-[13px] font-medium text-ink">{t('wb.terminal.emptyTitle')}</p>
-          <p className="max-w-64 text-[12px] leading-relaxed text-ink-3">{t('wb.terminal.emptyDesc')}</p>
+          <p className="text-body font-medium text-ink">{t('wb.terminal.emptyTitle')}</p>
+          <p className="max-w-64 text-body-sm leading-relaxed text-ink-3">{t('wb.terminal.emptyDesc')}</p>
         </div>
         <Button
           type="button"
@@ -259,7 +260,7 @@ export default function TerminalView() {
               <div
                 key={session.id}
                 className={cn(
-                  'group flex shrink-0 items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11.5px] transition-colors',
+                  'group flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption transition-colors',
                   isActive
                     ? 'bg-surface font-medium text-ink shadow-hairline dark:bg-field'
                     : 'cursor-pointer text-ink-3 hover:bg-hover hover:text-ink',
@@ -333,7 +334,7 @@ export default function TerminalView() {
       </div>
 
       {remoteReadOnly ? (
-        <div className="shrink-0 border-b border-line bg-field px-2.5 py-1 text-[11px] text-ink-3">
+        <div className="shrink-0 border-b border-line bg-field px-2.5 py-1 text-caption text-ink-3">
           {t('wb.terminal.readOnly')}
         </div>
       ) : null}

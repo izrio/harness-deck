@@ -187,8 +187,8 @@ export function SettingsPage() {
                   onClick={() => setSettingsTab(item.id)}
                   className={
                     selected
-                      ? 'inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-field px-3 py-1.5 text-[12px] font-medium text-ink dark:bg-surface'
-                      : 'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:bg-hover/70 hover:text-ink'
+                      ? 'inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-field px-3 py-1.5 text-body-sm font-medium text-ink dark:bg-surface'
+                      : 'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-body-sm text-ink-2 transition-colors hover:bg-hover/70 hover:text-ink'
                   }
                 >
                   {item.icon}
@@ -240,7 +240,7 @@ export function SettingsPage() {
             >
               {groups.map((group) => (
                 <SidebarGroup key={group.id} className="p-0" data-testid={`sidebar-group-${group.id}`}>
-                  <SidebarGroupLabel className="h-6 px-2.5 text-[11px] font-medium text-ink-3/85">
+                  <SidebarGroupLabel className="h-6 px-2.5 text-caption font-medium text-ink-3/85">
                     {group.label}
                   </SidebarGroupLabel>
                   <SidebarGroupContent>
@@ -264,7 +264,7 @@ export function SettingsPage() {
                               tabIndex={selected ? 0 : -1}
                               data-testid={`settings-tab-${item.id}`}
                               onClick={() => setSettingsTab(item.id)}
-                              className="rounded-lg px-2.5 text-[12.5px] text-ink-2 hover:bg-hover/70 hover:text-ink data-[active=true]:bg-field/95 data-[active=true]:font-medium data-[active=true]:text-ink dark:data-[active=true]:bg-surface/90"
+                              className="rounded-lg px-2.5 text-body-sm text-ink-2 hover:bg-hover/70 hover:text-ink data-[active=true]:bg-field/95 data-[active=true]:font-medium data-[active=true]:text-ink dark:data-[active=true]:bg-surface/90"
                             >
                               {item.icon}
                               <span>{item.label}</span>

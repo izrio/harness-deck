@@ -152,7 +152,7 @@ export function AppearanceSettings() {
                   <ThemePreview mode={mode} />
                   <span
                     className={cn(
-                      'truncate text-[12px]',
+                      'truncate text-body-sm',
                       active ? 'font-semibold text-ink' : 'font-medium text-ink-2 group-hover:text-ink',
                     )}
                   >
@@ -164,7 +164,7 @@ export function AppearanceSettings() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 py-3.5">
-            <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.preset')}</span>
+            <span className="text-body leading-5 text-ink">{t('settings.appearance.preset')}</span>
             <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label={t('settings.appearance.preset')}>
               {THEME_PRESETS.map(({ id, swatch, labelKey }) => {
                 const active = currentPreset === id;
@@ -198,7 +198,7 @@ export function AppearanceSettings() {
           </div>
 
           <div className="flex items-center justify-between gap-6 py-3.5">
-            <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.highContrast')}</span>
+            <span className="text-body leading-5 text-ink">{t('settings.appearance.highContrast')}</span>
             <Switch
               checked={highContrast}
               data-testid="theme-high-contrast-switch"
@@ -238,11 +238,11 @@ export function AppearanceSettings() {
       >
         <div className="flex flex-col divide-y divide-line/55 px-4">
           <label className="flex flex-col gap-2 py-4">
-            <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.terminalFont')}</span>
+            <span className="text-body leading-5 text-ink">{t('settings.appearance.terminalFont')}</span>
             <Input
               size="sm"
               data-testid="terminal-font-family"
-              className="font-mono text-[12px]"
+              className="font-mono text-body-sm"
               value={codeFamily}
               placeholder={t('appearance.codeFamilyPlaceholder')}
               onChange={(event) => setCodeFamily(event.target.value)}
@@ -252,7 +252,7 @@ export function AppearanceSettings() {
           </label>
 
           <div className="flex items-center justify-between gap-6 py-3.5">
-            <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.terminalSize')}</span>
+            <span className="text-body leading-5 text-ink">{t('settings.appearance.terminalSize')}</span>
             <NumberStepper
               size="sm"
               decLabel={t('settings.appearance.terminalSizeSmaller')}
@@ -268,7 +268,7 @@ export function AppearanceSettings() {
           </div>
 
           <div className="flex items-center justify-between gap-6 py-3.5">
-            <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.terminalLineHeight')}</span>
+            <span className="text-body leading-5 text-ink">{t('settings.appearance.terminalLineHeight')}</span>
             <NumberStepper
               size="sm"
               decLabel={t('settings.appearance.terminalLineHeightSmaller')}
@@ -301,7 +301,7 @@ export function AppearanceSettings() {
         title={t('settings.appearance.language')}
       >
         <div className="flex items-center justify-between gap-6 px-4 py-3.5">
-          <span className="text-[13px] leading-5 text-ink">{t('settings.language')}</span>
+          <span className="text-body leading-5 text-ink">{t('settings.language')}</span>
           <div className="w-44">
             <Select
               value={preferences.language}
@@ -337,14 +337,14 @@ function ThemePreview({ mode }: { readonly mode: ThemeMode }) {
       <div className="relative flex h-15 w-full overflow-hidden rounded-lg" aria-hidden="true">
         <div className="flex w-1/2 flex-col gap-1.5 p-2" style={{ backgroundColor: LIGHT_PREVIEW.canvas }}>
           <div className="h-1.5 w-8 rounded-full" style={{ backgroundColor: LIGHT_PREVIEW.ink }} />
-          <div className="flex-1 rounded-[5px] p-1.5" style={{ backgroundColor: LIGHT_PREVIEW.surface }}>
+          <div className="flex-1 rounded-tight p-1.5" style={{ backgroundColor: LIGHT_PREVIEW.surface }}>
             <div className="h-1 w-full rounded-full" style={{ backgroundColor: LIGHT_PREVIEW.inkMuted }} />
             <div className="mt-1 h-1 w-2/3 rounded-full" style={{ backgroundColor: LIGHT_PREVIEW.accent }} />
           </div>
         </div>
         <div className="flex w-1/2 flex-col gap-1.5 p-2" style={{ backgroundColor: DARK_PREVIEW.canvas }}>
           <div className="h-1.5 w-8 rounded-full" style={{ backgroundColor: DARK_PREVIEW.ink }} />
-          <div className="flex-1 rounded-[5px] p-1.5" style={{ backgroundColor: DARK_PREVIEW.surface }}>
+          <div className="flex-1 rounded-tight p-1.5" style={{ backgroundColor: DARK_PREVIEW.surface }}>
             <div className="h-1 w-full rounded-full" style={{ backgroundColor: DARK_PREVIEW.inkMuted }} />
             <div className="mt-1 h-1 w-2/3 rounded-full" style={{ backgroundColor: DARK_PREVIEW.accent }} />
           </div>
@@ -364,7 +364,7 @@ function ThemePreview({ mode }: { readonly mode: ThemeMode }) {
         <div className="h-1.5 w-10 rounded-full" style={{ backgroundColor: preview.ink }} />
         <div className="h-1.5 w-3 rounded-full" style={{ backgroundColor: preview.accent }} />
       </div>
-      <div className="flex flex-1 flex-col justify-center gap-1 rounded-[5px] p-1.5" style={{ backgroundColor: preview.surface }}>
+      <div className="flex flex-1 flex-col justify-center gap-1 rounded-tight p-1.5" style={{ backgroundColor: preview.surface }}>
         <div className="h-1.5 w-4/5 rounded-full" style={{ backgroundColor: preview.inkMuted }} />
         <div className="h-1.5 w-3/5 rounded-full" style={{ backgroundColor: preview.accent }} />
       </div>

@@ -18,7 +18,7 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
       {form ? (
         <DialogContent data-testid="mcp-form-dialog" aria-modal="true" className="sm:max-w-[560px]">
           <DialogHeader>
-            <DialogTitle className="flex items-center justify-between gap-2 text-[14px]">
+            <DialogTitle className="flex items-center justify-between gap-2 text-heading-sm">
               <span className="flex min-w-0 items-center gap-2">
                 <PlugIcon className="size-4 shrink-0 text-accent-ink" />
                 <span className="truncate">
@@ -44,7 +44,7 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
                 <Textarea
                   rows={3}
                   data-testid="mcp-paste-json-input"
-                  className="font-mono text-[11.5px]"
+                  className="font-mono text-caption"
                   value={jsonText}
                   placeholder={t('settings.mcp.form.pasteJsonPlaceholder')}
                   onChange={(e) => setJsonText(e.target.value)}
@@ -65,11 +65,11 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
 
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.name')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.name')}</span>
                 <Input
                   size="sm"
                   data-testid="mcp-form-name"
-                  className="font-mono text-[12px]"
+                  className="font-mono text-body-sm"
                   value={form.name}
                   placeholder={t('settings.mcp.form.namePlaceholder')}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
@@ -77,7 +77,7 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
               </label>
 
               <div className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.transport')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.transport')}</span>
                 <Select
                   value={form.transport}
                   onValueChange={(value) => setForm({ ...form, transport: value as McpTransport })}
@@ -86,7 +86,7 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
                     size="sm"
                     data-testid="mcp-form-transport"
                     aria-label={t('settings.mcp.form.transport')}
-                    className="w-full text-[12px]"
+                    className="w-full text-body-sm"
                   >
                     <SelectValue />
                   </SelectTrigger>
@@ -102,33 +102,33 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
             {form.transport === 'stdio' ? (
               <>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.command')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.command')}</span>
                   <Input
                     size="sm"
                     data-testid="mcp-form-command"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.command}
                     placeholder={t('settings.mcp.form.commandPlaceholder')}
                     onChange={(e) => setForm({ ...form, command: e.target.value })}
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.args')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.args')}</span>
                   <Input
                     size="sm"
                     data-testid="mcp-form-args"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.argsText}
                     placeholder={t('settings.mcp.form.argsPlaceholder')}
                     onChange={(e) => setForm({ ...form, argsText: e.target.value })}
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.env')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.env')}</span>
                   <Textarea
                     rows={3}
                     data-testid="mcp-form-env"
-                    className="font-mono text-[11.5px]"
+                    className="font-mono text-caption"
                     value={form.envText}
                     placeholder={t('settings.mcp.form.envPlaceholder')}
                     onChange={(e) => setForm({ ...form, envText: e.target.value })}
@@ -138,22 +138,22 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
             ) : (
               <>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.url')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.url')}</span>
                   <Input
                     size="sm"
                     data-testid="mcp-form-url"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.url}
                     placeholder={t('settings.mcp.form.urlPlaceholder')}
                     onChange={(e) => setForm({ ...form, url: e.target.value })}
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.headers')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.headers')}</span>
                   <Textarea
                     rows={3}
                     data-testid="mcp-form-headers"
-                    className="font-mono text-[11.5px]"
+                    className="font-mono text-caption"
                     value={form.headersText}
                     placeholder={t('settings.mcp.form.headersPlaceholder')}
                     onChange={(e) => setForm({ ...form, headersText: e.target.value })}
@@ -164,13 +164,13 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.form.agents')}</span>
-                <div className="flex items-center gap-1.5 text-[11px]">
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.agents')}</span>
+                <div className="flex items-center gap-1.5 text-caption">
                   <Button
                     type="button"
                     variant="link"
                     size="xs"
-                    className="h-auto p-0 text-[11px] text-accent-ink"
+                    className="h-auto p-0 text-caption text-accent-ink"
                     onClick={() => setForm({ ...form, agents: agents.map((a) => a.id) })}
                   >
                     {t('settings.mcp.form.selectAllAgents')}
@@ -180,7 +180,7 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
                     type="button"
                     variant="link"
                     size="xs"
-                    className="h-auto p-0 text-[11px] text-ink-3"
+                    className="h-auto p-0 text-caption text-ink-3"
                     onClick={() => setForm({ ...form, agents: [] })}
                   >
                     {t('settings.mcp.form.clearAgents')}
@@ -198,7 +198,7 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
             </div>
 
             {formError ? (
-              <div className="text-[11.5px] text-red" role="alert" data-testid="mcp-form-error">
+              <div className="text-caption text-red" role="alert" data-testid="mcp-form-error">
                 {formError}
               </div>
             ) : null}

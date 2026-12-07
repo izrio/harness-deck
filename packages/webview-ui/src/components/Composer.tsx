@@ -528,7 +528,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     >
       <StatusDock />
       {session.subagentOf ? (
-        <div className="mb-2 flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-[12px] text-ink-2 shadow-card" data-testid="subagent-strip">
+        <div className="mb-2 flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-body-sm text-ink-2 shadow-card" data-testid="subagent-strip">
           <AgentIcon className="size-3.5 shrink-0 text-ink-3" />
           <span>{t('subagent.readOnlyHint')}</span>
           <button
@@ -585,7 +585,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
                 <span
                   key={item.id}
                   data-testid="pasted-text-chip"
-                  className="chip inline-flex h-6.5 max-w-full min-w-0 items-center gap-1.5 rounded-chip bg-field py-0.5 pr-1 pl-2 text-[11.5px] leading-4 text-ink-2 shadow-hairline"
+                  className="chip inline-flex h-6.5 max-w-full min-w-0 items-center gap-1.5 rounded-chip bg-field py-0.5 pr-1 pl-2 text-caption leading-4 text-ink-2 shadow-hairline"
                   title={t('composer.pastedTextTitle', item.lineCount, sizeLabel, item.preview)}
                 >
                   <FileIcon className="size-3 shrink-0 text-ink-3" />
@@ -594,7 +594,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
                   </span>
                   <button
                     type="button"
-                    className="chip__remove inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] text-ink-3 transition-colors duration-100 hover:bg-line/70 hover:text-ink"
+                    className="chip__remove inline-flex size-5 shrink-0 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-line/70 hover:text-ink"
                     aria-label={t('composer.pastedTextRemove')}
                     onClick={() => setPastedTexts((current) => current.filter((p) => p.id !== item.id))}
                   >
@@ -708,7 +708,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
                 aria-label={t('composer.attach')}
                 title={t('composer.attach')}
                 onClick={() => imageInputRef.current?.click()}
-                className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40"
+                className="flex size-ctl-xs items-center justify-center rounded-control text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40"
               >
                 <PaperclipIcon className="size-4" strokeWidth={1.75} />
               </button>
@@ -738,7 +738,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           {session.planMode ? (
             <button
               type="button"
-              className="toolbar-button plan-badge flex h-7 items-center gap-1.5 rounded-[8px] bg-accent-tint px-2 text-[12px] leading-4 font-medium text-accent-ink transition-opacity duration-150 hover:opacity-85"
+              className="toolbar-button plan-badge flex h-ctl-xs items-center gap-1.5 rounded-control bg-accent-tint px-2 text-body-sm leading-4 font-medium text-accent-ink transition-opacity duration-150 hover:opacity-85"
               title={t('composer.planTitle')}
               onClick={() => postToHost({ type: 'sendMessage', payload: { text: '/plan off' } })}
               data-testid="plan-badge"
@@ -761,7 +761,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
             <button
               type="button"
               className={cn(
-                'send-button send-button--stop flex size-7 items-center justify-center rounded-full bg-red-tint text-red shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--red)_28%,transparent)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-red hover:text-white active:scale-[0.94] max-md:size-8',
+                'send-button send-button--stop flex size-ctl-xs items-center justify-center rounded-full bg-red-tint text-red shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--red)_28%,transparent)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-red hover:text-white active:scale-[0.94] max-md:size-ctl-sm',
                 showSend && 'send-button--secondary',
               )}
               onClick={() => postToHost({ type: 'interrupt', payload: {} })}
@@ -775,7 +775,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
             <button
               type="button"
               className={cn(
-                'send-button flex size-7 items-center justify-center rounded-full transition-[background-color,color,box-shadow,transform,opacity] duration-150 enabled:active:scale-[0.94] disabled:cursor-default max-md:size-8',
+                'send-button flex size-ctl-xs items-center justify-center rounded-full transition-[background-color,color,box-shadow,transform,opacity] duration-150 enabled:active:scale-[0.94] disabled:cursor-default max-md:size-ctl-sm',
                 canSend
                   ? 'bg-brand text-brand-foreground shadow-xs inset-shadow-[0_1px_rgb(255_255_255/16%)] hover:bg-brand/90'
                   : 'bg-field text-ink-3 shadow-hairline',

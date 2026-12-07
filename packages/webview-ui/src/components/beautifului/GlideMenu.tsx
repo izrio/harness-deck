@@ -35,7 +35,7 @@ export function focusActiveMenuRow(event: Event): void {
 export function GlideMenu({
   children,
   className = '',
-  highlightClassName = 'inset-x-0 rounded-[8px] bg-hover',
+  highlightClassName = 'inset-x-0 rounded-control bg-hover',
   rowSelector = '[data-menu-row]',
 }: GlideMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -110,7 +110,7 @@ export function MenuItem({
       data-menu-row
       data-testid={testId}
       className={cn(
-        'menu-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2 text-left text-[13px] transition-colors duration-100',
+        'menu-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2 text-left text-body transition-colors duration-100',
         active ? 'menu-item--active bg-field font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent' : 'text-ink',
         className,
       )}
@@ -121,7 +121,7 @@ export function MenuItem({
       {hint ? (
         <span
           className={cn(
-            'menu-item__hint text-[11.5px] tabular-nums',
+            'menu-item__hint text-caption tabular-nums',
             truncateHint ? 'min-w-0 flex-1 truncate text-right' : 'shrink-0',
             active ? 'text-accent-ink' : 'text-ink-3',
           )}

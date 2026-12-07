@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "io.harnessdeck"
-version = "0.24.0"
+version = "0.24.1"
 
 repositories {
     mavenCentral()

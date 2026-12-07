@@ -27,7 +27,7 @@ export function Reasoning({ text, active }: { text: string; active: boolean }) {
     <div className="reasoning mb-1.5">
       <button
         type="button"
-        className="reasoning__toggle flex w-fit items-center gap-2 py-1 text-[13px] leading-4 font-medium text-ink-2 transition-colors duration-100 hover:text-ink"
+        className="reasoning__toggle flex w-fit items-center gap-2 py-1 text-body leading-4 font-medium text-ink-2 transition-colors duration-100 hover:text-ink"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
@@ -48,7 +48,7 @@ export function Reasoning({ text, active }: { text: string; active: boolean }) {
       </button>
       <CollapsibleDrawer open={open}>
           {open ? (
-            <div className="reasoning__body mt-1 ml-[5px] border-l border-line py-1 pl-4 text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2">
+            <div className="reasoning__body mt-1 ml-[5px] border-l border-line py-1 pl-4 text-body-sm leading-relaxed whitespace-pre-wrap text-ink-2">
               {text}
             </div>
           ) : null}

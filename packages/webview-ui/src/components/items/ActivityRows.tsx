@@ -34,10 +34,10 @@ export function ActivityRow({ item }: { item: Of<'activity'> }) {
   const commandVerb = item.status === 'running' ? t('command.running') : item.status === 'error' ? t('command.failed') : t('command.done');
   const chipText = command ? detail || name : detail;
   return (
-    <div className={cn('activity -my-1.5 text-[12.5px]', `activity--${item.status}`, command && 'activity--command')}>
+    <div className={cn('activity -my-1.5 text-body-sm', `activity--${item.status}`, command && 'activity--command')}>
       <button
         type="button"
-        className="activity__row group/row -mx-1 flex h-7 w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60 disabled:cursor-default disabled:hover:bg-transparent"
+        className="activity__row group/row -mx-1 flex h-row w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60 disabled:cursor-default disabled:hover:bg-transparent"
         aria-expanded={expandable ? open : undefined}
         disabled={!expandable}
         onClick={() => setOpen(!open)}
@@ -67,7 +67,7 @@ export function ActivityRow({ item }: { item: Of<'activity'> }) {
           {command ? commandVerb : name}
         </span>
         {chipText ? (
-          <span className="activity__detail inline-flex h-5 min-w-0 items-center truncate rounded-chip bg-field px-1.5 font-mono text-[11px] leading-none text-ink-2 shadow-hairline">
+          <span className="activity__detail inline-flex h-5 min-w-0 items-center truncate rounded-chip bg-field px-1.5 font-mono text-caption leading-none text-ink-2 shadow-hairline">
             {chipText}
           </span>
         ) : null}
@@ -101,10 +101,10 @@ export function EditRow({ item }: { item: Of<'activity'> }) {
   const opening = useDiffOpening(diff);
   const onClick = () => (diff ? openDiff(diff) : item.output ? setOpen(!open) : undefined);
   return (
-    <div className={cn('activity activity--edit -my-1.5 text-[12.5px]', `activity--${item.status}`)}>
+    <div className={cn('activity activity--edit -my-1.5 text-body-sm', `activity--${item.status}`)}>
       <button
         type="button"
-        className="activity__row group/row -mx-1 flex h-7 w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60 disabled:cursor-default disabled:hover:bg-transparent"
+        className="activity__row group/row -mx-1 flex h-row w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60 disabled:cursor-default disabled:hover:bg-transparent"
         disabled={!diff && !item.output}
         aria-expanded={expandable ? open : undefined}
         onClick={onClick}
@@ -136,7 +136,7 @@ export function EditRow({ item }: { item: Of<'activity'> }) {
         <FilePath
           path={item.label}
           className={cn(
-            'activity__detail activity__file inline-flex h-5 min-w-0 items-center rounded-chip bg-field px-1.5 font-mono text-[11px] leading-none shadow-hairline',
+            'activity__detail activity__file inline-flex h-5 min-w-0 items-center rounded-chip bg-field px-1.5 font-mono text-caption leading-none shadow-hairline',
             diff ? 'activity__file--link text-accent-ink group-hover/row:underline' : 'text-ink-2',
           )}
         />
@@ -157,10 +157,10 @@ export function ExploreRow({ item }: { item: Of<'explore'> }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   return (
-    <div className={cn('activity -my-1.5 text-[12.5px]', `activity--${item.status}`)}>
+    <div className={cn('activity -my-1.5 text-body-sm', `activity--${item.status}`)}>
       <button
         type="button"
-        className="activity__row group/row -mx-1 flex h-7 w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60"
+        className="activity__row group/row -mx-1 flex h-row w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
@@ -189,7 +189,7 @@ export function ExploreRow({ item }: { item: Of<'explore'> }) {
       </button>
       <CollapsibleDrawer open={open}>
           {open ? (
-            <ul className="mt-0.5 mb-1.5 ml-2 flex list-none flex-col gap-0.5 border-l border-line py-0.5 pl-3.5 text-[12px] text-ink-2">
+            <ul className="mt-0.5 mb-1.5 ml-2 flex list-none flex-col gap-0.5 border-l border-line py-0.5 pl-3.5 text-body-sm text-ink-2">
               {item.entries.map((entry) => {
                 const { name, detail } = splitLabel(entry.label);
                 const path = entry.path;
@@ -200,7 +200,7 @@ export function ExploreRow({ item }: { item: Of<'explore'> }) {
                       <span className="inline-flex min-w-0 items-center gap-1">
                         <button
                           type="button"
-                          className="min-w-0 truncate font-mono text-[11.5px] text-accent-ink hover:underline"
+                          className="min-w-0 truncate font-mono text-caption text-accent-ink hover:underline"
                           title={t('file.open', path)}
                           onClick={() => postToHost({ type: 'openFile', payload: { path } })}
                         >
@@ -209,7 +209,7 @@ export function ExploreRow({ item }: { item: Of<'explore'> }) {
                         {isMarkdownPath(path) ? (
                           <button
                             type="button"
-                            className="inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
+                            className="inline-flex size-4 shrink-0 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
                             title={t('markdown.preview', path)}
                             aria-label={t('markdown.preview', path)}
                             onClick={() => requestMarkdownPreview(path)}
@@ -219,7 +219,7 @@ export function ExploreRow({ item }: { item: Of<'explore'> }) {
                         ) : null}
                       </span>
                     ) : (
-                      <span className="min-w-0 truncate font-mono text-[11.5px] text-ink-2">{detail}</span>
+                      <span className="min-w-0 truncate font-mono text-caption text-ink-2">{detail}</span>
                     )}
                     {entry.status === 'error' ? <ErrorIcon className="size-3.5 shrink-0 text-red" /> : null}
                   </li>

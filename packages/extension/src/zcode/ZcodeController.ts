@@ -295,6 +295,19 @@ export class ZcodeController implements ChatBackendController {
     return this.buildModelState();
   }
 
+  isSessionRunning(sessionId?: string): boolean {
+    const id = sessionId ?? this.activeId;
+    if (!id) return false;
+    return this.projections.get(id)?.running === true;
+  }
+
+  hasRunningSession(): boolean {
+    for (const projection of this.projections.values()) {
+      if (projection.running) return true;
+    }
+    return false;
+  }
+
   allWorkspaceSessions(): readonly CrossProjectSession[] {
     const waiting = this.interactions.sessionsWaiting();
     const byId = new Map<string, CrossProjectSession>();

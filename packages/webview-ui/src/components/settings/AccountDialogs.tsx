@@ -80,7 +80,7 @@ export function AccountAutomationDialog({
 
         <div className="flex flex-col gap-3.5">
           <div className="flex items-center justify-between gap-4 rounded-xl bg-field/60 px-3.5 py-3">
-            <span className="text-[13px] font-medium text-ink">
+            <span className="text-body font-medium text-ink">
               {t('settings.accounts.automation.enable')}
             </span>
             <Switch
@@ -93,7 +93,7 @@ export function AccountAutomationDialog({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
-              <span className="text-[12px] font-medium text-ink-2">
+              <span className="text-body-sm font-medium text-ink-2">
                 {t('settings.accounts.automation.threshold')}
               </span>
               <Select
@@ -114,7 +114,7 @@ export function AccountAutomationDialog({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <span className="text-[12px] font-medium text-ink-2">
+              <span className="text-body-sm font-medium text-ink-2">
                 {t('settings.accounts.automation.strategy')}
               </span>
               <Select
@@ -137,7 +137,7 @@ export function AccountAutomationDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <span className="text-[12px] font-medium text-ink-2">
+            <span className="text-body-sm font-medium text-ink-2">
               {t('settings.accounts.automation.refreshInterval')}
             </span>
             <Select
@@ -162,7 +162,7 @@ export function AccountAutomationDialog({
           {cfg.lastAutoSwitch ? (
             <div
               data-testid="account-auto-last-switch"
-              className="rounded-xl bg-field/55 px-3 py-2 text-[11.5px] leading-relaxed text-ink-2"
+              className="rounded-xl bg-field/55 px-3 py-2 text-caption leading-relaxed text-ink-2"
             >
               {t(
                 'settings.accounts.automation.lastSwitch',
@@ -304,7 +304,7 @@ export function AccountPortabilityDialog({
           <TabsContent value="import" className="mt-3 flex flex-col gap-3">
             <div className="flex items-end justify-between gap-2">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">
+                <span className="text-body-sm font-medium text-ink-2">
                   {t('settings.accounts.portability.defaultBackend')}
                 </span>
                 <Select value={defaultBackendId} onValueChange={setDefaultBackendId}>
@@ -348,7 +348,7 @@ export function AccountPortabilityDialog({
             <Textarea
               rows={7}
               data-testid="account-import-textarea"
-              className="font-mono text-[12px]"
+              className="font-mono text-body-sm"
               placeholder={t('settings.accounts.portability.importPlaceholder')}
               value={rawJson}
               onChange={(e) => setRawJson(e.target.value)}
@@ -372,7 +372,7 @@ export function AccountPortabilityDialog({
 
           <TabsContent value="export" className="mt-3 flex flex-col gap-3">
             <div className="flex flex-col gap-1">
-              <span className="text-[12px] font-medium text-ink-2">
+              <span className="text-body-sm font-medium text-ink-2">
                 {t('settings.accounts.portability.exportScope')}
               </span>
               <Select value={exportBackendId} onValueChange={setExportBackendId}>
@@ -393,7 +393,7 @@ export function AccountPortabilityDialog({
             </div>
 
             <div className="flex items-center justify-between gap-4 rounded-xl bg-field/60 px-3.5 py-2.5">
-              <span className="text-[12px] leading-5 text-ink">
+              <span className="text-body-sm leading-5 text-ink">
                 {t('settings.accounts.portability.includeSecrets')}
               </span>
               <Switch
@@ -415,7 +415,7 @@ export function AccountPortabilityDialog({
                 <span>{t('settings.accounts.portability.exportGenerate')}</span>
               </Button>
               {activeExport ? (
-                <span className="text-[12px] text-ink-2">
+                <span className="text-body-sm text-ink-2">
                   {t('settings.accounts.portability.exportSummary', activeExport.count)}
                 </span>
               ) : null}
@@ -427,7 +427,7 @@ export function AccountPortabilityDialog({
                   rows={6}
                   readOnly
                   data-testid="account-export-output"
-                  className="font-mono text-[11.5px]"
+                  className="font-mono text-caption"
                   value={activeExport.json}
                 />
                 <div className="flex items-center justify-end gap-1.5">

@@ -24,7 +24,7 @@ export function ValuePill({
   const t = TONES[tone];
   return (
     <span
-      className={cn('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium leading-tight', t.cls, className)}
+      className={cn('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-caption font-medium leading-tight', t.cls, className)}
       style={{ boxShadow: t.ring }}
     >
       {children}

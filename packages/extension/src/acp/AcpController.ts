@@ -409,6 +409,19 @@ export class AcpController implements ChatBackendController {
     return this.modelsOf(this.currentProjection());
   }
 
+  isSessionRunning(sessionId?: string): boolean {
+    const id = sessionId ?? this.currentId();
+    if (!id) return false;
+    return this.projections.get(id)?.running === true;
+  }
+
+  hasRunningSession(): boolean {
+    for (const projection of this.projections.values()) {
+      if (projection.running) return true;
+    }
+    return false;
+  }
+
   allWorkspaceSessions(): readonly CrossProjectSession[] {
     const waiting = new Set([...this.permissions.values()].map((p) => p.sessionId));
     const byId = new Map<string, CrossProjectSession>();

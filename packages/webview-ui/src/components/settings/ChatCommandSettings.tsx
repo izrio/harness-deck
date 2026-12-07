@@ -158,7 +158,7 @@ export function ChatCommandSettings() {
       >
         {chatCommands.length === 0 ? (
           <div
-            className="px-4 py-10 text-center text-[12px] text-ink-3"
+            className="px-4 py-10 text-center text-body-sm text-ink-3"
             data-testid="chat-commands-empty"
           >
             {t('settings.commands.empty')}
@@ -173,12 +173,12 @@ export function ChatCommandSettings() {
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <span className="font-mono text-[13px] font-semibold text-ink">/{cmd.name}</span>
+                    <span className="font-mono text-body font-semibold text-ink">/{cmd.name}</span>
                     {cmd.description ? (
-                      <span className="truncate text-[12px] text-ink-2">{cmd.description}</span>
+                      <span className="truncate text-body-sm text-ink-2">{cmd.description}</span>
                     ) : null}
                   </div>
-                  <p className="m-0 line-clamp-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-ink-3">
+                  <p className="m-0 line-clamp-2 font-mono text-caption leading-relaxed whitespace-pre-wrap text-ink-3">
                     {cmd.prompt}
                   </p>
                 </div>
@@ -200,7 +200,7 @@ export function ChatCommandSettings() {
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="min-w-40">
                       <DropdownMenuItem
-                        className="gap-2 text-[12.5px]"
+                        className="gap-2 text-body-sm"
                         data-testid={`use-chat-command-${cmd.name}`}
                         onSelect={() => fillIntoComposer(cmd.prompt)}
                       >
@@ -208,7 +208,7 @@ export function ChatCommandSettings() {
                         <span>{t('settings.commands.use')}</span>
                       </DropdownMenuItem>
                       <DropdownMenuItem
-                        className="gap-2 text-[12.5px]"
+                        className="gap-2 text-body-sm"
                         data-testid={`edit-chat-command-${cmd.name}`}
                         onSelect={() => openEdit(cmd)}
                       >
@@ -218,7 +218,7 @@ export function ChatCommandSettings() {
                       <DropdownMenuSeparator />
                       <DropdownMenuItem
                         variant="destructive"
-                        className="gap-2 text-[12.5px]"
+                        className="gap-2 text-body-sm"
                         data-testid={`delete-chat-command-${cmd.name}`}
                         onSelect={() => deleteCommand(cmd.name)}
                       >
@@ -238,7 +238,7 @@ export function ChatCommandSettings() {
         {form ? (
           <DialogContent data-testid="chat-command-form" aria-modal="true" className="sm:max-w-[520px]">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-[14px]">
+              <DialogTitle className="flex items-center gap-2 text-heading-sm">
                 <SlashIcon className="size-4 text-accent-ink" />
                 <span>
                   {form.editingName
@@ -252,11 +252,11 @@ export function ChatCommandSettings() {
             <div className="flex flex-col gap-3">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.commands.form.name')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.commands.form.name')}</span>
                   <Input
                     size="sm"
                     data-testid="chat-command-form-name"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.name}
                     placeholder={t('settings.commands.form.namePlaceholder')}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
@@ -264,11 +264,11 @@ export function ChatCommandSettings() {
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.commands.form.desc')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.commands.form.desc')}</span>
                   <Input
                     size="sm"
                     data-testid="chat-command-form-desc"
-                    className="text-[12px]"
+                    className="text-body-sm"
                     value={form.description}
                     placeholder={t('settings.commands.form.descPlaceholder')}
                     onChange={(e) => setForm({ ...form, description: e.target.value })}
@@ -277,11 +277,11 @@ export function ChatCommandSettings() {
               </div>
 
               <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.commands.form.prompt')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.commands.form.prompt')}</span>
                 <Textarea
                   data-testid="chat-command-form-prompt"
                   rows={4}
-                  className="text-[12px] leading-relaxed"
+                  className="text-body-sm leading-relaxed"
                   value={form.prompt}
                   placeholder={t('settings.commands.form.promptPlaceholder')}
                   onChange={(e) => setForm({ ...form, prompt: e.target.value })}
@@ -289,7 +289,7 @@ export function ChatCommandSettings() {
               </label>
 
               {formError ? (
-                <div className="text-[11.5px] text-red" role="alert">
+                <div className="text-caption text-red" role="alert">
                   {formError}
                 </div>
               ) : null}

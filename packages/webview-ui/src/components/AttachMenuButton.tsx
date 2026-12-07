@@ -43,7 +43,7 @@ export function AttachMenuButton({
           aria-label={t('composer.attach')}
           title={t('composer.attach')}
           className={cn(
-            'flex size-7 shrink-0 items-center justify-center rounded-[8px] text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40',
+            'flex size-ctl-xs shrink-0 items-center justify-center rounded-control text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40',
             open && !disabled && 'bg-field text-ink shadow-hairline',
             className,
           )}
@@ -59,7 +59,7 @@ export function AttachMenuButton({
         className="w-44 min-w-[168px] rounded-xl p-1.5 shadow-overlay"
       >
         <div role="menu" data-testid={menuTestId}>
-          <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-[8px] bg-hover">
+          <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
             <MenuItem
               icon={<FileIcon className="size-3.5" />}
               data-testid={`${menuTestId}-files`}

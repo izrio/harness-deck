@@ -26,7 +26,7 @@ const LOGOS: Readonly<Record<string, { readonly src: string; readonly invertInDa
 
 export function BackendLogo({ backend, size = 'md' }: { readonly backend: Pick<BackendView, 'id' | 'name'>; readonly size?: 'sm' | 'md' }) {
   const logo = LOGOS[backend.id];
-  const sizeCls = size === 'sm' ? 'size-4 rounded-[4px]' : 'size-8.5 rounded-[9px]';
+  const sizeCls = size === 'sm' ? 'size-4 rounded-tight' : 'size-8.5 rounded-control';
   if (logo) {
     return (
       <span
@@ -53,7 +53,7 @@ export function BackendLogo({ backend, size = 'md' }: { readonly backend: Pick<B
         'backend-logo backend-logo--monogram inline-flex shrink-0 items-center justify-center overflow-hidden bg-ink font-semibold text-canvas',
         `backend-logo--${size}`,
         sizeCls,
-        size === 'sm' ? 'text-[8px] tracking-normal' : 'text-[11.5px] tracking-wide',
+        size === 'sm' ? 'text-label tracking-normal' : 'text-caption tracking-wide',
       )}
       aria-hidden="true"
     >

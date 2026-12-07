@@ -119,7 +119,7 @@ export function TaskRows({
               {item.content}
             </span>
             {inProgress ? (
-              <ValuePill tone="accent" className="todo__badge shrink-0 text-[10.5px]">
+              <ValuePill tone="accent" className="todo__badge shrink-0 text-micro">
                 {active ? <Shimmer>{statusLabel}</Shimmer> : statusLabel}
               </ValuePill>
             ) : null}

@@ -216,8 +216,10 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   return (
     <div
       className={cn(
-        'composer-footer flex min-w-0 items-center justify-between gap-2 px-1 pt-0.5 pb-2 max-md:pt-1 max-md:pb-3',
-        isMobileRemote && 'pt-1 pb-3',
+        // 与上方输入工具条用极细线分层：工具条是「输入操作」，本条是「工作区上下文」（项目 / 分支 / 订阅额度），
+        // 避免两条栏视觉上连成一条厚栏，也避免 28% 上下文与 58% 额度被误读为同一指标。
+        'composer-footer flex min-w-0 items-center justify-between gap-2 border-t border-line/60 px-1 pt-1.5 pb-2 max-md:pt-2 max-md:pb-3',
+        isMobileRemote && 'pt-2 pb-3',
       )}
       data-testid="composer-footer"
     >
@@ -264,7 +266,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
             >
               <ScrollArea className="max-h-72">
                 <div className="flex flex-col gap-1">
-                  <div className="px-2 pt-0.5 text-[11px] font-medium text-ink-3">
+                  <div className="px-2 pt-0.5 text-caption font-medium text-ink-3">
                     {t('composer.localProjects')}
                   </div>
                   {projectOptions.length > 0 ? (
@@ -279,7 +281,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             title={path}
                             onClick={() => handleSelectProject(path)}
                             className={cn(
-                              'flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-hover',
+                              'flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left text-body-sm transition-colors hover:bg-hover',
                               isCurrent ? 'bg-field font-medium text-ink' : 'text-ink-2',
                             )}
                           >
@@ -287,7 +289,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                               <FolderIcon className="size-3.5 shrink-0 text-ink-3" />
                               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                                 <span className="block truncate leading-4">{name}</span>
-                                <span className="block truncate font-mono text-[10px] leading-3.5 text-ink-3">
+                                <span className="block truncate font-mono text-micro leading-3.5 text-ink-3">
                                   {path}
                                 </span>
                               </span>
@@ -298,15 +300,15 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                       })}
                     </div>
                   ) : (
-                    <div className="px-2 py-1 text-[11.5px] text-ink-3">{t('composer.noProjects')}</div>
+                    <div className="px-2 py-1 text-caption text-ink-3">{t('composer.noProjects')}</div>
                   )}
 
                   {canManageCloud || cloudEnvironments.length > 0 ? (
                     <div className="mt-1 border-t border-line pt-1.5" data-testid="composer-cloud-section">
-                      <div className="mb-1 flex items-center justify-between gap-2 px-2 text-[11px] font-medium text-ink-3">
+                      <div className="mb-1 flex items-center justify-between gap-2 px-2 text-caption font-medium text-ink-3">
                         <span>{t('composer.cloudEnvironments')}</span>
                         {activeCloud ? (
-                          <span className="text-[10.5px] font-normal text-ink-2">
+                          <span className="text-micro font-normal text-ink-2">
                             {cloudStatusLabel(activeCloud.status)}
                           </span>
                         ) : null}
@@ -323,7 +325,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                               <div key={env.id} className="flex flex-col gap-0.5">
                                 <div
                                   className={cn(
-                                    'group flex w-full items-center gap-1 rounded-control px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-hover',
+                                    'group flex w-full items-center gap-1 rounded-control px-2 py-1.5 text-left text-body-sm transition-colors hover:bg-hover',
                                     isCurrent ? 'bg-field font-medium text-ink' : 'text-ink-2',
                                   )}
                                 >
@@ -355,7 +357,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                                       </span>
                                       <span
                                         className={cn(
-                                          'block truncate font-mono text-[10px] leading-3.5',
+                                          'block truncate font-mono text-micro leading-3.5',
                                           env.error ? 'text-err' : 'text-ink-3',
                                         )}
                                       >
@@ -382,7 +384,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
 
                                 {isCurrent && cloudRecent.length > 1 ? (
                                   <div className="ml-4 flex flex-col gap-0.5 border-l border-line pl-2">
-                                    <div className="px-1.5 pt-0.5 text-[10px] font-medium text-ink-3">
+                                    <div className="px-1.5 pt-0.5 text-micro font-medium text-ink-3">
                                       {t('composer.cloudFolders')}
                                     </div>
                                     {cloudRecent.map((remoteProj) => {
@@ -394,7 +396,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                                           onClick={() => handleSwitchCloudFolder(remoteProj.path)}
                                           title={remoteProj.path}
                                           className={cn(
-                                            'flex w-full items-center justify-between gap-1.5 rounded-control px-1.5 py-1 text-left text-[11.5px] transition-colors hover:bg-hover',
+                                            'flex w-full items-center justify-between gap-1.5 rounded-control px-1.5 py-1 text-left text-caption transition-colors hover:bg-hover',
                                             isRemoteCurrent ? 'bg-field/70 font-medium text-ink' : 'text-ink-2',
                                           )}
                                         >
@@ -415,7 +417,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                           })}
                         </div>
                       ) : (
-                        <div className="px-2 py-1 text-[11.5px] text-ink-3">
+                        <div className="px-2 py-1 text-caption text-ink-3">
                           {t('composer.noCloudEnvironments')}
                         </div>
                       )}
@@ -489,7 +491,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
               }
             }}
             className={cn(
-              'shrink-0 gap-1 px-1.5 text-[11px]',
+              'shrink-0 gap-1 px-1.5 text-caption',
               activeCloud.status === 'error' ? 'text-err hover:text-err' : 'text-warn hover:text-warn',
             )}
             title={activeCloud.error ?? cloudStatusLabel(activeCloud.status)}
@@ -523,7 +525,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                 data-testid="composer-branch-popover"
               >
                 <div className="mb-1 flex items-center justify-between gap-2 px-2 pt-0.5">
-                  <span className="truncate text-[11px] font-medium text-ink-3">
+                  <span className="truncate text-caption font-medium text-ink-3">
                     {t('wb.changes.switchBranch')}
                   </span>
                   {sourceControl?.remote ? (
@@ -557,9 +559,9 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             data-testid={`composer-branch-item-${branch}`}
                             disabled={branchBusy}
                             onClick={() => checkoutBranch(branch)}
-                            className="flex w-full items-center justify-between gap-2 rounded-control bg-field px-2 py-1.5 text-left text-[12px] leading-4 font-medium text-ink transition-colors hover:bg-hover"
+                            className="flex w-full items-center justify-between gap-2 rounded-control bg-field px-2 py-1.5 text-left text-body-sm leading-4 font-medium text-ink transition-colors hover:bg-hover"
                           >
-                            <span className="truncate font-mono text-[11.5px] leading-4">{branch}</span>
+                            <span className="truncate font-mono text-caption leading-4">{branch}</span>
                             <CheckIcon className="size-3.5 shrink-0 text-accent-ink" />
                           </button>
                         );
@@ -574,9 +576,9 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             data-testid={`composer-branch-item-${branch}`}
                             disabled={branchBusy}
                             onClick={() => checkoutBranch(branch)}
-                            className="flex min-w-0 flex-1 items-center rounded-control px-2 py-1.5 text-left text-[12px] leading-4 text-ink-2 transition-colors hover:text-ink"
+                            className="flex min-w-0 flex-1 items-center rounded-control px-2 py-1.5 text-left text-body-sm leading-4 text-ink-2 transition-colors hover:text-ink"
                           >
-                            <span className="truncate font-mono text-[11.5px] leading-4">{branch}</span>
+                            <span className="truncate font-mono text-caption leading-4">{branch}</span>
                           </button>
                           <Button
                             type="button"

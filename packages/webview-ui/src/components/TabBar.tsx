@@ -187,7 +187,7 @@ export function TabBar() {
                 <ContextMenuTrigger asChild>
                   <div
                     className={cn(
-                      'tab group/tab relative flex h-7 min-w-[72px] flex-none items-center gap-1.5 rounded-[7px] pr-1.5 pl-2.5 text-[12.5px] leading-4 select-none transition-[background-color,color,opacity] duration-100 max-md:min-h-7 max-md:min-w-[56px] max-md:max-w-[140px] max-md:gap-1 max-md:pr-1 max-md:pl-2 max-md:text-[12px]',
+                      'tab group/tab relative flex h-7 min-w-[72px] flex-none items-center gap-1.5 rounded-control pr-1.5 pl-2.5 text-body-sm leading-4 select-none transition-[background-color,color,opacity] duration-100 max-md:min-h-7 max-md:min-w-[56px] max-md:max-w-[140px] max-md:gap-1 max-md:pr-1 max-md:pl-2',
                       showProjectBadge ? 'max-w-[216px]' : 'max-w-[184px]',
                       active
                         ? 'tab--active cursor-default bg-surface font-medium text-ink shadow-hairline dark:bg-field'
@@ -238,7 +238,7 @@ export function TabBar() {
                     <span className="tab__title min-w-0 flex-1 truncate leading-4">{tab.title}</span>
                     {tab.worktreeBranch ? (
                       <span
-                        className="hidden shrink-0 items-center gap-0.5 rounded bg-accent-tint px-1.5 py-0.5 font-mono text-[10px] leading-none text-accent-ink sm:inline-flex"
+                        className="hidden shrink-0 items-center gap-0.5 rounded bg-accent-tint px-1.5 py-0.5 font-mono text-micro leading-none text-accent-ink sm:inline-flex"
                         title={tab.worktreePath ?? tab.worktreeBranch}
                         data-testid="tab-worktree-badge"
                       >
@@ -247,7 +247,7 @@ export function TabBar() {
                       </span>
                     ) : showProjectBadge && tab.projectName ? (
                       <span
-                        className="hidden shrink-0 items-center rounded bg-hover px-1.5 py-0.5 text-[10px] leading-none text-ink-3 sm:inline-flex"
+                        className="hidden shrink-0 items-center rounded bg-hover px-1.5 py-0.5 text-micro leading-none text-ink-3 sm:inline-flex"
                         title={tab.projectPath ?? tab.projectName}
                         data-testid="tab-project-badge"
                       >
@@ -257,7 +257,7 @@ export function TabBar() {
                     <button
                       type="button"
                       className={cn(
-                        'tab__close inline-flex size-4.5 shrink-0 items-center justify-center rounded-[4px] text-ink-3 transition-[opacity,background-color,color] duration-100 hover:bg-hover-2 hover:text-ink',
+                        'tab__close inline-flex size-4.5 shrink-0 items-center justify-center rounded-tight text-ink-3 transition-[opacity,background-color,color] duration-100 hover:bg-hover-2 hover:text-ink',
                         active ? 'opacity-80 hover:opacity-100' : 'opacity-0 group-hover/tab:opacity-100 group-focus-visible/tab:opacity-100',
                       )}
                       tabIndex={-1}

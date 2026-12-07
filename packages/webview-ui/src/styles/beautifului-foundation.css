@@ -43,10 +43,12 @@
   --hover-2: #e4e4e7;
   --field: #f4f4f5;
 
+  /* 文字层级按 WCAG AA 校准：ink-2 ≥ 5.5:1（实际 5.76:1）、ink-3 ≥ 4.5:1、ink-4 ≥ 3:1（对 field 等最差背景），
+   * 且三者对比度严格递减以保留层级差。调整前请用对比度工具复核，勿回退到更浅的值。 */
   --ink: #27272a;
-  --ink-2: #71717b;
-  --ink-3: #a1a1aa;
-  --ink-4: #d4d4d8;
+  --ink-2: #5f5f67;
+  --ink-3: #6e6e76;
+  --ink-4: #8b8b93;
 
   --line: #e4e4e7;
   --line-strong: #d4d4d8;
@@ -65,6 +67,27 @@
   --orange-tint: oklch(0.964 0.021 67.581);
   --red: oklch(0.621 0.192 23.042);
   --red-tint: oklch(0.956 0.017 17.462);
+
+  /* CodeMirror 语法高亮 token（Light） */
+  --syntax-keyword: #a626a4;
+  --syntax-string: #2f7d32;
+  --syntax-number: #b45309;
+  --syntax-comment: #6b7280;
+  --syntax-function: #1d4ed8;
+  --syntax-type: #8a5a00;
+  --syntax-property: #0e7490;
+  --syntax-tag: #be123c;
+  --syntax-operator: #475569;
+
+  /* 终端 ANSI 基础色（Light） */
+  --ansi-black: #18181b;
+  --ansi-red: #dc2626;
+  --ansi-green: #15803d;
+  --ansi-yellow: #a16207;
+  --ansi-blue: #1d4ed8;
+  --ansi-magenta: #9333ea;
+  --ansi-cyan: #0e7490;
+  --ansi-white: #52525b;
 
   /* Browser Console syntax tokens (Light) */
   --console-string: oklch(0.51 0.16 25);
@@ -141,10 +164,12 @@
   --hover-2: oklch(0.316 0.012 268);
   --field: oklch(0.288 0.01 266);
 
+  /* 文字层级按 WCAG AA 校准：ink-2 ≥ 7:1、ink-3 ≥ 4.5:1、ink-4 ≥ 3:1（对 field 等最差背景），
+   * 且三者对比度严格递减以保留层级差。调整前请用对比度工具复核，勿回退到更暗的值。 */
   --ink: oklch(0.96 0.004 252);
-  --ink-2: oklch(0.735 0.01 260);
-  --ink-3: oklch(0.545 0.012 262);
-  --ink-4: oklch(0.455 0.012 262);
+  --ink-2: oklch(0.78 0.012 262);
+  --ink-3: oklch(0.66 0.012 262);
+  --ink-4: oklch(0.58 0.012 262);
 
   --line: oklch(0.312 0.01 262);
   --line-strong: oklch(0.362 0.012 264);
@@ -162,6 +187,27 @@
   --orange-tint: oklch(0.746 0.156 55.642 / 0.14);
   --red: oklch(0.666 0.18 21.433);
   --red-tint: oklch(0.666 0.18 21.433 / 0.14);
+
+  /* CodeMirror 语法高亮 token（Dark） */
+  --syntax-keyword: #c792ea;
+  --syntax-string: #a5e844;
+  --syntax-number: #f78c6c;
+  --syntax-comment: #848c9c;
+  --syntax-function: #82aaff;
+  --syntax-type: #ffcb6b;
+  --syntax-property: #89ddff;
+  --syntax-tag: #f07178;
+  --syntax-operator: #94a3b8;
+
+  /* 终端 ANSI 基础色（Dark） */
+  --ansi-black: #27272a;
+  --ansi-red: #ef4444;
+  --ansi-green: #22c55e;
+  --ansi-yellow: #eab308;
+  --ansi-blue: #3b82f6;
+  --ansi-magenta: #a855f7;
+  --ansi-cyan: #06b6d4;
+  --ansi-white: #e4e4e7;
 
   /* Browser Console syntax tokens (Dark) */
   --console-string: oklch(0.76 0.14 35);
@@ -267,6 +313,7 @@
   --ink: #09090b;
   --ink-2: #3f3f46;
   --ink-3: #52525b;
+  --ink-4: #6b6b73;
   --line: #a1a1aa;
   --line-strong: #71717a;
 }
@@ -278,6 +325,7 @@
   --ink: #ffffff;
   --ink-2: oklch(0.86 0.006 260);
   --ink-3: oklch(0.72 0.01 262);
+  --ink-4: oklch(0.66 0.01 262);
   --line: oklch(0.45 0.012 262);
   --line-strong: oklch(0.58 0.014 264);
 }
@@ -323,12 +371,36 @@
   --color-orange-tint: var(--orange-tint);
   --color-red: var(--red);
   --color-red-tint: var(--red-tint);
+  /* 语义别名：ok / warn / err 与 green / orange / red 等价，避免业务代码使用未定义类名 */
+  --color-ok: var(--green);
+  --color-ok-tint: var(--green-tint);
+  --color-warn: var(--orange);
+  --color-warn-tint: var(--orange-tint);
+  --color-err: var(--red);
+  --color-err-tint: var(--red-tint);
   --color-dom-tag: var(--dom-tag);
   --color-dom-attr-name: var(--dom-attr-name);
   --color-dom-attr-value: var(--dom-attr-value);
   --color-dom-comment: var(--dom-comment);
   --color-dom-box-border: var(--dom-box-border);
   --color-dom-box-border-tint: var(--dom-box-border-tint);
+  --color-syntax-keyword: var(--syntax-keyword);
+  --color-syntax-string: var(--syntax-string);
+  --color-syntax-number: var(--syntax-number);
+  --color-syntax-comment: var(--syntax-comment);
+  --color-syntax-function: var(--syntax-function);
+  --color-syntax-type: var(--syntax-type);
+  --color-syntax-property: var(--syntax-property);
+  --color-syntax-tag: var(--syntax-tag);
+  --color-syntax-operator: var(--syntax-operator);
+  --color-ansi-black: var(--ansi-black);
+  --color-ansi-red: var(--ansi-red);
+  --color-ansi-green: var(--ansi-green);
+  --color-ansi-yellow: var(--ansi-yellow);
+  --color-ansi-blue: var(--ansi-blue);
+  --color-ansi-magenta: var(--ansi-magenta);
+  --color-ansi-cyan: var(--ansi-cyan);
+  --color-ansi-white: var(--ansi-white);
 
   /* micro-typography */
   --text-2xs: 0.6875rem;
@@ -487,6 +559,91 @@ a {
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+/* ── 字阶（9 档，替代散落的 text-[Npx]）────────────────────────────────────
+ * 只设 font-size，不附带 line-height，替换 text-[Npx] 时不会改变任何现有行高。
+ * 命名对应语义层级而非像素值，调整某档时全局同步生效。
+ *   label(9)     box-model 微标注、logo 字母标
+ *   micro(10.5)  徽标计数、脚注
+ *   caption(11.5) 次要说明、时间戳、路径
+ *   body-sm(12)  紧凑正文、工具条文字
+ *   body(13)     正文
+ *   heading-sm(14) / heading(15) 卡片与区块标题
+ *   title(20)    大数字、弹窗主标题
+ *   display(22)  首页品牌标题 */
+@utility text-label {
+  font-size: 9px;
+}
+@utility text-micro {
+  font-size: 10.5px;
+}
+@utility text-caption {
+  font-size: 11.5px;
+}
+@utility text-body-sm {
+  font-size: 12px;
+}
+@utility text-body {
+  font-size: 13px;
+}
+@utility text-heading-sm {
+  font-size: 14px;
+}
+@utility text-heading {
+  font-size: 15px;
+}
+@utility text-title {
+  font-size: 20px;
+}
+@utility text-display {
+  font-size: 22px;
+}
+
+/* ── 圆角补充档（配合 --radius-chip/control/card/window）───────────────────
+ * 极小圆角用 Tailwind 内置 rounded-xs（2px，行内微标记）；
+ * tight(4px) 补齐内置档位与 chip(6px) 之间的小图标盒 / checkbox / mention 标记。 */
+@utility rounded-tight {
+  border-radius: 4px;
+}
+
+/* ── 控件高度 4 档（与 shadcn-ui 的 size="xs|sm|default|lg" 一一对应）──────────
+ * 自定义控件（工具条按钮、tabs 触发器、代码块头部等）必须用这些语义高度，
+ * 禁止在业务组件里写散落的 h-7 / h-8 / h-9 / h-10，避免与 shadcn 控件同排时高低不齐。
+ * h-row / min-h-row 是「列表行高」（活动行、dock 分组头），不属于控件，不受 4 档约束。 */
+@utility h-ctl-xs {
+  height: 1.5rem;
+}
+@utility h-ctl-sm {
+  height: 2rem;
+}
+@utility h-ctl-default {
+  height: 2.25rem;
+}
+@utility h-ctl-lg {
+  height: 2.5rem;
+}
+@utility size-ctl-xs {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+@utility size-ctl-sm {
+  width: 2rem;
+  height: 2rem;
+}
+@utility size-ctl-default {
+  width: 2.25rem;
+  height: 2.25rem;
+}
+@utility size-ctl-lg {
+  width: 2.5rem;
+  height: 2.5rem;
+}
+@utility h-row {
+  height: 1.75rem;
+}
+@utility min-h-row {
+  min-height: 1.75rem;
 }
 
 @utility surface-glass {
@@ -686,6 +843,39 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   animation: spin 0.9s linear infinite;
 }
 
+/* 入场动画一律用类名而非内联 style：
+ * prefers-reduced-motion 需要稳定的选择器来关闭它们（内联 style 字符串匹配不可靠）。 */
+.animate-fade-up {
+  animation: fade-up 220ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.animate-fade-up-lg {
+  animation: fade-up 340ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.animate-fade-up-strong {
+  animation: fade-up 240ms var(--ease-out-strong) both;
+}
+.animate-fade-in {
+  animation: fade-in 150ms ease-out both;
+}
+.animate-fade-in-slow {
+  animation: fade-in 200ms ease-out both;
+}
+.animate-pop-in {
+  animation: pop-in 170ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.animate-pop-in-slow {
+  animation: pop-in 200ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.animate-to-bottom-in {
+  animation: to-bottom-in 160ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.animate-quota-tick-down {
+  animation: quota-tick-down 280ms var(--ease-out-strong) both;
+}
+.animate-quota-tick-up {
+  animation: quota-tick-up 280ms var(--ease-out-strong) both;
+}
+
 @keyframes shimmer-text {
   from {
     background-position: 150% center;
@@ -809,13 +999,21 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
     transition-duration: 0.01ms !important;
   }
 
-  /* Stop spatial/decorative entrance animations, keep active-work spinners smooth */
-  [style*="fade-up"],
-  [style*="fade-in"],
-  [style*="pop-in"],
-  [style*="to-bottom-in"],
-  [style*="quota-tick-"],
-  .skeleton {
+  /* 关闭入场/装饰性空间动画与光标闪烁（全部用稳定类名选择，不依赖内联 style 字符串）。
+   * 进行中的工作指示（spin / pulse / shimmer-text）保留，仅放慢。 */
+  .animate-fade-up,
+  .animate-fade-up-lg,
+  .animate-fade-up-strong,
+  .animate-fade-in,
+  .animate-fade-in-slow,
+  .animate-pop-in,
+  .animate-pop-in-slow,
+  .animate-to-bottom-in,
+  .animate-quota-tick-down,
+  .animate-quota-tick-up,
+  .skeleton,
+  .cursor,
+  .xterm-rows .xterm-cursor {
     animation: none !important;
   }
 

@@ -290,7 +290,7 @@ export function GitCommitPane({
             data-testid={`changes-file-${normalized}`}
             data-active={active ? 'true' : undefined}
             className={cn(
-              'group relative mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[12px] transition-colors duration-100 select-none',
+              'group relative mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-body-sm transition-colors duration-100 select-none',
               active ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.08]' : 'hover:bg-hover/80',
             )}
             style={{ paddingLeft: `${padLeft}px` }}
@@ -319,7 +319,7 @@ export function GitCommitPane({
             <FileTypeIcon path={file.path} className="size-3.5 shrink-0" />
             <span className={cn('max-w-[65%] shrink-0 truncate font-medium', style.nameCls)}>{name}</span>
             {!inDirTree && dir ? (
-              <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-3/85">{dir}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-micro text-ink-3/85">{dir}</span>
             ) : (
               <span className="flex-1" />
             )}
@@ -333,7 +333,7 @@ export function GitCommitPane({
                   data-testid={`changes-conflict-ours-${normalized}`}
                   disabled={busy}
                   onClick={() => onResolveConflict(file.path, 'ours')}
-                  className="px-1.5 text-[10.5px] text-ink-2 hover:bg-hover hover:text-ink"
+                  className="px-1.5 text-micro text-ink-2 hover:bg-hover hover:text-ink"
                 >
                   {t('wb.git.acceptYours')}
                 </Button>
@@ -344,7 +344,7 @@ export function GitCommitPane({
                   data-testid={`changes-conflict-theirs-${normalized}`}
                   disabled={busy}
                   onClick={() => onResolveConflict(file.path, 'theirs')}
-                  className="px-1.5 text-[10.5px] text-ink-2 hover:bg-hover hover:text-ink"
+                  className="px-1.5 text-micro text-ink-2 hover:bg-hover hover:text-ink"
                 >
                   {t('wb.git.acceptTheirs')}
                 </Button>
@@ -355,19 +355,19 @@ export function GitCommitPane({
                   data-testid={`changes-conflict-mark-${normalized}`}
                   disabled={busy}
                   onClick={() => onResolveConflict(file.path, 'mark')}
-                  className="px-1.5 text-[10.5px] text-green hover:bg-green-tint hover:text-green"
+                  className="px-1.5 text-micro text-green hover:bg-green-tint hover:text-green"
                 >
                   {t('wb.git.markResolved')}
                 </Button>
               </div>
             ) : (
               <>
-                <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] tabular-nums group-hover:hidden">
+                <span className="inline-flex shrink-0 items-center gap-1 font-mono text-micro tabular-nums group-hover:hidden">
                   {file.additions ? <span className="text-green">+{file.additions}</span> : null}
                   {file.deletions ? <span className="text-red">−{file.deletions}</span> : null}
                   <span
                     className={cn(
-                      'inline-flex size-4 items-center justify-center rounded-[4px] text-[10px] font-semibold',
+                      'inline-flex size-4 items-center justify-center rounded-tight text-micro font-semibold',
                       style.badgeCls,
                     )}
                   >
@@ -475,7 +475,7 @@ export function GitCommitPane({
       <div key={dirKey}>
         <div
           data-testid={`changes-dir-${groupId}-${node.fullPath}`}
-          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
+          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-caption text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
           style={{ paddingLeft: `${padLeft}px` }}
           onClick={() => toggleDir(dirKey)}
           title={node.fullPath}
@@ -497,7 +497,7 @@ export function GitCommitPane({
             <VscodeFolderOpenIcon className="size-3.5 shrink-0" />
           )}
           <span className="truncate font-mono">{node.name}</span>
-          <span className="ml-auto font-mono text-[10.5px] text-ink-3 tabular-nums">{node.totalFiles}</span>
+          <span className="ml-auto font-mono text-micro text-ink-3 tabular-nums">{node.totalFiles}</span>
         </div>
         {!collapsed ? (
           <div>
@@ -514,7 +514,7 @@ export function GitCommitPane({
       {/* 进行中操作（Merge / Rebase / Cherry-pick / Revert）与冲突提示横幅 */}
       {state.inProgressOp || conflictedCount > 0 ? (
         <div
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red/25 bg-red-tint/55 px-2.5 py-1.5 text-[11.5px]"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red/25 bg-red-tint/55 px-2.5 py-1.5 text-caption"
           data-testid="git-in-progress-banner"
         >
           <div className="flex min-w-0 items-center gap-1.5 text-red">
@@ -525,7 +525,7 @@ export function GitCommitPane({
                 : `${t('wb.git.conflictGroup')} (${conflictedCount})`}
             </span>
             {state.inProgressOp && conflictedCount > 0 ? (
-              <span className="shrink-0 rounded-full bg-red/15 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums">
+              <span className="shrink-0 rounded-full bg-red/15 px-1.5 py-0.5 font-mono text-micro leading-none tabular-nums">
                 {conflictedCount}
               </span>
             ) : null}
@@ -562,7 +562,7 @@ export function GitCommitPane({
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-sidebar-border/60 bg-inset/25 px-2.5 py-1">
         <div className="flex min-w-0 items-center gap-1.5">
           {selectableFiles.length > 0 && !remoteReadOnly ? (
-            <label className="flex min-w-0 cursor-pointer items-center gap-1.5 text-[11px] text-ink-2 select-none hover:text-ink">
+            <label className="flex min-w-0 cursor-pointer items-center gap-1.5 text-caption text-ink-2 select-none hover:text-ink">
               <Checkbox
                 checked={allSelected ? true : someSelected ? 'indeterminate' : false}
                 onCheckedChange={(v) => toggleAllChecked(v === true)}
@@ -574,7 +574,7 @@ export function GitCommitPane({
               </span>
             </label>
           ) : (
-            <span className="truncate text-[11px] text-ink-3 tabular-nums">
+            <span className="truncate text-caption text-ink-3 tabular-nums">
               {t('wb.changes.fileCount', visibleFiles.length)}
             </span>
           )}
@@ -702,7 +702,7 @@ export function GitCommitPane({
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col gap-1 py-1.5">
           {visibleFiles.length === 0 ? (
-            <div className="px-3 py-10 text-center text-[12px] text-ink-3">{t('wb.changes.empty')}</div>
+            <div className="px-3 py-10 text-center text-body-sm text-ink-3">{t('wb.changes.empty')}</div>
           ) : (
             groups.map((group) => {
               const collapsed = Boolean(collapsedGroups[group.id]);
@@ -715,7 +715,7 @@ export function GitCommitPane({
               return (
                 <div key={group.id} className="flex flex-col gap-0.5">
                   <div
-                    className="group mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control px-1.5 text-[11px] font-medium text-ink-2 select-none hover:bg-hover/75 hover:text-ink"
+                    className="group mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control px-1.5 text-caption font-medium text-ink-2 select-none hover:bg-hover/75 hover:text-ink"
                     onClick={() => toggleGroup(group.id)}
                   >
                     <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink-3">
@@ -733,7 +733,7 @@ export function GitCommitPane({
                     ) : null}
                     <span className={cn('size-1.5 shrink-0 rounded-full', GROUP_DOT_CLASS[group.id])} />
                     <span className={cn('truncate', isConflictGroup && 'text-red')}>{t(group.labelKey)}</span>
-                    <span className="font-mono text-[10.5px] text-ink-3 tabular-nums">{group.files.length}</span>
+                    <span className="font-mono text-micro text-ink-3 tabular-nums">{group.files.length}</span>
                     <span className="flex-1" />
                     {!remoteReadOnly && (group.id === 'staged' || group.id === 'changes') ? (
                       <span
@@ -795,7 +795,7 @@ export function GitCommitPane({
           >
             <div className="flex shrink-0 items-center gap-2">
               <label
-                className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-ink-2 select-none hover:text-ink"
+                className="flex shrink-0 cursor-pointer items-center gap-1.5 text-caption text-ink-2 select-none hover:text-ink"
                 title={t('wb.git.amendTitle')}
               >
                 <Checkbox
@@ -809,7 +809,7 @@ export function GitCommitPane({
               {state.lastCommitMessage ? (
                 <button
                   type="button"
-                  className="min-w-0 truncate rounded-control px-1.5 py-0.5 text-[11px] text-accent-ink transition-colors hover:bg-hover"
+                  className="min-w-0 truncate rounded-control px-1.5 py-0.5 text-caption text-accent-ink transition-colors hover:bg-hover"
                   title={state.lastCommitMessage}
                   disabled={busy || Boolean(state.inProgressOp)}
                   onClick={() => handleToggleAmend(!amend)}
@@ -846,7 +846,7 @@ export function GitCommitPane({
               placeholder={t('wb.changes.commitPlaceholder')}
               data-testid="changes-commit-input"
               disabled={busy || generatingCommit}
-              className="min-h-[56px] flex-1 resize-none bg-surface/90 font-mono text-[12px] leading-relaxed"
+              className="min-h-[56px] flex-1 resize-none bg-surface/90 font-mono text-body-sm leading-relaxed"
             />
 
             <div className="flex shrink-0 items-center gap-1.5">

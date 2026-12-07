@@ -140,7 +140,7 @@ export function PermissionPicker({
           <button
             type="button"
             className={cn(
-              'toolbar-button flex h-7 max-w-full items-center gap-1.5 rounded-[8px] px-2 text-[12px] leading-4 font-medium transition-colors duration-150 hover:bg-hover disabled:cursor-default disabled:opacity-55',
+              'toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium transition-colors duration-150 hover:bg-hover disabled:cursor-default disabled:opacity-55',
               danger ? 'toolbar-button--danger text-orange hover:text-orange' : 'text-ink-2 hover:text-ink',
             )}
             disabled={disabled}
@@ -162,7 +162,7 @@ export function PermissionPicker({
         >
           <ScrollArea className="max-h-80">
             <div role="menu" className="p-1.5">
-            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-[8px] bg-hover">
+            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
               {options.map((preset) => {
                 const active = preset === current;
                 const labelInfo = labels?.[preset];
@@ -177,7 +177,7 @@ export function PermissionPicker({
                     data-menu-row
                     aria-current={active ? 'true' : undefined}
                     className={cn(
-                      'menu-item permission-menu__item relative z-10 flex w-full items-start gap-2.5 rounded-[8px] px-2.5 py-2 text-left transition-colors duration-100',
+                      'menu-item permission-menu__item relative z-10 flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left transition-colors duration-100',
                       active
                         ? 'menu-item--active bg-field text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
                         : 'text-ink',
@@ -206,13 +206,13 @@ export function PermissionPicker({
                     </span>
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="flex items-center gap-1.5">
-                        <span className={cn('menu-item__label text-[12.5px] leading-snug font-medium', itemDanger && 'text-orange')}>
+                        <span className={cn('menu-item__label text-body-sm leading-snug font-medium', itemDanger && 'text-orange')}>
                           {label}
                         </span>
                         {active ? <CheckIcon className="ml-auto size-3.5 shrink-0 text-accent-ink" strokeWidth={2.2} /> : null}
                       </span>
                       {description ? (
-                        <span className="menu-item__hint text-[11.5px] leading-[1.4] whitespace-normal text-ink-3">
+                        <span className="menu-item__hint text-caption leading-[1.4] whitespace-normal text-ink-3">
                           {description}
                         </span>
                       ) : null}

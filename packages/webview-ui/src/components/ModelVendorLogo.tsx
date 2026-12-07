@@ -203,7 +203,7 @@ export function ModelVendorLogo({
         data-vendor={vendor}
         className={cn(
           'inline-block shrink-0 object-contain',
-          ROUNDED_TILE_VENDORS.has(vendor) && 'rounded-[3px]',
+          ROUNDED_TILE_VENDORS.has(vendor) && 'rounded-xs',
           className,
         )}
       />

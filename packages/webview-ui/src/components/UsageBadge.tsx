@@ -117,14 +117,12 @@ function AnimatedNumber({
       key={tickKey > 0 ? tickKey : undefined}
       data-animated-number
       data-target={targetRounded}
-      className={cn('inline-block tabular-nums', className)}
-      style={
-        direction !== 'none'
-          ? {
-              animation: `${direction === 'down' ? 'quota-tick-down' : 'quota-tick-up'} 280ms var(--ease-out-strong) both`,
-            }
-          : undefined
-      }
+      className={cn(
+        'inline-block tabular-nums',
+        direction === 'down' && 'animate-quota-tick-down',
+        direction === 'up' && 'animate-quota-tick-up',
+        className,
+      )}
     >
       {format(display)}
     </span>
@@ -375,7 +373,7 @@ function WindowBar({
   const reset = resetLabel(w.resetsAt, t);
   return (
     <div className="flex flex-col gap-0.5">
-      <div className="flex items-baseline justify-between gap-2 text-[11.5px] leading-4">
+      <div className="flex items-baseline justify-between gap-2 text-caption leading-4">
         <span className="min-w-0 truncate text-ink-2">{title}</span>
         <AnimatedNumber
           value={remaining}
@@ -393,7 +391,7 @@ function WindowBar({
           style={{ width: `${remaining}%` }}
         />
       </div>
-      {reset ? <div className="text-[10.5px] leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
+      {reset ? <div className="text-micro leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
     </div>
   );
 }
@@ -467,14 +465,14 @@ function CreditsHeroCard({
       data-testid="usage-credits-hero"
       className="flex flex-col gap-2 rounded-lg bg-field/65 px-2.5 py-2.5 ring-1 ring-inset ring-line/80"
     >
-      <div className="flex items-center justify-between gap-2 text-[11px] leading-4">
+      <div className="flex items-center justify-between gap-2 text-caption leading-4">
         <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink-2">
           <CoinsIcon className={cn('size-3.5 shrink-0', iconTone)} />
           <span className="truncate">{title}</span>
         </span>
         <AnimatedNumber
           value={remaining}
-          className={cn('shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-medium', pillClass)}
+          className={cn('shrink-0 rounded-full px-1.5 py-0.5 font-mono text-micro leading-none font-medium', pillClass)}
         />
       </div>
 
@@ -488,9 +486,9 @@ function CreditsHeroCard({
                 max={Number.POSITIVE_INFINITY}
                 decimals={hasDecimals ? 1 : 0}
                 format={(n) => formatCreditNumber(n)}
-                className="font-mono text-[20px] font-semibold leading-6 tracking-tight text-ink"
+                className="font-mono text-title font-semibold leading-6 tracking-tight text-ink"
               />
-              <span className="truncate font-mono text-[11px] text-ink-3">
+              <span className="truncate font-mono text-caption text-ink-3">
                 {w.totalAmount !== undefined
                   ? `/ ${formatCreditNumber(w.totalAmount)} ${unit}`
                   : unit}
@@ -499,12 +497,12 @@ function CreditsHeroCard({
           ) : (
             <AnimatedNumber
               value={remaining}
-              className="font-mono text-[20px] font-semibold leading-6 tracking-tight text-ink"
+              className="font-mono text-title font-semibold leading-6 tracking-tight text-ink"
             />
           )}
         </div>
         {w.usedAmount !== undefined ? (
-          <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+          <span className="shrink-0 font-mono text-micro text-ink-3 tabular-nums">
             {t('usage.credits.used', formatCreditNumber(w.usedAmount))}
           </span>
         ) : null}
@@ -523,7 +521,7 @@ function CreditsHeroCard({
         </div>
       </div>
 
-      {reset ? <div className="text-[10.5px] leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
+      {reset ? <div className="text-micro leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
     </div>
   );
 }
@@ -546,7 +544,7 @@ function CreditPackRow({
 
   return (
     <div className="flex flex-col gap-0.5" data-testid={`usage-credit-pack-${w.label || w.kind}`}>
-      <div className="flex items-baseline justify-between gap-2 text-[11.5px] leading-4">
+      <div className="flex items-baseline justify-between gap-2 text-caption leading-4">
         <span className="min-w-0 truncate text-ink-2">{title}</span>
         {w.remainingAmount !== undefined ? (
           <span
@@ -562,7 +560,7 @@ function CreditPackRow({
               decimals={hasDecimals ? 1 : 0}
               format={(n) => formatCreditNumber(n)}
             />
-            <span className="text-[10.5px] text-ink-3">
+            <span className="text-micro text-ink-3">
               {w.totalAmount !== undefined ? `/ ${formatCreditNumber(w.totalAmount)} ${unit}` : unit}
             </span>
           </span>
@@ -584,7 +582,7 @@ function CreditPackRow({
           style={{ width: `${remaining}%` }}
         />
       </div>
-      {reset ? <div className="text-[10.5px] leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
+      {reset ? <div className="text-micro leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
     </div>
   );
 }
@@ -1013,11 +1011,11 @@ export function UsageBadge() {
           <div className="flex flex-col gap-2 px-3 py-2.5">
           {isCreditsMode && creditPrimary ? (
             <>
-              <div className="text-[12px] font-semibold leading-4 text-ink">{t('usage.credits.title')}</div>
+              <div className="text-body-sm font-semibold leading-4 text-ink">{t('usage.credits.title')}</div>
               <CreditsHeroCard window={creditPrimary} t={t} />
               {creditSummary && creditSummary.packs.length > 0 ? (
                 <section className="flex flex-col gap-1.5 border-t border-line pt-2">
-                  <div className="text-[11px] font-medium leading-3.5 text-ink-3">{t('usage.credits.packs')}</div>
+                  <div className="text-caption font-medium leading-3.5 text-ink-3">{t('usage.credits.packs')}</div>
                   {creditSummary.packs.map((pack, index) => (
                     <CreditPackRow key={`${pack.kind}:${pack.label}:${index}`} window={pack} t={t} />
                   ))}
@@ -1027,9 +1025,9 @@ export function UsageBadge() {
           ) : (
             <>
               <div className="flex flex-col gap-1">
-                <div className="text-[12px] font-semibold leading-4 text-ink">{t('usage.title')}</div>
+                <div className="text-body-sm font-semibold leading-4 text-ink">{t('usage.title')}</div>
                 {hasBothRings ? (
-                  <div className="flex items-center gap-3 text-[10.5px] leading-3.5 text-ink-3" data-testid="usage-ring-legend">
+                  <div className="flex items-center gap-3 text-micro leading-3.5 text-ink-3" data-testid="usage-ring-legend">
                     <span className="inline-flex items-center gap-1">
                       <span aria-hidden className="size-1.5 rounded-full bg-accent-ink" />
                       <span>{t('usage.ringLegendOuter')}</span>
@@ -1054,7 +1052,7 @@ export function UsageBadge() {
                     key={section.key}
                     className={cn('flex flex-col gap-1', index > 0 && 'border-t border-line pt-1.5')}
                   >
-                    <div className="text-[11.5px] font-medium leading-4 text-ink">{poolName(section.label, t)}</div>
+                    <div className="text-caption font-medium leading-4 text-ink">{poolName(section.label, t)}</div>
                     {section.windows.map((w) => (
                       <WindowBar
                         key={`${w.kind}:${w.label}`}
@@ -1069,7 +1067,7 @@ export function UsageBadge() {
             </>
           )}
           {quota.extraUsage ? (
-            <div className="flex items-center justify-between border-t border-line pt-2 text-[11.5px] leading-4">
+            <div className="flex items-center justify-between border-t border-line pt-2 text-caption leading-4">
               <span className="text-ink-3">{t('usage.extra')}</span>
               <AnimatedNumber
                 value={quota.extraUsage.remainingPercent}
@@ -1078,7 +1076,7 @@ export function UsageBadge() {
               />
             </div>
           ) : null}
-          <div className="text-[11px] leading-4 text-ink-3">
+          <div className="text-caption leading-4 text-ink-3">
             {t('usage.updated', new Date(quota.queriedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}
           </div>
           </div>

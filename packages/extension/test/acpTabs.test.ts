@@ -104,6 +104,14 @@ describe('ACP 底层的多开标签', () => {
     void c.onAgentRequest('session/request_permission', { sessionId: 'a', toolCall: { toolCallId: 't1' }, options: [{ optionId: 'ok', kind: 'allow_once' }] });
     await c.handle({ type: 'switchSession', payload: { sessionId: 'b' } });
     expect(tabs().items.find((t) => t.sessionId === 'a')).toMatchObject({ running: true, needsAttention: true });
+    // 切到空闲标签或新对话后，活动标签 running 为 false，但 hasRunningSession / isSessionRunning('a') 仍必须为 true
+    expect(c.peekSnapshot().session.running).toBe(false);
+    expect(c.hasRunningSession()).toBe(true);
+    expect(c.isSessionRunning('a')).toBe(true);
+    expect(c.isSessionRunning('b')).toBe(false);
+    await c.handle({ type: 'newSession', payload: {} });
+    expect(c.peekSnapshot().session.running).toBe(false);
+    expect(c.hasRunningSession()).toBe(true);
     // 关掉 a 的标签：它在等的审批取消掉
     const pending = (c as unknown as { permissions: Map<string, unknown> }).permissions;
     expect(pending.size).toBe(1);

@@ -427,7 +427,7 @@ export function McpSettings() {
   return (
     <div className="flex flex-col gap-5" data-testid="settings-mcp">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-1">
-        <h3 className="m-0 truncate text-[13px] font-semibold tracking-tight text-ink">
+        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">
           {t('settings.mcp.title')}
         </h3>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -465,11 +465,11 @@ export function McpSettings() {
             value="installed"
             data-testid="mcp-tab-installed"
             onClick={() => setActiveTab('installed')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <ServerIcon className="size-3.5 shrink-0" />
             <span>{t('settings.mcp.tabInstalled')}</span>
-            <span className="text-[11px] font-normal text-ink-3 tabular-nums">
+            <span className="text-caption font-normal text-ink-3 tabular-nums">
               {mcp.servers.length}
             </span>
           </TabsTrigger>
@@ -477,11 +477,11 @@ export function McpSettings() {
             value="market"
             data-testid="mcp-tab-market"
             onClick={() => setActiveTab('market')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <SparklesIcon className="size-3.5 shrink-0" />
             <span>{t('settings.mcp.tabMarket')}</span>
-            <span className="text-[11px] font-normal text-ink-3 tabular-nums">
+            <span className="text-caption font-normal text-ink-3 tabular-nums">
               {marketItems.length}
             </span>
           </TabsTrigger>
@@ -490,7 +490,7 @@ export function McpSettings() {
         <TabsContent value="installed" className="mt-0" data-testid="mcp-panel-installed">
           {mcp.servers.length === 0 ? (
             <div
-              className="flex flex-col items-center gap-3 rounded-2xl bg-field/55 px-4 py-10 text-center text-[12px] text-ink-3 dark:bg-surface/65"
+              className="flex flex-col items-center gap-3 rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65"
               data-testid="mcp-empty"
             >
               <span>{t('settings.mcp.empty')}</span>
@@ -541,7 +541,7 @@ export function McpSettings() {
                   }}
                   placeholder={t('settings.mcp.market.searchPlaceholder')}
                   aria-label={t('settings.mcp.market.searchPlaceholder')}
-                  className="pl-8 text-[12px]"
+                  className="pl-8 text-body-sm"
                 />
               </div>
               <div className="flex items-center gap-1.5">
@@ -562,7 +562,7 @@ export function McpSettings() {
                     data-testid="mcp-market-source"
                     title={mcp.market?.error}
                     className={cn(
-                      'px-1.5 text-[11px]',
+                      'px-1.5 text-caption',
                       marketSource === 'online' ? 'text-green' : 'text-ink-3',
                     )}
                   >
@@ -589,7 +589,7 @@ export function McpSettings() {
               </div>
             </div>
             {marketSource === 'fallback' && !marketLoading && mcp.market?.error ? (
-              <div className="truncate px-1 text-[11px] text-ink-3" data-testid="mcp-market-error">
+              <div className="truncate px-1 text-caption text-ink-3" data-testid="mcp-market-error">
                 {mcp.market.error}
               </div>
             ) : null}
@@ -613,7 +613,7 @@ export function McpSettings() {
             </div>
 
             {filteredMarket.length === 0 ? (
-              <div className="rounded-2xl bg-field/55 px-4 py-10 text-center text-[12px] text-ink-3 dark:bg-surface/65">
+              <div className="rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65">
                 {t('settings.mcp.market.empty')}
               </div>
             ) : (
@@ -639,10 +639,10 @@ export function McpSettings() {
                     >
                       <div className="min-w-0">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-mono text-[12.5px] font-semibold text-ink">
+                          <span className="truncate font-mono text-body-sm font-semibold text-ink">
                             {entry.name}
                           </span>
-                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-ink-3 tabular-nums">
+                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-micro text-ink-3 tabular-nums">
                             {entry.stars !== undefined && entry.stars > 0 ? (
                               <span>★ {formatStars(entry.stars)}</span>
                             ) : null}
@@ -652,7 +652,7 @@ export function McpSettings() {
                             </span>
                           </div>
                         </div>
-                        <p className="mt-1 mb-0 line-clamp-2 text-[11.5px] leading-relaxed text-ink-2">
+                        <p className="mt-1 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
                           {locale === 'en'
                             ? (entry.descEn ?? entry.description)
                             : (entry.descZh ?? entry.description)}
@@ -660,11 +660,11 @@ export function McpSettings() {
                       </div>
 
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-mono text-[10.5px] text-ink-3">
+                        <span className="truncate font-mono text-micro text-ink-3">
                           {entry.author ? `@${entry.author}` : entry.npmPackage ?? ''}
                         </span>
                         {installed ? (
-                          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-green">
+                          <span className="inline-flex shrink-0 items-center gap-1 text-caption font-medium text-green">
                             <CheckIcon className="size-3" />
                             <span>{t('settings.mcp.market.installed')}</span>
                           </span>

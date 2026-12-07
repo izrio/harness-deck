@@ -137,7 +137,7 @@ export function GitBranchesPane({
           <div
             data-testid={`git-branch-row-${b.kind}-${b.name}`}
             className={cn(
-              'group relative mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[12px] transition-colors select-none',
+              'group relative mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-body-sm transition-colors select-none',
               selected || isCurrent ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.08]' : 'text-ink-2 hover:bg-hover/80 hover:text-ink',
             )}
             style={{ paddingLeft: `${padLeft}px` }}
@@ -165,19 +165,19 @@ export function GitBranchesPane({
               )}
             </span>
 
-            <span className={cn('min-w-0 truncate font-mono text-[11.5px]', isCurrent && 'font-semibold text-ink')}>
+            <span className={cn('min-w-0 truncate font-mono text-caption', isCurrent && 'font-semibold text-ink')}>
               <HighlightMatch text={displayName} query={search} />
             </span>
 
             {b.ahead || b.behind ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-micro leading-none tabular-nums">
                 {b.ahead ? <span className="text-green">↑{b.ahead}</span> : null}
                 {b.behind ? <span className="text-orange">↓{b.behind}</span> : null}
               </span>
             ) : null}
 
             {b.lastCommitSubject ? (
-              <span className="ml-1 min-w-0 flex-1 truncate text-[11px] text-ink-3">{b.lastCommitSubject}</span>
+              <span className="ml-1 min-w-0 flex-1 truncate text-caption text-ink-3">{b.lastCommitSubject}</span>
             ) : (
               <span className="flex-1" />
             )}
@@ -192,7 +192,7 @@ export function GitBranchesPane({
                   e.stopPropagation();
                   onCheckoutBranch(b.name);
                 }}
-                className="shrink-0 px-1.5 text-[11px] text-ink-2 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-ink"
+                className="shrink-0 px-1.5 text-caption text-ink-2 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-ink"
               >
                 {t('wb.git.checkout')}
               </Button>
@@ -257,7 +257,7 @@ export function GitBranchesPane({
     return (
       <div key={key}>
         <div
-          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
+          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-caption text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
           style={{ paddingLeft: `${padLeft}px` }}
           onClick={() => setCollapsedFolders((prev) => ({ ...prev, [key]: !prev[key] }))}
         >
@@ -298,18 +298,18 @@ export function GitBranchesPane({
     return (
       <div key={key} className="flex flex-col gap-0.5">
         <div
-          className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control px-1.5 text-[11px] font-medium text-ink-2 select-none hover:bg-hover/75 hover:text-ink"
+          className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control px-1.5 text-caption font-medium text-ink-2 select-none hover:bg-hover/75 hover:text-ink"
           onClick={() => setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))}
         >
           <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink-3">
             {isCollapsed ? <ChevronRightIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
           </span>
           <span>{title}</span>
-          <span className="font-mono text-[10.5px] text-ink-3 tabular-nums">{items.length}</span>
+          <span className="font-mono text-micro text-ink-3 tabular-nums">{items.length}</span>
         </div>
         {!isCollapsed ? (
           items.length === 0 ? (
-            <div className="py-1 pl-7 text-[11px] text-ink-3">—</div>
+            <div className="py-1 pl-7 text-caption text-ink-3">—</div>
           ) : tree ? (
             <div>
               {tree.folders.map((f) => renderFolderNode(key, f, 1))}
@@ -386,7 +386,7 @@ export function GitBranchesPane({
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col gap-2 py-1.5">
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-[12px] text-ink-3">{t('wb.git.branchesEmpty')}</div>
+            <div className="py-8 text-center text-body-sm text-ink-3">{t('wb.git.branchesEmpty')}</div>
           ) : (
             <>
               {renderSection('local', t('wb.git.branchesLocal'), locals)}

@@ -17,7 +17,7 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
       {importOpen ? (
         <DialogContent data-testid="mcp-import-dialog" aria-modal="true" className="sm:max-w-[600px]">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-[14px]">
+            <DialogTitle className="flex items-center gap-2 text-heading-sm">
               <DownloadIcon className="size-4 text-accent-ink" />
               <span>{t('settings.mcp.import.title')}</span>
             </DialogTitle>
@@ -26,7 +26,7 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
 
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11.5px] text-ink-3">
+              <span className="text-caption text-ink-3">
                 {mcp.scanningImport
                   ? t('settings.mcp.import.scanning')
                   : candidates.length > 0
@@ -59,25 +59,25 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
             </div>
 
             {mcp.scanningImport ? (
-              <div className="flex items-center justify-center gap-2 rounded-control bg-field py-6 text-[12px] text-ink-3">
+              <div className="flex items-center justify-center gap-2 rounded-control bg-field py-6 text-body-sm text-ink-3">
                 <SpinnerIcon className="size-4" />
                 <span>{t('settings.mcp.import.scanning')}</span>
               </div>
             ) : candidates.length === 0 ? (
               <div
-                className="rounded-xl bg-field/60 px-3 py-6 text-center text-[12px] text-ink-3"
+                className="rounded-xl bg-field/60 px-3 py-6 text-center text-body-sm text-ink-3"
                 data-testid="mcp-import-empty"
               >
                 {t('settings.mcp.import.empty')}
               </div>
             ) : (
               <div className="flex flex-col gap-1.5">
-                <div className="flex justify-end gap-1.5 text-[11px]">
+                <div className="flex justify-end gap-1.5 text-caption">
                   <Button
                     type="button"
                     variant="link"
                     size="xs"
-                    className="h-auto p-0 text-[11px] text-accent-ink"
+                    className="h-auto p-0 text-caption text-accent-ink"
                     onClick={() => setSelectedCandidateKeys(candidates.map((c) => c.key))}
                   >
                     {t('settings.skills.dialog.selectAll')}
@@ -87,7 +87,7 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
                     type="button"
                     variant="link"
                     size="xs"
-                    className="h-auto p-0 text-[11px] text-ink-3"
+                    className="h-auto p-0 text-caption text-ink-3"
                     onClick={() => setSelectedCandidateKeys([])}
                   >
                     {t('settings.skills.dialog.selectNone')}
@@ -114,21 +114,21 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-[12px] font-semibold text-ink">{item.name}</span>
-                            <ValuePill className="font-mono text-[10px] uppercase">{item.transport}</ValuePill>
-                            <ValuePill tone="accent" className="text-[10px]">
+                            <span className="font-mono text-body-sm font-semibold text-ink">{item.name}</span>
+                            <ValuePill className="font-mono text-micro uppercase">{item.transport}</ValuePill>
+                            <ValuePill tone="accent" className="text-micro">
                               {item.sourceAgentName}
                             </ValuePill>
                             {item.conflict ? (
-                              <ValuePill className="text-[10px] text-ink-3">
+                              <ValuePill className="text-micro text-ink-3">
                                 {t('settings.mcp.import.existsBadge')}
                               </ValuePill>
                             ) : null}
                           </div>
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-ink-2">
+                          <div className="mt-0.5 truncate font-mono text-caption text-ink-2">
                             {serverSummary(item)}
                           </div>
-                          <div className="truncate font-mono text-[10.5px] text-ink-4" title={item.sourcePath}>
+                          <div className="truncate font-mono text-micro text-ink-4" title={item.sourcePath}>
                             {item.sourcePath}
                           </div>
                         </div>
@@ -140,7 +140,7 @@ export function McpImportDialog({ agents, mcp, importOpen, setImportOpen, select
             )}
 
             <div className="flex flex-col gap-1.5">
-              <span className="text-[12px] font-medium text-ink-2">{t('settings.mcp.import.targetAgents')}</span>
+              <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.import.targetAgents')}</span>
               <AgentMultiSelect
                 agents={agents}
                 value={importAgents}

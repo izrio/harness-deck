@@ -499,7 +499,7 @@ export function BrowserElements({
       >
         {running ? (
           <>
-            <p className="m-0 max-w-60 text-[11.5px] leading-relaxed text-ink-3">{t('wb.browser.inspectHint')}</p>
+            <p className="m-0 max-w-60 text-caption leading-relaxed text-ink-3">{t('wb.browser.inspectHint')}</p>
             <div className="flex items-center gap-1.5">
               <Button
                 type="button"
@@ -524,7 +524,7 @@ export function BrowserElements({
             </div>
           </>
         ) : (
-          <p className="m-0 max-w-60 text-[11.5px] leading-relaxed text-ink-3">{t('wb.browser.inspectHint')}</p>
+          <p className="m-0 max-w-60 text-caption leading-relaxed text-ink-3">{t('wb.browser.inspectHint')}</p>
         )}
       </div>
     );
@@ -677,7 +677,7 @@ export function BrowserElements({
                 placeholder={t('wb.browser.elements.searchPlaceholder')}
                 aria-label={t('wb.browser.elements.searchPlaceholder')}
                 disabled={!running || readOnly}
-                className="bg-surface/80 pl-6 font-mono text-[10.5px]"
+                className="bg-surface/80 pl-6 font-mono text-micro"
               />
             </form>
             <div className="flex shrink-0 items-center gap-0.5">
@@ -730,7 +730,7 @@ export function BrowserElements({
               data-testid="devtools-dom-tree"
               onKeyDown={handleTreeKeyDown}
               onMouseLeave={() => sendHover(undefined)}
-              className="min-w-max py-1 font-mono text-[11px] leading-[18px] outline-none select-none"
+              className="min-w-max py-1 font-mono text-caption leading-[18px] outline-none select-none"
             >
               {element.doctype ? (
                 <div className="px-2 text-ink-3">{element.doctype}</div>
@@ -744,7 +744,7 @@ export function BrowserElements({
                     <div
                       key={row.key}
                       style={{ paddingLeft: `${indentPx + 14}px` }}
-                      className="pr-2 text-[10.5px] italic text-ink-3"
+                      className="pr-2 text-micro italic text-ink-3"
                     >
                       … ({t('wb.browser.elements.moreChildren', row.node.children?.length ?? 0)})
                     </div>
@@ -887,18 +887,18 @@ export function BrowserElements({
                           </>
                         ) : !isExpanded ? (
                           <>
-                            <span className="mx-0.5 rounded bg-field/80 px-1 text-[10px] text-ink-3">…</span>
+                            <span className="mx-0.5 rounded bg-field/80 px-1 text-micro text-ink-3">…</span>
                             <span className="text-ink-3">&lt;/</span>
                             <span className="text-dom-tag">{tag}</span>
                             <span className="text-ink-3">&gt;</span>
                           </>
                         ) : isLoading ? (
-                          <span className="ml-1.5 text-[10px] text-ink-3">…</span>
+                          <span className="ml-1.5 text-micro text-ink-3">…</span>
                         ) : null}
 
                         {/* Chrome 风格 == $0 选中标记 */}
                         {isSelected ? (
-                          <span className="ml-2 text-[10px] text-ink-3">== $0</span>
+                          <span className="ml-2 text-micro text-ink-3">== $0</span>
                         ) : null}
                       </div>
                     </ContextMenuTrigger>
@@ -955,20 +955,20 @@ export function BrowserElements({
                 <TabsTrigger
                   value="styles"
                   data-testid="devtools-elements-tab-styles"
-                  className="h-6 flex-none rounded-none px-1.5 text-[11px] after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                  className="h-6 flex-none rounded-none px-1.5 text-caption after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
                 >
                   {t('wb.browser.elements.styles')}
                 </TabsTrigger>
                 <TabsTrigger
                   value="computed"
                   data-testid="devtools-elements-tab-computed"
-                  className="h-6 flex-none rounded-none px-1.5 text-[11px] after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                  className="h-6 flex-none rounded-none px-1.5 text-caption after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
                 >
                   {t('wb.browser.elements.computed')}
                 </TabsTrigger>
               </TabsList>
               <span
-                className="truncate font-mono text-[10px] text-ink-3 tabular-nums"
+                className="truncate font-mono text-micro text-ink-3 tabular-nums"
                 title={selectedNodeFromTree?.selector ?? element.selector}
               >
                 {element.rect.width} × {element.rect.height}
@@ -987,12 +987,12 @@ export function BrowserElements({
                   onChange={(e) => setStyleFilter(e.target.value)}
                   placeholder={t('wb.browser.elements.filterStyles')}
                   aria-label={t('wb.browser.elements.filterStyles')}
-                  className="min-w-0 flex-1 bg-surface/80 font-mono text-[10.5px]"
+                  className="min-w-0 flex-1 bg-surface/80 font-mono text-micro"
                 />
               </div>
 
               <ScrollArea className="min-h-0 flex-1">
-                <div className="divide-y divide-line/50 font-mono text-[11px]" data-testid="devtools-styles-list">
+                <div className="divide-y divide-line/50 font-mono text-caption" data-testid="devtools-styles-list">
                   {/* 1. element.style 实时编辑区块 */}
                   <div className="px-2 py-1.5">
                     <div className="text-ink-2">
@@ -1053,7 +1053,7 @@ export function BrowserElements({
                         onChange={(e) => setStyleProp(e.target.value)}
                         placeholder={t('wb.browser.inspectAddStyleProp')}
                         disabled={!running || readOnly}
-                        className="min-w-0 flex-1 bg-surface/90 font-mono text-[10.5px]"
+                        className="min-w-0 flex-1 bg-surface/90 font-mono text-micro"
                       />
                       <Input
                         size="xs"
@@ -1062,7 +1062,7 @@ export function BrowserElements({
                         onChange={(e) => setStyleVal(e.target.value)}
                         placeholder={t('wb.browser.inspectAddStyleVal')}
                         disabled={!running || readOnly}
-                        className="min-w-0 flex-1 bg-surface/90 font-mono text-[10.5px]"
+                        className="min-w-0 flex-1 bg-surface/90 font-mono text-micro"
                       />
                       <Button
                         type="submit"
@@ -1087,7 +1087,7 @@ export function BrowserElements({
                     return (
                       <div key={`${rule.selector}-${rule.source ?? ruleIdx}-${ruleIdx}`}>
                         {showInheritedHeader ? (
-                          <div className="border-b border-line/40 bg-inset/75 px-2 py-0.5 font-sans text-[10.5px] text-ink-2">
+                          <div className="border-b border-line/40 bg-inset/75 px-2 py-0.5 font-sans text-micro text-ink-2">
                             {t('wb.browser.elements.inheritedFrom', rule.inheritedFrom ?? '')}
                           </div>
                         ) : null}
@@ -1104,7 +1104,7 @@ export function BrowserElements({
                             </span>
                             {rule.source ? (
                               <span
-                                className="shrink-0 text-[10px] text-ink-3 underline decoration-line"
+                                className="shrink-0 text-micro text-ink-3 underline decoration-line"
                                 title={rule.source}
                               >
                                 {rule.source}
@@ -1137,7 +1137,7 @@ export function BrowserElements({
                   {/* 3. 如果没有 CDP 匹配规则（如纯前端单测 mock），底部平滑展示关键计算样式 */}
                   {nonInlineRules.length === 0 && Object.keys(element.computedStyles).length > 0 ? (
                     <div className="px-2 py-1.5">
-                      <div className="mb-0.5 font-sans text-[10.5px] text-ink-3">
+                      <div className="mb-0.5 font-sans text-micro text-ink-3">
                         {t('wb.browser.elements.computed')}
                       </div>
                       {Object.entries(element.computedStyles)
@@ -1191,10 +1191,10 @@ export function BrowserElements({
                       onChange={(e) => setComputedFilter(e.target.value)}
                       placeholder={t('wb.browser.elements.filterStyles')}
                       aria-label={t('wb.browser.elements.filterStyles')}
-                      className="min-w-0 flex-1 bg-surface/80 font-mono text-[10.5px]"
+                      className="min-w-0 flex-1 bg-surface/80 font-mono text-micro"
                     />
                     {element.allComputedStyles ? (
-                      <label className="flex shrink-0 cursor-pointer items-center gap-1 text-[10.5px] text-ink-2 select-none">
+                      <label className="flex shrink-0 cursor-pointer items-center gap-1 text-micro text-ink-2 select-none">
                         <Checkbox
                           checked={showAllComputed}
                           onCheckedChange={(v) => setShowAllComputed(Boolean(v))}
@@ -1207,7 +1207,7 @@ export function BrowserElements({
 
                   {/* 计算样式列表 */}
                   <div
-                    className="divide-y divide-line/40 overflow-hidden rounded-md border border-line/60 bg-surface/60 font-mono text-[10.5px]"
+                    className="divide-y divide-line/40 overflow-hidden rounded-md border border-line/60 bg-surface/60 font-mono text-micro"
                     data-testid="devtools-computed-list"
                   >
                     {computedEntries.map(([prop, val]) => (
@@ -1238,7 +1238,7 @@ export function BrowserElements({
       {/* 底部 Chrome 风格祖先路径面包屑栏 */}
       <div
         data-testid="devtools-dom-breadcrumbs"
-        className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-t border-line/60 bg-inset/60 px-2 py-0.5 font-mono text-[10.5px] whitespace-nowrap"
+        className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-t border-line/60 bg-inset/60 px-2 py-0.5 font-mono text-micro whitespace-nowrap"
       >
         {element.ancestors.map((anc) => (
           <span key={anc.selector} className="inline-flex shrink-0 items-center gap-0.5">
@@ -1269,7 +1269,7 @@ function CssValueWithSwatch({ value }: { readonly value: string }): ReactNode {
       {showSwatch ? (
         <span
           aria-hidden="true"
-          className="inline-block size-2.5 shrink-0 translate-y-[1px] rounded-[2px] border border-line-strong"
+          className="inline-block size-2.5 shrink-0 translate-y-[1px] rounded-xs border border-line-strong"
           style={{ backgroundColor: value }}
         />
       ) : null}
@@ -1298,10 +1298,10 @@ function ChromeBoxModel({
   return (
     <div
       data-testid="devtools-box-model"
-      className="mx-auto max-w-[280px] rounded border border-dashed border-orange/55 bg-orange-tint/35 px-1.5 py-1 text-center font-mono text-[10px] leading-tight text-ink-2 tabular-nums select-none"
+      className="mx-auto max-w-[280px] rounded border border-dashed border-orange/55 bg-orange-tint/35 px-1.5 py-1 text-center font-mono text-micro leading-tight text-ink-2 tabular-nums select-none"
     >
       <div className="grid grid-cols-[34px_1fr_34px] items-center">
-        <span className="text-left text-[9px] text-ink-3">margin</span>
+        <span className="text-left text-label text-ink-3">margin</span>
         <span>{boxNum(margin[0])}</span>
         <span />
       </div>
@@ -1309,7 +1309,7 @@ function ChromeBoxModel({
         <span>{boxNum(margin[3])}</span>
         <div className="rounded border border-dom-box-border/65 bg-dom-box-border-tint/80 px-1.5 py-1">
           <div className="grid grid-cols-[34px_1fr_34px] items-center">
-            <span className="text-left text-[9px] text-ink-3">border</span>
+            <span className="text-left text-label text-ink-3">border</span>
             <span>{boxNum(border[0])}</span>
             <span />
           </div>
@@ -1317,7 +1317,7 @@ function ChromeBoxModel({
             <span>{boxNum(border[3])}</span>
             <div className="rounded border border-green/55 bg-green-tint/35 px-1.5 py-1">
               <div className="grid grid-cols-[38px_1fr_38px] items-center">
-                <span className="text-left text-[9px] text-ink-3">padding</span>
+                <span className="text-left text-label text-ink-3">padding</span>
                 <span>{boxNum(padding[0])}</span>
                 <span />
               </div>

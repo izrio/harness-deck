@@ -225,8 +225,8 @@ export function AgentsView() {
       <div className="mx-auto flex w-full max-w-[960px] flex-col gap-3">
         <div className="flex flex-wrap items-start justify-between gap-2 px-0.5">
           <div className="min-w-0 flex-1">
-            <h2 className="m-0 text-[15px] font-semibold tracking-tight text-ink">{t('wb.agents.title')}</h2>
-            <p className="mt-0.5 mb-0 text-[12px] text-ink-3">{t('wb.agents.subtitle')}</p>
+            <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">{t('wb.agents.title')}</h2>
+            <p className="mt-0.5 mb-0 text-body-sm text-ink-3">{t('wb.agents.subtitle')}</p>
           </div>
           <Button type="button" size="sm" data-testid="agent-new-btn" onClick={openCreate}>
             <PlusIcon className="size-3.5" />
@@ -238,7 +238,7 @@ export function AgentsView() {
         <Dialog open={formOpen} onOpenChange={(open) => !open && closeForm()}>
           <DialogContent data-testid="agent-form" aria-modal="true" className="sm:max-w-[560px]">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-[14px]">
+              <DialogTitle className="flex items-center gap-2 text-heading-sm">
                 <AgentIcon className="size-4 text-accent-ink" />
                 <span>{editingId ? t('wb.agents.edit') : t('wb.agents.new')}</span>
               </DialogTitle>
@@ -248,7 +248,7 @@ export function AgentsView() {
             <div className="flex flex-col gap-3">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('wb.agents.fieldName')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('wb.agents.fieldName')}</span>
                   <Input
                     size="sm"
                     data-testid="agent-input-name"
@@ -258,7 +258,7 @@ export function AgentsView() {
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('wb.agents.fieldSpecialty')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('wb.agents.fieldSpecialty')}</span>
                   <Input
                     size="sm"
                     data-testid="agent-input-specialty"
@@ -271,7 +271,7 @@ export function AgentsView() {
 
               {/* 系统指令：复用会话输入框卡片，内置运行时、模型与默认权限选择器 */}
               <div className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('wb.agents.fieldInstructions')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('wb.agents.fieldInstructions')}</span>
                 <div
                   data-testid="agent-composer"
                   className="composer surface-glass relative flex flex-col rounded-2xl border border-black/8 p-1.5 shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-ring/45 focus-within:shadow-[0_0_0_1px_color-mix(in_oklch,var(--accent)_30%,transparent),var(--shadow-composer)] dark:border-white/[0.07] dark:inset-shadow-[0_1px_rgb(255_255_255/3%)]"
@@ -282,7 +282,7 @@ export function AgentsView() {
                     value={instructions}
                     placeholder={t('wb.agents.fieldInstructionsPlaceholder')}
                     aria-label={t('wb.agents.fieldInstructions')}
-                    className="composer__input block max-h-64 min-h-28 w-full resize-none overflow-y-auto border-0 bg-transparent px-2 pt-1.5 pb-1 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-ink-3"
+                    className="composer__input block max-h-64 min-h-28 w-full resize-none overflow-y-auto border-0 bg-transparent px-2 pt-1.5 pb-1 text-body leading-[1.5] text-ink outline-none placeholder:text-ink-3"
                     onChange={(e) => setInstructions(e.target.value)}
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -301,7 +301,7 @@ export function AgentsView() {
                             data-testid="agent-runtime-picker"
                             aria-label={t('wb.agents.fieldBackend')}
                             title={t('wb.agents.fieldBackend')}
-                            className="toolbar-button flex h-7 max-w-full items-center gap-1.5 rounded-[8px] px-2 text-[12px] leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink"
+                            className="toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink"
                           >
                             <BackendLogo backend={currentBackend} size="sm" />
                             <span className="toolbar-button__text min-w-0 truncate leading-4">{currentBackend.name}</span>
@@ -318,7 +318,7 @@ export function AgentsView() {
                         >
                           <ScrollArea className="max-h-60">
                             <div role="menu" data-testid="agent-runtime-list">
-                              <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-[6px] bg-hover">
+                              <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-chip bg-hover">
                                 {runtimeItems.map((b) => {
                                   const active = b.id === currentBackend.id;
                                   return (
@@ -336,7 +336,7 @@ export function AgentsView() {
                                         }
                                       }}
                                       className={cn(
-                                        'menu-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2 text-left text-[12.5px] transition-colors duration-100',
+                                        'menu-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2 text-left text-body-sm transition-colors duration-100',
                                         active
                                           ? 'menu-item--active bg-field font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
                                           : 'text-ink-2 hover:text-ink',
@@ -388,7 +388,7 @@ export function AgentsView() {
 
               {/* 工具配置 */}
               <div className="flex flex-col gap-1.5">
-                <span className="text-[12px] font-medium text-ink-2">{t('wb.agents.fieldTools')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('wb.agents.fieldTools')}</span>
                 <div className="flex flex-wrap gap-2">
                   {(
                     [
@@ -401,7 +401,7 @@ export function AgentsView() {
                   ).map(([key, label]) => (
                     <label
                       key={key}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-control border border-line bg-field px-2.5 py-1 text-[12px] text-ink"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-control border border-line bg-field px-2.5 py-1 text-body-sm text-ink"
                     >
                       <Checkbox
                         checked={tools[key]}
@@ -457,10 +457,10 @@ export function AgentsView() {
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <AgentIcon className="size-4 shrink-0 text-accent-ink" />
-                        <span className="text-[13.5px] font-semibold text-ink">{agent.name}</span>
+                        <span className="text-body font-semibold text-ink">{agent.name}</span>
                         {agent.builtin ? <ValuePill>{t('wb.agents.builtin')}</ValuePill> : null}
                       </div>
-                      <div className="mt-1 text-[12px] font-medium text-ink-2">{agent.specialty}</div>
+                      <div className="mt-1 text-body-sm font-medium text-ink-2">{agent.specialty}</div>
                     </div>
                     <div className="flex items-center gap-1">
                       <Button
@@ -486,10 +486,10 @@ export function AgentsView() {
                   </div>
 
                   {agent.instructions ? (
-                    <p className="m-0 line-clamp-2 text-[11.5px] leading-relaxed text-ink-3">{agent.instructions}</p>
+                    <p className="m-0 line-clamp-2 text-caption leading-relaxed text-ink-3">{agent.instructions}</p>
                   ) : null}
 
-                  <div className="flex flex-wrap gap-1 pt-0.5 text-[11px] text-ink-3">
+                  <div className="flex flex-wrap gap-1 pt-0.5 text-caption text-ink-3">
                     <span className="rounded-chip bg-field px-2 py-0.5 shadow-hairline">{backendName}</span>
                     {boundProvider ? (
                       <span className="rounded-chip bg-field px-2 py-0.5 shadow-hairline">{boundProvider.name}</span>
@@ -499,36 +499,37 @@ export function AgentsView() {
                     ) : null}
                     <span className="rounded-chip bg-field px-2 py-0.5 shadow-hairline">{permText}</span>
                   </div>
+                </div>
 
-                  <div className="flex items-center gap-2 border-t border-line pt-2.5">
-                    <Button
-                      type="button"
-                      size="xs"
-                      data-testid={`agent-start-${agent.id}`}
-                      onClick={() =>
-                        postToHost({
-                          type: 'startAgentSession',
-                          payload: {
-                            agentId: agent.id,
-                            ...(projects.currentPath ? { projectPath: projects.currentPath } : {}),
-                          },
-                        })
-                      }
-                    >
-                      <ChatIcon className="size-3" />
-                      <span>{t('wb.agents.startSession')}</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      data-testid={`agent-delegate-toggle-${agent.id}`}
-                      onClick={() => setDelegatingAgent(agent)}
-                    >
-                      <SendIcon className="size-3" />
-                      <span>{t('wb.agents.delegate')}</span>
-                    </Button>
-                  </div>
+                {/* 操作区必须是卡片的直接子元素，justify-between 才能把它压到卡片底部，使同排卡片按钮对齐 */}
+                <div className="flex items-center gap-2 border-t border-line px-3 pt-2.5 pb-3">
+                  <Button
+                    type="button"
+                    size="xs"
+                    data-testid={`agent-start-${agent.id}`}
+                    onClick={() =>
+                      postToHost({
+                        type: 'startAgentSession',
+                        payload: {
+                          agentId: agent.id,
+                          ...(projects.currentPath ? { projectPath: projects.currentPath } : {}),
+                        },
+                      })
+                    }
+                  >
+                    <ChatIcon className="size-3" />
+                    <span>{t('wb.agents.startSession')}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-testid={`agent-delegate-toggle-${agent.id}`}
+                    onClick={() => setDelegatingAgent(agent)}
+                  >
+                    <SendIcon className="size-3" />
+                    <span>{t('wb.agents.delegate')}</span>
+                  </Button>
                 </div>
               </section>
             );

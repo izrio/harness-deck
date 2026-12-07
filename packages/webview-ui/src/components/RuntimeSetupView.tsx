@@ -74,20 +74,20 @@ export function RuntimeSetupView() {
           <div className="relative mb-3.5 flex items-center justify-center" aria-hidden="true">
             <div className="home-emblem-glow pointer-events-none absolute -inset-4 rounded-full blur-md" />
             <div className="relative flex size-13 items-center justify-center rounded-2xl bg-surface/90 p-1 shadow-raised backdrop-blur-sm">
-              <HarnessDeckLogo className="size-10 rounded-[11px]" />
+              <HarnessDeckLogo className="size-10 rounded-card" />
             </div>
           </div>
-          <h1 className="m-0 text-[21px] leading-tight font-semibold tracking-[-0.025em] text-balance text-ink">
+          <h1 className="m-0 text-title leading-tight font-semibold tracking-[-0.025em] text-balance text-ink">
             {t('setup.title')}
           </h1>
           {isMobileRemote ? (
-            <p className="mt-1.5 mb-0 text-[12.5px] text-ink-3">{t('setup.mobileHint')}</p>
+            <p className="mt-1.5 mb-0 text-body-sm text-ink-3">{t('setup.mobileHint')}</p>
           ) : null}
         </div>
 
         {installedBackends.length > 0 ? (
           <section className="flex w-full flex-col gap-2" data-testid="runtime-setup-installed">
-            <div className="px-1 text-[11.5px] font-medium text-ink-3">{t('setup.readySection')}</div>
+            <div className="px-1 text-caption font-medium text-ink-3">{t('setup.readySection')}</div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {installedBackends.map((backend) => (
                 <button
@@ -101,16 +101,16 @@ export function RuntimeSetupView() {
                   <BackendLogo backend={backend} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13px] font-semibold text-ink">{backend.name}</span>
+                      <span className="truncate text-body font-semibold text-ink">{backend.name}</span>
                       <span className="size-1.5 shrink-0 rounded-full bg-green" aria-hidden="true" />
                     </div>
                     {backend.version ? (
-                      <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">
+                      <div className="mt-0.5 truncate font-mono text-caption text-ink-3">
                         {t('settings.backend.version', backend.version)}
                       </div>
                     ) : null}
                   </div>
-                  <span className="shrink-0 text-[12px] font-medium text-accent-ink">{t('setup.use')}</span>
+                  <span className="shrink-0 text-body-sm font-medium text-accent-ink">{t('setup.use')}</span>
                 </button>
               ))}
             </div>
@@ -120,12 +120,12 @@ export function RuntimeSetupView() {
         {uninstalledBackends.length > 0 ? (
           <section className="flex w-full flex-col gap-2" data-testid="runtime-setup-installable">
             <div className="flex items-center justify-between gap-2 px-1">
-              <span className="text-[11.5px] font-medium text-ink-3">{t('setup.installSection')}</span>
+              <span className="text-caption font-medium text-ink-3">{t('setup.installSection')}</span>
               {!isMobileRemote && nodeEnv?.checked && !nodeEnv.hasNpm ? (
                 <button
                   type="button"
                   onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://nodejs.org' } })}
-                  className="inline-flex items-center gap-1 text-[11.5px] text-accent-ink hover:underline"
+                  className="inline-flex items-center gap-1 text-caption text-accent-ink hover:underline"
                 >
                   <GlobeIcon className="size-3" />
                   <span>{t('settings.backend.needNpm')}</span>
@@ -146,14 +146,14 @@ export function RuntimeSetupView() {
                   >
                     <BackendLogo backend={backend} />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13px] font-semibold text-ink">{backend.name}</div>
+                      <div className="truncate text-body font-semibold text-ink">{backend.name}</div>
                       {desc ? (
-                        <p className="mt-0.5 mb-0 line-clamp-1 text-[11.5px] text-ink-3">{desc}</p>
+                        <p className="mt-0.5 mb-0 line-clamp-1 text-caption text-ink-3">{desc}</p>
                       ) : null}
                     </div>
                     <div className="flex shrink-0 items-center">
                       {backend.busy ? (
-                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-accent-ink">
+                        <span className="inline-flex items-center gap-1.5 text-caption text-accent-ink">
                           <SpinnerIcon className="size-3.5" />
                           <span>{t(`settings.backend.busy.${backend.busy}` as MessageKey)}</span>
                         </span>

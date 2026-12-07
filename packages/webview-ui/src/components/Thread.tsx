@@ -245,14 +245,14 @@ export function Thread() {
         tabIndex={-1}
       >
         {session.sync === 'disconnected' ? (
-          <div className="thread__sync surface-glass flex items-center justify-center gap-2 self-center rounded-full border border-line px-3 py-1.5 text-[12px] shadow-card" role="status">
+          <div className="thread__sync surface-glass flex items-center justify-center gap-2 self-center rounded-full border border-line px-3 py-1.5 text-body-sm shadow-card" role="status">
             <LoaderGrid />
             <Shimmer>{t('thread.reconnecting')}</Shimmer>
           </div>
         ) : null}
         {session.hasOlder ? (
           <div
-            className="thread__older flex min-h-7 items-center justify-center gap-2 text-[12px] text-ink-3"
+            className="thread__older flex min-h-row items-center justify-center gap-2 text-body-sm text-ink-3"
             role={showLoadingOlder ? 'status' : undefined}
             aria-live={showLoadingOlder ? 'polite' : undefined}
             aria-hidden={showLoadingOlder ? undefined : true}
@@ -290,10 +290,9 @@ export function Thread() {
           variant="outline"
           size="icon-sm"
           className={cn(
-            'to-bottom surface-glass absolute right-3.5 bottom-3 z-10 rounded-full border-line-strong/80 text-ink shadow-raised',
+            'to-bottom surface-glass animate-to-bottom-in absolute right-3.5 bottom-3 z-10 rounded-full border-line-strong/80 text-ink shadow-raised',
             unseen && 'to-bottom--unseen',
           )}
-          style={{ animation: 'to-bottom-in 160ms cubic-bezier(0.23,1,0.32,1) both' }}
           title={t('thread.toBottom')}
           aria-label={t('thread.toBottom')}
           data-testid="to-bottom"

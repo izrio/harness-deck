@@ -70,7 +70,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
         className="flex max-h-[86vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
       >
         <DialogHeader className="shrink-0 border-b border-line/60 px-5 py-4">
-          <DialogTitle className="flex items-center gap-2.5 text-[15px]">
+          <DialogTitle className="flex items-center gap-2.5 text-heading">
             <ProviderVendorIcon
               presetId={editor.presetId}
               name={editor.name}
@@ -105,14 +105,14 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                   <ProviderVendorIcon presetId={preset.id} name={title} size="sm" className="mt-0.5" />
                   <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <div className="flex items-center gap-2">
-                      <span className="truncate text-[12.5px] font-semibold text-ink">{title}</span>
+                      <span className="truncate text-body-sm font-semibold text-ink">{title}</span>
                       {!preset.verified ? (
-                        <span className="ml-auto shrink-0 text-[10.5px] text-ink-3">
+                        <span className="ml-auto shrink-0 text-micro text-ink-3">
                           {t('settings.providers.presetUnverifiedBadge')}
                         </span>
                       ) : null}
                     </div>
-                    <span className="line-clamp-1 text-[11.5px] text-ink-3">{desc}</span>
+                    <span className="line-clamp-1 text-caption text-ink-3">{desc}</span>
                   </div>
                 </button>
               );
@@ -122,7 +122,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
         {/* 名称 & API Key */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="flex flex-col gap-1.5">
-            <span className="text-[12px] font-medium text-ink-2">{t('settings.providers.name')}</span>
+            <span className="text-body-sm font-medium text-ink-2">{t('settings.providers.name')}</span>
             <Input
               size="sm"
               data-testid="provider-form-name"
@@ -134,14 +134,14 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
 
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-medium text-ink-2">{t('settings.providers.apiKey')}</span>
+              <span className="text-body-sm font-medium text-ink-2">{t('settings.providers.apiKey')}</span>
               {editor.hasSavedApiKey ? (
                 editor.clearApiKey ? (
                   <Button
                     type="button"
                     variant="link"
                     size="xs"
-                    className="h-auto p-0 text-[11.5px]"
+                    className="h-auto p-0 text-caption"
                     data-testid="provider-restore-apikey"
                     onClick={() => setEditor({ ...editor, clearApiKey: false })}
                   >
@@ -152,7 +152,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                     type="button"
                     variant="link"
                     size="xs"
-                    className="h-auto p-0 text-[11.5px] text-destructive"
+                    className="h-auto p-0 text-caption text-destructive"
                     data-testid="provider-clear-apikey"
                     onClick={() => setEditor({ ...editor, clearApiKey: true, apiKey: '' })}
                   >
@@ -186,7 +186,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
             data-testid="provider-config-toggle"
             aria-expanded={detailsOpen}
             onClick={() => setDetailsOpen((v) => !v)}
-            className="flex w-fit items-center gap-1.5 text-[12.5px] font-semibold text-ink hover:text-accent-ink"
+            className="flex w-fit items-center gap-1.5 text-body-sm font-semibold text-ink hover:text-accent-ink"
           >
             {detailsOpen ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
             <span>{t('settings.providers.sectionToggle')}</span>
@@ -197,35 +197,35 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
               {/* 协议地址 */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <label className="flex flex-col gap-1.5">
-                  <span className="text-[11.5px] font-medium text-ink-2">{t('settings.providers.urlAnthropic')}</span>
+                  <span className="text-caption font-medium text-ink-2">{t('settings.providers.urlAnthropic')}</span>
                   <Input
                     size="sm"
                     data-testid="provider-url-anthropic"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     placeholder="https://api.anthropic.com"
                     value={editor.anthropicUrl}
                     onChange={(e) => setEditor({ ...editor, anthropicUrl: e.target.value })}
                   />
                 </label>
                 <label className="flex flex-col gap-1.5">
-                  <span className="text-[11.5px] font-medium text-ink-2">{t('settings.providers.urlOpenaiChat')}</span>
+                  <span className="text-caption font-medium text-ink-2">{t('settings.providers.urlOpenaiChat')}</span>
                   <Input
                     size="sm"
                     data-testid="provider-url-openai-chat"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     placeholder="https://api.openai.com/v1"
                     value={editor.openaiChatUrl}
                     onChange={(e) => setEditor({ ...editor, openaiChatUrl: e.target.value })}
                   />
                 </label>
                 <label className="flex flex-col gap-1.5">
-                  <span className="text-[11.5px] font-medium text-ink-2">
+                  <span className="text-caption font-medium text-ink-2">
                     {t('settings.providers.urlOpenaiResponses')}
                   </span>
                   <Input
                     size="sm"
                     data-testid="provider-url-openai-responses"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     placeholder="https://api.openai.com/v1"
                     value={editor.openaiResponsesUrl}
                     onChange={(e) => setEditor({ ...editor, openaiResponsesUrl: e.target.value })}
@@ -235,7 +235,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
 
               {editor.openaiChatUrl.trim() || editor.openaiResponsesUrl.trim() ? (
                 <div className="rounded-xl bg-canvas/70 px-3 py-2.5 dark:bg-page/45">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] font-medium text-ink">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-body-sm font-medium text-ink">
                     <Checkbox
                       data-testid="provider-convert-openai"
                       checked={editor.convertOpenaiToAnthropic}
@@ -251,7 +251,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
               {/* 默认模型 & 小模型 */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-[12px] font-medium text-ink-2">
+                  <span className="text-body-sm font-medium text-ink-2">
                     {t('settings.providers.defaultModel')}
                   </span>
                   <Select
@@ -280,7 +280,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-[12px] font-medium text-ink-2">
+                  <span className="text-body-sm font-medium text-ink-2">
                     {t('settings.providers.smallModel')}
                   </span>
                   <Select
@@ -314,7 +314,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
 
         {/* 给哪些 Agent 用 */}
         <div className="flex flex-col gap-2.5">
-          <span className="text-[12px] font-semibold text-ink">{t('settings.providers.bindTitle')}</span>
+          <span className="text-body-sm font-semibold text-ink">{t('settings.providers.bindTitle')}</span>
 
           <AgentMultiSelect
             agents={backendOptions}
@@ -338,7 +338,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
 
           {workbenchAgents.length > 0 ? (
             <div className="mt-1 flex flex-col gap-2 rounded-xl bg-canvas/70 p-3 dark:bg-page/45">
-              <span className="text-[11.5px] font-medium text-ink-2">
+              <span className="text-caption font-medium text-ink-2">
                 {t('settings.providers.bindWorkbenchAgents')}
               </span>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5" data-testid="provider-bind-wb-agents">
@@ -347,7 +347,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                   const owner = boundOwnerByWbAgent.get(agent.id);
                   const ownedByOther = owner && owner.id !== editor.editingId;
                   return (
-                    <label key={agent.id} className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-ink">
+                    <label key={agent.id} className="inline-flex cursor-pointer items-center gap-1.5 text-body-sm text-ink">
                       <Checkbox
                         data-testid={`provider-bind-wb-agent-${agent.id}`}
                         checked={checked}
@@ -355,7 +355,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                       />
                       <span>{agent.name}</span>
                       {ownedByOther ? (
-                        <span className="text-[11px] text-ink-3">
+                        <span className="text-caption text-ink-3">
                           ({t('settings.providers.boundElsewhere', owner.name)})
                         </span>
                       ) : null}
@@ -368,7 +368,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
         </div>
 
         {formError ? (
-          <div className="text-[12px] text-destructive" role="alert" data-testid="provider-form-error">
+          <div className="text-body-sm text-destructive" role="alert" data-testid="provider-form-error">
             {formError}
           </div>
         ) : null}

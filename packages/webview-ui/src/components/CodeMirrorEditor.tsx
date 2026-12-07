@@ -18,7 +18,6 @@ import { xml } from '@codemirror/lang-xml';
 import { yaml } from '@codemirror/lang-yaml';
 import {
   bracketMatching,
-  defaultHighlightStyle,
   foldGutter,
   foldKeymap,
   HighlightStyle,
@@ -92,16 +91,17 @@ function languageExtension(lang?: string): Extension {
   }
 }
 
-const DARK_HIGHLIGHT = HighlightStyle.define([
-  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: '#c792ea' },
-  { tag: [tags.string, tags.special(tags.string)], color: '#a5e844' },
-  { tag: [tags.number, tags.bool, tags.null], color: '#f78c6c' },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: '#6b7280', fontStyle: 'italic' },
-  { tag: [tags.function(tags.variableName), tags.labelName], color: '#82aaff' },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: '#ffcb6b' },
-  { tag: [tags.propertyName, tags.attributeName], color: '#89ddff' },
-  { tag: [tags.tagName], color: '#f07178' },
-  { tag: [tags.operator, tags.punctuation], color: '#94a3b8' },
+/** 语法高亮全部走主题 `--syntax-*` 变量，浅/深色与 OKLCH 预设、高对比度自动同步。 */
+const THEME_HIGHLIGHT = HighlightStyle.define([
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: 'var(--syntax-keyword)' },
+  { tag: [tags.string, tags.special(tags.string)], color: 'var(--syntax-string)' },
+  { tag: [tags.number, tags.bool, tags.null], color: 'var(--syntax-number)' },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: 'var(--syntax-comment)', fontStyle: 'italic' },
+  { tag: [tags.function(tags.variableName), tags.labelName], color: 'var(--syntax-function)' },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: 'var(--syntax-type)' },
+  { tag: [tags.propertyName, tags.attributeName], color: 'var(--syntax-property)' },
+  { tag: [tags.tagName], color: 'var(--syntax-tag)' },
+  { tag: [tags.operator, tags.punctuation], color: 'var(--syntax-operator)' },
 ]);
 
 const BASE_THEME = EditorView.theme({
@@ -176,10 +176,6 @@ const BASE_THEME = EditorView.theme({
   },
 });
 
-function isDarkMode(): boolean {
-  return typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
-}
-
 export default function CodeMirrorEditor({
   value,
   language,
@@ -194,7 +190,6 @@ export default function CodeMirrorEditor({
   const onSaveRef = useRef(onSave);
   const readOnlyComp = useRef(new Compartment());
   const langComp = useRef(new Compartment());
-  const highlightComp = useRef(new Compartment());
 
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
@@ -227,7 +222,8 @@ export default function CodeMirrorEditor({
         highlightSelectionMatches(),
         search({ top: true }),
         BASE_THEME,
-        highlightComp.current.of(syntaxHighlighting(isDarkMode() ? DARK_HIGHLIGHT : defaultHighlightStyle, { fallback: true })),
+        // 颜色走 CSS 变量，主题切换无需重建编辑器或 MutationObserver 重配
+        syntaxHighlighting(THEME_HIGHLIGHT, { fallback: true }),
         langComp.current.of(languageExtension(language)),
         readOnlyComp.current.of(EditorState.readOnly.of(readOnly)),
         saveKeymap,
@@ -243,20 +239,7 @@ export default function CodeMirrorEditor({
     const view = new EditorView({ state, parent: container });
     viewRef.current = view;
 
-    const observer =
-      typeof MutationObserver === 'function'
-        ? new MutationObserver(() => {
-            view.dispatch({
-              effects: highlightComp.current.reconfigure(
-                syntaxHighlighting(isDarkMode() ? DARK_HIGHLIGHT : defaultHighlightStyle, { fallback: true }),
-              ),
-            });
-          })
-        : undefined;
-    observer?.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme-preset'] });
-
     return () => {
-      observer?.disconnect();
       view.destroy();
       viewRef.current = null;
     };

@@ -204,12 +204,12 @@ export function WorkbenchRightPanel() {
       <div className="flex shrink-0 items-center justify-between gap-1 border-b border-sidebar-border px-2">
         <TabsList
           variant="line"
-          className="tabs h-9 min-w-0 justify-start gap-1 overflow-x-auto overflow-y-hidden p-0"
+          className="tabs h-ctl-default min-w-0 justify-start gap-1 overflow-x-auto overflow-y-hidden p-0"
         >
           <TabsTrigger
             value="files"
             data-testid="right-panel-tab-files"
-            className="h-9 flex-none gap-1.5 rounded-none px-2.5 text-[12px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            className="h-ctl-default flex-none gap-1.5 rounded-none px-2.5 text-body-sm leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
             onClick={() => setRightPanelTab('files')}
           >
             <FilesIcon className="size-3.5 shrink-0" />
@@ -218,13 +218,13 @@ export function WorkbenchRightPanel() {
           <TabsTrigger
             value="git"
             data-testid="right-panel-tab-git"
-            className="h-9 flex-none gap-1.5 rounded-none px-2.5 text-[12px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            className="h-ctl-default flex-none gap-1.5 rounded-none px-2.5 text-body-sm leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
             onClick={() => setRightPanelTab('git')}
           >
             <GitBranchIcon className="size-3.5 shrink-0" />
             <span>{t('wb.rightPanel.git')}</span>
             {changesCount > 0 ? (
-              <span className="inline-flex h-4 items-center rounded-full bg-field px-1.5 text-[10.5px] leading-none font-medium text-ink-2 tabular-nums">
+              <span className="inline-flex h-4 items-center rounded-full bg-field px-1.5 text-micro leading-none font-medium text-ink-2 tabular-nums">
                 {changesCount}
               </span>
             ) : null}
@@ -232,13 +232,13 @@ export function WorkbenchRightPanel() {
           <TabsTrigger
             value="terminal"
             data-testid="right-panel-tab-terminal"
-            className="h-9 flex-none gap-1.5 rounded-none px-2.5 text-[12px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            className="h-ctl-default flex-none gap-1.5 rounded-none px-2.5 text-body-sm leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
             onClick={() => setRightPanelTab('terminal')}
           >
             <TerminalIcon className="size-3.5 shrink-0" />
             <span>{t('wb.rightPanel.terminal')}</span>
             {runningTerminals > 0 ? (
-              <span className="inline-flex h-4 items-center rounded-full bg-green-tint px-1.5 text-[10.5px] leading-none font-medium text-green tabular-nums">
+              <span className="inline-flex h-4 items-center rounded-full bg-green-tint px-1.5 text-micro leading-none font-medium text-green tabular-nums">
                 {runningTerminals}
               </span>
             ) : null}
@@ -246,7 +246,7 @@ export function WorkbenchRightPanel() {
           <TabsTrigger
             value="browser"
             data-testid="right-panel-tab-browser"
-            className="h-9 flex-none gap-1.5 rounded-none px-2.5 text-[12px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            className="h-ctl-default flex-none gap-1.5 rounded-none px-2.5 text-body-sm leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
             onClick={() => setRightPanelTab('browser')}
           >
             <GlobeIcon className="size-3.5 shrink-0" />
@@ -281,14 +281,14 @@ export function WorkbenchRightPanel() {
       </TabsContent>
       <TabsContent value="terminal" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden">
         {tab === 'terminal' ? (
-          <Suspense fallback={<div className="p-4 text-[12px] text-ink-3">{t('thread.opening')}</div>}>
+          <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
             <LazyTerminalView />
           </Suspense>
         ) : null}
       </TabsContent>
       <TabsContent value="browser" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden">
         {tab === 'browser' ? (
-          <Suspense fallback={<div className="p-4 text-[12px] text-ink-3">{t('thread.opening')}</div>}>
+          <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
             <LazyBrowserView />
           </Suspense>
         ) : null}
@@ -305,7 +305,7 @@ export function WorkbenchRightPanel() {
           data-testid="workbench-right-panel"
         >
           <SheetHeader className="border-b border-sidebar-border px-3.5 py-2.5">
-            <SheetTitle className="text-[13px]">{t('wb.rightPanel.title')}</SheetTitle>
+            <SheetTitle className="text-body">{t('wb.rightPanel.title')}</SheetTitle>
             <SheetDescription className="sr-only">{t('wb.rightPanel.title')}</SheetDescription>
           </SheetHeader>
           {panelBody}
@@ -622,7 +622,7 @@ function WorkspaceFilesPane() {
           <SelectTrigger
             size="sm"
             data-testid="right-panel-files-source"
-            className="min-w-0 flex-1 bg-surface/90 text-[12px]"
+            className="min-w-0 flex-1 bg-surface/90 text-body-sm"
           >
             <SelectValue />
           </SelectTrigger>
@@ -692,7 +692,7 @@ function WorkspaceFilesPane() {
             placeholder={t('wb.rightPanel.filesSearch')}
             aria-label={t('wb.rightPanel.filesSearch')}
             data-testid="right-panel-files-search"
-            className="bg-surface/90 pr-7 pl-8 text-[12px]"
+            className="bg-surface/90 pr-7 pl-8 text-body-sm"
           />
           {query ? (
             <Button
@@ -752,7 +752,7 @@ function WorkspaceFilesPane() {
       {/* 远端面包屑导航 */}
       {effectiveSource !== 'local' && remoteFiles.breadcrumbs.length > 0 ? (
         <div
-          className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-sidebar-border px-2.5 py-1.5 text-[11.5px] text-ink-3"
+          className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-sidebar-border px-2.5 py-1.5 text-caption text-ink-3"
           data-testid="right-panel-remote-breadcrumbs"
         >
           {remoteFiles.breadcrumbs.map((crumb, idx) => {
@@ -781,9 +781,9 @@ function WorkspaceFilesPane() {
         <div className="flex flex-col px-2 py-2">
           {effectiveSource === 'local' ? (
             panelFiles.loading && panelFiles.items.length === 0 ? (
-              <div className="px-2 py-6 text-center text-[12px] text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
+              <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
             ) : panelFiles.items.length === 0 ? (
-              <div className="px-2 py-6 text-center text-[12px] text-ink-3">
+              <div className="px-2 py-6 text-center text-body-sm text-ink-3">
                 {trimmedQuery ? t('wb.rightPanel.filesNoMatch') : t('wb.rightPanel.filesEmpty')}
               </div>
             ) : trimmedQuery ? (
@@ -818,12 +818,12 @@ function WorkspaceFilesPane() {
                         ) : (
                           <FileTypeIcon path={normalized} className="size-4 shrink-0" />
                         )}
-                        <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">{name}</span>
+                        <span className="min-w-0 flex-1 truncate text-body-sm text-ink">{name}</span>
                         {dir ? (
-                          <span className="max-w-28 shrink-0 truncate font-mono text-[11px] text-ink-3">{dir}</span>
+                          <span className="max-w-28 shrink-0 truncate font-mono text-caption text-ink-3">{dir}</span>
                         ) : null}
                         {badge ? (
-                          <span className={cn('shrink-0 font-mono text-[11px] font-semibold', badge.cls)}>
+                          <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>
                             {badge.letter}
                           </span>
                         ) : null}
@@ -867,13 +867,13 @@ function WorkspaceFilesPane() {
               </div>
             )
           ) : remoteFiles.loading && remoteFiles.items.length === 0 ? (
-            <div className="px-2 py-6 text-center text-[12px] text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
+            <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
           ) : remoteFiles.error ? (
-            <div className="px-3 py-6 text-center text-[12px] text-err" data-testid="right-panel-remote-error">
+            <div className="px-3 py-6 text-center text-body-sm text-err" data-testid="right-panel-remote-error">
               {remoteFiles.error}
             </div>
           ) : remoteFiles.items.length === 0 ? (
-            <div className="px-2 py-6 text-center text-[12px] text-ink-3" data-testid="right-panel-remote-empty">
+            <div className="px-2 py-6 text-center text-body-sm text-ink-3" data-testid="right-panel-remote-empty">
               {trimmedQuery ? t('wb.rightPanel.filesNoMatch') : t('wb.rightPanel.filesRemoteEmpty')}
             </div>
           ) : (
@@ -908,9 +908,9 @@ function WorkspaceFilesPane() {
                       ) : (
                         <FileTypeIcon path={entry.name} className="size-4 shrink-0" />
                       )}
-                      <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">{entry.name}</span>
+                      <span className="min-w-0 flex-1 truncate text-body-sm text-ink">{entry.name}</span>
                       {sizeLabel ? (
-                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-3 group-hover:hidden">
+                        <span className="shrink-0 font-mono text-micro tabular-nums text-ink-3 group-hover:hidden">
                           {sizeLabel}
                         </span>
                       ) : null}
@@ -976,7 +976,7 @@ function WorkspaceFilesPane() {
         <DialogContent className="sm:max-w-[360px]" data-testid="right-panel-mkdir-dialog">
           <form onSubmit={handleCreateFolder} className="flex flex-col gap-4">
             <DialogHeader>
-              <DialogTitle className="text-[14px]">{t('wb.rightPanel.filesNewFolderTitle')}</DialogTitle>
+              <DialogTitle className="text-heading-sm">{t('wb.rightPanel.filesNewFolderTitle')}</DialogTitle>
               <DialogDescription className="sr-only">{t('wb.rightPanel.filesNewFolderTitle')}</DialogDescription>
             </DialogHeader>
             <Input
@@ -1003,8 +1003,8 @@ function WorkspaceFilesPane() {
       <Dialog open={pendingDelete !== null} onOpenChange={(next) => !next && setPendingDelete(null)}>
         <DialogContent className="sm:max-w-[380px]" data-testid="right-panel-delete-dialog">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">{t('wb.rightPanel.filesDeleteTitle')}</DialogTitle>
-            <DialogDescription className="text-[12.5px] leading-relaxed">
+            <DialogTitle className="text-heading-sm">{t('wb.rightPanel.filesDeleteTitle')}</DialogTitle>
+            <DialogDescription className="text-body-sm leading-relaxed">
               {t(
                 'wb.rightPanel.filesDeleteDesc',
                 pendingDelete?.source === 'local' ? pendingDelete.name : (pendingDelete?.entry.name ?? ''),
@@ -1068,7 +1068,7 @@ function FileTreeNodes({
                   data-testid={`right-panel-dir-${node.path}`}
                   aria-expanded={expanded}
                   style={{ paddingLeft: `${8 + depth * 14}px` }}
-                  className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-[12.5px] text-ink-2 hover:text-ink"
+                  className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-body-sm text-ink-2 hover:text-ink"
                   onClick={() => onToggleDir(node.path)}
                 >
                   {expanded ? (
@@ -1132,13 +1132,13 @@ function FileTreeNodes({
               title={node.path}
               data-testid={`right-panel-file-${node.path}`}
               style={{ paddingLeft: `${24 + depth * 14}px` }}
-              className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-[12.5px] text-ink"
+              className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-body-sm text-ink"
               onClick={() => onPreviewFile(node.path)}
             >
               <FileTypeIcon path={node.path} className="size-4 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{node.name}</span>
               {badge ? (
-                <span className={cn('shrink-0 font-mono text-[11px] font-semibold', badge.cls)}>{badge.letter}</span>
+                <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>{badge.letter}</span>
               ) : null}
             </button>
             {!readOnly ? (

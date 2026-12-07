@@ -539,7 +539,7 @@ export function AccountSettings() {
           {editor ? (
             <div className="flex flex-col gap-3">
               <div className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.accounts.form.backend')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.accounts.form.backend')}</span>
                 <Select
                   disabled={!editor.isNew}
                   value={editor.backendId}
@@ -567,7 +567,7 @@ export function AccountSettings() {
               </div>
 
               <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.accounts.form.label')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.accounts.form.label')}</span>
                 <Input
                   size="sm"
                   data-testid="account-form-label"
@@ -583,7 +583,7 @@ export function AccountSettings() {
               {!editor.isSystemDefault ? (
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <label className="flex flex-col gap-1">
-                    <span className="text-[12px] font-medium text-ink-2">{t('settings.accounts.form.tags')}</span>
+                    <span className="text-body-sm font-medium text-ink-2">{t('settings.accounts.form.tags')}</span>
                     <Input
                       size="sm"
                       data-testid="account-form-tags"
@@ -593,7 +593,7 @@ export function AccountSettings() {
                     />
                   </label>
                   <label className="flex flex-col gap-1">
-                    <span className="text-[12px] font-medium text-ink-2">{t('settings.accounts.form.notes')}</span>
+                    <span className="text-body-sm font-medium text-ink-2">{t('settings.accounts.form.notes')}</span>
                     <Input
                       size="sm"
                       data-testid="account-form-notes"
@@ -607,7 +607,7 @@ export function AccountSettings() {
 
               {editorAccountCap?.supportsRegion && !editor.isSystemDefault ? (
                 <div className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.accounts.form.region')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.accounts.form.region')}</span>
                   <Select
                     value={editor.region || REGION_DEFAULT_VALUE}
                     onValueChange={(value) =>
@@ -634,7 +634,7 @@ export function AccountSettings() {
 
               {(editorAccountCap?.loginKind === 'api-key' || editorAccountCap?.supportsRegion) && !editor.isSystemDefault ? (
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">
+                  <span className="text-body-sm font-medium text-ink-2">
                     {editorAccountCap?.supportsRegion
                       ? t('settings.accounts.form.codebuddyApiKey')
                       : t('settings.accounts.form.apiKey')}
@@ -658,7 +658,7 @@ export function AccountSettings() {
 
               {editorAccountCap?.supportsRegion ? (
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.accounts.form.usageCookie')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.accounts.form.usageCookie')}</span>
                   <Input
                     size="sm"
                     type="password"
@@ -676,7 +676,7 @@ export function AccountSettings() {
 
               {editorAccountCap?.supportsSessionIsolation && !editor.isSystemDefault ? (
                 <div className="flex items-center justify-between gap-3 rounded-xl bg-field/60 px-3 py-2.5">
-                  <span className="text-[12px] font-medium text-ink">
+                  <span className="text-body-sm font-medium text-ink">
                     {t('settings.accounts.form.isolateSessions')}
                   </span>
                   <Switch
@@ -688,7 +688,7 @@ export function AccountSettings() {
 
               {editor.isNew ? (
                 <div className="flex items-center justify-between gap-3 px-0.5">
-                  <span className="text-[12px] text-ink-2">{t('settings.accounts.form.setActive')}</span>
+                  <span className="text-body-sm text-ink-2">{t('settings.accounts.form.setActive')}</span>
                   <Switch
                     checked={editor.setActive}
                     onCheckedChange={(checked) => setEditor({ ...editor, setActive: checked })}
@@ -697,7 +697,7 @@ export function AccountSettings() {
               ) : null}
 
               {formError ? (
-                <div className="flex items-center gap-1.5 text-[12px] text-red">
+                <div className="flex items-center gap-1.5 text-body-sm text-red">
                   <ErrorIcon className="size-3.5 shrink-0" />
                   <span>{formError}</span>
                 </div>
@@ -814,8 +814,8 @@ export function AccountSettings() {
               {loginProgress.deviceCode ? (
                 <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-field/70 px-3 py-2.5">
                   <div className="min-w-0">
-                    <div className="text-[11px] text-ink-3">{t('settings.accounts.loginModal.deviceCode')}</div>
-                    <div className="font-mono text-[15px] font-semibold tracking-wider text-ink">
+                    <div className="text-caption text-ink-3">{t('settings.accounts.loginModal.deviceCode')}</div>
+                    <div className="font-mono text-heading font-semibold tracking-wider text-ink">
                       {loginProgress.deviceCode}
                     </div>
                   </div>
@@ -834,7 +834,7 @@ export function AccountSettings() {
               {loginProgress.authUrl ? (
                 <div className="flex min-w-0 flex-col gap-2 rounded-xl bg-field/60 p-3">
                   <div
-                    className="min-w-0 truncate font-mono text-[11.5px] text-ink-2"
+                    className="min-w-0 truncate font-mono text-caption text-ink-2"
                     title={loginProgress.authUrl}
                   >
                     {loginProgress.authUrl}
@@ -871,7 +871,7 @@ export function AccountSettings() {
                     submitAuthCode();
                   }}
                 >
-                  <Label htmlFor="account-login-code" className="text-[11px] text-ink-3">
+                  <Label htmlFor="account-login-code" className="text-caption text-ink-3">
                     {t('settings.accounts.loginModal.authCodeLabel')}
                   </Label>
                   <div className="flex min-w-0 items-center gap-1.5">
@@ -903,12 +903,12 @@ export function AccountSettings() {
 
               {loginProgress.command ? (
                 <div className="flex min-w-0 flex-col gap-1.5 rounded-xl bg-field/60 p-3">
-                  <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                  <div className="flex items-center gap-1.5 text-caption text-ink-3">
                     <TerminalIcon className="size-3" />
                     <span>{t('settings.accounts.loginModal.command')}</span>
                   </div>
                   <div className="flex min-w-0 items-center justify-between gap-2">
-                    <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink" title={loginProgress.command}>
+                    <code className="min-w-0 flex-1 truncate font-mono text-caption text-ink" title={loginProgress.command}>
                       {loginProgress.command}
                     </code>
                     <Button
@@ -1038,7 +1038,7 @@ function BackendAccountCard({
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <BackendLogo backend={backend} />
-          <span className="truncate text-[13.5px] font-semibold text-ink">{backend.name}</span>
+          <span className="truncate text-body font-semibold text-ink">{backend.name}</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -1125,7 +1125,7 @@ function BackendAccountCard({
                 </SelectContent>
               </Select>
             ) : (
-              <span className="flex-1 text-[12px] text-ink-3">{t('settings.accounts.noCompatibleProvider')}</span>
+              <span className="flex-1 text-body-sm text-ink-3">{t('settings.accounts.noCompatibleProvider')}</span>
             )}
             <Button type="button" variant="ghost" size="sm" onClick={() => setSettingsTab('providers')}>
               {t('settings.accounts.gotoProviders')}
@@ -1175,34 +1175,34 @@ function BackendAccountCard({
                         aria-label={isCurrent ? t('settings.accounts.activeBadge') : undefined}
                         title={isCurrent ? t('settings.accounts.activeBadge') : undefined}
                       />
-                      <span className={cn('text-[12.5px]', isCurrent ? 'font-semibold text-ink' : 'font-medium text-ink-2')}>
+                      <span className={cn('text-body-sm', isCurrent ? 'font-semibold text-ink' : 'font-medium text-ink-2')}>
                         {acc.label}
                       </span>
 
                       {acc.status === 'logging-in' ? (
-                        <span className="inline-flex items-center gap-1 text-[11.5px] text-accent-ink">
+                        <span className="inline-flex items-center gap-1 text-caption text-accent-ink">
                           <SpinnerIcon className="size-2.5" />
                           <span>{t(statusKey)}</span>
                         </span>
                       ) : acc.status === 'expired' ? (
-                        <span className="text-[11.5px] font-medium text-orange">{t(statusKey)}</span>
+                        <span className="text-caption font-medium text-orange">{t(statusKey)}</span>
                       ) : acc.status !== 'authenticated' ? (
-                        <span className="text-[11.5px] text-ink-3">{t(statusKey)}</span>
+                        <span className="text-caption text-ink-3">{t(statusKey)}</span>
                       ) : null}
 
-                      {acc.plan ? <span className="text-[11.5px] text-ink-3">{acc.plan}</span> : null}
+                      {acc.plan ? <span className="text-caption text-ink-3">{acc.plan}</span> : null}
                       {acc.isolateSessions ? (
-                        <span className="text-[11px] text-ink-3">{t('settings.accounts.isolatedSessionBadge')}</span>
+                        <span className="text-caption text-ink-3">{t('settings.accounts.isolatedSessionBadge')}</span>
                       ) : null}
                       {acc.disabled ? (
-                        <span className="rounded-md bg-orange-tint/65 px-1.5 py-0.5 text-[10.5px] font-medium text-orange">
+                        <span className="rounded-md bg-orange-tint/65 px-1.5 py-0.5 text-micro font-medium text-orange">
                           {t('settings.accounts.disabledBadge')}
                         </span>
                       ) : null}
                       {(acc.tags ?? []).map((tag) => (
                         <span
                           key={tag}
-                          className="rounded-md bg-canvas/85 px-1.5 py-0.5 text-[10.5px] text-ink-2 dark:bg-page/55"
+                          className="rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro text-ink-2 dark:bg-page/55"
                         >
                           #{tag}
                         </span>
@@ -1210,7 +1210,7 @@ function BackendAccountCard({
                     </div>
 
                     {showIdentity || acc.notes ? (
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-4 text-[11.5px] text-ink-3">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-4 text-caption text-ink-3">
                         {showIdentity ? <span className="truncate font-mono">{acc.identity}</span> : null}
                         {acc.notes ? <span className="truncate">{acc.notes}</span> : null}
                       </div>
@@ -1236,7 +1236,7 @@ function BackendAccountCard({
                               key={`${win.kind}:${win.label}:${idx}`}
                               className="flex flex-col gap-1 rounded-lg bg-canvas/75 px-2.5 py-1.5 dark:bg-page/45"
                             >
-                              <div className="flex items-center justify-between gap-2 text-[10.5px] leading-4 tabular-nums">
+                              <div className="flex items-center justify-between gap-2 text-micro leading-4 tabular-nums">
                                 <span className="truncate font-medium text-ink-2">
                                   {formatQuotaLabel(win, t)}
                                 </span>
@@ -1251,7 +1251,7 @@ function BackendAccountCard({
                                 />
                               </div>
                               {resetLabel ? (
-                                <div className="flex items-center gap-1 text-[10px] leading-3.5 text-ink-3 tabular-nums">
+                                <div className="flex items-center gap-1 text-micro leading-3.5 text-ink-3 tabular-nums">
                                   <ClockIcon className="size-2.5 shrink-0" />
                                   <span>{resetLabel}</span>
                                 </div>
@@ -1313,7 +1313,7 @@ function BackendAccountCard({
                         <DropdownMenuContent align="end" className="min-w-44">
                           {showUse ? (
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`account-use-${acc.id}`}
                               onSelect={() => switchToOfficial(acc.id)}
                             >
@@ -1323,7 +1323,7 @@ function BackendAccountCard({
                           ) : null}
                           {showLogin ? (
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`account-login-${acc.id}`}
                               onSelect={() =>
                                 postToHost({ type: 'loginAccount', payload: { id: acc.id, backendId: acc.backendId } })
@@ -1339,7 +1339,7 @@ function BackendAccountCard({
                           ) : null}
                           {canEdit ? (
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`account-edit-${acc.id}`}
                               onSelect={() => onEdit(acc)}
                             >
@@ -1350,7 +1350,7 @@ function BackendAccountCard({
                           {hasPrimary && hasSecondary ? <DropdownMenuSeparator /> : null}
                           {showDisable ? (
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`account-toggle-disabled-${acc.id}`}
                               onSelect={() =>
                                 postToHost({
@@ -1367,7 +1367,7 @@ function BackendAccountCard({
                           ) : null}
                           {showLogout ? (
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`account-logout-${acc.id}`}
                               onSelect={() => postToHost({ type: 'logoutAccount', payload: { id: acc.id } })}
                             >
@@ -1378,7 +1378,7 @@ function BackendAccountCard({
                           {showDelete ? (
                             <DropdownMenuItem
                               variant="destructive"
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`account-delete-${acc.id}`}
                               onSelect={() => onDelete(acc)}
                             >

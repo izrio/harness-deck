@@ -33,7 +33,7 @@ export function NumberStepper({
       </Button>
       <ButtonGroupText
         className={cn(
-          'min-w-13 justify-center px-2 font-mono text-[12px] tabular-nums',
+          'min-w-13 justify-center px-2 font-mono text-body-sm tabular-nums',
           size === 'default' ? 'h-9' : size === 'sm' ? 'h-8' : 'h-6',
         )}
         data-testid={valueTestId}

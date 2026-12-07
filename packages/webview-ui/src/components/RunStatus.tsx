@@ -70,17 +70,16 @@ export function RunStatus() {
   if (waiting) {
     return (
       <div
-        className="run-status run-status--waiting flex w-fit max-w-full items-center gap-2.5 self-start py-0.5 text-[13px] text-orange"
+        className="run-status run-status--waiting animate-fade-up flex w-fit max-w-full items-center gap-2.5 self-start py-0.5 text-body text-orange"
         role="status"
         aria-label={t('thread.busy')}
         data-testid="run-status"
-        style={{ animation: 'fade-up 220ms cubic-bezier(0.23,1,0.32,1) both' }}
       >
         <span className="run-status__icon inline-flex size-4 shrink-0 items-center justify-center">
           <span className="dot dot--attention inline-block size-2 rounded-full bg-orange" />
         </span>
         <span className="run-status__label min-w-0 truncate leading-5 font-medium">{label}</span>
-        <span className="run-status__time shrink-0 text-[12px] leading-5 text-ink-3 tabular-nums">{elapsed}</span>
+        <span className="run-status__time shrink-0 text-body-sm leading-5 text-ink-3 tabular-nums">{elapsed}</span>
       </div>
     );
   }
@@ -89,11 +88,10 @@ export function RunStatus() {
       variant="Orbit"
       label={label}
       elapsed={elapsed}
-      className="run-status self-start py-0.5"
+      className="run-status animate-fade-up self-start py-0.5"
       role="status"
       aria-label={t('thread.busy')}
       data-testid="run-status"
-      style={{ animation: 'fade-up 220ms cubic-bezier(0.23,1,0.32,1) both' }}
     />
   );
 }
@@ -102,7 +100,7 @@ export function IconAction({ label, title, onClick, children }: { label: string;
   return (
     <button
       type="button"
-      className="msg-action flex size-6 items-center justify-center rounded-[6px] text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-ink-2"
+      className="msg-action flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-ink-2"
       aria-label={label}
       title={title ?? label}
       onClick={onClick}
@@ -162,7 +160,7 @@ export const TurnDone = memo(function TurnDone({
   const [checkpointConfirmOpen, setCheckpointConfirmOpen] = useState(false);
   const hasActions = copyText !== undefined;
   return (
-    <div className={cn('turn-done flex flex-wrap items-center gap-2 text-[12px] leading-4 text-ink-3', hasActions ? '-mt-2' : '-mt-1')} data-testid="turn-done">
+    <div className={cn('turn-done flex flex-wrap items-center gap-2 text-body-sm leading-4 text-ink-3', hasActions ? '-mt-2' : '-mt-1')} data-testid="turn-done">
       {hasActions ? <AssistantActions text={copyText} inline /> : null}
       {turnSeq !== undefined ? <span className="leading-4 text-ink-3">{t('run.turn', turnSeq)}</span> : null}
       <span className="flex items-center gap-1.5 leading-4">
@@ -176,7 +174,7 @@ export const TurnDone = memo(function TurnDone({
       {canRollback && !remoteReadOnly ? (
         <button
           type="button"
-          className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] leading-4 text-ink-3 underline-offset-2 transition-colors hover:bg-hover hover:text-ink hover:underline"
+          className="inline-flex h-6 items-center rounded-md px-1.5 text-caption leading-4 text-ink-3 underline-offset-2 transition-colors hover:bg-hover hover:text-ink hover:underline"
           onClick={() => {
             if (clientSurface === 'mobile-web') {
               setRollbackConfirmOpen(true);
@@ -193,7 +191,7 @@ export const TurnDone = memo(function TurnDone({
           type="button"
           data-testid={`turn-checkpoint-rollback-${turnSeq}`}
           title={t('turn.rollbackCheckpointTitle', turnSeq)}
-          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-caption leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
           onClick={() => setCheckpointConfirmOpen(true)}
         >
           <UndoIcon className="size-3" />
@@ -205,7 +203,7 @@ export const TurnDone = memo(function TurnDone({
           type="button"
           data-testid={`turn-fork-${turnSeq}`}
           title={t('turn.forkTitle', turnSeq)}
-          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-caption leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
           onClick={() => postToHost({ type: 'forkSessionAtTurn', payload: { turnSeq } })}
         >
           <GitForkIcon className="size-3" />

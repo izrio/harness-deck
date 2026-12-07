@@ -59,20 +59,20 @@ export function SavedProviderCard({
 
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <span className="text-[13px] leading-5 font-semibold text-ink">{provider.name}</span>
+          <span className="text-body leading-5 font-semibold text-ink">{provider.name}</span>
           {provider.defaultModel ? (
-            <code className="font-mono text-[11.5px] leading-none text-ink-3">
+            <code className="font-mono text-caption leading-none text-ink-3">
               {provider.defaultModel}
             </code>
           ) : null}
           {!provider.hasApiKey ? (
-            <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-orange">
+            <span className="inline-flex items-center gap-1.5 text-caption leading-none text-orange">
               <span className="size-1.5 shrink-0 rounded-full bg-orange" />
               <span>{t('settings.providers.apiKeyMissingBadge')}</span>
             </span>
           ) : null}
           {usesGatewayConversion ? (
-            <span className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-[10.5px] leading-4 font-medium text-ink-2 dark:bg-page/55">
+            <span className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro leading-4 font-medium text-ink-2 dark:bg-page/55">
               {t('settings.providers.convertedBadge')}
             </span>
           ) : null}
@@ -83,7 +83,7 @@ export function SavedProviderCard({
             {allBoundNames.map((name) => (
               <span
                 key={name}
-                className="inline-flex items-center rounded-md bg-canvas/85 px-2 py-0.5 text-[11px] leading-4 text-ink-2 dark:bg-page/55"
+                className="inline-flex items-center rounded-md bg-canvas/85 px-2 py-0.5 text-caption leading-4 text-ink-2 dark:bg-page/55"
               >
                 {name}
               </span>
@@ -109,7 +109,7 @@ export function SavedProviderCard({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-36">
             <DropdownMenuItem
-              className="gap-2 text-[12.5px]"
+              className="gap-2 text-body-sm"
               data-testid={`edit-provider-${provider.id}`}
               onSelect={onEdit}
             >
@@ -119,7 +119,7 @@ export function SavedProviderCard({
             <DropdownMenuSeparator />
             <DropdownMenuItem
               variant="destructive"
-              className="gap-2 text-[12.5px]"
+              className="gap-2 text-body-sm"
               data-testid={`delete-provider-${provider.id}`}
               onSelect={onDelete}
             >

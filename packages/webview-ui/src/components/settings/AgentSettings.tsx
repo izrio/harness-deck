@@ -241,7 +241,7 @@ export function AgentSettings() {
         {form ? (
           <DialogContent data-testid="agent-form" aria-modal="true" className="sm:max-w-[520px]">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-[14px]">
+              <DialogTitle className="flex items-center gap-2 text-heading-sm">
                 <AgentIcon className="size-4 text-accent-ink" />
                 <span>
                   {form.isNew
@@ -255,7 +255,7 @@ export function AgentSettings() {
             <div className="flex flex-col gap-3">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.agents.form.name')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.agents.form.name')}</span>
                   <Input
                     size="sm"
                     data-testid="agent-form-name"
@@ -266,12 +266,12 @@ export function AgentSettings() {
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.agents.form.id')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.agents.form.id')}</span>
                   <Input
                     size="sm"
                     data-testid="agent-form-id"
                     disabled={!form.isNew}
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.id}
                     placeholder={t('settings.agents.form.idPlaceholder')}
                     onChange={(e) => setForm({ ...form, id: e.target.value })}
@@ -281,11 +281,11 @@ export function AgentSettings() {
 
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.agents.form.command')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.agents.form.command')}</span>
                   <Input
                     size="sm"
                     data-testid="agent-form-command"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.command}
                     placeholder={t('settings.agents.form.commandPlaceholder')}
                     onChange={(e) => setForm({ ...form, command: e.target.value })}
@@ -293,11 +293,11 @@ export function AgentSettings() {
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.agents.form.args')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.agents.form.args')}</span>
                   <Input
                     size="sm"
                     data-testid="agent-form-args"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={form.argsText}
                     placeholder={t('settings.agents.form.argsPlaceholder')}
                     onChange={(e) => setForm({ ...form, argsText: e.target.value })}
@@ -306,11 +306,11 @@ export function AgentSettings() {
               </div>
 
               <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.agents.form.env')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.agents.form.env')}</span>
                 <Textarea
                   data-testid="agent-form-env"
                   rows={2}
-                  className="py-1.5 font-mono text-[12px]"
+                  className="py-1.5 font-mono text-body-sm"
                   value={form.envText}
                   placeholder={t('settings.agents.form.envPlaceholder')}
                   onChange={(e) => setForm({ ...form, envText: e.target.value })}
@@ -318,11 +318,11 @@ export function AgentSettings() {
               </label>
 
               <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.agents.form.installHint')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.agents.form.installHint')}</span>
                 <Input
                   size="sm"
                   data-testid="agent-form-install-hint"
-                  className="text-[12px]"
+                  className="text-body-sm"
                   value={form.installHint}
                   placeholder={t('settings.agents.form.installHintPlaceholder')}
                   onChange={(e) => setForm({ ...form, installHint: e.target.value })}
@@ -330,7 +330,7 @@ export function AgentSettings() {
               </label>
 
               <div className="flex items-center justify-between gap-3 rounded-xl bg-field/60 px-3 py-2.5">
-                <span className="text-[12px] font-medium text-ink">{t('settings.agents.form.singleSession')}</span>
+                <span className="text-body-sm font-medium text-ink">{t('settings.agents.form.singleSession')}</span>
                 <Switch
                   data-testid="agent-form-single-session"
                   aria-label={t('settings.agents.form.singleSession')}
@@ -340,7 +340,7 @@ export function AgentSettings() {
               </div>
 
               {formError ? (
-                <div className="text-[11.5px] text-red" role="alert">
+                <div className="text-caption text-red" role="alert">
                   {formError}
                 </div>
               ) : null}
@@ -361,7 +361,7 @@ export function AgentSettings() {
       <Dialog open={registryOpen} onOpenChange={setRegistryOpen}>
         <DialogContent data-testid="agent-registry-dialog" className="sm:max-w-[560px]">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-[14px]">
+            <DialogTitle className="flex items-center gap-2 text-heading-sm">
               <GlobeIcon className="size-4 text-accent-ink" />
               <span>{t('settings.agents.registry')}</span>
             </DialogTitle>
@@ -375,7 +375,7 @@ export function AgentSettings() {
               onChange={(event) => setRegistryUrl(event.target.value)}
               placeholder="https://example.com/acp-registry.json"
               aria-label={t('settings.agents.registryUrl')}
-              className="min-w-0 flex-1 font-mono text-[12px]"
+              className="min-w-0 flex-1 font-mono text-body-sm"
             />
             <Button
               type="button"
@@ -390,7 +390,7 @@ export function AgentSettings() {
             </Button>
           </div>
 
-          {registry?.error ? <div className="text-[11.5px] text-red">{registry.error}</div> : null}
+          {registry?.error ? <div className="text-caption text-red">{registry.error}</div> : null}
 
           <div className="flex max-h-72 min-w-0 flex-col gap-1.5 overflow-y-auto">
             {(registry?.entries ?? []).map((entry) => {
@@ -399,8 +399,8 @@ export function AgentSettings() {
                 <div key={entry.id} className="min-w-0 rounded-xl bg-field/60 px-3 py-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-[12.5px] font-medium text-ink">{entry.name}</div>
-                      <div className="truncate font-mono text-[11px] text-ink-3">
+                      <div className="text-body-sm font-medium text-ink">{entry.name}</div>
+                      <div className="truncate font-mono text-caption text-ink-3">
                         {[entry.command, ...(entry.args ?? [])].join(' ')}
                       </div>
                     </div>
@@ -426,9 +426,9 @@ export function AgentSettings() {
                       {exists ? t('settings.agents.registryAdded') : t('settings.agents.registryAdd')}
                     </Button>
                   </div>
-                  {entry.description ? <p className="mt-1 mb-0 text-[11.5px] text-ink-3">{entry.description}</p> : null}
+                  {entry.description ? <p className="mt-1 mb-0 text-caption text-ink-3">{entry.description}</p> : null}
                   {entry.install ? (
-                    <p className="mt-0.5 mb-0 truncate font-mono text-[11px] text-ink-3">
+                    <p className="mt-0.5 mb-0 truncate font-mono text-caption text-ink-3">
                       {t('settings.agents.registryInstall', entry.install)}
                     </p>
                   ) : null}
@@ -436,7 +436,7 @@ export function AgentSettings() {
               );
             })}
             {registry && registry.entries.length === 0 && !registry.error ? (
-              <div className="text-[12px] text-ink-3">{t('settings.agents.registryEmpty')}</div>
+              <div className="text-body-sm text-ink-3">{t('settings.agents.registryEmpty')}</div>
             ) : null}
           </div>
 

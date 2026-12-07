@@ -5,7 +5,11 @@
  * - `quarantine-needs-issue`：it.skip / describe.skip / it.todo 必须在上方写 `// quarantine: #<issue> <原因>`
  * - `no-uppercase-ui-import`：禁止从 `ui/[A-Z]*` 导入非 shadcn 官方小写组件
  * - `no-iconify-root-import`：禁止整包导入 `@iconify-icons/<set>` 索引，必须按单图标子路径导入
+ * - `no-undefined-semantic-color`：禁止使用主题未定义的语义色工具类（如 `bg-danger` / `text-success`）
  */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const TEST_FILE = /(?:^|\/)test\/.*\.(?:test|spec)\.(?:ts|tsx)$|(?:^|\/)src\/.*\.(?:test|spec)\.(?:ts|tsx)$/u;
 
@@ -150,6 +154,153 @@ const noUppercaseUiImport = {
 
 const ICONIFY_ROOT_IMPORT = /^@iconify-icons\/[^/]+$/u;
 
+/**
+ * 语义色类名必须能在主题里找到对应 `--color-<name>`，否则 Tailwind 不会生成样式，
+ * 颜色会静默回落成继承色 / 透明（例如历史上的 `bg-err`、`text-ok`）。
+ */
+const SEMANTIC_COLOR_NAMES = [
+  'ok',
+  'warn',
+  'err',
+  'info',
+  'success',
+  'warning',
+  'danger',
+  'error',
+  'subtle',
+  'elevated',
+  'overlay',
+];
+const COLOR_UTILITY = new RegExp(
+  `^(?:bg|text|border|ring|fill|stroke|outline|divide|accent|caret|decoration)-((?:${SEMANTIC_COLOR_NAMES.join('|')})(?:-tint)?)(?:\\/(?:\\d{1,3}|\\[[^\\]]+\\]))?$`,
+  'u',
+);
+const THEME_CSS = fileURLToPath(new URL('../packages/webview-ui/src/styles/beautifului-foundation.css', import.meta.url));
+
+let definedSemanticColors;
+
+/** 剥离 Tailwind 变体前缀（支持含冒号的任意变体，如 `[@media(hover:none)]:`）与前后 `!`。 */
+function stripTailwindVariants(cls) {
+  let depth = 0;
+  let lastColon = -1;
+  for (let i = 0; i < cls.length; i++) {
+    const ch = cls[i];
+    if (ch === '[' || ch === '(') depth++;
+    else if ((ch === ']' || ch === ')') && depth > 0) depth--;
+    else if (ch === ':' && depth === 0) lastColon = i;
+  }
+  const base = lastColon >= 0 ? cls.slice(lastColon + 1) : cls;
+  return base.replace(/^!/u, '').replace(/!$/u, '');
+}
+
+/** 提取 CSS 中所有 `@theme ... { ... }` 块内容（已移除注释）。 */
+function extractThemeBlocks(rawCss) {
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//gu, '');
+  const blocks = [];
+  for (const match of css.matchAll(/@theme\b[^{]*\{/gu)) {
+    const openIdx = match.index + match[0].length - 1;
+    let depth = 0;
+    for (let i = openIdx; i < css.length; i++) {
+      if (css[i] === '{') depth++;
+      else if (css[i] === '}' && --depth === 0) {
+        blocks.push(css.slice(openIdx + 1, i));
+        break;
+      }
+    }
+  }
+  return blocks;
+}
+
+/** 读取主题 CSS 的 `@theme` 块里实际声明的 `--color-<name>`，作为唯一可信来源。 */
+function semanticColorsFromTheme() {
+  if (definedSemanticColors) return definedSemanticColors;
+  let css = '';
+  try {
+    css = readFileSync(THEME_CSS, 'utf8');
+  } catch {
+    definedSemanticColors = new Set(SEMANTIC_COLOR_NAMES.flatMap((base) => [base, `${base}-tint`]));
+    return definedSemanticColors;
+  }
+  const found = new Set();
+  for (const block of extractThemeBlocks(css)) {
+    for (const match of block.matchAll(/--color-([a-z0-9-]+)\s*:/gu)) {
+      const name = match[1];
+      if (SEMANTIC_COLOR_NAMES.includes(name) || SEMANTIC_COLOR_NAMES.some((base) => name === `${base}-tint`)) {
+        found.add(name);
+      }
+    }
+  }
+  definedSemanticColors = found;
+  return definedSemanticColors;
+}
+
+function collectStringNodes(node, out) {
+  if (!node || typeof node !== 'object') return out;
+  if (node.type === 'Literal' && typeof node.value === 'string') {
+    out.push({ node, text: node.value });
+    return out;
+  }
+  if (node.type === 'TemplateElement') {
+    out.push({ node, text: node.value?.raw ?? '' });
+    return out;
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'parent' || key === 'loc' || key === 'range') continue;
+    const value = node[key];
+    if (Array.isArray(value)) {
+      for (const item of value) collectStringNodes(item, out);
+    } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+      collectStringNodes(value, out);
+    }
+  }
+  return out;
+}
+
+const noUndefinedSemanticColor = {
+  meta: {
+    type: 'problem',
+    docs: { description: '禁止使用主题未定义的语义色工具类' },
+    schema: [],
+    messages: {
+      undefinedColor:
+        '语义色类 `{{cls}}` 在 beautifului-foundation.css 的 @theme 中没有对应的 --color-{{name}}，Tailwind 不会生成样式，颜色会静默回落成继承色或透明。请在主题补齐该变量，或改用已定义的语义色（见 AGENTS.md）。',
+    },
+  },
+  create(context) {
+    if (!/packages[\\/]webview-ui[\\/]src[\\/]/u.test(context.filename.replace(/\\/gu, '/'))) return {};
+    const defined = semanticColorsFromTheme();
+    const visitedNodes = new WeakSet();
+    const check = (entries) => {
+      for (const { node, text } of entries) {
+        if (visitedNodes.has(node)) continue;
+        visitedNodes.add(node);
+        for (const cls of text.split(/\s+/u)) {
+          if (!cls) continue;
+          const utility = stripTailwindVariants(cls);
+          const match = COLOR_UTILITY.exec(utility);
+          if (!match) continue;
+          const name = match[1];
+          if (defined.has(name)) continue;
+          context.report({ node, messageId: 'undefinedColor', data: { cls, name } });
+        }
+      }
+    };
+    return {
+      JSXAttribute(node) {
+        const attrName = node.name?.type === 'JSXIdentifier' ? node.name.name : undefined;
+        if (attrName !== 'className' && attrName !== 'class') return;
+        if (!node.value) return;
+        check(collectStringNodes(node.value, []));
+      },
+      CallExpression(node) {
+        const name = calleeName(node.callee);
+        if (name !== 'cn' && name !== 'clsx' && name !== 'classNames' && name !== 'cva') return;
+        check(node.arguments.flatMap((arg) => collectStringNodes(arg, [])));
+      },
+    };
+  },
+};
+
 const noIconifyRootImport = {
   meta: {
     type: 'problem',
@@ -179,5 +330,6 @@ export default {
     'quarantine-needs-issue': quarantineNeedsIssue,
     'no-uppercase-ui-import': noUppercaseUiImport,
     'no-iconify-root-import': noIconifyRootImport,
+    'no-undefined-semantic-color': noUndefinedSemanticColor,
   },
 };

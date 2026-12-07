@@ -303,7 +303,7 @@ export function TaskCreateDialog({
         onPaste={handlePaste}
       >
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-[14px]">
+          <DialogTitle className="flex items-center gap-2 text-heading-sm">
             <ChecklistIcon className="size-4 text-accent-ink" data-testid="task-dialog-icon" />
             <span>{t(isEdit ? 'wb.tasks.edit' : 'wb.tasks.new')}</span>
           </DialogTitle>
@@ -313,7 +313,7 @@ export function TaskCreateDialog({
         <div className="flex flex-col gap-3">
           {/* 1. 任务标题（第一项） */}
           <label className="flex flex-col gap-1">
-            <span className="text-[12px] font-medium text-ink-2">{t('wb.tasks.fieldTitle')}</span>
+            <span className="text-body-sm font-medium text-ink-2">{t('wb.tasks.fieldTitle')}</span>
             <Input
               size="sm"
               data-testid="task-input-title"
@@ -325,7 +325,7 @@ export function TaskCreateDialog({
 
           {/* 2. 任务内容：复用会话输入框样式与交互（文件、运行时、模型、Auto，不展示用量与上下文） */}
           <div className="flex flex-col gap-1">
-            <span className="text-[12px] font-medium text-ink-2">{t('wb.tasks.fieldPrompt')}</span>
+            <span className="text-body-sm font-medium text-ink-2">{t('wb.tasks.fieldPrompt')}</span>
             <div className="relative" data-testid="task-composer">
               {menuOpen && trigger ? (
                 <Completion
@@ -360,7 +360,7 @@ export function TaskCreateDialog({
                         <span
                           key={key}
                           data-testid={`task-existing-image-${key}`}
-                          className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-line/80 bg-field/70 px-2 py-1 text-[11.5px] text-ink-2"
+                          className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-line/80 bg-field/70 px-2 py-1 text-caption text-ink-2"
                         >
                           <ImageIcon className="size-3.5 shrink-0 text-ink-3" />
                           <span className="truncate">{label}</span>
@@ -397,7 +397,7 @@ export function TaskCreateDialog({
                   aria-label={t('wb.tasks.fieldPrompt')}
                   aria-autocomplete="list"
                   aria-expanded={menuOpen}
-                  className="composer__input block max-h-72 min-h-36 w-full resize-none overflow-y-auto border-0 bg-transparent px-2 pt-1.5 pb-1 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-ink-3"
+                  className="composer__input block max-h-72 min-h-36 w-full resize-none overflow-y-auto border-0 bg-transparent px-2 pt-1.5 pb-1 text-body leading-[1.5] text-ink outline-none placeholder:text-ink-3"
                   onChange={(e) => {
                     setPrompt(e.target.value);
                     setCaret(e.target.selectionStart);
@@ -423,7 +423,7 @@ export function TaskCreateDialog({
                           data-testid="task-runtime-picker"
                           aria-label={t('wb.tasks.selectHarness')}
                           title={t('wb.tasks.selectHarness')}
-                          className="toolbar-button flex h-7 max-w-full items-center gap-1.5 rounded-[8px] px-2 text-[12px] leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink"
+                          className="toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink"
                         >
                           <BackendLogo backend={currentBackend} size="sm" />
                           <span className="toolbar-button__text min-w-0 truncate leading-4">{currentBackend.name}</span>
@@ -440,7 +440,7 @@ export function TaskCreateDialog({
                       >
                         <ScrollArea className="max-h-60">
                           <div role="menu" data-testid="task-runtime-list">
-                            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-[6px] bg-hover">
+                            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-chip bg-hover">
                               {runtimeItems.map((b) => {
                                 const active = b.id === currentBackend.id;
                                 return (
@@ -458,7 +458,7 @@ export function TaskCreateDialog({
                                       }
                                     }}
                                     className={cn(
-                                      'menu-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2 text-left text-[12.5px] transition-colors duration-100',
+                                      'menu-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2 text-left text-body-sm transition-colors duration-100',
                                       active
                                         ? 'menu-item--active bg-field font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
                                         : 'text-ink-2 hover:text-ink',
@@ -510,7 +510,7 @@ export function TaskCreateDialog({
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {projectOptions.length > 0 ? (
                 <div className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('wb.tasks.selectProject')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('wb.tasks.selectProject')}</span>
                   <Select value={projectPath || undefined} onValueChange={setProjectPath}>
                     <SelectTrigger
                       size="sm"
@@ -533,7 +533,7 @@ export function TaskCreateDialog({
 
               {agents.length > 0 ? (
                 <div className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('wb.tasks.selectAgent')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('wb.tasks.selectAgent')}</span>
                   <Select
                     value={agentId || AGENT_NONE_VALUE}
                     onValueChange={(value) => {
@@ -588,7 +588,7 @@ export function TaskCreateDialog({
           {supportsWorktree ? (
             <div className="flex flex-col gap-2.5 rounded-lg border border-line/80 bg-inset/45 px-3 py-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[12.5px] font-medium text-ink">{t('wb.tasks.worktreeToggle')}</span>
+                <span className="text-body-sm font-medium text-ink">{t('wb.tasks.worktreeToggle')}</span>
                 <Switch
                   size="sm"
                   data-testid="task-worktree-toggle"
@@ -616,7 +616,7 @@ export function TaskCreateDialog({
           {/* 5. 可选定时设置（融合原「定时」模块能力） */}
           <div className="flex flex-col gap-2.5 rounded-lg border border-line/80 bg-inset/45 px-3 py-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[12.5px] font-medium text-ink">{t('wb.tasks.scheduleToggle')}</span>
+              <span className="text-body-sm font-medium text-ink">{t('wb.tasks.scheduleToggle')}</span>
               <Switch
                 size="sm"
                 data-testid="task-schedule-toggle"

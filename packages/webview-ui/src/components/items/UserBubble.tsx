@@ -33,11 +33,11 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
             value={forkText}
             onChange={(e) => setForkText(e.target.value)}
             rows={3}
-            className="min-h-16 text-[13px]"
+            className="min-h-16 text-body"
             autoFocus
           />
           {canRollbackPrev ? (
-            <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-ink-2">
+            <label className="flex cursor-pointer items-center gap-1.5 text-caption text-ink-2">
               <Checkbox checked={rollbackFiles} onCheckedChange={(v) => setRollbackFiles(v === true)} />
               <span>{t('user.editForkRollback')}</span>
             </label>
@@ -88,7 +88,7 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
             <button
               key={attachmentLabel(a) + a.path}
               type="button"
-              className="chip chip--small inline-flex h-6 items-center gap-1 rounded-chip bg-surface px-2 text-[11.5px] text-ink-2 shadow-hairline transition-colors duration-100 hover:bg-hover hover:text-ink"
+              className="chip chip--small inline-flex h-6 items-center gap-1 rounded-chip bg-surface px-2 text-caption text-ink-2 shadow-hairline transition-colors duration-100 hover:bg-hover hover:text-ink"
               onClick={() => openAttachment(a)}
               title={t('common.open', a.path)}
             >
@@ -99,7 +99,7 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
         </div>
       ) : null}
       {item.pending === 'sending' ? (
-        <div className="user__meta mt-1 flex items-center gap-1.5 text-[11.5px] text-ink-3">
+        <div className="user__meta mt-1 flex items-center gap-1.5 text-caption text-ink-3">
           <SpinnerIcon className="size-3" />
           <span>{t('user.sending')}</span>
         </div>
@@ -120,7 +120,7 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
         />
       ) : null}
       {item.pending === 'failed' ? (
-        <div className="user__meta user__meta--error mt-1 flex flex-wrap items-center justify-end gap-2 text-[12px] text-red">
+        <div className="user__meta user__meta--error mt-1 flex flex-wrap items-center justify-end gap-2 text-body-sm text-red">
           <span>{item.error ? t('user.failedWith', item.error) : t('user.failed')}</span>
           <button
             type="button"
@@ -182,11 +182,11 @@ export function QueuedMeta({ item, onEdit }: { item: Of<'user'>; onEdit: () => v
   const t = useT();
   const running = useView((s) => s.session.running);
   const queue = item.queue;
-  if (!queue) return <div className="user__meta mt-1 text-[11.5px] text-ink-3">{t('queue.waiting')}</div>;
+  if (!queue) return <div className="user__meta mt-1 text-caption text-ink-3">{t('queue.waiting')}</div>;
   const act = (action: 'remove' | 'steer' | 'send') => postToHost({ type: 'queueAction', payload: { action, itemId: queue.itemId } });
   if (!running) {
     return (
-      <div className="user__meta user__meta--queued mt-1 flex flex-wrap items-center justify-end gap-1.5 text-[11.5px] text-ink-2" data-testid="queued-meta">
+      <div className="user__meta user__meta--queued mt-1 flex flex-wrap items-center justify-end gap-1.5 text-caption text-ink-2" data-testid="queued-meta">
         <span className="user__status">{t('queue.stopped')}</span>
         <span className="user__tools inline-flex flex-none gap-0.5">
           <IconAction label={t('queue.sendNow')} onClick={() => act('send')}>
@@ -203,7 +203,7 @@ export function QueuedMeta({ item, onEdit }: { item: Of<'user'>; onEdit: () => v
     );
   }
   return (
-    <div className="user__meta user__meta--queued mt-1 flex flex-wrap items-center justify-end gap-1.5 text-[11.5px] text-ink-2" data-testid="queued-meta">
+    <div className="user__meta user__meta--queued mt-1 flex flex-wrap items-center justify-end gap-1.5 text-caption text-ink-2" data-testid="queued-meta">
       <span className="user__status">{queue.target === 'next-step' ? t('queue.steered') : t('queue.waiting')}</span>
       <span className="user__tools inline-flex flex-none gap-0.5">
         <IconAction label={t('common.edit')} onClick={onEdit}>
@@ -234,7 +234,7 @@ export function QueueEditor({ item, onDone }: { item: Of<'user'>; onDone: () => 
   return (
     <div className="user user--queued flex flex-col items-end pl-[14%]">
       <Textarea
-        className="queue-editor min-h-0 resize-y rounded-[12px] bg-surface text-[13.5px] shadow-card"
+        className="queue-editor min-h-0 resize-y rounded-card bg-surface text-body shadow-card"
         value={text}
         autoFocus
         rows={Math.max(2, cappedLineCount(text, 8))}
@@ -287,7 +287,7 @@ export function UserText({ text }: { text: string }) {
             <span
               key={index}
               data-token="skill"
-              className="skill-mention mx-0.5 inline-flex items-center rounded-[5px] bg-accent-tint px-1.5 py-px font-medium text-accent-ink shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--accent)_24%,transparent)] align-baseline"
+              className="skill-mention mx-0.5 inline-flex items-center rounded-tight bg-accent-tint px-1.5 py-px font-medium text-accent-ink shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--accent)_24%,transparent)] align-baseline"
             >
               {part.text}
             </span>
@@ -298,7 +298,7 @@ export function UserText({ text }: { text: string }) {
             <button
               type="button"
               data-token="mention"
-              className="mention inline-flex items-center rounded-[5px] bg-inset px-1.5 py-px font-mono text-[0.9em] text-accent-ink shadow-hairline hover:bg-hover"
+              className="mention inline-flex items-center rounded-tight bg-inset px-1.5 py-px font-mono text-[0.9em] text-accent-ink shadow-hairline hover:bg-hover"
               onClick={() => postToHost({ type: 'openFile', payload: { path: part.path } })}
               title={t('common.open', part.path)}
             >
@@ -307,7 +307,7 @@ export function UserText({ text }: { text: string }) {
             {isMarkdownPath(part.path) ? (
               <button
                 type="button"
-                className="inline-flex size-4.5 items-center justify-center rounded-[4px] text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
+                className="inline-flex size-4.5 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
                 title={t('markdown.preview', part.path)}
                 aria-label={t('markdown.preview', part.path)}
                 onClick={() => requestMarkdownPreview(part.path)}

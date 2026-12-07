@@ -20,7 +20,7 @@ export function NodeEnvBanner({
   if (!nodeEnv || !nodeEnv.checked) {
     return (
       <div
-        className="flex items-center justify-between gap-3 rounded-2xl bg-field/45 px-4 py-2.5 text-[12px] text-ink-3 dark:bg-surface/50"
+        className="flex items-center justify-between gap-3 rounded-2xl bg-field/45 px-4 py-2.5 text-body-sm text-ink-3 dark:bg-surface/50"
         data-testid="node-env-checking"
       >
         <div className="flex items-center gap-2">
@@ -51,7 +51,7 @@ export function NodeEnvBanner({
           : 'settings.node.missingNpm';
     return (
       <div
-        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-orange-tint px-4 py-3 text-[12px]"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-orange-tint px-4 py-3 text-body-sm"
         role="alert"
         data-testid="node-env-missing"
       >
@@ -86,12 +86,12 @@ export function NodeEnvBanner({
 
   return (
     <div
-      className="flex items-center justify-between gap-3 rounded-2xl bg-field/45 px-4 py-2.5 text-[12px] text-ink-2 dark:bg-surface/50"
+      className="flex items-center justify-between gap-3 rounded-2xl bg-field/45 px-4 py-2.5 text-body-sm text-ink-2 dark:bg-surface/50"
       data-testid="node-env-ok"
     >
       <div className="flex min-w-0 items-center gap-2">
         <span className="size-1.5 shrink-0 rounded-full bg-green" />
-        <span className="truncate font-mono text-[11.5px]">
+        <span className="truncate font-mono text-caption">
           {t('settings.node.ready', nodeEnv.nodeVersion ?? '', nodeEnv.npmVersion ?? '')}
         </span>
       </div>

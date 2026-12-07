@@ -693,7 +693,18 @@ export function createHarnessHostRuntime(
   const managedBackends = new Map<string, ManagedBackend>();
   const notifiers = new Map<string, NotificationDispatcher>();
   const lastBackendRunning = new Map<string, boolean>();
+  const runningSessionKeys = new Set<string>();
   let active: ManagedBackend | undefined;
+
+  const isBackendRunningTurn = (entry: ManagedBackend): boolean => {
+    const controller = entry.backend.controller;
+    if (controller.hasRunningSession) return controller.hasRunningSession();
+    const snap = controller.peekSnapshot?.();
+    if (snap?.session.running) return true;
+    if (snap?.sessions.some((s) => s.running)) return true;
+    if (snap?.tabs.items.some((tab) => tab.running)) return true;
+    return controller.allWorkspaceSessions?.().some((s) => s.running) ?? false;
+  };
 
   const openExternalVoid = (url: string): void => {
     void platform.openExternal(url);
@@ -1053,7 +1064,7 @@ export function createHarnessHostRuntime(
           status.kind !== 'notInstalled' &&
           status.kind !== 'untrusted' &&
           status.kind !== 'failed';
-        const running = lastBackendRunning.get(p.id) === true;
+        const running = lastBackendRunning.get(p.id) === true || (managed ? isBackendRunningTurn(managed) : false);
         const webUrl = managed?.backend.webUrl?.();
         return {
           ...profileView(p, {
@@ -2526,19 +2537,26 @@ export function createHarnessHostRuntime(
           },
         });
         const prevRunning = lastBackendRunning.get(profile.id) ?? false;
-        if (prevRunning !== obs.running) {
-          lastBackendRunning.set(profile.id, obs.running);
+        const anyRunning = obs.running || (entry ? isBackendRunningTurn(entry) : false);
+        const sessionKey = obs.sessionId ? `${profile.id}\u0000${obs.sessionId}` : undefined;
+        const prevSessionRunning = sessionKey ? runningSessionKeys.has(sessionKey) : false;
+        if (sessionKey) {
+          if (obs.running) runningSessionKeys.add(sessionKey);
+          else runningSessionKeys.delete(sessionKey);
+        }
+        if (prevRunning !== anyRunning) {
+          lastBackendRunning.set(profile.id, anyRunning);
           pushBackends();
-          // 跨底层多回合 Git 检查点（P0-3）：每回合结束后自动快照当前工作区到隐藏 ref
-          if (prevRunning && !obs.running && obs.sessionId) {
-            const snap = entry?.backend.controller.peekSnapshot?.() ?? entry?.backend.controller.snapshot();
-            const turnCount = snap ? (snap.session.turns ?? deriveTurns(snap.items, false)).length : 0;
-            const targetCwd = entry?.workspacePath ?? workspacePath;
-            if (turnCount > 0) {
-              void captureTurnCheckpoint(targetCwd, obs.sessionId, turnCount).then((ok) => {
-                if (ok) void refreshSessionCheckpoints(targetCwd, obs.sessionId);
-              });
-            }
+        }
+        // 跨底层多回合 Git 检查点（P0-3）：仅在该会话自身从运行态结束时自动快照当前工作区到隐藏 ref
+        if (prevSessionRunning && !obs.running && obs.sessionId) {
+          const snap = entry?.backend.controller.peekSnapshot?.() ?? entry?.backend.controller.snapshot();
+          const turnCount = snap ? (snap.session.turns ?? deriveTurns(snap.items, false)).length : 0;
+          const targetCwd = entry?.workspacePath ?? workspacePath;
+          if (turnCount > 0) {
+            void captureTurnCheckpoint(targetCwd, obs.sessionId, turnCount).then((ok) => {
+              if (ok) void refreshSessionCheckpoints(targetCwd, obs.sessionId);
+            });
           }
         }
         pushUnifiedTabs();
@@ -2704,9 +2722,6 @@ export function createHarnessHostRuntime(
   };
   startIfNeededRef = startIfNeeded;
 
-  const isBackendRunningTurn = (entry: ManagedBackend): boolean =>
-    entry.backend.controller.peekSnapshot?.()?.session.running === true;
-
   syncManagedBackendsForChannelChange = (targetBackendIdOnly?: string): void => {
     for (const [id, entry] of [...managedBackends.entries()]) {
       if (targetBackendIdOnly && id !== targetBackendIdOnly) continue;
@@ -2718,28 +2733,68 @@ export function createHarnessHostRuntime(
       }
       const nextSig = boundProviderSignatureFor(id);
       if (nextSig === entry.boundProviderSignature) continue;
+      if (isBackendRunningTurn(entry)) continue;
+      const prevSig = entry.boundProviderSignature;
       entry.boundProviderSignature = nextSig;
-      if (id === active?.backend.profile.id) {
-        if (!isBackendRunningTurn(entry)) {
-          void switchBackend(id, true);
+      void enqueueBackendTransition(async () => {
+        const current = managedBackends.get(id);
+        if (!current) return;
+        if (isBackendRunningTurn(current)) {
+          current.boundProviderSignature = prevSig;
+          return;
         }
-      } else if (!isBackendRunningTurn(entry)) {
-        void enqueueBackendTransition(async () => {
+        if (active?.backend.profile.id === id) {
+          targetBackendId = id;
+          await activateBackend(id, true);
+          log(`已切换到底层 ${active?.backend.profile.name ?? id}`);
+        } else {
           await stopAndDeleteManagedBackend(id);
           pushBackends();
-        });
-      }
+        }
+      });
     }
   };
 
   // 启动时静默做一次纯本地凭据状态探测（不发网络请求，毫秒级完成）
   void refreshAccountInspections({ includeQuota: false }).catch(() => undefined);
 
+  const captureChannelRollback = (
+    backendId: string,
+    ref: { readonly sessionId?: string; readonly tabKey?: string },
+    prevSig: string | undefined,
+  ) => {
+    const prevBackendBinding = readBackendChannels()[backendId];
+    const prevSession = ref.sessionId ? sessionChannels.getSessionBinding(backendId, ref.sessionId) : undefined;
+    const prevDraft = !ref.sessionId && ref.tabKey ? sessionChannels.getDraftTabBinding(ref.tabKey, backendId) : undefined;
+    return async (currentManaged: ManagedBackend): Promise<void> => {
+      if (prevSig !== undefined) currentManaged.boundProviderSignature = prevSig;
+      if (ref.sessionId) {
+        if (prevSession) sessionChannels.setSessionChannel(backendId, ref.sessionId, prevSession);
+        else sessionChannels.clearSessionChannel(backendId, ref.sessionId);
+      } else if (ref.tabKey) {
+        if (prevDraft) sessionChannels.setDraftTabChannel(ref.tabKey, backendId, prevDraft);
+        else sessionChannels.clearDraftTab(ref.tabKey);
+      }
+      const restoredChannels: Record<string, BackendChannelBinding> = { ...readBackendChannels() };
+      if (prevBackendBinding) restoredChannels[backendId] = prevBackendBinding;
+      else delete restoredChannels[backendId];
+      await writeSetting(undefined, 'backendChannels', Object.keys(restoredChannels).length > 0 ? restoredChannels : undefined);
+      pushAccounts();
+      pushProviders();
+      pushBackends();
+      post({ type: 'toast', payload: { level: 'error', text: t('account.switchWhileRunning') } });
+    };
+  };
+
   const stopAndDeleteManagedBackend = async (id: string): Promise<void> => {
     const existing = managedBackends.get(id);
     if (!existing) return;
     managedBackends.delete(id);
     lastBackendRunning.delete(id);
+    const keyPrefix = `${id}\u0000`;
+    for (const key of runningSessionKeys) {
+      if (key.startsWith(keyPrefix)) runningSessionKeys.delete(key);
+    }
     if (active === existing) {
       active = undefined;
     }
@@ -3245,16 +3300,24 @@ export function createHarnessHostRuntime(
     for (const [id, entry] of [...managedBackends.entries()]) {
       const nextSig = backendExtensionsSignature(id, installedSkills, readMcpServers());
       if (nextSig === entry.extensionsSignature) continue;
-      entry.extensionsSignature = nextSig;
       if (isBackendRunningTurn(entry)) continue;
-      if (id === active?.backend.profile.id) {
-        void switchBackend(id, true);
-      } else {
-        void enqueueBackendTransition(async () => {
+      const prevSig = entry.extensionsSignature;
+      entry.extensionsSignature = nextSig;
+      void enqueueBackendTransition(async () => {
+        const current = managedBackends.get(id);
+        if (!current) return;
+        if (isBackendRunningTurn(current)) {
+          current.extensionsSignature = prevSig;
+          return;
+        }
+        if (active?.backend.profile.id === id) {
+          targetBackendId = id;
+          await activateBackend(id, true);
+        } else {
           await stopAndDeleteManagedBackend(id);
           pushBackends();
-        });
-      }
+        }
+      });
     }
   };
 
@@ -3812,14 +3875,18 @@ export function createHarnessHostRuntime(
             continue;
           }
           if (JSON.stringify(updated) !== entry.profileSignature) {
-            if (id === active?.backend.profile.id) {
-              void switchBackend(updated.id, true);
-            } else if (!isBackendRunningTurn(entry)) {
-              void enqueueBackendTransition(async () => {
+            if (isBackendRunningTurn(entry)) continue;
+            void enqueueBackendTransition(async () => {
+              const current = managedBackends.get(id);
+              if (!current || isBackendRunningTurn(current)) return;
+              if (active?.backend.profile.id === id) {
+                targetBackendId = updated.id;
+                await activateBackend(updated.id, true);
+              } else {
                 await stopAndDeleteManagedBackend(id);
                 pushBackends();
-              });
-            }
+              }
+            });
           }
         }
         pushBackends();
@@ -5436,39 +5503,37 @@ export function createHarnessHostRuntime(
           const lowerSavedBackend = saved.backendId.toLowerCase();
           const prevOwner = currentSlotOwner(saved.backendId);
           const wasActiveSaved = active?.backend.profile.id === saved.backendId;
+          const managedSaved = managedBackends.get(saved.backendId);
+          const perSessionSaved = isPerSessionProcessBackend(saved.backendId);
+          const savedRunning = managedSaved ? isBackendRunningTurn(managedSaved) : false;
+          const blockedByRunningTurn = savedRunning && (!perSessionSaved || lowerSavedBackend === 'codebuddy');
           clearQuotaCacheFor(quotaProviderFor(profiles().find((p) => p.id === saved.backendId)));
           const nextBinding: BackendChannelBinding = {
             mode: 'official',
             accountId: saved.id,
           };
-          const managedSaved = managedBackends.get(saved.backendId);
-          if (!managedSaved || !isBackendRunningTurn(managedSaved)) {
+          if (!blockedByRunningTurn) {
             const activeRef = activeSessionRefFor(saved.backendId);
-            if (activeRef.sessionId) {
-              sessionChannels.setSessionChannel(saved.backendId, activeRef.sessionId, nextBinding);
-            } else if (activeRef.tabKey) {
-              sessionChannels.clearDraftTab(activeRef.tabKey);
-            }
-          }
-          const nextChannels = setBackendChannelSetting(readBackendChannels(), saved.backendId, nextBinding);
-          if (managedSaved) {
-            managedSaved.boundProviderSignature = channelSignatureFor(saved.backendId, nextBinding);
-          }
-          await writeSetting(undefined, 'backendChannels', nextChannels);
-          if (managedSaved || lowerSavedBackend === 'antigravity' || lowerSavedBackend === 'codebuddy') {
-            void enqueueBackendTransition(async () => {
-              if (managedBackends.has(saved.backendId)) {
-                await stopAndDeleteManagedBackend(saved.backendId);
+            const activeSessionRunning =
+              perSessionSaved && activeRef.sessionId
+                ? (managedSaved?.backend.controller.isSessionRunning?.(activeRef.sessionId) ?? false)
+                : false;
+            const prevSig = managedSaved?.boundProviderSignature;
+            const rollback = captureChannelRollback(saved.backendId, activeRef, prevSig);
+            if (!activeSessionRunning) {
+              if (activeRef.sessionId) {
+                sessionChannels.setSessionChannel(saved.backendId, activeRef.sessionId, nextBinding);
+              } else if (activeRef.tabKey) {
+                sessionChannels.clearDraftTab(activeRef.tabKey);
               }
-              if (lowerSavedBackend === 'antigravity') {
-                const sw = await switchAntigravityCredentialSlot({
-                  targetAccountId: saved.id,
-                  ...(prevOwner ? { previousAccountId: prevOwner } : {}),
-                  secrets: platform.secrets,
-                  env: processEnv(),
-                });
-                if (sw.activated) lastActiveAntigravityAccountId = saved.id;
-              } else if (lowerSavedBackend === 'codebuddy') {
+            }
+            const nextChannels = setBackendChannelSetting(readBackendChannels(), saved.backendId, nextBinding);
+            if (managedSaved) {
+              managedSaved.boundProviderSignature = channelSignatureFor(saved.backendId, nextBinding);
+            }
+            await writeSetting(undefined, 'backendChannels', nextChannels);
+            if (perSessionSaved) {
+              if (lowerSavedBackend === 'codebuddy') {
                 const sw = await switchCodebuddyCredentialSlot({
                   targetAccountId: saved.id,
                   ...(prevOwner ? { previousAccountId: prevOwner } : {}),
@@ -5477,12 +5542,49 @@ export function createHarnessHostRuntime(
                 });
                 if (sw.activated) lastActiveCodebuddyAccountId = saved.id;
               }
-              if (wasActiveSaved) {
-                await activateBackend(saved.backendId, false);
-              } else {
-                pushBackends();
+              if (managedSaved) {
+                managedSaved.boundProviderSignature = boundProviderSignatureFor(saved.backendId);
+                if (!activeSessionRunning) {
+                  await managedSaved.backend.controller.onSessionChannelChanged?.(activeRef.sessionId);
+                }
               }
-            });
+            } else if (managedSaved || lowerSavedBackend === 'antigravity' || lowerSavedBackend === 'codebuddy') {
+              void enqueueBackendTransition(async () => {
+                const currentManaged = managedBackends.get(saved.backendId);
+                if (currentManaged && isBackendRunningTurn(currentManaged)) {
+                  await rollback(currentManaged);
+                  return;
+                }
+                const isStillActive = active?.backend.profile.id === saved.backendId || (!active && wasActiveSaved);
+                if (currentManaged) {
+                  await stopAndDeleteManagedBackend(saved.backendId);
+                }
+                if (lowerSavedBackend === 'antigravity') {
+                  const sw = await switchAntigravityCredentialSlot({
+                    targetAccountId: saved.id,
+                    ...(prevOwner ? { previousAccountId: prevOwner } : {}),
+                    secrets: platform.secrets,
+                    env: processEnv(),
+                  });
+                  if (sw.activated) lastActiveAntigravityAccountId = saved.id;
+                } else if (lowerSavedBackend === 'codebuddy') {
+                  const sw = await switchCodebuddyCredentialSlot({
+                    targetAccountId: saved.id,
+                    ...(prevOwner ? { previousAccountId: prevOwner } : {}),
+                    secrets: platform.secrets,
+                    env: processEnv(),
+                  });
+                  if (sw.activated) lastActiveCodebuddyAccountId = saved.id;
+                }
+                if (isStillActive) {
+                  await activateBackend(saved.backendId, false);
+                } else {
+                  pushBackends();
+                }
+              });
+            }
+          } else {
+            post({ type: 'toast', payload: { level: 'error', text: t('account.switchWhileRunning') } });
           }
         }
         if (payload.usageCookie !== undefined) {
@@ -5854,13 +5956,22 @@ export function createHarnessHostRuntime(
         if (isSessionScope) {
           // 修改当前会话/标签的渠道绑定，并同步持久化为该智能体的默认渠道（下次新建会话或退出重进后默认选中上次使用的账号）；
           // 其他已提交的历史会话已在 sessionChannels 中保存各自快照，不会受影响。
+          const existingManaged = managedBackends.get(backendId);
+          const prevSig = existingManaged?.boundProviderSignature;
+          const rollback = captureChannelRollback(
+            backendId,
+            {
+              ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+              ...(targetTabKey ? { tabKey: targetTabKey } : {}),
+            },
+            prevSig,
+          );
           if (targetSessionId) {
             sessionChannels.setSessionChannel(backendId, targetSessionId, nextBinding);
           } else if (targetTabKey) {
             sessionChannels.setDraftTabChannel(targetTabKey, backendId, nextBinding);
           }
           const nextChannels = setBackendChannelSetting(readBackendChannels(), backendId, nextBinding);
-          const existingManaged = managedBackends.get(backendId);
           if (existingManaged) {
             // 提前同步签名，避免写入 backendChannels 触发 onDidChangeConfiguration 导致二次重启
             existingManaged.boundProviderSignature = channelSignatureFor(backendId, nextBinding);
@@ -5897,7 +6008,13 @@ export function createHarnessHostRuntime(
             pushBackends();
             if (existingManaged || needsSlotSwitch) {
               void enqueueBackendTransition(async () => {
-                if (managedBackends.has(backendId)) {
+                const currentManaged = managedBackends.get(backendId);
+                if (currentManaged && isBackendRunningTurn(currentManaged)) {
+                  await rollback(currentManaged);
+                  return;
+                }
+                const isStillActive = active?.backend.profile.id === backendId || (!active && wasActiveBackend);
+                if (currentManaged) {
                   await stopAndDeleteManagedBackend(backendId);
                 }
                 if (nextBinding.mode === 'official' && lowerBackend === 'antigravity') {
@@ -5910,7 +6027,7 @@ export function createHarnessHostRuntime(
                   });
                   if (sw.activated) lastActiveAntigravityAccountId = targetAccountId;
                 }
-                if (wasActiveBackend) {
+                if (isStillActive) {
                   await activateBackend(
                     backendId,
                     false,
@@ -5926,13 +6043,15 @@ export function createHarnessHostRuntime(
           // 设置页 / 命令面板切换：修改该智能体的全局默认渠道，并同步更新当前活动标签的渠道绑定，
           // 确保当前会话立即生效且退出重进后保持选中；其他已提交的历史会话仍保持各自独立绑定。
           const activeRef = activeSessionRefFor(backendId);
+          const existingManaged = managedBackends.get(backendId);
+          const prevSig = existingManaged?.boundProviderSignature;
+          const rollback = captureChannelRollback(backendId, activeRef, prevSig);
           if (activeRef.sessionId) {
             sessionChannels.setSessionChannel(backendId, activeRef.sessionId, nextBinding);
           } else if (activeRef.tabKey) {
             sessionChannels.clearDraftTab(activeRef.tabKey);
           }
           const nextChannels = setBackendChannelSetting(readBackendChannels(), backendId, nextBinding);
-          const existingManaged = managedBackends.get(backendId);
           if (existingManaged) {
             // 提前同步签名，避免 onDidChangeConfiguration 重复触发一次并行重启
             existingManaged.boundProviderSignature = channelSignatureFor(backendId, nextBinding);
@@ -5966,8 +6085,14 @@ export function createHarnessHostRuntime(
             }
           } else if (existingManaged || needsSlotSwitch) {
             void enqueueBackendTransition(async () => {
+              const currentManaged = managedBackends.get(backendId);
+              if (currentManaged && isBackendRunningTurn(currentManaged)) {
+                await rollback(currentManaged);
+                return;
+              }
+              const isStillActive = active?.backend.profile.id === backendId || (!active && wasActiveBackend);
               // 先彻底停止旧账号的底层进程，再切换磁盘凭据槽位，防止退出中的旧进程回写旧账号 token 覆盖新槽位
-              if (managedBackends.has(backendId)) {
+              if (currentManaged) {
                 await stopAndDeleteManagedBackend(backendId);
               }
               if (nextBinding.mode === 'official') {
@@ -5990,7 +6115,7 @@ export function createHarnessHostRuntime(
                   if (sw.activated) lastActiveCodebuddyAccountId = targetAccountId;
                 }
               }
-              if (wasActiveBackend) {
+              if (isStillActive) {
                 await activateBackend(
                   backendId,
                   false,
@@ -7868,6 +7993,7 @@ export function createHarnessHostRuntime(
       );
       managedBackends.clear();
       lastBackendRunning.clear();
+      runningSessionKeys.clear();
       notifiers.clear();
       active = undefined;
       await Promise.all([...stops, providerProxy.dispose()]);

@@ -122,7 +122,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
       <DialogContent className="sm:max-w-[400px]" data-testid="cloud-env-dialog">
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
           <DialogHeader className="gap-1">
-            <DialogTitle className="flex items-center gap-1.5 pr-6 text-[15px]">
+            <DialogTitle className="flex items-center gap-1.5 pr-6 text-heading">
               <CloudIcon className="size-4 shrink-0 text-accent-ink" />
               <span>{isEdit ? t('cloud.dialog.editTitle') : t('cloud.dialog.addTitle')}</span>
               <Popover>
@@ -146,13 +146,13 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
                   data-testid="cloud-env-guide-popover"
                 >
                   <div className="flex flex-col gap-3">
-                    <div className="text-[12.5px] leading-4 font-semibold text-ink">
+                    <div className="text-body-sm leading-4 font-semibold text-ink">
                       {t('cloud.dialog.guideToggle')}
                     </div>
 
                     <div className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11.5px] font-medium text-ink-2">
+                        <span className="text-caption font-medium text-ink-2">
                           {t('cloud.dialog.colabGuideTitle')}
                         </span>
                         <Button
@@ -170,14 +170,14 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
                           <span>{copiedKey === 'colab' ? t('cloud.dialog.copied') : t('cloud.dialog.copyCmd')}</span>
                         </Button>
                       </div>
-                      <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-[10.5px] leading-4 text-ink-2">
+                      <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-micro leading-4 text-ink-2">
                         {COLAB_BOOTSTRAP_CMD}
                       </pre>
                     </div>
 
                     <div className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11.5px] font-medium text-ink-2">
+                        <span className="text-caption font-medium text-ink-2">
                           {t('cloud.dialog.linuxGuideTitle')}
                         </span>
                         <Button
@@ -195,7 +195,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
                           <span>{copiedKey === 'linux' ? t('cloud.dialog.copied') : t('cloud.dialog.copyCmd')}</span>
                         </Button>
                       </div>
-                      <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-[10.5px] leading-4 text-ink-2">
+                      <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-micro leading-4 text-ink-2">
                         {LINUX_BOOTSTRAP_CMD}
                       </pre>
                     </div>
@@ -203,14 +203,14 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
                 </PopoverContent>
               </Popover>
             </DialogTitle>
-            <DialogDescription className="text-[12px] text-ink-3">
+            <DialogDescription className="text-body-sm text-ink-3">
               {t('cloud.dialog.desc')}
             </DialogDescription>
           </DialogHeader>
 
           <div className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="cloud-env-endpoint" className="text-[12px] text-ink-2">
+              <Label htmlFor="cloud-env-endpoint" className="text-body-sm text-ink-2">
                 {t('cloud.dialog.endpointLabel')}
               </Label>
               <Input
@@ -223,7 +223,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
                 autoFocus
               />
               {codeDetected ? (
-                <span className="inline-flex items-center gap-1 text-[11px] text-ok">
+                <span className="inline-flex items-center gap-1 text-caption text-ok">
                   <CheckIcon className="size-3 shrink-0" />
                   <span>{t('cloud.dialog.codeDetected')}</span>
                 </span>
@@ -232,7 +232,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
 
             {showManualCode ? (
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="cloud-env-code" className="text-[12px] text-ink-2">
+                <Label htmlFor="cloud-env-code" className="text-body-sm text-ink-2">
                   {t('cloud.dialog.codeLabel')}
                 </Label>
                 <Input
@@ -248,7 +248,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="cloud-env-name" className="text-[12px] text-ink-2">
+                <Label htmlFor="cloud-env-name" className="text-body-sm text-ink-2">
                   {t('cloud.dialog.nameLabel')}
                 </Label>
                 <Input
@@ -262,7 +262,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="cloud-env-provider" className="text-[12px] text-ink-2">
+                <Label htmlFor="cloud-env-provider" className="text-body-sm text-ink-2">
                   {t('cloud.dialog.providerLabel')}
                 </Label>
                 <Select

@@ -61,10 +61,10 @@ export function SubagentRow({ item }: { item: Activity }) {
   return (
     <div
       className={cn(
-        'subagent self-stretch overflow-hidden bg-surface shadow-card transition-[border-radius,background-color] duration-300 hover:bg-inset',
+        'subagent animate-fade-up-lg self-stretch overflow-hidden bg-surface shadow-card transition-[border-radius,background-color] duration-300 hover:bg-inset',
         `subagent--${sub.state}`,
       )}
-      style={{ borderRadius: open ? 14 : 22, animation: 'fade-up 320ms cubic-bezier(0.23,1,0.32,1) both' }}
+      style={{ borderRadius: open ? 14 : 22 }}
       data-testid="subagent"
     >
       <button
@@ -87,9 +87,9 @@ export function SubagentRow({ item }: { item: Activity }) {
             </span>
           )}
         </span>
-        <span className="subagent__kind shrink-0 text-[12px] text-ink-3">{t('subagent.label')}</span>
-        <span className="subagent__label min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{item.label}</span>
-        {duration ? <span className="subagent__time shrink-0 font-mono text-[11.5px] text-ink-3 tabular-nums">{duration}</span> : null}
+        <span className="subagent__kind shrink-0 text-body-sm text-ink-3">{t('subagent.label')}</span>
+        <span className="subagent__label min-w-0 flex-1 truncate text-body font-medium text-ink">{item.label}</span>
+        {duration ? <span className="subagent__time shrink-0 font-mono text-caption text-ink-3 tabular-nums">{duration}</span> : null}
         <span className="subagent__status shrink-0">
           {running ? (
             <ValuePill tone="accent">
@@ -117,20 +117,20 @@ export function SubagentRow({ item }: { item: Activity }) {
               <div className="flex min-w-0 flex-col gap-2.5">
                 {sub.prompt ? (
                   <section className="subagent__section">
-                    <div className="subagent__heading mb-1 text-[11.5px] font-medium text-ink-3">{t('subagent.task')}</div>
-                    <div className="subagent__prompt max-h-36 overflow-auto rounded-control bg-field px-2.5 py-1.5 text-[12px] whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+                    <div className="subagent__heading mb-1 text-caption font-medium text-ink-3">{t('subagent.task')}</div>
+                    <div className="subagent__prompt max-h-36 overflow-auto rounded-control bg-field px-2.5 py-1.5 text-body-sm whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
                       {sub.prompt}
                     </div>
                   </section>
                 ) : null}
                 <section className="subagent__section">
-                  <div className="subagent__heading mb-1 text-[11.5px] font-medium text-ink-3">{t('subagent.result')}</div>
+                  <div className="subagent__heading mb-1 text-caption font-medium text-ink-3">{t('subagent.result')}</div>
                   {sub.result ? (
                     <div className="subagent__result max-h-80 overflow-auto rounded-control bg-inset/60 p-2.5 shadow-hairline">
                       <Markdown text={sub.result} />
                     </div>
                   ) : (
-                    <div className="subagent__pending text-[12px] text-ink-3">{running ? t('subagent.waiting') : t('subagent.noResult')}</div>
+                    <div className="subagent__pending text-body-sm text-ink-3">{running ? t('subagent.waiting') : t('subagent.noResult')}</div>
                   )}
                 </section>
                 {sub.childId ? (

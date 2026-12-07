@@ -62,6 +62,7 @@
         "react/rules-of-hooks": "error",
         "harness-deck/no-uppercase-ui-import": "error",
         "harness-deck/no-iconify-root-import": "error",
+        "harness-deck/no-undefined-semantic-color": "error",
         "eslint/no-restricted-imports": [
           "error",
           {

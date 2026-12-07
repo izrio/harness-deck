@@ -321,9 +321,9 @@ function ConsoleValueNode({
       {expanded ? (
         <div className="mt-0.5 ml-3 border-l border-line/60 pl-2">
           {loading ? (
-            <div className="text-[10.5px] text-ink-3 italic">{t('wb.browser.consoleLoadingProps')}</div>
+            <div className="text-micro text-ink-3 italic">{t('wb.browser.consoleLoadingProps')}</div>
           ) : loadedObj?.error && !props ? (
-            <div className="text-[10.5px] text-red">{loadedObj.error}</div>
+            <div className="text-micro text-red">{loadedObj.error}</div>
           ) : props && props.length > 0 ? (
             <div className="flex flex-col gap-0.5">
               {props.map((prop, index) => (
@@ -347,7 +347,7 @@ function ConsoleValueNode({
               ))}
             </div>
           ) : (
-            <div className="text-[10.5px] text-ink-3 italic">{'{}'}</div>
+            <div className="text-micro text-ink-3 italic">{'{}'}</div>
           )}
         </div>
       ) : null}
@@ -776,7 +776,7 @@ export function BrowserConsole({
               placeholder={t('wb.browser.consoleFilterPlaceholder')}
               aria-label={t('wb.browser.consoleFilterPlaceholder')}
               className={cn(
-                'bg-surface/85 pl-6 font-mono text-[11px]',
+                'bg-surface/85 pl-6 font-mono text-caption',
                 filterQuery && 'pr-6',
                 parsedFilter.regexError && 'border-red focus-visible:ring-red/40',
               )}
@@ -819,7 +819,7 @@ export function BrowserConsole({
                 size="xs"
                 data-testid="console-level-trigger"
                 aria-label={t('wb.browser.consoleLevels')}
-                className="shrink-0 gap-1 px-1.5 text-[11px] text-ink-2 hover:bg-hover hover:text-ink"
+                className="shrink-0 gap-1 px-1.5 text-caption text-ink-2 hover:bg-hover hover:text-ink"
               >
                 <span className="truncate">{levelSummaryLabel}</span>
                 <ChevronDownIcon className="size-3 text-ink-3" />
@@ -827,7 +827,7 @@ export function BrowserConsole({
             </PopoverTrigger>
             <PopoverContent align="start" sideOffset={4} className="w-48 p-2">
               <div className="mb-1.5 flex items-center justify-between border-b border-line/60 pb-1">
-                <span className="text-[11px] font-semibold text-ink">{t('wb.browser.consoleLevels')}</span>
+                <span className="text-caption font-semibold text-ink">{t('wb.browser.consoleLevels')}</span>
                 <div className="flex items-center gap-1">
                   <Button
                     type="button"
@@ -835,7 +835,7 @@ export function BrowserConsole({
                     size="xs"
                     data-testid="console-level-preset-default"
                     onClick={() => setLevels(DEFAULT_LEVELS)}
-                    className="px-1 text-[10px] text-ink-3 hover:text-ink"
+                    className="px-1 text-micro text-ink-3 hover:text-ink"
                   >
                     {t('wb.browser.consoleLevelsDefault')}
                   </Button>
@@ -845,7 +845,7 @@ export function BrowserConsole({
                     size="xs"
                     data-testid="console-level-preset-all"
                     onClick={() => setLevels(ALL_LEVELS)}
-                    className="px-1 text-[10px] text-ink-3 hover:text-ink"
+                    className="px-1 text-micro text-ink-3 hover:text-ink"
                   >
                     {t('wb.browser.consoleAll')}
                   </Button>
@@ -858,7 +858,7 @@ export function BrowserConsole({
                   ['info', 'wb.browser.consoleLevelInfo', 'text-accent-ink'],
                   ['verbose', 'wb.browser.consoleLevelVerbose', 'text-ink-3'],
                 ] as const).map(([key, labelKey, tone]) => (
-                  <Label key={key} className="flex cursor-pointer items-center gap-2 text-[11.5px] font-normal text-ink">
+                  <Label key={key} className="flex cursor-pointer items-center gap-2 text-caption font-normal text-ink">
                     <Checkbox
                       data-testid={`console-level-check-${key}`}
                       checked={levels[key]}
@@ -884,7 +884,7 @@ export function BrowserConsole({
               onClick={isolateErrorLevel}
               title={t('wb.browser.consoleLevelError')}
               className={cn(
-                'gap-1 px-1.5 font-mono text-[10.5px] text-red tabular-nums hover:bg-red-tint/70',
+                'gap-1 px-1.5 font-mono text-micro text-red tabular-nums hover:bg-red-tint/70',
                 levels.error && !levels.warn && !levels.info && !levels.verbose && 'bg-red-tint',
               )}
             >
@@ -902,7 +902,7 @@ export function BrowserConsole({
               onClick={isolateWarnLevel}
               title={t('wb.browser.consoleLevelWarn')}
               className={cn(
-                'gap-1 px-1.5 font-mono text-[10.5px] text-orange tabular-nums hover:bg-orange-tint/70',
+                'gap-1 px-1.5 font-mono text-micro text-orange tabular-nums hover:bg-orange-tint/70',
                 levels.warn && !levels.error && !levels.info && !levels.verbose && 'bg-orange-tint',
               )}
             >
@@ -926,11 +926,11 @@ export function BrowserConsole({
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" sideOffset={4} className="w-56 p-2.5">
-              <div className="mb-2 border-b border-line/60 pb-1 text-[11px] font-semibold text-ink">
+              <div className="mb-2 border-b border-line/60 pb-1 text-caption font-semibold text-ink">
                 {t('wb.browser.consoleSettings')}
               </div>
               <div className="flex flex-col gap-2">
-                <Label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-normal text-ink">
+                <Label className="flex cursor-pointer items-center gap-2 text-caption font-normal text-ink">
                   <Checkbox
                     data-testid="console-setting-preserve"
                     checked={preserveLog}
@@ -944,7 +944,7 @@ export function BrowserConsole({
                   />
                   <span>{t('wb.browser.consolePreserveLog')}</span>
                 </Label>
-                <Label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-normal text-ink">
+                <Label className="flex cursor-pointer items-center gap-2 text-caption font-normal text-ink">
                   <Checkbox
                     data-testid="console-setting-timestamps"
                     checked={showTimestamps}
@@ -952,7 +952,7 @@ export function BrowserConsole({
                   />
                   <span>{t('wb.browser.consoleTimestamps')}</span>
                 </Label>
-                <Label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-normal text-ink">
+                <Label className="flex cursor-pointer items-center gap-2 text-caption font-normal text-ink">
                   <Checkbox
                     data-testid="console-setting-group-similar"
                     checked={groupSimilar}
@@ -968,7 +968,7 @@ export function BrowserConsole({
 
       {/* 已隐藏来源恢复条 */}
       {hiddenSources.length > 0 ? (
-        <div className="flex shrink-0 items-center justify-between border-b border-line/50 bg-inset/60 px-2 py-0.5 text-[10.5px] text-ink-3">
+        <div className="flex shrink-0 items-center justify-between border-b border-line/50 bg-inset/60 px-2 py-0.5 text-micro text-ink-3">
           <button
             type="button"
             onClick={() => setHiddenSources([])}
@@ -982,13 +982,13 @@ export function BrowserConsole({
       {/* 日志流主区域 */}
       <div ref={scrollContainerRef} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <ScrollArea className="min-h-0 flex-1">
-          <div className="font-mono text-[11px] leading-[18px]">
+          <div className="font-mono text-caption leading-[18px]">
             {logs.length === 0 ? (
-              <div className="py-6 text-center font-sans text-[11.5px] text-ink-3">
+              <div className="py-6 text-center font-sans text-caption text-ink-3">
                 {t('wb.browser.consoleEmpty')}
               </div>
             ) : displayRows.length === 0 ? (
-              <div className="py-6 text-center font-sans text-[11.5px] text-ink-3">
+              <div className="py-6 text-center font-sans text-caption text-ink-3">
                 {t('wb.browser.consoleNoMatch')}
               </div>
             ) : (
@@ -1075,7 +1075,7 @@ export function BrowserConsole({
                               <span
                                 data-testid="console-repeat-badge"
                                 className={cn(
-                                  'inline-flex min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold leading-3.5 tabular-nums',
+                                  'inline-flex min-w-4 items-center justify-center rounded-full px-1 text-micro font-semibold leading-3.5 tabular-nums',
                                   entry.level === 'error'
                                     ? 'bg-red text-white'
                                     : entry.level === 'warn'
@@ -1090,7 +1090,7 @@ export function BrowserConsole({
                             {showTimestamps ? (
                               <span
                                 data-testid="console-timestamp"
-                                className="text-[10px] text-ink-3 tabular-nums"
+                                className="text-micro text-ink-3 tabular-nums"
                               >
                                 {formatTimestamp(entry.timestamp)}
                               </span>
@@ -1141,7 +1141,7 @@ export function BrowserConsole({
                                 type="button"
                                 title={sourceTitle}
                                 onClick={() => copyEntryText(entry.id, sourceTitle ?? sourceShort)}
-                                className="max-w-36 truncate text-[10px] text-ink-3 underline-offset-2 hover:text-ink hover:underline tabular-nums"
+                                className="max-w-36 truncate text-micro text-ink-3 underline-offset-2 hover:text-ink hover:underline tabular-nums"
                               >
                                 {sourceShort}
                               </button>
@@ -1170,11 +1170,11 @@ export function BrowserConsole({
                             data-testid={`console-table-${entry.id}`}
                             className="mt-1 ml-4 overflow-hidden rounded-md border border-line/70 bg-surface/85"
                           >
-                            <Table className="text-[10.5px]">
+                            <Table className="text-micro">
                               <TableHeader>
                                 <TableRow className="border-line/70 hover:bg-transparent">
                                   {entry.table.columns.map((col) => (
-                                    <TableHead key={col} className="h-6 px-2 py-0.5 text-[10.5px] font-semibold text-ink-2">
+                                    <TableHead key={col} className="h-6 px-2 py-0.5 text-micro font-semibold text-ink-2">
                                       {col}
                                     </TableHead>
                                   ))}
@@ -1184,7 +1184,7 @@ export function BrowserConsole({
                                 {entry.table.rows.map((row, rIdx) => (
                                   <TableRow key={rIdx} className="border-line/50">
                                     {entry.table!.columns.map((col) => (
-                                      <TableCell key={col} className="px-2 py-0.5 font-mono text-[10.5px] text-ink">
+                                      <TableCell key={col} className="px-2 py-0.5 font-mono text-micro text-ink">
                                         {row[col] ?? ''}
                                       </TableCell>
                                     ))}
@@ -1199,12 +1199,12 @@ export function BrowserConsole({
                         {hasStack && stackExpanded ? (
                           <div
                             data-testid={`console-stack-${entry.id}`}
-                            className="mt-1 ml-4 space-y-0.5 border-l border-line/60 pl-2 text-[10.5px] text-ink-2"
+                            className="mt-1 ml-4 space-y-0.5 border-l border-line/60 pl-2 text-micro text-ink-2"
                           >
                             {entry.stackTrace!.map((frame, fIdx) => (
                               <div key={fIdx} className="flex items-baseline justify-between gap-2">
                                 <span className="truncate">{frame.functionName || '(anonymous)'}</span>
-                                <span className="shrink-0 text-[10px] text-ink-3 tabular-nums">
+                                <span className="shrink-0 text-micro text-ink-3 tabular-nums">
                                   {shortSourceLabel(frame)}
                                 </span>
                               </div>
@@ -1294,7 +1294,7 @@ export function BrowserConsole({
                   acceptCompletion(item);
                 }}
                 className={cn(
-                  'flex w-full items-center rounded px-2 py-0.5 text-left font-mono text-[11px] transition-colors',
+                  'flex w-full items-center rounded px-2 py-0.5 text-left font-mono text-caption transition-colors',
                   idx === completionIdx ? 'bg-accent-tint font-medium text-accent-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
                 )}
               >
@@ -1316,7 +1316,7 @@ export function BrowserConsole({
             placeholder={t('wb.browser.consoleInputPlaceholder')}
             title={t('wb.browser.consoleEvalHint')}
             disabled={!running || readOnly}
-            className="min-w-0 flex-1 resize-none border-0 bg-transparent py-0.5 font-mono text-[11px] leading-[18px] text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-w-0 flex-1 resize-none border-0 bg-transparent py-0.5 font-mono text-caption leading-[18px] text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed disabled:opacity-50"
           />
           {selectedElement ? (
             <Button
@@ -1327,7 +1327,7 @@ export function BrowserConsole({
               title={selectedElement.selector}
               disabled={!running || readOnly}
               onClick={toggleDollarZero}
-              className="shrink-0 bg-accent-tint/60 px-1.5 font-mono text-[10px] text-accent-ink hover:bg-accent-tint"
+              className="shrink-0 bg-accent-tint/60 px-1.5 font-mono text-micro text-accent-ink hover:bg-accent-tint"
             >
               $0 = &lt;{selectedElement.label}&gt;
             </Button>

@@ -169,7 +169,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
       className="mermaid-block code-block my-2.5 w-full overflow-hidden rounded-xl border border-line bg-inset/70 dark:bg-surface"
       data-testid="mermaid-block"
     >
-      <div className="flex h-8 items-center gap-1.5 border-b border-line/70 px-3 text-[12px]">
+      <div className="flex h-ctl-sm items-center gap-1.5 border-b border-line/70 px-3 text-body-sm">
         <span className="inline-flex min-w-0 items-center gap-2 text-ink">
           <NetworkIcon className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.8} />
           <span className="truncate font-mono leading-none text-ink-2">mermaid</span>
@@ -246,7 +246,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
 
       {hasError && mode === 'diagram' ? (
         <div
-          className="flex items-center gap-2 border-b border-line/70 bg-red-tint/70 px-3 py-1.5 text-[12px] text-red"
+          className="flex items-center gap-2 border-b border-line/70 bg-red-tint/70 px-3 py-1.5 text-body-sm text-red"
           role="status"
           data-testid="mermaid-error"
         >
@@ -288,7 +288,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
         </div>
       ) : (
         <div
-          className="flex items-center gap-2 bg-canvas/70 px-4 py-5 text-[12.5px] text-ink-3"
+          className="flex items-center gap-2 bg-canvas/70 px-4 py-5 text-body-sm text-ink-3"
           data-testid="mermaid-loading"
         >
           {loading ? <SpinnerIcon className="size-3.5 shrink-0" /> : null}

@@ -45,8 +45,8 @@ export function MarkdownPreviewModal() {
         </Button>
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <FileTypeIcon path={preview.path} className="size-3.5 shrink-0" />
-          <span className="truncate text-[13px] font-semibold text-ink">{preview.title}</span>
-          <ValuePill className="hidden truncate font-mono text-[10.5px] sm:inline-flex">{preview.path}</ValuePill>
+          <span className="truncate text-body font-semibold text-ink">{preview.title}</span>
+          <ValuePill className="hidden truncate font-mono text-micro sm:inline-flex">{preview.path}</ValuePill>
         </div>
         {clientSurface !== 'mobile-web' ? (
           <Button
@@ -64,12 +64,12 @@ export function MarkdownPreviewModal() {
       <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4">
         <div className="mx-auto w-full max-w-[var(--content-width)] rounded-card bg-surface p-4 shadow-card">
           {preview.loading ? (
-            <div className="flex items-center gap-2 py-6 text-[13px] text-ink-3">
+            <div className="flex items-center gap-2 py-6 text-body text-ink-3">
               <SpinnerIcon className="size-4" />
               <span>{t('thread.loading')}</span>
             </div>
           ) : preview.error ? (
-            <div className="py-4 text-[13px] text-red">{preview.error}</div>
+            <div className="py-4 text-body text-red">{preview.error}</div>
           ) : (
             <Markdown text={preview.content ?? ''} />
           )}

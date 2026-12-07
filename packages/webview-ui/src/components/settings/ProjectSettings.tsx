@@ -168,7 +168,7 @@ export function ProjectSettings() {
         }
       >
         {projects.recent.length === 0 ? (
-          <div className="px-4 py-10 text-center text-[12px] text-ink-3" data-testid="projects-empty">
+          <div className="px-4 py-10 text-center text-body-sm text-ink-3" data-testid="projects-empty">
             {t('settings.projects.empty')}
           </div>
         ) : (
@@ -201,19 +201,19 @@ export function ProjectSettings() {
                       <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span
                           className={cn(
-                            'truncate text-[13px] leading-5 transition-colors',
+                            'truncate text-body leading-5 transition-colors',
                             selected ? 'font-semibold text-ink' : 'font-medium text-ink-2 group-hover:text-ink',
                           )}
                         >
                           {project.name}
                         </span>
                         {project.isCurrent ? (
-                          <span className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-[10.5px] leading-4 font-medium text-ink-2 dark:bg-page/55">
+                          <span className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro leading-4 font-medium text-ink-2 dark:bg-page/55">
                             {t('settings.projects.current')}
                           </span>
                         ) : null}
                       </span>
-                      <span className="mt-0.5 block truncate font-mono text-[11.5px] leading-4 text-ink-3">
+                      <span className="mt-0.5 block truncate font-mono text-caption leading-4 text-ink-3">
                         {project.path}
                       </span>
                     </span>
@@ -241,7 +241,7 @@ export function ProjectSettings() {
                           {!project.isCurrent ? (
                             <>
                               <DropdownMenuItem
-                                className="gap-2 text-[12.5px]"
+                                className="gap-2 text-body-sm"
                                 data-testid={`project-open-${index}`}
                                 onSelect={() => postToHost({ type: 'openProject', payload: { path: project.path } })}
                               >
@@ -253,7 +253,7 @@ export function ProjectSettings() {
                           ) : null}
                           <DropdownMenuItem
                             variant="destructive"
-                            className="gap-2 text-[12.5px]"
+                            className="gap-2 text-body-sm"
                             data-testid={`project-remove-${index}`}
                             onSelect={() => postToHost({ type: 'removeRecentProject', payload: { path: project.path } })}
                           >
@@ -306,7 +306,7 @@ export function ProjectSettings() {
           }
         >
           {cloudEnvironments.length === 0 ? (
-            <div className="px-4 py-10 text-center text-[12px] text-ink-3" data-testid="settings-cloud-empty">
+            <div className="px-4 py-10 text-center text-body-sm text-ink-3" data-testid="settings-cloud-empty">
               {t('settings.projects.cloudEmpty')}
             </div>
           ) : (
@@ -347,18 +347,18 @@ export function ProjectSettings() {
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="truncate text-[13px] leading-5 font-medium text-ink">
+                        <span className="truncate text-body leading-5 font-medium text-ink">
                           {env.remoteProjectName ? `${env.name} · ${env.remoteProjectName}` : env.name}
                         </span>
-                        <span className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-[10.5px] leading-4 font-medium text-ink-2 dark:bg-page/55">
+                        <span className="inline-flex items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro leading-4 font-medium text-ink-2 dark:bg-page/55">
                           {cloudStatusLabel(env.status)}
                         </span>
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-[11.5px] leading-4 text-ink-3">
+                      <div className="mt-0.5 truncate font-mono text-caption leading-4 text-ink-3">
                         {env.remoteProjectPath ? `${env.remoteProjectPath} · ${env.endpointUrl}` : env.endpointUrl}
                       </div>
                       {env.error ? (
-                        <div className="mt-0.5 truncate text-[11px] leading-4 text-err">{env.error}</div>
+                        <div className="mt-0.5 truncate text-caption leading-4 text-err">{env.error}</div>
                       ) : null}
                     </div>
 
@@ -407,7 +407,7 @@ export function ProjectSettings() {
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="min-w-36">
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               onSelect={() => {
                                 setEditingCloudEnv(env);
                                 setCloudDialogOpen(true);
@@ -419,7 +419,7 @@ export function ProjectSettings() {
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant="destructive"
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               onSelect={() => postToHost({ type: 'removeCloudEnvironment', payload: { id: env.id } })}
                             >
                               <TrashIcon className="size-3.5" />
@@ -494,11 +494,11 @@ export function ProjectSettings() {
         >
           <div className="flex flex-col divide-y divide-line/55 px-4">
             <label className="flex flex-col gap-2 py-4">
-              <span className="text-[13px] leading-5 font-medium text-ink">{t('settings.projects.copyFiles')}</span>
+              <span className="text-body leading-5 font-medium text-ink">{t('settings.projects.copyFiles')}</span>
               <Textarea
                 data-testid="project-copy-files"
                 rows={2}
-                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-[12px] leading-relaxed shadow-none dark:bg-page/45"
+                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
                 disabled={isMobileRemote}
                 value={copyFilesText}
                 placeholder={t('settings.projects.copyFilesPlaceholder')}
@@ -507,11 +507,11 @@ export function ProjectSettings() {
             </label>
 
             <label className="flex flex-col gap-2 py-4">
-              <span className="text-[13px] leading-5 font-medium text-ink">{t('settings.projects.setupCommands')}</span>
+              <span className="text-body leading-5 font-medium text-ink">{t('settings.projects.setupCommands')}</span>
               <Textarea
                 data-testid="project-setup-commands"
                 rows={2}
-                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-[12px] leading-relaxed shadow-none dark:bg-page/45"
+                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
                 disabled={isMobileRemote}
                 value={setupText}
                 placeholder={t('settings.projects.setupCommandsPlaceholder')}
@@ -520,11 +520,11 @@ export function ProjectSettings() {
             </label>
 
             <label className="flex flex-col gap-2 py-4">
-              <span className="text-[13px] leading-5 font-medium text-ink">{t('settings.projects.verifyCommands')}</span>
+              <span className="text-body leading-5 font-medium text-ink">{t('settings.projects.verifyCommands')}</span>
               <Textarea
                 data-testid="project-verify-commands"
                 rows={2}
-                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-[12px] leading-relaxed shadow-none dark:bg-page/45"
+                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
                 disabled={isMobileRemote}
                 value={verifyText}
                 placeholder={t('settings.projects.verifyCommandsPlaceholder')}
@@ -534,14 +534,14 @@ export function ProjectSettings() {
 
             {!isMobileRemote ? (
               <div className="flex items-center justify-between gap-4 py-3.5">
-                <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-3">
+                <div className="flex min-w-0 items-center gap-2 text-body-sm text-ink-3">
                   {justSaved ? (
                     <span className="inline-flex items-center gap-1.5 text-green">
                       <CheckIcon className="size-3.5 shrink-0" />
                       <span>{t('settings.projects.saved')}</span>
                     </span>
                   ) : activeProject ? (
-                    <span className="truncate font-mono text-[11.5px]">{activeProject.name}</span>
+                    <span className="truncate font-mono text-caption">{activeProject.name}</span>
                   ) : null}
                 </div>
                 <Button type="button" size="sm" data-testid="project-save-btn" onClick={saveConfig}>

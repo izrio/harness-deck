@@ -149,13 +149,12 @@ function ApprovalCard({ item }: { item: Of<'approval'> }) {
     );
   return (
     <section
-      className="interaction interaction--approval overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
+      className="interaction interaction--approval animate-fade-up-lg overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
       aria-label={t('approval.label')}
       data-testid="approval-card"
-      style={{ animation: 'fade-up 340ms cubic-bezier(0.23,1,0.32,1) both' }}
     >
       <div className="primitive-card-pad flex flex-col gap-2.5">
-        <header className="interaction__header flex items-center gap-2 text-[14px] font-medium text-ink">
+        <header className="interaction__header flex items-center gap-2 text-heading-sm font-medium text-ink">
           <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-orange-tint text-orange">
             {approvalIcon}
           </span>
@@ -169,16 +168,16 @@ function ApprovalCard({ item }: { item: Of<'approval'> }) {
         {item.subjectKind === 'file' && item.subject ? (
           <button
             type="button"
-            className="self-start rounded-chip bg-field px-2 py-1 font-mono text-[12px] text-accent-ink shadow-hairline hover:underline [overflow-wrap:anywhere]"
+            className="self-start rounded-chip bg-field px-2 py-1 font-mono text-body-sm text-accent-ink shadow-hairline hover:underline [overflow-wrap:anywhere]"
             onClick={() => postToHost({ type: 'openFile', payload: { path: item.subject ?? '' } })}
           >
             {item.subject}
           </button>
         ) : null}
-        {item.reason && item.reason !== item.subject ? <p className="interaction__reason m-0 text-[13px] text-ink">{item.reason}</p> : null}
-        {showApprovalHint ? <p className="m-0 text-[12px] text-ink-2">{t('approval.hint')}</p> : null}
+        {item.reason && item.reason !== item.subject ? <p className="interaction__reason m-0 text-body text-ink">{item.reason}</p> : null}
+        {showApprovalHint ? <p className="m-0 text-body-sm text-ink-2">{t('approval.hint')}</p> : null}
         {blocked ? (
-          <div className="flex flex-wrap items-center gap-2 rounded-control bg-orange-tint px-2.5 py-2 text-[12px] text-orange shadow-[0_0_0_1px_color-mix(in_srgb,var(--orange)_28%,transparent)]" role="alert">
+          <div className="flex flex-wrap items-center gap-2 rounded-control bg-orange-tint px-2.5 py-2 text-body-sm text-orange shadow-[0_0_0_1px_color-mix(in_srgb,var(--orange)_28%,transparent)]" role="alert">
             <span>{t('approval.dirty', item.dirtyFiles.join(', '))}</span>
             <button type="button" className="inline-flex items-center gap-1 font-medium text-accent-ink hover:underline" onClick={() => postToHost({ type: 'saveAll', payload: {} })}>
               <SaveIcon className="size-3.5" />
@@ -228,13 +227,12 @@ function PlanReviewCard({ id, question }: { id: string; question: QuestionView }
   const keep = intent.keepPlanning ?? question.options.find((o) => o.label !== intent.approve)?.label ?? t('plan.keep');
   return (
     <section
-      className="interaction overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
+      className="interaction animate-fade-up-lg overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
       aria-label={t('plan.label')}
       data-testid="plan-review-card"
-      style={{ animation: 'fade-up 340ms var(--ease-out-strong) both' }}
     >
       <div className="primitive-card-pad flex flex-col gap-2.5">
-        <header className="flex items-center gap-2 text-[14px] font-medium text-ink">
+        <header className="flex items-center gap-2 text-heading-sm font-medium text-ink">
           <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-accent-tint text-accent-ink">
             <PlanIcon className="size-3.5" />
           </span>
@@ -247,7 +245,7 @@ function PlanReviewCard({ id, question }: { id: string; question: QuestionView }
         ) : null}
         {feedback !== undefined ? (
           <Textarea
-            className="resize-y text-[13px]"
+            className="resize-y text-body"
             rows={3}
             autoFocus
             value={feedback}
@@ -379,17 +377,16 @@ function QuestionCard({ item }: { item: Of<'question'> }) {
 
   return (
     <section
-      className="interaction interaction--question overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
+      className="interaction interaction--question animate-fade-up-lg overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
       aria-label={t('question.label')}
       data-testid="question-card"
-      style={{ animation: 'fade-up 340ms cubic-bezier(0.23,1,0.32,1) both' }}
     >
       <div className="primitive-card-pad">
-        <header className="interaction__header question-card__header mb-2 flex items-center gap-2 text-[12.5px] font-medium text-ink-2">
+        <header className="interaction__header question-card__header mb-2 flex items-center gap-2 text-body-sm font-medium text-ink-2">
           <QuestionIcon className="size-3.5 shrink-0 text-accent-ink" />
           <span className="question-card__title min-w-0 flex-1">{t('question.title')}</span>
           {total > 1 ? (
-            <span className="question-card__count inline-flex items-center text-[12px] font-medium text-ink-3 tabular-nums" data-testid="question-step">
+            <span className="question-card__count inline-flex items-center text-body-sm font-medium text-ink-3 tabular-nums" data-testid="question-step">
               <RollingDigits value={t('question.step', index + 1, total)} />
             </span>
           ) : null}
@@ -418,13 +415,13 @@ function QuestionCard({ item }: { item: Of<'question'> }) {
             ))}
           </div>
         ) : null}
-        <fieldset key={q.id} className="question m-0 min-w-0 border-0 p-0" disabled={sent !== undefined} style={{ animation: 'fade-in 200ms ease-out both' }}>
+        <fieldset key={q.id} className="question animate-fade-in-slow m-0 min-w-0 border-0 p-0" disabled={sent !== undefined}>
           <legend className="question__title mb-2 flex flex-wrap items-baseline gap-1.5 p-0">
-            {q.header ? <ValuePill className="question__header text-[11px]">{q.header}</ValuePill> : null}
-            <span className="question__text text-[14px] font-medium text-ink">{q.question}</span>
+            {q.header ? <ValuePill className="question__header text-caption">{q.header}</ValuePill> : null}
+            <span className="question__text text-heading-sm font-medium text-ink">{q.question}</span>
           </legend>
-          {q.detail ? <p className="question__detail mt-0 mb-2 text-[12.5px] text-ink-2">{q.detail}</p> : null}
-          {q.multiSelect ? <p className="question__mode mt-0 mb-1.5 text-[11.5px] text-ink-3">{t('question.multi')}</p> : null}
+          {q.detail ? <p className="question__detail mt-0 mb-2 text-body-sm text-ink-2">{q.detail}</p> : null}
+          {q.multiSelect ? <p className="question__mode mt-0 mb-1.5 text-caption text-ink-3">{t('question.multi')}</p> : null}
           {q.options.length > 0 ? (
             <GlideMenu className="question__options mb-1 flex flex-col gap-1" highlightClassName="inset-x-0 rounded-control bg-hover">
               <div role={q.multiSelect ? 'group' : 'radiogroup'} className="flex flex-col gap-1">
@@ -446,7 +443,7 @@ function QuestionCard({ item }: { item: Of<'question'> }) {
                       <span
                         className={cn(
                           'question__mark flex size-4 shrink-0 items-center justify-center transition-colors duration-200',
-                          q.multiSelect ? 'question__mark--box rounded-[5px]' : 'rounded-full',
+                          q.multiSelect ? 'question__mark--box rounded-tight' : 'rounded-full',
                           active ? 'bg-ink text-canvas' : 'text-transparent shadow-[inset_0_0_0_1.5px_var(--line-strong)]',
                         )}
                         aria-hidden
@@ -458,10 +455,10 @@ function QuestionCard({ item }: { item: Of<'question'> }) {
                         )}
                       </span>
                       <span className="question__body flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className={cn('question__label text-[13px] leading-none transition-colors duration-200', active ? 'text-ink' : 'text-ink-2')}>
+                        <span className={cn('question__label text-body leading-none transition-colors duration-200', active ? 'text-ink' : 'text-ink-2')}>
                           {option.label}
                         </span>
-                        {option.description ? <span className="question__description text-[11.5px] text-ink-3">{option.description}</span> : null}
+                        {option.description ? <span className="question__description text-caption text-ink-3">{option.description}</span> : null}
                       </span>
                     </button>
                   );
@@ -471,7 +468,7 @@ function QuestionCard({ item }: { item: Of<'question'> }) {
           ) : null}
           <label className="relative z-10 flex items-center rounded-control px-1.5 py-1 transition-colors duration-100 hover:bg-hover">
             <Input
-              className="question__custom h-auto min-w-0 flex-1 border-0 bg-transparent px-0 py-0 text-[13px] text-ink shadow-none focus-visible:ring-0 placeholder:text-ink-3 dark:bg-transparent"
+              className="question__custom h-auto min-w-0 flex-1 border-0 bg-transparent px-0 py-0 text-body text-ink shadow-none focus-visible:ring-0 placeholder:text-ink-3 dark:bg-transparent"
               value={draft.custom}
               placeholder={q.options.length > 0 ? t('question.other') : t('question.answer')}
               aria-label={t('question.answerLabel', q.question)}

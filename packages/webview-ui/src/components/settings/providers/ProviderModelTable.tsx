@@ -12,12 +12,12 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12px] font-semibold text-ink">{t('settings.providers.modelsTitle')}</span>
+        <span className="text-body-sm font-semibold text-ink">{t('settings.providers.modelsTitle')}</span>
         <Button
           type="button"
           variant="link"
           size="sm"
-          className="h-auto p-0 text-[12px]"
+          className="h-auto p-0 text-body-sm"
           disabled={!hasAnyUrl || pendingFetchId !== undefined}
           data-testid="provider-fetch-models"
           onClick={triggerFetchModels}
@@ -37,13 +37,13 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
       </div>
 
       {fetchError ? (
-        <div className="text-[11.5px] text-destructive" role="alert" data-testid="provider-fetch-error">
+        <div className="text-caption text-destructive" role="alert" data-testid="provider-fetch-error">
           {fetchError}
         </div>
       ) : null}
 
       {/* 表头（桌面宽屏展示） */}
-      <div className="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_5.5rem_5.5rem_minmax(0,1fr)_4rem_2rem] items-center gap-1.5 text-[11.5px] text-ink-3 sm:grid">
+      <div className="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_5.5rem_5.5rem_minmax(0,1fr)_4rem_2rem] items-center gap-1.5 text-caption text-ink-3 sm:grid">
         <span>{t('settings.providers.colModelId')}</span>
         <span>{t('settings.providers.colDisplayName')}</span>
         <span>{t('settings.providers.colContext')}</span>
@@ -64,7 +64,7 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
               size="sm"
               data-testid={`provider-model-id-${index}`}
               aria-label={t('settings.providers.colModelId')}
-              className="font-mono text-[12px]"
+              className="font-mono text-body-sm"
               placeholder="model-id"
               value={row.id}
               onChange={(e) => updateModelRow(row.rowKey, { id: e.target.value })}
@@ -73,7 +73,7 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
               size="sm"
               data-testid={`provider-model-name-${index}`}
               aria-label={t('settings.providers.colDisplayName')}
-              className="text-[12px]"
+              className="text-body-sm"
               placeholder={t('settings.providers.colDisplayName')}
               value={row.name}
               onChange={(e) => updateModelRow(row.rowKey, { name: e.target.value })}
@@ -82,7 +82,7 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
               size="sm"
               data-testid={`provider-model-ctx-${index}`}
               aria-label={t('settings.providers.colContext')}
-              className="font-mono text-[12px]"
+              className="font-mono text-body-sm"
               placeholder={t('settings.providers.unknownPlaceholder')}
               value={row.contextWindow}
               onChange={(e) => updateModelRow(row.rowKey, { contextWindow: e.target.value })}
@@ -91,7 +91,7 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
               size="sm"
               data-testid={`provider-model-maxout-${index}`}
               aria-label={t('settings.providers.colMaxOutput')}
-              className="font-mono text-[12px]"
+              className="font-mono text-body-sm"
               placeholder={t('settings.providers.unknownPlaceholder')}
               value={row.maxOutputTokens}
               onChange={(e) => updateModelRow(row.rowKey, { maxOutputTokens: e.target.value })}
@@ -100,13 +100,13 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
               size="sm"
               data-testid={`provider-model-efforts-${index}`}
               aria-label={t('settings.providers.colEfforts')}
-              className="font-mono text-[12px]"
+              className="font-mono text-body-sm"
               placeholder="low, high"
               value={row.effortsText}
               onChange={(e) => updateModelRow(row.rowKey, { effortsText: e.target.value })}
             />
             <div className="flex items-center justify-between sm:justify-center">
-              <span className="text-[11.5px] text-ink-3 sm:hidden">
+              <span className="text-caption text-ink-3 sm:hidden">
                 {t('settings.providers.colVision')}
               </span>
               <Checkbox
@@ -144,7 +144,7 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
           type="button"
           variant="link"
           size="sm"
-          className="h-auto p-0 text-[12px]"
+          className="h-auto p-0 text-body-sm"
           data-testid="provider-batch-toggle"
           onClick={() => setBatchOpen((v) => !v)}
         >
@@ -159,7 +159,7 @@ export function ProviderModelTable({ editor, batchOpen, setBatchOpen, batchText,
         >
           <Textarea
             rows={3}
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             data-testid="provider-batch-input"
             value={batchText}
             placeholder={t('settings.providers.batchPastePlaceholder')}

@@ -47,7 +47,7 @@ export function DeleteBranchDialog({
             {t('wb.changes.deleteBranchConfirmDesc', branch ?? '')}
           </DialogDescription>
         </DialogHeader>
-        <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-ink-2">
+        <label className="flex cursor-pointer items-center gap-2 text-body-sm text-ink-2">
           <Checkbox
             checked={force}
             disabled={busy}

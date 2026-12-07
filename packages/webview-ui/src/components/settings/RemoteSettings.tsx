@@ -183,12 +183,12 @@ function MobileRemoteSelfPanel() {
       <SettingsSection title={t('remote.mobileCardTitle')} testId="remote-mobile-self">
         <div className="flex flex-col divide-y divide-line/55 px-4">
           <div className="flex flex-wrap items-center justify-between gap-2 py-3.5">
-            <div className="flex items-center gap-2 text-[13px] leading-5 font-medium text-ink">
+            <div className="flex items-center gap-2 text-body leading-5 font-medium text-ink">
               <SmartphoneIcon className="size-4 text-accent-ink" />
               <span>{transport.device?.name ?? 'Mobile Browser'}</span>
               <span
                 className={cn(
-                  'rounded-md px-1.5 py-0.5 text-[11px]',
+                  'rounded-md px-1.5 py-0.5 text-caption',
                   scope === 'operate'
                     ? 'bg-accent-tint/75 text-accent-ink'
                     : 'bg-canvas/80 text-ink-2 dark:bg-page/55',
@@ -210,7 +210,7 @@ function MobileRemoteSelfPanel() {
           </div>
 
           <div className="flex flex-col gap-2.5 py-4">
-            <span className="text-[13px] leading-5 font-medium text-ink">{t('remote.mobilePushToggle')}</span>
+            <span className="text-body leading-5 font-medium text-ink">{t('remote.mobilePushToggle')}</span>
             {pushSupported && vapidPublicKey ? (
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -250,13 +250,13 @@ function MobileRemoteSelfPanel() {
                 </Button>
               </div>
             ) : (
-              <p className="m-0 text-[12px] text-ink-3">{t('remote.mobilePushUnsupported')}</p>
+              <p className="m-0 text-body-sm text-ink-3">{t('remote.mobilePushUnsupported')}</p>
             )}
           </div>
 
           {transport.routes.length > 0 ? (
             <div className="flex flex-col gap-2.5 py-4" data-testid="mobile-routes-list">
-              <span className="flex items-center gap-1.5 text-[13px] leading-5 font-medium text-ink">
+              <span className="flex items-center gap-1.5 text-body leading-5 font-medium text-ink">
                 <LinkIcon className="size-3.5 text-ink-2" />
                 <span>{t('remote.mobileRoutesTitle')}</span>
               </span>
@@ -266,19 +266,19 @@ function MobileRemoteSelfPanel() {
                     key={`${route.kind}:${route.url}`}
                     type="button"
                     onClick={() => void navigateToRemoteRoute(route.url)}
-                    className="flex w-full items-center justify-between gap-2.5 rounded-xl bg-canvas/80 px-3 py-2 text-left text-[12px] text-ink transition-colors hover:bg-canvas dark:bg-page/55 dark:hover:bg-page/80"
+                    className="flex w-full items-center justify-between gap-2.5 rounded-xl bg-canvas/80 px-3 py-2 text-left text-body-sm text-ink transition-colors hover:bg-canvas dark:bg-page/55 dark:hover:bg-page/80"
                   >
-                    <span className={cn('shrink-0 text-[11px] font-medium', route.kind === 'lan' ? 'text-ink-2' : 'text-accent-ink')}>
+                    <span className={cn('shrink-0 text-caption font-medium', route.kind === 'lan' ? 'text-ink-2' : 'text-accent-ink')}>
                       {t(`remote.route.${route.kind}` as MessageKey)}
                     </span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">{route.url}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-caption text-ink-2">{route.url}</span>
                   </button>
                 ))}
               </div>
             </div>
           ) : null}
 
-          <p className="m-0 py-3.5 text-[12px] text-ink-3">{t('remote.mobileBlockedHint')}</p>
+          <p className="m-0 py-3.5 text-body-sm text-ink-3">{t('remote.mobileBlockedHint')}</p>
         </div>
       </SettingsSection>
     </div>
@@ -646,10 +646,10 @@ function IdeRemoteSettingsPanel() {
     <div className="flex flex-col gap-5" data-testid="settings-remote">
       {/* 顶部标题与三大独立模块分栏 */}
       <div className="flex flex-col gap-1 px-1">
-        <h3 className="m-0 truncate text-[13px] font-semibold tracking-tight text-ink">
+        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">
           {t('remote.pageTitle')}
         </h3>
-        <p className="m-0 text-[12px] leading-relaxed text-ink-3">{t('remote.pageDesc')}</p>
+        <p className="m-0 text-body-sm leading-relaxed text-ink-3">{t('remote.pageDesc')}</p>
       </div>
 
       <Tabs
@@ -662,12 +662,12 @@ function IdeRemoteSettingsPanel() {
             value="web"
             data-testid="remote-tab-web"
             onClick={() => setActiveTab('web')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <SmartphoneIcon className="size-3.5 shrink-0" />
             <span>{t('remote.tab.web')}</span>
             {running ? (
-              <span className="inline-flex items-center gap-1 text-[11px] font-normal text-green tabular-nums">
+              <span className="inline-flex items-center gap-1 text-caption font-normal text-green tabular-nums">
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-green" />
                 {connectedClients > 0 ? <span>{connectedClients}</span> : null}
               </span>
@@ -678,12 +678,12 @@ function IdeRemoteSettingsPanel() {
             value="imbot"
             data-testid="remote-tab-imbot"
             onClick={() => setActiveTab('imbot')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <ChatIcon className="size-3.5 shrink-0" />
             <span>{t('remote.tab.imbot')}</span>
             {connectedBotCount > 0 ? (
-              <span className="inline-flex items-center gap-1 text-[11px] font-normal text-green tabular-nums">
+              <span className="inline-flex items-center gap-1 text-caption font-normal text-green tabular-nums">
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-green" />
                 <span>{connectedBotCount}</span>
               </span>
@@ -698,7 +698,7 @@ function IdeRemoteSettingsPanel() {
             value="push"
             data-testid="remote-tab-push"
             onClick={() => setActiveTab('push')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <BellIcon className="size-3.5 shrink-0" />
             <span>{t('remote.tab.push')}</span>
@@ -716,7 +716,7 @@ function IdeRemoteSettingsPanel() {
             testId="remote-bridge-section"
             actions={
               <div className="flex items-center gap-2">
-                <span className={cn('inline-flex items-center gap-1.5 text-[11.5px] tabular-nums', running ? 'text-green' : 'text-ink-3')}>
+                <span className={cn('inline-flex items-center gap-1.5 text-caption tabular-nums', running ? 'text-green' : 'text-ink-3')}>
                   <span className={cn('size-1.5 rounded-full', running ? 'bg-green' : 'bg-ink-4')} />
                   <span>
                     {running
@@ -743,8 +743,8 @@ function IdeRemoteSettingsPanel() {
             <div className="flex flex-col gap-3 px-4 py-3.5">
               <div className="flex items-center justify-between gap-6">
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="text-[13px] leading-5 text-ink">{t('remote.enabled')}</span>
-                  <span className="text-[11.5px] leading-4 text-ink-3">{t('remote.enabledHint')}</span>
+                  <span className="text-body leading-5 text-ink">{t('remote.enabled')}</span>
+                  <span className="text-caption leading-4 text-ink-3">{t('remote.enabledHint')}</span>
                 </div>
                 <Switch
                   data-testid="remote-enabled-switch"
@@ -754,7 +754,7 @@ function IdeRemoteSettingsPanel() {
                 />
               </div>
               {remote?.error ? (
-                <p className="m-0 rounded-xl bg-red-tint px-3 py-2 text-[12px] text-red">{remote.error}</p>
+                <p className="m-0 rounded-xl bg-red-tint px-3 py-2 text-body-sm text-red">{remote.error}</p>
               ) : null}
             </div>
           </SettingsSection>
@@ -791,10 +791,10 @@ function IdeRemoteSettingsPanel() {
                         </span>
                         <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', meta.dotClass)} />
                       </div>
-                      <span className="truncate text-[12px] leading-4 font-medium text-ink">
+                      <span className="truncate text-body-sm leading-4 font-medium text-ink">
                         {t(`remote.route.${kind}` as MessageKey)}
                       </span>
-                      <span className="truncate font-mono text-[10.5px] leading-3.5 text-ink-3">
+                      <span className="truncate font-mono text-micro leading-3.5 text-ink-3">
                         {meta.statusText}
                       </span>
                     </button>
@@ -806,7 +806,7 @@ function IdeRemoteSettingsPanel() {
               {routeKind === 'lan' ? (
                 <div className="flex flex-col gap-3 py-4" data-testid="remote-route-panel-lan">
                   <div className="flex flex-col gap-1.5">
-                    <span className="text-[12px] font-medium text-ink-2">{t('remote.lanHost')}</span>
+                    <span className="text-body-sm font-medium text-ink-2">{t('remote.lanHost')}</span>
                     <div className="flex items-center gap-2">
                       <Select
                         value={remote?.selectedHost || ((remote?.interfaces ?? []).length === 0 ? '127.0.0.1' : undefined)}
@@ -845,7 +845,7 @@ function IdeRemoteSettingsPanel() {
                         <span>{t('remote.refreshNetwork')}</span>
                       </Button>
                     </div>
-                    <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.lanHostHint')}</p>
+                    <p className="m-0 text-caption leading-relaxed text-ink-3">{t('remote.lanHostHint')}</p>
                   </div>
 
                   {remote?.wslNat?.active ? (
@@ -854,12 +854,12 @@ function IdeRemoteSettingsPanel() {
                       className="flex flex-col gap-2 rounded-xl bg-canvas/80 px-3.5 py-3 dark:bg-page/55"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[12px] font-medium text-ink">{t('remote.wslNatTitle')}</span>
-                        <span className={cn('text-[11px] font-medium', remote.wslNat.portProxyConfigured ? 'text-green' : 'text-orange')}>
+                        <span className="text-body-sm font-medium text-ink">{t('remote.wslNatTitle')}</span>
+                        <span className={cn('text-caption font-medium', remote.wslNat.portProxyConfigured ? 'text-green' : 'text-orange')}>
                           {remote.wslNat.portProxyConfigured ? t('remote.wslNatReady') : t('remote.wslNatNeeded')}
                         </span>
                       </div>
-                      <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">
+                      <p className="m-0 text-caption leading-relaxed text-ink-3">
                         {remote.wslNat.portProxyConfigured
                           ? t(
                               'remote.wslNatReadyHint',
@@ -873,7 +873,7 @@ function IdeRemoteSettingsPanel() {
                         <>
                           <code
                             data-testid="remote-wsl-nat-cmd"
-                            className="block rounded-lg bg-field/80 px-2.5 py-2 font-mono text-[11px] break-all text-ink dark:bg-surface/80"
+                            className="block rounded-lg bg-field/80 px-2.5 py-2 font-mono text-caption break-all text-ink dark:bg-surface/80"
                           >
                             {remote.wslNat.setupCommand}
                           </code>
@@ -900,14 +900,14 @@ function IdeRemoteSettingsPanel() {
                 <div className="flex flex-col gap-3 py-4" data-testid="remote-quick-tunnel-block">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="text-[13px] leading-5 font-medium text-ink">{t('remote.quickTunnelTitle')}</span>
+                      <span className="text-body leading-5 font-medium text-ink">{t('remote.quickTunnelTitle')}</span>
                       {quickTunnel?.status === 'starting' ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-accent-ink">
+                        <span className="inline-flex items-center gap-1 text-caption font-normal text-accent-ink">
                           <SpinnerIcon className="size-3" />
                           <span>{t('remote.quickTunnelStarting')}</span>
                         </span>
                       ) : quickTunnel?.status === 'running' ? (
-                        <span className="text-[11px] font-normal text-green">{t('remote.quickTunnelReady')}</span>
+                        <span className="text-caption font-normal text-green">{t('remote.quickTunnelReady')}</span>
                       ) : null}
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
@@ -934,10 +934,10 @@ function IdeRemoteSettingsPanel() {
                     </div>
                   </div>
                   {quickTunnel && !quickTunnel.installed ? (
-                    <p className="m-0 text-[12px] leading-relaxed text-ink-3">{t('remote.quickTunnelNotInstalled')}</p>
+                    <p className="m-0 text-body-sm leading-relaxed text-ink-3">{t('remote.quickTunnelNotInstalled')}</p>
                   ) : quickTunnel?.url ? (
                     <div className="flex items-center justify-between gap-2 rounded-xl bg-canvas/80 px-3 py-2 dark:bg-page/55">
-                      <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink" data-testid="remote-quick-tunnel-url">
+                      <code className="min-w-0 flex-1 truncate font-mono text-caption text-ink" data-testid="remote-quick-tunnel-url">
                         {quickTunnel.url}
                       </code>
                       <Button
@@ -952,7 +952,7 @@ function IdeRemoteSettingsPanel() {
                       </Button>
                     </div>
                   ) : quickTunnel?.error ? (
-                    <p className="m-0 text-[12px] text-red">{quickTunnel.error}</p>
+                    <p className="m-0 text-body-sm text-red">{quickTunnel.error}</p>
                   ) : null}
                 </div>
               ) : null}
@@ -960,7 +960,7 @@ function IdeRemoteSettingsPanel() {
               {routeKind === 'tailscale' ? (
                 <div className="flex flex-col gap-3 py-4" data-testid="remote-route-panel-tailscale">
                   <div className="flex items-center justify-between gap-3">
-                    <span className="text-[13px] leading-5 font-medium text-ink">{t('remote.tailscaleTitle')}</span>
+                    <span className="text-body leading-5 font-medium text-ink">{t('remote.tailscaleTitle')}</span>
                     <Button
                       type="button"
                       variant="ghost"
@@ -974,20 +974,20 @@ function IdeRemoteSettingsPanel() {
                     </Button>
                   </div>
                   {!tailscale ? (
-                    <p className="m-0 text-[12px] leading-relaxed text-ink-3">{t('remote.tailscalePromptProbe')}</p>
+                    <p className="m-0 text-body-sm leading-relaxed text-ink-3">{t('remote.tailscalePromptProbe')}</p>
                   ) : !tailscale.installed ? (
-                    <p className="m-0 text-[12px] leading-relaxed text-ink-3">{t('remote.tailscaleNotInstalled')}</p>
+                    <p className="m-0 text-body-sm leading-relaxed text-ink-3">{t('remote.tailscaleNotInstalled')}</p>
                   ) : !tailscale.loggedIn ? (
-                    <p className="m-0 text-[12px] leading-relaxed text-ink-3">
+                    <p className="m-0 text-body-sm leading-relaxed text-ink-3">
                       {t('remote.tailscaleNotLoggedIn', tailscale.error ?? 'Not running')}
                     </p>
                   ) : (
                     <div className="flex items-center justify-between gap-3 rounded-xl bg-canvas/80 px-3 py-2.5 dark:bg-page/55">
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12px] font-medium text-ink">
+                        <div className="truncate text-body-sm font-medium text-ink">
                           {t('remote.tailscaleReady', tailscale.dnsName ?? '')}
                         </div>
-                        <div className="truncate text-[11px] text-ink-3">
+                        <div className="truncate text-caption text-ink-3">
                           {t('remote.tailscaleServeHint', tailscale.serveUrl ?? '')}
                         </div>
                       </div>
@@ -1008,19 +1008,19 @@ function IdeRemoteSettingsPanel() {
                 <div className="flex flex-col gap-3 py-4" data-testid="remote-route-panel-relay">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="text-[13px] leading-5 font-medium text-ink">{t('remote.relayTitle')}</span>
+                      <span className="text-body leading-5 font-medium text-ink">{t('remote.relayTitle')}</span>
                       {relay?.status === 'connecting' ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-accent-ink">
+                        <span className="inline-flex items-center gap-1 text-caption font-normal text-accent-ink">
                           <SpinnerIcon className="size-3" />
                           <span>{t('remote.relayConnecting')}</span>
                         </span>
                       ) : relay?.status === 'reconnecting' ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-orange">
+                        <span className="inline-flex items-center gap-1 text-caption font-normal text-orange">
                           <SpinnerIcon className="size-3" />
                           <span>{t('remote.relayReconnecting')}</span>
                         </span>
                       ) : relay?.status === 'connected' ? (
-                        <span className="text-[11px] font-normal text-green tabular-nums">
+                        <span className="text-caption font-normal text-green tabular-nums">
                           {relay.latencyMs !== undefined
                             ? t('remote.relayConnectedLatency', relay.latencyMs)
                             : t('remote.relayConnected')}
@@ -1043,9 +1043,9 @@ function IdeRemoteSettingsPanel() {
                         </PopoverTrigger>
                         <PopoverContent align="end" className="w-80 p-3.5">
                           <div className="flex flex-col gap-2">
-                            <span className="text-[12.5px] font-medium text-ink">{t('remote.relayDeployGuideTitle')}</span>
-                            <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.relayDeployGuideDesc')}</p>
-                            <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-[10.5px] leading-relaxed text-ink dark:bg-surface/80">
+                            <span className="text-body-sm font-medium text-ink">{t('remote.relayDeployGuideTitle')}</span>
+                            <p className="m-0 text-caption leading-relaxed text-ink-3">{t('remote.relayDeployGuideDesc')}</p>
+                            <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-micro leading-relaxed text-ink dark:bg-surface/80">
                               {RELAY_DEPLOY_SNIPPET}
                             </pre>
                             <div className="flex justify-end">
@@ -1083,7 +1083,7 @@ function IdeRemoteSettingsPanel() {
 
                   <div className="flex flex-col gap-2.5">
                     <div className="flex flex-col gap-1">
-                      <span className="text-[12px] font-medium text-ink-2">{t('remote.relayServerUrl')}</span>
+                      <span className="text-body-sm font-medium text-ink-2">{t('remote.relayServerUrl')}</span>
                       <div className="flex items-center gap-2">
                         <Input
                           size="sm"
@@ -1111,7 +1111,7 @@ function IdeRemoteSettingsPanel() {
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12px] font-medium text-ink-2">{t('remote.relayToken')}</span>
+                          <span className="text-body-sm font-medium text-ink-2">{t('remote.relayToken')}</span>
                           {relay?.hasToken ? (
                             <Button
                               type="button"
@@ -1148,7 +1148,7 @@ function IdeRemoteSettingsPanel() {
                       </div>
 
                       <div className="flex flex-col gap-1">
-                        <span className="text-[12px] font-medium text-ink-2">{t('remote.relayTunnelId')}</span>
+                        <span className="text-body-sm font-medium text-ink-2">{t('remote.relayTunnelId')}</span>
                         <Input
                           size="sm"
                           data-testid="remote-relay-tunnel-id-input"
@@ -1163,12 +1163,12 @@ function IdeRemoteSettingsPanel() {
                       </div>
                     </div>
 
-                    <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.relayHint')}</p>
+                    <p className="m-0 text-caption leading-relaxed text-ink-3">{t('remote.relayHint')}</p>
                   </div>
 
                   {relay?.publicUrl ? (
                     <div className="flex items-center justify-between gap-2 rounded-xl bg-canvas/80 px-3 py-2 dark:bg-page/55">
-                      <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink" data-testid="remote-relay-public-url">
+                      <code className="min-w-0 flex-1 truncate font-mono text-caption text-ink" data-testid="remote-relay-public-url">
                         {relay.publicUrl}
                       </code>
                       <Button
@@ -1185,7 +1185,7 @@ function IdeRemoteSettingsPanel() {
                   ) : null}
 
                   {relay?.error ? (
-                    <p className="m-0 rounded-xl bg-red-tint px-3 py-2 text-[12px] text-red" data-testid="remote-relay-error">
+                    <p className="m-0 rounded-xl bg-red-tint px-3 py-2 text-body-sm text-red" data-testid="remote-relay-error">
                       {relay.error}
                     </p>
                   ) : null}
@@ -1194,7 +1194,7 @@ function IdeRemoteSettingsPanel() {
 
               {routeKind === 'tunnel' ? (
                 <div className="flex flex-col gap-2 py-4" data-testid="remote-route-panel-tunnel">
-                  <span className="text-[13px] leading-5 font-medium text-ink">{t('remote.tunnelUrl')}</span>
+                  <span className="text-body leading-5 font-medium text-ink">{t('remote.tunnelUrl')}</span>
                   <div className="flex items-center gap-2">
                     <Input
                       size="sm"
@@ -1219,7 +1219,7 @@ function IdeRemoteSettingsPanel() {
                       {t('remote.tunnelSave')}
                     </Button>
                   </div>
-                  <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.tunnelUrlHint')}</p>
+                  <p className="m-0 text-caption leading-relaxed text-ink-3">{t('remote.tunnelUrlHint')}</p>
                 </div>
               ) : null}
             </div>
@@ -1233,7 +1233,7 @@ function IdeRemoteSettingsPanel() {
               <span
                 data-testid="remote-pairing-active-route"
                 className={cn(
-                  'inline-flex items-center gap-1.5 text-[11.5px]',
+                  'inline-flex items-center gap-1.5 text-caption',
                   selectedRouteReady ? 'text-ink-2' : 'text-orange',
                 )}
               >
@@ -1292,13 +1292,13 @@ function IdeRemoteSettingsPanel() {
               </div>
 
               {!selectedRouteReady ? (
-                <p className="m-0 text-[11.5px] leading-relaxed text-orange" data-testid="remote-pairing-route-hint">
+                <p className="m-0 text-caption leading-relaxed text-orange" data-testid="remote-pairing-route-hint">
                   {t('remote.pairingRouteNotReady', t(`remote.route.${routeKind}` as MessageKey))}
                 </p>
               ) : !running && !pairing ? (
-                <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">{t('remote.pairingAutoStartHint')}</p>
+                <p className="m-0 text-caption leading-relaxed text-ink-3">{t('remote.pairingAutoStartHint')}</p>
               ) : pairing && pairing.routeKind !== routeKind ? (
-                <p className="m-0 text-[11.5px] leading-relaxed text-ink-3">
+                <p className="m-0 text-caption leading-relaxed text-ink-3">
                   {t(
                     'remote.pairingRouteChangedHint',
                     t(`remote.route.${pairing.routeKind}` as MessageKey),
@@ -1311,14 +1311,14 @@ function IdeRemoteSettingsPanel() {
                 <div className="flex flex-col items-start gap-4 rounded-xl bg-canvas/85 p-3.5 sm:flex-row sm:items-center dark:bg-page/55">
                   <QrCodeSvg value={pairing.url} />
                   <div className="flex min-w-0 flex-1 flex-col gap-2">
-                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-3">
+                    <div className="flex flex-wrap items-center gap-2 text-caption text-ink-3">
                       <span className="font-medium text-accent-ink">{formatScopeLabel(pairing.scope, t)}</span>
                       <span>·</span>
                       <span>{t(`remote.route.${pairing.routeKind}` as MessageKey)}</span>
                       <span>·</span>
                       <span className="tabular-nums">{t('remote.pairingExpires', formatExpiryClock(pairing.expiresAt))}</span>
                     </div>
-                    <code className="block rounded-lg bg-field/80 px-2.5 py-2 font-mono text-[11px] break-all text-ink dark:bg-surface/80">
+                    <code className="block rounded-lg bg-field/80 px-2.5 py-2 font-mono text-caption break-all text-ink dark:bg-surface/80">
                       {pairing.url}
                     </code>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1327,7 +1327,7 @@ function IdeRemoteSettingsPanel() {
                         <span>{t('remote.copyPairing')}</span>
                       </Button>
                     </div>
-                    <p className="m-0 text-[11px] leading-relaxed text-ink-3">{t('remote.pairingHint')}</p>
+                    <p className="m-0 text-caption leading-relaxed text-ink-3">{t('remote.pairingHint')}</p>
                   </div>
                 </div>
               ) : null}
@@ -1337,7 +1337,7 @@ function IdeRemoteSettingsPanel() {
           {/* 步骤 3：已授权设备列表 */}
           <SettingsSection title={t('remote.step.devices', devices.length)} testId="remote-devices-section">
             {devices.length === 0 ? (
-              <div className="px-4 py-8 text-center text-[12px] text-ink-3">
+              <div className="px-4 py-8 text-center text-body-sm text-ink-3">
                 {t('remote.devicesEmpty')}
               </div>
             ) : (
@@ -1353,15 +1353,15 @@ function IdeRemoteSettingsPanel() {
                       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span className={cn('size-2 shrink-0 rounded-full', dev.connected ? 'bg-green' : 'bg-ink-4')} />
-                          <span className="truncate text-[13px] leading-5 font-medium text-ink">{dev.name}</span>
-                          <span className={cn('text-[11.5px]', dev.scope === 'operate' ? 'text-accent-ink' : 'text-ink-3')}>
+                          <span className="truncate text-body leading-5 font-medium text-ink">{dev.name}</span>
+                          <span className={cn('text-caption', dev.scope === 'operate' ? 'text-accent-ink' : 'text-ink-3')}>
                             {formatScopeLabel(dev.scope, t)}
                           </span>
                           {dev.pushSubscribed ? (
-                            <span className="text-[11px] text-green">{t('remote.devicePushOn')}</span>
+                            <span className="text-caption text-green">{t('remote.devicePushOn')}</span>
                           ) : null}
                         </div>
-                        <span className="pl-4 text-[11px] text-ink-3">
+                        <span className="pl-4 text-caption text-ink-3">
                           {dev.connected ? t('remote.deviceOnline') : t('remote.deviceOffline')} · {t('remote.deviceLastSeen', relativeTime(dev.lastSeenAt, t))}
                         </span>
                       </div>
@@ -1382,7 +1382,7 @@ function IdeRemoteSettingsPanel() {
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="min-w-40">
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`remote-toggle-scope-${dev.id}`}
                               onSelect={() =>
                                 postToHost({
@@ -1399,7 +1399,7 @@ function IdeRemoteSettingsPanel() {
                               </span>
                             </DropdownMenuItem>
                             <DropdownMenuItem
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`remote-rename-${dev.id}`}
                               onSelect={() => {
                                 setRenamingDevice(dev);
@@ -1412,7 +1412,7 @@ function IdeRemoteSettingsPanel() {
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant="destructive"
-                              className="gap-2 text-[12.5px]"
+                              className="gap-2 text-body-sm"
                               data-testid={`remote-revoke-${dev.id}`}
                               onSelect={() => postToHost({ type: 'revokeRemoteDevice', payload: { deviceId: dev.id } })}
                             >
@@ -1462,7 +1462,7 @@ function IdeRemoteSettingsPanel() {
             <div className="flex flex-col divide-y divide-line/55 px-4">
               <div className="flex items-center justify-between gap-6 py-3.5">
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <span className="truncate text-[13px] leading-5 text-ink">{t('remote.suppressFocused')}</span>
+                  <span className="truncate text-body leading-5 text-ink">{t('remote.suppressFocused')}</span>
                   <PushHelpPopover
                     title={t('remote.suppressFocusedHelpTitle')}
                     detail={t('remote.suppressFocusedHelpDetail')}
@@ -1488,7 +1488,7 @@ function IdeRemoteSettingsPanel() {
               <div className="flex items-center justify-between gap-6 py-3.5">
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] leading-5 text-ink">{t('remote.webPushEnabled')}</span>
+                    <span className="text-body leading-5 text-ink">{t('remote.webPushEnabled')}</span>
                     <PushHelpPopover
                       title={t('remote.webPushHelpTitle')}
                       detail={t('remote.webPushHelpDetail')}
@@ -1498,7 +1498,7 @@ function IdeRemoteSettingsPanel() {
                   </div>
                   <span
                     className={cn(
-                      'text-[11px] leading-4 tabular-nums',
+                      'text-caption leading-4 tabular-nums',
                       pushSubscribedDevices > 0 ? 'text-green' : 'text-ink-3',
                     )}
                   >
@@ -1520,7 +1520,7 @@ function IdeRemoteSettingsPanel() {
                 <div className="flex items-center justify-between gap-4">
                   <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[13px] leading-5 text-ink">{t('remote.webhookEnabled')}</span>
+                      <span className="text-body leading-5 text-ink">{t('remote.webhookEnabled')}</span>
                       <PushHelpPopover
                         title={t('remote.webhookHelpTitle')}
                         detail={t('remote.webhookHelpDetail')}
@@ -1529,7 +1529,7 @@ function IdeRemoteSettingsPanel() {
                       />
                     </div>
                     {!push.webhook.enabled && activeWebhookConfigured ? (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] leading-4 text-ink-2">
+                      <span className="inline-flex items-center gap-1.5 text-caption leading-4 text-ink-2">
                         <WebhookChannelLogo preset={push.webhook.preset} className="size-3.5 shrink-0" />
                         <span>{t(`remote.webhookPreset.${push.webhook.preset}` as MessageKey)}</span>
                       </span>
@@ -1619,7 +1619,7 @@ function IdeRemoteSettingsPanel() {
                           </SelectContent>
                         </Select>
                         {activeWebhookConfigured ? (
-                          <span className="hidden items-center gap-1 text-[11px] leading-4 text-green sm:inline-flex">
+                          <span className="hidden items-center gap-1 text-caption leading-4 text-green sm:inline-flex">
                             <span aria-hidden="true" className="size-1.5 rounded-full bg-green" />
                             <span>{t('remote.webhookChannelConfigured')}</span>
                           </span>
@@ -1657,7 +1657,7 @@ function IdeRemoteSettingsPanel() {
                         <div
                           role="status"
                           data-testid="remote-webhook-validation-warning"
-                          className="flex items-start gap-1.5 rounded-lg bg-orange-tint/65 px-2.5 py-2 text-[11.5px] leading-4 text-orange"
+                          className="flex items-start gap-1.5 rounded-lg bg-orange-tint/65 px-2.5 py-2 text-caption leading-4 text-orange"
                         >
                           <ErrorIcon className="mt-0.5 size-3.5 shrink-0" />
                           <span>{t(warnKey)}</span>
@@ -1753,7 +1753,7 @@ function WebhookChannelFields({
       <div className="flex flex-col gap-2.5" data-testid="remote-webhook-fields-telegram">
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+            <span className="text-caption leading-4 font-medium text-ink-2">
               {t('remote.webhookField.telegramToken')}
             </span>
             <Input
@@ -1772,7 +1772,7 @@ function WebhookChannelFields({
             />
           </div>
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+            <span className="text-caption leading-4 font-medium text-ink-2">
               {t('remote.webhookTelegramChatId')}
             </span>
             <Input
@@ -1792,7 +1792,7 @@ function WebhookChannelFields({
           </div>
         </div>
         <div className="flex flex-col gap-1.5">
-          <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+          <span className="text-caption leading-4 font-medium text-ink-2">
             {t('remote.webhookField.telegramApiBase')}
           </span>
           <Input
@@ -1817,7 +1817,7 @@ function WebhookChannelFields({
     return (
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_168px]" data-testid="remote-webhook-fields-bark">
         <div className="flex flex-col gap-1.5">
-          <span className="text-[11.5px] leading-4 font-medium text-ink-2">{t('remote.webhookField.barkUrl')}</span>
+          <span className="text-caption leading-4 font-medium text-ink-2">{t('remote.webhookField.barkUrl')}</span>
           <Input
             size="sm"
             aria-label={t('remote.webhookField.barkUrl')}
@@ -1833,7 +1833,7 @@ function WebhookChannelFields({
           />
         </div>
         <div className="flex flex-col gap-1.5">
-          <span className="text-[11.5px] leading-4 font-medium text-ink-2">{t('remote.webhookField.barkGroup')}</span>
+          <span className="text-caption leading-4 font-medium text-ink-2">{t('remote.webhookField.barkGroup')}</span>
           <Input
             size="sm"
             aria-label={t('remote.webhookField.barkGroup')}
@@ -1881,7 +1881,7 @@ function WebhookChannelFields({
   return (
     <div className="flex flex-col gap-2.5" data-testid={`remote-webhook-fields-${preset}`}>
       <div className="flex flex-col gap-1.5">
-        <span className="text-[11.5px] leading-4 font-medium text-ink-2">{t(urlLabelKey[preset])}</span>
+        <span className="text-caption leading-4 font-medium text-ink-2">{t(urlLabelKey[preset])}</span>
         <Input
           size="sm"
           aria-label={t(urlLabelKey[preset])}
@@ -1898,7 +1898,7 @@ function WebhookChannelFields({
       </div>
       {sec ? (
         <div className="flex flex-col gap-1.5">
-          <span className="text-[11.5px] leading-4 font-medium text-ink-2">{t(sec.label)}</span>
+          <span className="text-caption leading-4 font-medium text-ink-2">{t(sec.label)}</span>
           <Input
             size="sm"
             type="password"
@@ -1948,10 +1948,10 @@ function PushHelpPopover({
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} className="w-80 p-3.5" data-testid={`${testId}-popover`}>
         <div className="flex flex-col gap-2">
-          <div className="text-[12.5px] leading-4 font-semibold text-ink">{title}</div>
-          <p className="m-0 text-[12px] leading-relaxed text-ink-2">{detail}</p>
+          <div className="text-body-sm leading-4 font-semibold text-ink">{title}</div>
+          <p className="m-0 text-body-sm leading-relaxed text-ink-2">{detail}</p>
           {note ? (
-            <p className="m-0 rounded-lg bg-field/70 px-2.5 py-2 text-[11.5px] leading-relaxed text-ink-2">{note}</p>
+            <p className="m-0 rounded-lg bg-field/70 px-2.5 py-2 text-caption leading-relaxed text-ink-2">{note}</p>
           ) : null}
         </div>
       </PopoverContent>
@@ -1994,28 +1994,28 @@ function WebhookChannelGuidePopover({ preset }: { readonly preset: RemoteWebhook
         <div className="flex flex-col gap-2.5">
           <div className="flex items-center gap-2">
             <WebhookChannelLogo preset={preset} className="size-4 shrink-0" />
-            <span className="truncate text-[13px] leading-4 font-semibold text-ink">{channelName}</span>
-            <span className="ml-auto shrink-0 rounded-md bg-field px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-ink-3">
+            <span className="truncate text-body leading-4 font-semibold text-ink">{channelName}</span>
+            <span className="ml-auto shrink-0 rounded-md bg-field px-1.5 py-0.5 text-micro leading-none font-medium text-ink-3">
               {t('remote.webhookGuideBadge')}
             </span>
           </div>
 
-          <p className="m-0 text-[12px] leading-relaxed text-ink-2">{summary}</p>
+          <p className="m-0 text-body-sm leading-relaxed text-ink-2">{summary}</p>
 
-          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-[11.5px] leading-relaxed text-ink">
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-caption leading-relaxed text-ink">
             {steps.map((line) => (
               <li key={line}>{line}</li>
             ))}
           </ol>
 
           <div className="flex flex-col gap-1">
-            <span className="text-[11px] leading-4 font-medium text-ink-3">{t('remote.webhookGuideExample')}</span>
-            <code className="block rounded-lg bg-field/80 px-2.5 py-1.5 font-mono text-[11px] break-all text-ink-2">
+            <span className="text-caption leading-4 font-medium text-ink-3">{t('remote.webhookGuideExample')}</span>
+            <code className="block rounded-lg bg-field/80 px-2.5 py-1.5 font-mono text-caption break-all text-ink-2">
               {exampleUrl}
             </code>
           </div>
 
-          <p className="m-0 border-t border-line pt-2 text-[11px] leading-relaxed text-ink-3">{note}</p>
+          <p className="m-0 border-t border-line pt-2 text-caption leading-relaxed text-ink-3">{note}</p>
         </div>
       </PopoverContent>
     </Popover>

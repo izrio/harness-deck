@@ -25,7 +25,7 @@ export function SettingsSection({
   return (
     <div className="flex flex-col gap-2.5" id={id} data-testid={testId}>
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-1">
-        <h3 className="m-0 truncate text-[13px] font-semibold tracking-tight text-ink">{title}</h3>
+        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">{title}</h3>
         {actions ? <div className="ml-auto flex shrink-0 items-center gap-1.5">{actions}</div> : null}
       </div>
       {surface === 'plain' ? (

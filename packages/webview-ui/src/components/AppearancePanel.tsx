@@ -125,7 +125,7 @@ export function AppearancePanel() {
       {/* 字体选择：预设快捷胶囊 + 自定义输入 */}
       <div className="flex flex-col gap-2.5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.proseFont')}</span>
+          <span className="text-body leading-5 text-ink">{t('settings.appearance.proseFont')}</span>
           <div className="flex flex-wrap items-center gap-1">
             {FONT_PRESETS.map((preset) => {
               const selected = activePreset?.id === preset.id;
@@ -138,7 +138,7 @@ export function AppearancePanel() {
                   data-testid={`font-preset-${preset.id}`}
                   onClick={() => selectFontPreset(preset.value)}
                   className={cn(
-                    'rounded-full px-2.5 text-[11.5px]',
+                    'rounded-full px-2.5 text-caption',
                     selected
                       ? 'bg-accent-tint font-medium text-accent-ink hover:bg-accent-tint'
                       : 'text-ink-2 hover:bg-hover hover:text-ink',
@@ -164,7 +164,7 @@ export function AppearancePanel() {
 
       {/* 排版数值参数 */}
       <div className="flex items-center justify-between gap-6 py-3.5">
-        <span className="text-[13px] leading-5 text-ink">{t('appearance.size')}</span>
+        <span className="text-body leading-5 text-ink">{t('appearance.size')}</span>
         <NumberStepper
           size="sm"
           decLabel={t('appearance.smaller')}
@@ -180,7 +180,7 @@ export function AppearancePanel() {
       </div>
 
       <div className="flex items-center justify-between gap-6 py-3.5">
-        <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.lineHeight')}</span>
+        <span className="text-body leading-5 text-ink">{t('settings.appearance.lineHeight')}</span>
         <NumberStepper
           size="sm"
           decLabel={t('settings.appearance.lineHeightSmaller')}
@@ -196,7 +196,7 @@ export function AppearancePanel() {
       </div>
 
       <div className="flex items-center justify-between gap-6 py-3.5">
-        <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.paragraphSpacing')}</span>
+        <span className="text-body leading-5 text-ink">{t('settings.appearance.paragraphSpacing')}</span>
         <NumberStepper
           size="sm"
           decLabel={t('settings.appearance.paragraphSpacingSmaller')}
@@ -212,7 +212,7 @@ export function AppearancePanel() {
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
-        <span className="text-[13px] leading-5 text-ink">{t('settings.appearance.contentWidth')}</span>
+        <span className="text-body leading-5 text-ink">{t('settings.appearance.contentWidth')}</span>
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1">
             {WIDTH_PRESETS.map((preset) => {
@@ -226,7 +226,7 @@ export function AppearancePanel() {
                   data-testid={`width-preset-${preset.width}`}
                   onClick={() => setContentWidth(preset.width)}
                   className={cn(
-                    'rounded-full px-2 text-[11px]',
+                    'rounded-full px-2 text-caption',
                     selected
                       ? 'bg-accent-tint font-medium text-accent-ink hover:bg-accent-tint'
                       : 'text-ink-2 hover:bg-hover hover:text-ink',

@@ -104,7 +104,7 @@ export function GitStashPane({
   if (stashes.length === 0) {
     return (
       <div
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-[12px] text-ink-3"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-body-sm text-ink-3"
         data-testid="git-stash-pane"
       >
         <ArchiveIcon className="size-5 opacity-60" />
@@ -143,7 +143,7 @@ export function GitStashPane({
                     <div
                       data-testid={`git-stash-row-${stash.index}`}
                       className={cn(
-                        'mx-1.5 flex h-7 cursor-pointer items-center gap-2 rounded-control px-2 text-[12px] transition-colors select-none',
+                        'mx-1.5 flex h-7 cursor-pointer items-center gap-2 rounded-control px-2 text-body-sm transition-colors select-none',
                         selected
                           ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.08]'
                           : 'text-ink-2 hover:bg-hover/80 hover:text-ink',
@@ -151,12 +151,12 @@ export function GitStashPane({
                       title={tip}
                       onClick={() => setSelectedIndex(stash.index)}
                     >
-                      <span className="min-w-[16px] shrink-0 text-right font-mono text-[11px] text-ink-3 tabular-nums">
+                      <span className="min-w-[16px] shrink-0 text-right font-mono text-caption text-ink-3 tabular-nums">
                         {stash.index}
                       </span>
                       <span className="max-w-[70%] shrink-0 truncate font-medium text-ink">{stash.message}</span>
                       {stash.branch ? (
-                        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-3">
+                        <span className="min-w-0 flex-1 truncate font-mono text-micro text-ink-3">
                           {stash.branch}
                         </span>
                       ) : null}
@@ -208,7 +208,7 @@ export function GitStashPane({
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex flex-col gap-0.5 py-1.5">
             {activeIdx !== undefined && loadingIndex === activeIdx ? (
-              <div className="flex items-center justify-center gap-1.5 py-6 text-[11.5px] text-ink-3">
+              <div className="flex items-center justify-center gap-1.5 py-6 text-caption text-ink-3">
                 <SpinnerIcon className="size-3.5" />
                 <span>{t('wb.git.stashFilesLoading')}</span>
               </div>
@@ -220,20 +220,20 @@ export function GitStashPane({
                   <div
                     key={file.path}
                     data-testid={`git-stash-file-${activeIdx}-${normalized}`}
-                    className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control px-2 text-[11.5px] transition-colors select-none hover:bg-hover/80"
+                    className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control px-2 text-caption transition-colors select-none hover:bg-hover/80"
                     title={normalized}
                     onClick={() => onOpenStashFileDiff(activeIdx, file)}
                   >
                     <FileTypeIcon path={file.path} className="size-3.5 shrink-0" />
                     <span className={cn('max-w-[58%] shrink-0 truncate font-medium', style.nameCls)}>{name}</span>
                     {dir ? (
-                      <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-3/85">{dir}</span>
+                      <span className="min-w-0 flex-1 truncate font-mono text-micro text-ink-3/85">{dir}</span>
                     ) : (
                       <span className="flex-1" />
                     )}
                     <span
                       className={cn(
-                        'inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] font-mono text-[10px] font-semibold',
+                        'inline-flex size-4 shrink-0 items-center justify-center rounded-tight font-mono text-micro font-semibold',
                         style.badgeCls,
                       )}
                     >
@@ -243,7 +243,7 @@ export function GitStashPane({
                 );
               })
             ) : (
-              <div className="py-6 text-center text-[11.5px] text-ink-3">{t('wb.git.stashNoFiles')}</div>
+              <div className="py-6 text-center text-caption text-ink-3">{t('wb.git.stashNoFiles')}</div>
             )}
           </div>
         </ScrollArea>

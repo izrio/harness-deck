@@ -67,7 +67,7 @@ function Notice({ item }: { item: Of<'notice'> }) {
         ? 'bg-orange-tint text-orange shadow-[0_0_0_1px_color-mix(in_srgb,var(--orange)_28%,transparent)]'
         : 'bg-surface text-ink-2 shadow-card';
   return (
-    <div className={cn('notice flex items-start gap-2 rounded-card px-3 py-2 text-[12.5px]', `notice--${item.level}`, tone)} role={item.level === 'error' ? 'alert' : undefined}>
+    <div className={cn('notice flex items-start gap-2 rounded-card px-3 py-2 text-body-sm', `notice--${item.level}`, tone)} role={item.level === 'error' ? 'alert' : undefined}>
       {item.level === 'info' ? <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-accent-ink" /> : <ErrorIcon className="mt-0.5 size-3.5 shrink-0" />}
       <span className="min-w-0 flex-1 leading-relaxed">
         {item.text}

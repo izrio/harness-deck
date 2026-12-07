@@ -69,15 +69,15 @@ export function StatusDock() {
   return (
     <section
       ref={dockRef}
-      className="dock relative mb-1.5 w-full text-[12px]"
+      className="dock relative mb-1.5 w-full text-body-sm"
       aria-label={t('dock.label')}
       data-testid="dock"
     >
       {panel === 'todos' && todos ? (
         <div
           id="dock-panel"
-          className="dock__panel dropdown-glass absolute inset-x-0 bottom-[calc(100%+6px)] z-15 overflow-hidden rounded-xl border p-0 text-ink"
-          style={{ animation: 'pop-in 170ms cubic-bezier(0.23,1,0.32,1) both', transformOrigin: 'bottom center' }}
+          className="dock__panel dropdown-glass animate-pop-in absolute inset-x-0 bottom-[calc(100%+6px)] z-15 overflow-hidden rounded-xl border p-0 text-ink"
+          style={{ transformOrigin: 'bottom center' }}
         >
           <ScrollArea className="max-h-[min(40vh,260px)]">
             <div className="p-1.5">
@@ -98,18 +98,18 @@ export function StatusDock() {
       {panel === 'changes' && shownChanges ? (
         <div
           id="dock-panel"
-          className="dock__panel dropdown-glass absolute inset-x-0 bottom-[calc(100%+6px)] z-15 overflow-hidden rounded-xl border p-0 text-ink"
-          style={{ animation: 'pop-in 170ms cubic-bezier(0.23,1,0.32,1) both', transformOrigin: 'bottom center' }}
+          className="dock__panel dropdown-glass animate-pop-in absolute inset-x-0 bottom-[calc(100%+6px)] z-15 overflow-hidden rounded-xl border p-0 text-ink"
+          style={{ transformOrigin: 'bottom center' }}
         >
           <ScrollArea className="max-h-[min(40vh,260px)]">
             <div className="p-1.5">
-              <GlideMenu highlightClassName="inset-x-0 rounded-[6px] bg-hover">
+              <GlideMenu highlightClassName="inset-x-0 rounded-chip bg-hover">
                 <ul className="session-changes__list m-0 flex list-none flex-col gap-0.5 p-0" aria-label={t('sessionChanges.label')}>
                   {shownChanges.files.map((file) => (
                     <li key={file.path}>
                       <ChangedFileButton
                         file={file}
-                        className="session-changes__file relative z-10 flex h-8 w-full items-center gap-2 rounded-[6px] px-2.5 text-left leading-4 transition-colors duration-100"
+                        className="session-changes__file relative z-10 flex h-ctl-sm w-full items-center gap-2 rounded-chip px-2.5 text-left leading-4 transition-colors duration-100"
                       />
                     </li>
                   ))}
@@ -145,7 +145,7 @@ export function StatusDock() {
               <div className="p-1">
                 <button
                   type="button"
-                  className="dock__seg dock__seg--todos todo-card__header flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[7px] px-2 text-left leading-4 text-ink transition-colors duration-100 hover:bg-hover"
+                  className="dock__seg dock__seg--todos todo-card__header flex h-row w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-left leading-4 text-ink transition-colors duration-100 hover:bg-hover"
                   aria-expanded={panel === 'todos'}
                   {...(panel === 'todos' ? { 'aria-controls': 'dock-panel' } : {})}
                   onClick={() => toggle('todos')}
@@ -165,7 +165,7 @@ export function StatusDock() {
                   ) : (
                     <span className="dock__spacer flex-1" />
                   )}
-                  <ValuePill tone={done === todos.length ? 'green' : 'neutral'} className="todo-card__count text-[11px] tabular-nums">
+                  <ValuePill tone={done === todos.length ? 'green' : 'neutral'} className="todo-card__count text-caption tabular-nums">
                     {done}/{todos.length}
                   </ValuePill>
                 </button>
@@ -175,7 +175,7 @@ export function StatusDock() {
             {shownChanges ? (
               <div className="p-1">
                 <span
-                  className="dock__group flex h-7 w-full min-w-0 items-center gap-0.5 rounded-[7px] pr-0.5 transition-colors duration-100 hover:bg-hover"
+                  className="dock__group flex h-row w-full min-w-0 items-center gap-0.5 rounded-control pr-0.5 transition-colors duration-100 hover:bg-hover"
                   data-testid="session-changes"
                 >
                   <button
@@ -193,7 +193,7 @@ export function StatusDock() {
                   </button>
                   <button
                     type="button"
-                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-ink-3 transition-colors duration-100 hover:text-ink"
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors duration-100 hover:text-ink"
                     onClick={dismissChanges}
                     aria-label={t('sessionChanges.hide')}
                     title={t('sessionChanges.hide')}
@@ -206,7 +206,7 @@ export function StatusDock() {
 
             {dirtyFiles > 0 ? (
               <div className="flex justify-end p-1">
-                <span className="dock__group dock__group--dirty inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] bg-orange-tint px-2 text-orange" title={t('dock.dirtyTitle', dirtyFiles)} data-testid="dirty-strip">
+                <span className="dock__group dock__group--dirty inline-flex h-row shrink-0 items-center gap-1.5 rounded-control bg-orange-tint px-2 text-orange" title={t('dock.dirtyTitle', dirtyFiles)} data-testid="dirty-strip">
                   <SaveIcon className="dirty-strip__icon size-3.5 shrink-0" />
                   <span className="dock__seg-label whitespace-nowrap">{t('dock.dirty', dirtyFiles)}</span>
                   <span className="sr-only">{t('dock.dirtyTitle', dirtyFiles)}</span>

@@ -73,16 +73,16 @@ export function MobilePairingGate() {
           <div className="mb-1">
             <HarnessDeckLogo />
           </div>
-          <h1 className="m-0 flex items-center gap-1.5 text-[15px] font-semibold text-ink">
+          <h1 className="m-0 flex items-center gap-1.5 text-heading font-semibold text-ink">
             <QrCodeIcon className="size-4 text-accent-ink" />
             <span>{t('mobile.pair.title')}</span>
           </h1>
-          <p className="m-0 text-[12px] leading-relaxed text-ink-3">{t('mobile.pair.subtitle')}</p>
+          <p className="m-0 text-body-sm leading-relaxed text-ink-3">{t('mobile.pair.subtitle')}</p>
         </div>
 
         <form className="flex flex-col gap-3.5" onSubmit={(e) => void onSubmit(e)}>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="pair-code-input" className="text-[12px] text-ink-2">
+            <Label htmlFor="pair-code-input" className="text-body-sm text-ink-2">
               {t('mobile.pair.codeLabel')}
             </Label>
             <Input
@@ -97,7 +97,7 @@ export function MobilePairingGate() {
             />
           </div>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="pair-device-input" className="text-[12px] text-ink-2">
+            <Label htmlFor="pair-device-input" className="text-body-sm text-ink-2">
               {t('mobile.pair.deviceLabel')}
             </Label>
             <Input
@@ -111,7 +111,7 @@ export function MobilePairingGate() {
           </div>
           {errorText ? (
             <p
-              className="m-0 rounded-xl bg-red-tint px-3 py-2 text-[12px] text-red"
+              className="m-0 rounded-xl bg-red-tint px-3 py-2 text-body-sm text-red"
               role="alert"
               data-testid="mobile-pair-error"
             >

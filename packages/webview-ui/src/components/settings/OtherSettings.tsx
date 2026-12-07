@@ -65,8 +65,8 @@ export function GeneralSettings() {
       <div className="flex flex-col divide-y divide-line/55 px-4">
         <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] leading-5 text-ink">{t('settings.sessionExpiration')}</div>
-            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.sessionExpirationHint')}</div>
+            <div className="text-body leading-5 text-ink">{t('settings.sessionExpiration')}</div>
+            <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{t('settings.sessionExpirationHint')}</div>
           </div>
           <div className="w-44 shrink-0">
             <Select
@@ -94,8 +94,8 @@ export function GeneralSettings() {
 
         <div className="flex items-center justify-between gap-6 py-3.5">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] leading-5 text-ink">{t('settings.includeActiveEditor')}</div>
-            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.includeActiveEditorHint')}</div>
+            <div className="text-body leading-5 text-ink">{t('settings.includeActiveEditor')}</div>
+            <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{t('settings.includeActiveEditorHint')}</div>
           </div>
           <Switch
             data-testid="pref-include-active"
@@ -107,8 +107,8 @@ export function GeneralSettings() {
 
         <div className="flex items-center justify-between gap-6 py-3.5">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] leading-5 text-ink">{t('settings.showTurnChanges')}</div>
-            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.showTurnChangesHint')}</div>
+            <div className="text-body leading-5 text-ink">{t('settings.showTurnChanges')}</div>
+            <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{t('settings.showTurnChangesHint')}</div>
           </div>
           <Switch
             data-testid="pref-show-turn-changes"
@@ -120,8 +120,8 @@ export function GeneralSettings() {
 
         <div className="flex items-center justify-between gap-6 py-3.5">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] leading-5 text-ink">{t('settings.fetchQuota')}</div>
-            <div className="mt-1 text-[12px] leading-relaxed text-ink-3">{t('settings.fetchQuotaHint')}</div>
+            <div className="text-body leading-5 text-ink">{t('settings.fetchQuota')}</div>
+            <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{t('settings.fetchQuotaHint')}</div>
           </div>
           <Switch
             data-testid="pref-fetch-quota"
@@ -177,7 +177,7 @@ export function AdvancedSettings() {
       <SettingsSection title={t('settings.advanced.title')}>
         <div className="flex flex-col divide-y divide-line/55 px-4">
           <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
-            <span className="text-[13px] leading-5 text-ink">{t('settings.schedules.title')}</span>
+            <span className="text-body leading-5 text-ink">{t('settings.schedules.title')}</span>
             <div className="w-52">
               <Select
                 value={preferences.schedulePermission ?? 'danger-full-access'}
@@ -203,7 +203,7 @@ export function AdvancedSettings() {
           </div>
 
           <div className="flex items-center justify-between gap-6 py-3.5">
-            <span className="min-w-0 flex-1 text-[13px] leading-5 text-ink">{t('settings.advanced.backendTrace')}</span>
+            <span className="min-w-0 flex-1 text-body leading-5 text-ink">{t('settings.advanced.backendTrace')}</span>
             <Switch
               data-testid="adv-backend-trace"
               aria-label={t('settings.advanced.backendTrace')}
@@ -218,11 +218,11 @@ export function AdvancedSettings() {
       {/* 2. 可执行文件路径（双列网格浅底卡片） */}
       <section className="grid grid-cols-1 gap-x-5 gap-y-4 rounded-2xl bg-field/55 p-5 sm:grid-cols-2 dark:bg-surface/65">
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.claudePath')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.claudePath')}</span>
           <Input
             size="sm"
             data-testid="adv-claude-path"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={claudePath}
             placeholder={t('settings.advanced.claudePathPlaceholder')}
@@ -233,11 +233,11 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.codexPath')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.codexPath')}</span>
           <Input
             size="sm"
             data-testid="adv-codex-path"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={codexPath}
             placeholder={t('settings.advanced.codexPathPlaceholder')}
@@ -248,11 +248,11 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.dshPath')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.dshPath')}</span>
           <Input
             size="sm"
             data-testid="adv-dsh-path"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={dshPath}
             placeholder={t('settings.advanced.dshPathPlaceholder')}
@@ -263,11 +263,11 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.dshProfile')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.dshProfile')}</span>
           <Input
             size="sm"
             data-testid="adv-dsh-profile"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={dshProfile}
             placeholder={t('settings.advanced.dshProfilePlaceholder')}
@@ -278,11 +278,11 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.piPath')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.piPath')}</span>
           <Input
             size="sm"
             data-testid="adv-pi-path"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={piPath}
             placeholder={t('settings.advanced.piPathPlaceholder')}
@@ -293,11 +293,11 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.codebuddyPath')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.codebuddyPath')}</span>
           <Input
             size="sm"
             data-testid="adv-codebuddy-path"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={codebuddyPath}
             placeholder={t('settings.advanced.codebuddyPathPlaceholder')}
@@ -308,11 +308,11 @@ export function AdvancedSettings() {
         </label>
 
         <label className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-ink-2">{t('settings.advanced.zcodePath')}</span>
+          <span className="text-body-sm font-medium text-ink-2">{t('settings.advanced.zcodePath')}</span>
           <Input
             size="sm"
             data-testid="adv-zcode-path"
-            className="font-mono text-[12px]"
+            className="font-mono text-body-sm"
             disabled={isMobileRemote}
             value={zcodePath}
             placeholder={t('settings.advanced.zcodePathPlaceholder')}
@@ -346,7 +346,7 @@ export function AdvancedSettings() {
           </Button>
         </div>
       ) : (
-        <p className="m-0 px-1 text-[11.5px] text-ink-3">{t('remote.mobileBlockedHint')}</p>
+        <p className="m-0 px-1 text-caption text-ink-3">{t('remote.mobileBlockedHint')}</p>
       )}
     </div>
   );

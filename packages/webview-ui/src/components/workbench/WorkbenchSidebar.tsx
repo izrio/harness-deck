@@ -285,7 +285,7 @@ export function WorkbenchSidebar({
                 aria-selected={active}
                 aria-controls={`workbench-panel-${mod}`}
                 tabIndex={activeModule === mod ? 0 : -1}
-                className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left text-[13px] leading-5"
+                className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left text-body leading-5"
                 onClick={() => {
                   if (mod === 'sessions') {
                     if (active) {
@@ -311,7 +311,7 @@ export function WorkbenchSidebar({
                   <span
                     data-testid="overview-badge"
                     className={cn(
-                      'ml-auto inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] leading-none font-semibold tabular-nums',
+                      'ml-auto inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 py-0.5 text-caption leading-none font-semibold tabular-nums',
                       overview.waiting.length > 0
                         ? 'bg-orange-tint text-orange ring-1 ring-inset ring-orange/35'
                         : 'bg-accent-tint text-accent-ink ring-1 ring-inset ring-accent/30',
@@ -322,11 +322,11 @@ export function WorkbenchSidebar({
                 ) : null}
 
                 {mod === 'tasks' && tasksActiveCount > 0 ? (
-                  <span className="text-[11.5px] leading-4 font-normal text-ink-3 tabular-nums">{tasksActiveCount}</span>
+                  <span className="text-caption leading-4 font-normal text-ink-3 tabular-nums">{tasksActiveCount}</span>
                 ) : null}
 
                 {mod === 'sessions' && totalSessions > 0 ? (
-                  <span className="text-[11.5px] leading-4 font-normal text-ink-3 tabular-nums">{totalSessions}</span>
+                  <span className="text-caption leading-4 font-normal text-ink-3 tabular-nums">{totalSessions}</span>
                 ) : null}
               </button>
 
@@ -352,6 +352,8 @@ export function WorkbenchSidebar({
 
               {mod === 'sessions' ? (
                 <div className="flex shrink-0 items-center gap-1 pr-1.5">
+                  {/* 低频操作（搜索 / 筛选）仅在行 hover、行内聚焦、菜单展开、触屏无 hover 或自身有激活态时显现，
+                      避免常驻 4 个 24px 图标把 36px 行挤满；「新建」与「折叠」始终可见。 */}
                   <Button
                     type="button"
                     variant={searchOpen || query ? 'secondary' : 'ghost'}
@@ -360,7 +362,12 @@ export function WorkbenchSidebar({
                     aria-label={t('header.search')}
                     aria-pressed={searchOpen}
                     title={t('header.search')}
-                    className="text-ink-2 hover:bg-hover-2 hover:text-ink"
+                    className={cn(
+                      'text-ink-2 hover:bg-hover-2 hover:text-ink',
+                      searchOpen || query
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover/nav-row:opacity-100 group-focus-within/nav-row:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100',
+                    )}
                     onClick={() => {
                       if (searchOpen && !query) {
                         setSearchOpen(false);
@@ -383,7 +390,12 @@ export function WorkbenchSidebar({
                         data-testid="sidebar-session-filter-btn"
                         aria-label={t('wb.sessions.filter')}
                         title={t('wb.sessions.filter')}
-                        className="text-ink-2 hover:bg-hover-2 hover:text-ink"
+                        className={cn(
+                          'text-ink-2 hover:bg-hover-2 hover:text-ink',
+                          sessionFilter !== 'all'
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover/nav-row:opacity-100 group-focus-within/nav-row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100',
+                        )}
                       >
                         <SlidersVerticalIcon className="size-3.5" />
                       </Button>
@@ -393,7 +405,7 @@ export function WorkbenchSidebar({
                         <DropdownMenuItem
                           key={filter}
                           data-testid={`sidebar-filter-${filter}`}
-                          className="gap-2 text-[12px]"
+                          className="gap-2 text-body-sm"
                           onSelect={() => setSessionFilter(filter)}
                         >
                           <span className="flex-1">{t(filterLabelKey[filter])}</span>
@@ -404,7 +416,7 @@ export function WorkbenchSidebar({
                       {!isMobileRemote ? (
                         <DropdownMenuItem
                           data-testid="sidebar-add-project-item"
-                          className="gap-2 text-[12px]"
+                          className="gap-2 text-body-sm"
                           onSelect={() => postToHost({ type: 'addRecentProject', payload: {} })}
                         >
                           <FolderIcon className="size-3.5 text-ink-2" />
@@ -414,7 +426,7 @@ export function WorkbenchSidebar({
                       {canManageCloud ? (
                         <DropdownMenuItem
                           data-testid="sidebar-connect-cloud-item"
-                          className="gap-2 text-[12px]"
+                          className="gap-2 text-body-sm"
                           onSelect={() => setCloudDialogOpen(true)}
                         >
                           <CloudIcon className="size-3.5 text-accent-ink" />
@@ -425,7 +437,7 @@ export function WorkbenchSidebar({
                         <DropdownMenuItem
                           disabled={remoteReadOnly}
                           data-testid="sidebar-worktree-session-item"
-                          className="gap-2 text-[12px]"
+                          className="gap-2 text-body-sm"
                           onSelect={() => {
                             onNewWorktree();
                             onPicked?.();
@@ -500,7 +512,7 @@ export function WorkbenchSidebar({
             placeholder={t('header.search')}
             aria-label={t('header.search')}
             data-testid="sidebar-search-input"
-            className="bg-surface/90 pr-7 pl-8 text-[12px]"
+            className="bg-surface/90 pr-7 pl-8 text-body-sm"
           />
           <Button
             type="button"
@@ -520,7 +532,7 @@ export function WorkbenchSidebar({
 
       {/* 当前生效筛选状态条（提供一键清除入口） */}
       {sessionFilter !== 'all' ? (
-        <div className="flex shrink-0 items-center justify-between gap-2 px-5 pt-0.5 pb-1 text-[11.5px] text-ink-2">
+        <div className="flex shrink-0 items-center justify-between gap-2 px-5 pt-0.5 pb-1 text-caption text-ink-2">
           <span>
             {t('wb.sessions.filter')}：{t(filterLabelKey[sessionFilter])}
           </span>
@@ -540,9 +552,9 @@ export function WorkbenchSidebar({
       <SidebarContent className="gap-1 px-2.5 pt-0.5 pb-3">
         {projectsExpanded || q.length > 0 || sessionFilter !== 'all' ? (
           flatSessions.length === 0 ? (
-            <div className="px-2.5 py-4 text-[12px] text-ink-3">{t('wb.sessions.noSessions')}</div>
+            <div className="px-2.5 py-4 text-body-sm text-ink-3">{t('wb.sessions.noSessions')}</div>
           ) : visibleSessions.length === 0 ? (
-            <div className="px-2.5 py-6 text-center text-[12px] text-ink-3">{t('header.noMatch')}</div>
+            <div className="px-2.5 py-6 text-center text-body-sm text-ink-3">{t('header.noMatch')}</div>
           ) : (
             <SidebarMenu className="gap-1.5">
               {visibleSessions.map((entry) => {
@@ -586,7 +598,7 @@ export function WorkbenchSidebar({
             onPicked?.();
           }}
           className={cn(
-            'w-full justify-start gap-2.5 rounded-control px-2.5 text-[13px] font-normal',
+            'w-full justify-start gap-2.5 rounded-control px-2.5 text-body font-normal',
             settingsOpen
               ? 'bg-surface font-medium text-ink shadow-hairline hover:bg-surface dark:bg-white/[0.07]'
               : 'text-ink-2 hover:bg-hover hover:text-ink',
@@ -609,7 +621,7 @@ export function WorkbenchSidebar({
             data-testid="mobile-sessions-sheet"
           >
             <SheetHeader className="border-b border-sidebar-border px-3.5 py-2.5">
-              <SheetTitle className="text-[13px]">{t('wb.sidebar.title')}</SheetTitle>
+              <SheetTitle className="text-body">{t('wb.sidebar.title')}</SheetTitle>
               <SheetDescription className="sr-only">{t('wb.nav.label')}</SheetDescription>
             </SheetHeader>
             {renderSidebarInner(() => onMobileOpenChange?.(false))}
@@ -645,8 +657,8 @@ export function WorkbenchSidebar({
       <Dialog open={pendingDelete !== undefined} onOpenChange={(next) => !next && setPendingDelete(undefined)}>
         <DialogContent data-testid="delete-session-dialog" className="sm:max-w-[420px]">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">{t('wb.sessions.deleteTitle')}</DialogTitle>
-            <DialogDescription className="text-[12.5px] leading-relaxed">
+            <DialogTitle className="text-heading-sm">{t('wb.sessions.deleteTitle')}</DialogTitle>
+            <DialogDescription className="text-body-sm leading-relaxed">
               {t('wb.sessions.deleteHint', pendingDelete?.title ?? '')}
             </DialogDescription>
           </DialogHeader>
@@ -769,7 +781,7 @@ function SessionListItemRow({
           ) : null}
           <span
             className={cn(
-              'min-w-0 flex-1 truncate text-[13px] leading-snug',
+              'min-w-0 flex-1 truncate text-body leading-snug',
               isActiveRow ? 'font-medium text-ink' : 'font-normal text-ink/90',
             )}
           >
@@ -779,7 +791,7 @@ function SessionListItemRow({
           {session.updatedAt > 0 ? (
             <span
               className={cn(
-                'shrink-0 text-[11.5px] leading-snug text-ink-3 tabular-nums transition-opacity duration-100',
+                'shrink-0 text-caption leading-snug text-ink-3 tabular-nums transition-opacity duration-100',
                 canDelete && 'group-focus-within/menu-item:opacity-0 group-hover/menu-item:opacity-0',
               )}
             >
@@ -789,7 +801,7 @@ function SessionListItemRow({
         </div>
 
         {/* 第二行：项目/分支（左）+ 模型/底层图标（右，不展示具体模型名） */}
-        <div className="flex w-full min-w-0 items-center justify-between gap-2 text-[11.5px] leading-snug text-ink-3">
+        <div className="flex w-full min-w-0 items-center justify-between gap-2 text-caption leading-snug text-ink-3">
           <span
             className="min-w-0 flex-1 truncate"
             title={projectBranchLabel}

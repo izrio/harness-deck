@@ -133,6 +133,7 @@ interface FakeBackendInstance {
   disposeCount: number;
   readonly switchedSessions: string[];
   readonly workspacePaths: string[];
+  readonly runningSessions: Set<string>;
   emitSnapshot: (patch: Partial<HostSnapshot>) => void;
   postDirect: (msg: HostToWebview) => void;
   observe: (opts: {
@@ -246,6 +247,7 @@ function createFakeBackendFactory() {
       disposeCount: 0,
       switchedSessions: [],
       workspacePaths: [],
+      runningSessions: new Set<string>(),
       emitSnapshot: (patch) => {
         currentSnapshot = {
           ...currentSnapshot,
@@ -303,8 +305,19 @@ function createFakeBackendFactory() {
       handle: async (message) => {
         if (message.type === 'switchSession') {
           instance.switchedSessions.push(message.payload.sessionId);
+        } else if (message.type === 'newSession' && instance.runningSessions.size > 0) {
+          currentSnapshot = {
+            ...currentSnapshot,
+            session: { title: '新会话', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
+          };
         }
       },
+      isSessionRunning: (sessionId) => {
+        const target = sessionId ?? currentSnapshot.session.id;
+        if (!target) return currentSnapshot.session.running === true;
+        return instance.runningSessions.has(target) || (currentSnapshot.session.id === target && currentSnapshot.session.running === true);
+      },
+      hasRunningSession: () => instance.runningSessions.size > 0 || currentSnapshot.session.running === true,
       snapshot: () => ({
         ...currentSnapshot,
         backends: host.controllerOptions().backends?.() ?? currentSnapshot.backends,
@@ -1701,5 +1714,194 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
       { type: 'taskFilesPicked', payload: { paths: ['README.md'] } },
       { type: 'taskFilesPicked', payload: { paths: ['src'] } },
     ]);
+  });
+
+  it('Antigravity（ACP）窗口 1 用账号 A 运行时，新增窗口 2 切换账号 B 必须拦截并保护窗口 1 会话不被停止', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'antigravity',
+        accounts: [
+          { id: 'agy-a', backendId: 'antigravity', label: '账号 A', createdAt: 1 },
+          { id: 'agy-b', backendId: 'antigravity', label: '账号 B', createdAt: 2 },
+        ],
+        backendChannels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
+      },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    // 窗口 1 在账号 A 下开始运行会话 sess-1
+    const inst1 = factory.byId.get('antigravity')![0]!;
+    inst1.runningSessions.add('sess-1');
+    inst1.observe({ sessionId: 'sess-1', title: '窗口 1', running: true });
+    await flushAsync();
+
+    // 新增窗口 2（空白新对话，此时活动标签的 peekSnapshot().session.running 为 false，但窗口 1 仍在运行）
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    expect(inst1.backend.controller.peekSnapshot?.().session.running).toBe(false);
+    expect(inst1.backend.controller.hasRunningSession?.()).toBe(true);
+    expect(inst1.stopCount).toBe(0);
+
+    const blankTabsMsg = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    const blankTabKey = blankTabsMsg?.type === 'tabs' ? blankTabsMsg.payload.active : undefined;
+
+    // 在窗口 2 尝试切换账号 B（scope: 'session'）
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: 'antigravity',
+        mode: 'official',
+        accountId: 'agy-b',
+        scope: 'session',
+        ...(blankTabKey ? { tabKey: blankTabKey } : {}),
+      },
+    });
+    await flushAsync();
+
+    // 必须拦截：绝不停止/重建 Antigravity 进程，也不修改当前渠道，并弹出错误提示
+    expect(inst1.stopCount).toBe(0);
+    expect(factory.byId.get('antigravity')).toHaveLength(1);
+    expect(env.settings.get<Record<string, unknown>>('backendChannels', {})).toEqual({
+      antigravity: { mode: 'official', accountId: 'agy-a' },
+    });
+    expect(env.posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(true);
+
+    // 即使外部配置变更（例如另一 IDE 窗口修改 backendChannels），也不得打断仍在后台运行的窗口 1
+    env.posted.length = 0;
+    await env.settings.update('backendChannels', { antigravity: { mode: 'official', accountId: 'agy-b' } });
+    await flushAsync();
+    expect(inst1.stopCount).toBe(0);
+    expect(factory.byId.get('antigravity')).toHaveLength(1);
+
+    // 窗口 1 运行结束后，再切换账号 B 才能正常停止旧进程并启动新账号进程
+    inst1.runningSessions.delete('sess-1');
+    inst1.observe({ sessionId: 'sess-1', title: '窗口 1', running: false });
+    await flushAsync();
+    runtime.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: 'antigravity',
+        mode: 'official',
+        accountId: 'agy-b',
+        scope: 'session',
+        ...(blankTabKey ? { tabKey: blankTabKey } : {}),
+      },
+    });
+    await flushAsync();
+
+    expect(inst1.stopCount).toBe(1);
+    expect(factory.byId.get('antigravity')).toHaveLength(2);
+  });
+
+  it('后台会话结束后即使当前停留在空闲标签，也必须推送 running: false 解除运行中指示', async () => {
+    const env = createFakePlatform({
+      initialSettings: { defaultBackend: 'antigravity' },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const inst = factory.byId.get('antigravity')![0]!;
+    inst.runningSessions.add('sess-1');
+    inst.observe({ sessionId: 'sess-1', title: '窗口 1', running: true });
+    await flushAsync();
+
+    // 切到空白空闲标签，底层因 sess-1 仍在运行，running 仍为 true
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    inst.observe({ sessionId: 'sess-2', title: '新会话', running: false });
+    await flushAsync();
+
+    // 后台 sess-1 结束：必须推送 backends 且 running 回到 false
+    env.posted.length = 0;
+    inst.runningSessions.delete('sess-1');
+    inst.observe({ sessionId: 'sess-1', title: '窗口 1', running: false });
+    await flushAsync();
+
+    const backendsMsgs = env.posted.filter((m) => m.type === 'backends');
+    expect(backendsMsgs.length).toBeGreaterThan(0);
+    const latest = backendsMsgs[backendsMsgs.length - 1]!;
+    expect(latest.type === 'backends' ? Boolean(latest.payload.items.find((b) => b.id === 'antigravity')?.running) : true).toBe(false);
+  });
+
+  it('setBackendChannel 写入配置期间若启动了新回合，排队校验拦截时必须回滚 backendChannels 与 UI 状态', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'antigravity',
+        accounts: [
+          { id: 'agy-a', backendId: 'antigravity', label: '账号 A', createdAt: 1 },
+          { id: 'agy-b', backendId: 'antigravity', label: '账号 B', createdAt: 2 },
+        ],
+        backendChannels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
+      },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const inst = factory.byId.get('antigravity')![0]!;
+    const origUpdate = env.settings.update.bind(env.settings);
+    let injected = false;
+    env.settings.update = async (key, value) => {
+      await origUpdate(key, value);
+      // 模拟在 writeSetting('backendChannels', ...) 刚完成、queued transition 执行前，会话开始生成回复
+      if (key === 'backendChannels' && !injected) {
+        injected = true;
+        inst.runningSessions.add('sess-race');
+      }
+    };
+
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: { backendId: 'antigravity', mode: 'official', accountId: 'agy-b', scope: 'default' },
+    });
+    await flushAsync();
+
+    expect(inst.stopCount).toBe(0);
+    expect(factory.byId.get('antigravity')).toHaveLength(1);
+    expect(env.settings.get<Record<string, unknown>>('backendChannels', {})).toEqual({
+      antigravity: { mode: 'official', accountId: 'agy-a' },
+    });
+    expect(env.posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(true);
+  });
+
+  it('upsertAccount(setActive: true) 在 Claude 活动会话运行中不会篡改该会话的渠道绑定', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'claude',
+        accounts: [{ id: 'claude-a', backendId: 'claude', label: 'A', createdAt: 1 }],
+        backendChannels: { claude: { mode: 'official', accountId: 'claude-a' } },
+      },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const inst = factory.byId.get('claude')![0]!;
+    inst.runningSessions.add('claude-sess-1');
+    inst.observe({ sessionId: 'claude-sess-1', title: '运行中', running: true });
+    await flushAsync();
+
+    runtime.handleWebviewMessage({
+      type: 'upsertAccount',
+      payload: { id: 'claude-b', backendId: 'claude', label: 'B', setActive: true },
+    });
+    await flushAsync();
+
+    // 全局默认已更新为 claude-b，但运行中会话 claude-sess-1 仍保持 claude-a，未被覆写
+    expect(env.settings.get<Record<string, unknown>>('backendChannels', {})).toEqual({
+      claude: { mode: 'official', accountId: 'claude-b' },
+    });
+    const persistedSessions = env.platform.globalState.get<Record<string, { binding?: { accountId?: string } }>>(
+      'harnessDeck.sessionChannels',
+    );
+    expect(persistedSessions?.['claude::claude-sess-1']?.binding?.accountId).toBe('claude-a');
   });
 });

@@ -136,13 +136,13 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
               data-testid="remote-imbot-commands-help-popover"
             >
               <div className="flex flex-col gap-2">
-                <div className="text-[12.5px] leading-4 font-semibold text-ink">
+                <div className="text-body-sm leading-4 font-semibold text-ink">
                   {t('remote.imBot.commandsHelpTitle')}
                 </div>
-                <p className="m-0 text-[12px] leading-relaxed text-ink-2">
+                <p className="m-0 text-body-sm leading-relaxed text-ink-2">
                   {t('remote.imBot.commandsHelpDetail')}
                 </p>
-                <p className="m-0 rounded-lg bg-field/70 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-ink-2">
+                <p className="m-0 rounded-lg bg-field/70 px-2.5 py-2 font-mono text-caption leading-relaxed text-ink-2">
                   {t('remote.imBot.commandsHelpList')}
                 </p>
               </div>
@@ -193,17 +193,17 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
               >
                 <div className="flex min-w-0 flex-col gap-1">
                   <div className="flex items-center gap-2">
-                    <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+                    <span className="text-caption leading-4 font-medium text-ink-2">
                       {t('remote.imBot.pairingCodeLabel')}
                     </span>
                     <code
                       data-testid="remote-imbot-pairing-code"
-                      className="rounded-md bg-field px-2 py-0.5 font-mono text-[13px] font-semibold tracking-wider text-ink"
+                      className="rounded-md bg-field px-2 py-0.5 font-mono text-body font-semibold tracking-wider text-ink"
                     >
                       /pair {state.pairing.code}
                     </code>
                   </div>
-                  <span className="text-[11.5px] leading-4 text-ink-3 tabular-nums">
+                  <span className="text-caption leading-4 text-ink-3 tabular-nums">
                     {t('remote.imBot.pairingCodeHint', formatExpiryClock(state.pairing.expiresAt))}
                   </span>
                 </div>
@@ -237,7 +237,7 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
 
           <div className="flex flex-col" data-testid="remote-imbot-bound-users">
             {state.boundUsers.length === 0 ? (
-              <div className="py-7 text-center text-[12px] leading-relaxed text-ink-3">
+              <div className="py-7 text-center text-body-sm leading-relaxed text-ink-3">
                 {hasEnabledChannel
                   ? t('remote.imBot.boundUsersEmpty')
                   : t('remote.imBot.enableChannelFirstHint')}
@@ -254,16 +254,16 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
                       <WebhookChannelLogo preset={user.platform} className="size-4 shrink-0" />
                       <div className="flex min-w-0 flex-col">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[13px] leading-5 font-medium text-ink">
+                          <span className="truncate text-body leading-5 font-medium text-ink">
                             {user.userName || user.userId}
                           </span>
                           {user.userName && user.userName !== user.userId ? (
-                            <span className="truncate font-mono text-[11px] leading-4 text-ink-3">
+                            <span className="truncate font-mono text-caption leading-4 text-ink-3">
                               {user.userId}
                             </span>
                           ) : null}
                         </div>
-                        <span className="text-[11px] leading-4 text-ink-3">
+                        <span className="text-caption leading-4 text-ink-3">
                           {t(`remote.imBot.platform.${user.platform}` as MessageKey)} ·{' '}
                           {t('remote.deviceLastSeen', relativeTime(user.lastActiveAt, t))}
                         </span>
@@ -407,12 +407,12 @@ function ImBotChannelRow({
           </span>
           <WebhookChannelLogo preset={platform} className="size-4 shrink-0" />
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="truncate text-[13px] leading-5 font-medium text-ink">
+            <span className="truncate text-body leading-5 font-medium text-ink">
               {t(`remote.imBot.platform.${platform}` as MessageKey)}
             </span>
             <span
               data-testid={`remote-imbot-status-${platform}`}
-              className={cn('inline-flex items-center gap-1 text-[11.5px] leading-4', meta.textClass)}
+              className={cn('inline-flex items-center gap-1 text-caption leading-4', meta.textClass)}
             >
               {isBusy ? (
                 <SpinnerIcon className="size-3" />
@@ -423,7 +423,7 @@ function ImBotChannelRow({
               {channel.botName ? <span className="font-mono text-ink-3">({channel.botName})</span> : null}
             </span>
             {!channel.enabled && hasSavedCredentials ? (
-              <span className="text-[11px] leading-4 text-ink-3">· {t('remote.imBot.configuredTag')}</span>
+              <span className="text-caption leading-4 text-ink-3">· {t('remote.imBot.configuredTag')}</span>
             ) : null}
           </div>
         </button>
@@ -442,7 +442,7 @@ function ImBotChannelRow({
           className="mt-3 flex flex-col gap-3 rounded-xl bg-canvas/70 p-3.5 dark:bg-page/50"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11.5px] leading-4 text-ink-2">
+            <span className="text-caption leading-4 text-ink-2">
               {t(`remote.imBot.modeHint.${platform}` as MessageKey)}
             </span>
             <ImBotGuidePopover platform={platform} />
@@ -451,7 +451,7 @@ function ImBotChannelRow({
           {platform !== 'telegram' ? (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
-                <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+                <span className="text-caption leading-4 font-medium text-ink-2">
                   {t(`remote.imBot.field.${platform}.appId` as MessageKey)}
                 </span>
                 <Input
@@ -466,7 +466,7 @@ function ImBotChannelRow({
               </div>
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+                  <span className="text-caption leading-4 font-medium text-ink-2">
                     {t(`remote.imBot.field.${platform}.secret` as MessageKey)}
                   </span>
                   {channel.hasSecret ? (
@@ -502,7 +502,7 @@ function ImBotChannelRow({
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+                  <span className="text-caption leading-4 font-medium text-ink-2">
                     {t('remote.imBot.field.telegram.secret')}
                   </span>
                   {channel.hasSecret ? (
@@ -534,7 +534,7 @@ function ImBotChannelRow({
                 />
               </div>
               <div className="flex flex-col gap-1.5">
-                <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+                <span className="text-caption leading-4 font-medium text-ink-2">
                   {t('remote.webhookField.telegramApiBase')}
                 </span>
                 <Input
@@ -552,7 +552,7 @@ function ImBotChannelRow({
 
           {platform === 'feishu' ? (
             <div className="flex flex-col gap-1.5">
-              <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+              <span className="text-caption leading-4 font-medium text-ink-2">
                 {t('remote.imBot.field.feishu.domain')}
               </span>
               <Select
@@ -575,7 +575,7 @@ function ImBotChannelRow({
           ) : null}
 
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] leading-4 font-medium text-ink-2">
+            <span className="text-caption leading-4 font-medium text-ink-2">
               {t('remote.imBot.allowlistLabel')}
             </span>
             <Input
@@ -590,7 +590,7 @@ function ImBotChannelRow({
           </div>
 
           <div className="flex items-center justify-between gap-4 pt-0.5">
-            <span className="text-[12.5px] leading-5 text-ink">{t('remote.imBot.requireMention')}</span>
+            <span className="text-body-sm leading-5 text-ink">{t('remote.imBot.requireMention')}</span>
             <Switch
               data-testid={`remote-imbot-mention-${platform}`}
               aria-label={t('remote.imBot.requireMention')}
@@ -608,7 +608,7 @@ function ImBotChannelRow({
             <div
               role="status"
               data-testid={`remote-imbot-error-${platform}`}
-              className="flex items-start gap-1.5 rounded-lg bg-red-tint/70 px-2.5 py-2 text-[11.5px] leading-4 text-red"
+              className="flex items-start gap-1.5 rounded-lg bg-red-tint/70 px-2.5 py-2 text-caption leading-4 text-red"
             >
               <ErrorIcon className="mt-0.5 size-3.5 shrink-0" />
               <span className="break-all">{channel.error}</span>
@@ -692,18 +692,18 @@ function ImBotGuidePopover({ platform }: { readonly platform: ImBotPlatform }) {
         <div className="flex flex-col gap-2.5">
           <div className="flex items-center gap-2">
             <WebhookChannelLogo preset={platform} className="size-4 shrink-0" />
-            <span className="truncate text-[13px] leading-4 font-semibold text-ink">{name}</span>
-            <span className="ml-auto shrink-0 rounded-md bg-field px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-ink-3">
+            <span className="truncate text-body leading-4 font-semibold text-ink">{name}</span>
+            <span className="ml-auto shrink-0 rounded-md bg-field px-1.5 py-0.5 text-micro leading-none font-medium text-ink-3">
               {t('remote.webhookGuideBadge')}
             </span>
           </div>
-          <p className="m-0 text-[12px] leading-relaxed text-ink-2">{summary}</p>
-          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-[11.5px] leading-relaxed text-ink">
+          <p className="m-0 text-body-sm leading-relaxed text-ink-2">{summary}</p>
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-caption leading-relaxed text-ink">
             {steps.map((line) => (
               <li key={line}>{line}</li>
             ))}
           </ol>
-          <p className="m-0 border-t border-line pt-2 text-[11px] leading-relaxed text-ink-3">{note}</p>
+          <p className="m-0 border-t border-line pt-2 text-caption leading-relaxed text-ink-3">{note}</p>
         </div>
       </PopoverContent>
     </Popover>

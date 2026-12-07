@@ -347,9 +347,9 @@ export function ProviderSettings() {
         data-testid="provider-protocol-gateway-card"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
-          <h3 className="m-0 text-[13px] leading-5 font-medium text-ink">{t('settings.providers.gatewayTitle')}</h3>
+          <h3 className="m-0 text-body leading-5 font-medium text-ink">{t('settings.providers.gatewayTitle')}</h3>
           {protocolGatewayEnabled && protocolGatewayOrigin ? (
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] leading-none text-green tabular-nums">
+            <span className="inline-flex items-center gap-1.5 font-mono text-caption leading-none text-green tabular-nums">
               <span className="size-1.5 shrink-0 rounded-full bg-green" />
               <span>{protocolGatewayOrigin}</span>
             </span>
@@ -369,7 +369,7 @@ export function ProviderSettings() {
             {gatewayLogs.length > 0 ? (
               <ValuePill
                 tone={gatewayLogs.some((l) => l.level === 'error') ? 'red' : 'neutral'}
-                className="px-1.5 py-0 text-[10px]"
+                className="px-1.5 py-0 text-micro"
               >
                 {gatewayLogs.length}
               </ValuePill>
@@ -396,7 +396,7 @@ export function ProviderSettings() {
       >
         {providers.length === 0 ? (
           <div
-            className="px-4 py-8 text-center text-[12px] text-ink-3"
+            className="px-4 py-8 text-center text-body-sm text-ink-3"
             data-testid="providers-empty"
           >
             {t('settings.providers.empty')}

@@ -709,7 +709,7 @@ export default function BrowserView() {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas" data-testid="right-panel-browser">
       {/* 顶部地址栏与工具条（严格统一 size="xs" / "icon-xs"） */}
-      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-sidebar-border bg-sidebar/60 px-2">
+      <div className="flex h-ctl-lg shrink-0 items-center gap-1 border-b border-sidebar-border bg-sidebar/60 px-2">
         <div className="flex shrink-0 items-center gap-0.5">
           <Button
             type="button"
@@ -778,7 +778,7 @@ export default function BrowserView() {
             placeholder={t('wb.browser.urlPlaceholder')}
             aria-label={t('wb.browser.urlPlaceholder')}
             disabled={remoteReadOnly}
-            className="bg-surface/90 font-mono text-[11.5px]"
+            className="bg-surface/90 font-mono text-caption"
           />
         </form>
 
@@ -804,7 +804,7 @@ export default function BrowserView() {
                   className={cn('size-1.5 rounded-full', browser.aiEnabled ? 'bg-green' : 'bg-ink-3/50')}
                 />
                 <PlugIcon className="size-3" />
-                <span className="text-[11px]">AI</span>
+                <span className="text-caption">AI</span>
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" sideOffset={6} className="w-72 p-3">
@@ -812,7 +812,7 @@ export default function BrowserView() {
                 <div className="flex items-center justify-between gap-2">
                   <Label
                     htmlFor="browser-ai-switch"
-                    className="flex cursor-pointer items-center gap-1.5 text-[12.5px] font-semibold text-ink"
+                    className="flex cursor-pointer items-center gap-1.5 text-body-sm font-semibold text-ink"
                   >
                     <SparklesIcon className="size-3.5 text-accent-ink" />
                     <span>{t('wb.browser.aiTitle')}</span>
@@ -832,9 +832,9 @@ export default function BrowserView() {
                   <div className="divide-y divide-line/50 overflow-hidden rounded-lg border border-line/60 bg-inset/50">
                     {browser.mcpUrl ? (
                       <div className="flex items-center gap-2 px-2.5 py-1.5">
-                        <span className="shrink-0 font-mono text-[10px] font-medium tracking-wide text-ink-3">MCP</span>
+                        <span className="shrink-0 font-mono text-micro font-medium tracking-wide text-ink-3">MCP</span>
                         <code
-                          className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2 tabular-nums"
+                          className="min-w-0 flex-1 truncate font-mono text-caption text-ink-2 tabular-nums"
                           title={browser.mcpUrl}
                         >
                           {browser.mcpUrl}
@@ -854,9 +854,9 @@ export default function BrowserView() {
 
                     {browser.cdpUrl ? (
                       <div className="flex items-center gap-2 px-2.5 py-1.5">
-                        <span className="shrink-0 font-mono text-[10px] font-medium tracking-wide text-ink-3">CDP</span>
+                        <span className="shrink-0 font-mono text-micro font-medium tracking-wide text-ink-3">CDP</span>
                         <code
-                          className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2 tabular-nums"
+                          className="min-w-0 flex-1 truncate font-mono text-caption text-ink-2 tabular-nums"
                           title={browser.cdpUrl}
                         >
                           {browser.cdpUrl}
@@ -886,12 +886,12 @@ export default function BrowserView() {
                     onClick={() => setAdvancedOpen((v) => !v)}
                     className="w-full justify-between px-1.5 text-ink-2 hover:bg-hover hover:text-ink"
                   >
-                    <span className="flex items-center gap-1 text-[11.5px] font-medium">
+                    <span className="flex items-center gap-1 text-caption font-medium">
                       {advancedOpen ? <ChevronDownIcon className="size-3" /> : <ChevronRightIcon className="size-3" />}
                       <span>{t('wb.browser.advancedConnect')}</span>
                     </span>
                     <span
-                      className="max-w-32 truncate font-mono text-[10.5px] font-normal text-ink-3"
+                      className="max-w-32 truncate font-mono text-micro font-normal text-ink-3"
                       title={browser.detectedExecutable}
                     >
                       {browser.detectedExecutable
@@ -1031,7 +1031,7 @@ export default function BrowserView() {
       {/* 页面导航错误提示条（浏览器保持运行，不阻断重新输入地址或重试） */}
       {isRunning && browser.error ? (
         <div
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-red/25 bg-red-tint/70 px-2.5 py-1 text-[11px] text-red"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-red/25 bg-red-tint/70 px-2.5 py-1 text-caption text-red"
           data-testid="browser-nav-error-banner"
         >
           <span className="min-w-0 flex-1 truncate font-mono" title={browser.error}>
@@ -1054,14 +1054,14 @@ export default function BrowserView() {
       {/* AI 操作实时反馈条 */}
       {isRunning && browser.lastAiAction ? (
         <div
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-sidebar-border/80 bg-accent-tint/45 px-2.5 py-1 text-[11px] text-accent-ink"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-sidebar-border/80 bg-accent-tint/45 px-2.5 py-1 text-caption text-accent-ink"
           data-testid="browser-ai-banner"
         >
           <span className="flex min-w-0 items-center gap-1.5 truncate">
             <SparklesIcon className="size-3 shrink-0" />
             <span className="truncate">{t('wb.browser.aiActive', browser.lastAiAction.summary)}</span>
           </span>
-          <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
+          <span className="shrink-0 font-mono text-micro opacity-75 tabular-nums">
             {browser.viewportWidth}×{browser.viewportHeight}
           </span>
         </div>
@@ -1169,7 +1169,7 @@ export default function BrowserView() {
                           }}
                           className="pointer-events-none absolute border border-brand bg-brand/15 shadow-[inset_0_0_0_1px_rgb(255_255_255/25%)]"
                         >
-                          <span className="absolute -top-5 left-0 max-w-64 truncate rounded bg-brand px-1.5 py-0.5 font-mono text-[10px] leading-none font-medium text-brand-foreground shadow-xs">
+                          <span className="absolute -top-5 left-0 max-w-64 truncate rounded bg-brand px-1.5 py-0.5 font-mono text-micro leading-none font-medium text-brand-foreground shadow-xs">
                             {activeOverlayEl.label} · {activeOverlayEl.rect.width}×{activeOverlayEl.rect.height}
                           </span>
                         </div>
@@ -1231,7 +1231,7 @@ export default function BrowserView() {
                   </ContextMenuContent>
                 </ContextMenu>
               ) : (
-                <div className="flex flex-col items-center gap-2 px-4 text-center text-[12px] text-ink-3">
+                <div className="flex flex-col items-center gap-2 px-4 text-center text-body-sm text-ink-3">
                   <RefreshIcon className="size-5 spin text-accent-ink" />
                   <span>{t('wb.browser.starting')}</span>
                 </div>
@@ -1242,11 +1242,11 @@ export default function BrowserView() {
                   <GlobeIcon className="size-5" />
                 </div>
 
-                <h3 className="m-0 text-[13px] font-medium text-ink">{t('wb.browser.emptyTitle')}</h3>
+                <h3 className="m-0 text-body font-medium text-ink">{t('wb.browser.emptyTitle')}</h3>
 
                 {browser.error ? (
                   <div
-                    className="max-h-40 w-full overflow-y-auto rounded-lg border border-red/25 bg-red-tint/70 px-3 py-2 text-left text-[11.5px] leading-relaxed break-all whitespace-pre-wrap text-red"
+                    className="max-h-40 w-full overflow-y-auto rounded-lg border border-red/25 bg-red-tint/70 px-3 py-2 text-left text-caption leading-relaxed break-all whitespace-pre-wrap text-red"
                     data-testid="browser-error"
                   >
                     {browser.error}
@@ -1277,7 +1277,7 @@ export default function BrowserView() {
                         setUrlInput(presetUrl);
                         launchBrowser(presetUrl);
                       }}
-                      className="font-mono text-[11px] text-ink-3 hover:text-ink"
+                      className="font-mono text-caption text-ink-3 hover:text-ink"
                     >
                       {presetUrl.replace('http://', '')}
                     </Button>
@@ -1285,9 +1285,9 @@ export default function BrowserView() {
                 </div>
 
                 {remoteReadOnly ? (
-                  <p className="m-0 text-[11px] text-ink-3">{t('wb.browser.readOnly')}</p>
+                  <p className="m-0 text-caption text-ink-3">{t('wb.browser.readOnly')}</p>
                 ) : !browser.detectedExecutable ? (
-                  <p className="m-0 text-[11px] text-ink-3">{t('wb.browser.notDetected')}</p>
+                  <p className="m-0 text-caption text-ink-3">{t('wb.browser.notDetected')}</p>
                 ) : null}
               </div>
             )}

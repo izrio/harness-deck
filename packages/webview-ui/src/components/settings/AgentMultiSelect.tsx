@@ -87,7 +87,7 @@ export function AgentMultiSelect({
               title={label}
               onClick={() => handleToggle(agent)}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
+                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-caption transition-colors',
                 disabled
                   ? 'cursor-not-allowed bg-field/40 text-ink-3 opacity-45 grayscale'
                   : selected
@@ -102,7 +102,7 @@ export function AgentMultiSelect({
           );
         })}
         {value.length === 0 && emptyHint ? (
-          <span className="ml-1 text-[11px] text-ink-4">{emptyHint}</span>
+          <span className="ml-1 text-caption text-ink-4">{emptyHint}</span>
         ) : null}
       </div>
     );
@@ -130,7 +130,7 @@ export function AgentMultiSelect({
               title={label}
               onClick={() => handleToggle(agent)}
               className={cn(
-                'inline-flex size-7 items-center justify-center rounded-lg transition-all',
+                'inline-flex size-ctl-xs items-center justify-center rounded-lg transition-all',
                 disabled
                   ? 'cursor-not-allowed opacity-25 grayscale'
                   : selected
@@ -146,7 +146,7 @@ export function AgentMultiSelect({
               <TooltipTrigger asChild>
                 {disabled ? <span className="inline-flex cursor-not-allowed">{button}</span> : button}
               </TooltipTrigger>
-              <TooltipContent side="top" className="max-w-64 px-2.5 py-1.5 text-[11px]">
+              <TooltipContent side="top" className="max-w-64 px-2.5 py-1.5 text-caption">
                 <div className="flex flex-col gap-0.5">
                   <span className="font-medium">{agent.name}</span>
                   {agent.hint ? <span className="opacity-80">{agent.hint}</span> : null}
@@ -156,7 +156,7 @@ export function AgentMultiSelect({
           );
         })}
         {value.length === 0 && emptyHint ? (
-          <span className="ml-1 text-[11px] text-ink-4">{emptyHint}</span>
+          <span className="ml-1 text-caption text-ink-4">{emptyHint}</span>
         ) : null}
       </div>
     </TooltipProvider>

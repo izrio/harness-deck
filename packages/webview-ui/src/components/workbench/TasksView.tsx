@@ -382,12 +382,12 @@ export function TasksView() {
       {/* 顶栏：标题 + 等高 sm 操作控件（仅「新增任务」为主色按钮） */}
       <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 px-0.5">
         <div className="min-w-0 flex-1">
-          <h2 className="m-0 text-[15px] font-semibold tracking-tight text-ink">{t('wb.tasks.title')}</h2>
-          <p className="mt-0.5 mb-0 text-[12px] text-ink-3">{t('wb.tasks.subtitle')}</p>
+          <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">{t('wb.tasks.title')}</h2>
+          <p className="mt-0.5 mb-0 text-body-sm text-ink-3">{t('wb.tasks.subtitle')}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex h-8 items-center gap-2 rounded-control border border-line/85 bg-surface px-2.5 text-[12.5px] text-ink shadow-xs">
+          <div className="inline-flex h-ctl-sm items-center gap-2 rounded-control border border-line/85 bg-surface px-2.5 text-body-sm text-ink shadow-xs">
             <span>{t('wb.tasks.autoRun')}</span>
             <Switch
               size="sm"
@@ -479,8 +479,9 @@ export function TasksView() {
         handleCreateTask={handleCreateTask}
       />
 
-      {/* 四列单层看板：每列是一个单层 Card，内部细线分隔任务行，无框套框 */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto min-[900px]:grid-cols-4 min-[900px]:overflow-x-auto">
+      {/* 四列单层看板：每列是一个单层 Card，内部细线分隔任务行，无框套框。
+          窄 IDE 面板走 2 列中间档，避免四列在 <900px 下退化成一条长列表。 */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto min-[600px]:grid-cols-2 min-[900px]:grid-cols-4 min-[900px]:overflow-x-auto">
         {TASK_COLUMNS.map((col) => {
           const items = tasksByColumn(col);
           return (
@@ -503,16 +504,16 @@ export function TasksView() {
                             : 'bg-green',
                     )}
                   />
-                  <h3 className="m-0 text-[12.5px] font-semibold text-ink">
+                  <h3 className="m-0 text-body-sm font-semibold text-ink">
                     {t(`wb.tasks.col.${col}` as MessageKey)}
                   </h3>
-                  <span className="text-[11.5px] font-medium text-ink-3 tabular-nums">{items.length}</span>
+                  <span className="text-caption font-medium text-ink-3 tabular-nums">{items.length}</span>
                 </div>
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto">
                 {items.length === 0 ? (
-                  <div className="px-3 py-6 text-center text-[12px] text-ink-3">{t('wb.tasks.emptyCol')}</div>
+                  <div className="px-3 py-6 text-center text-body-sm text-ink-3">{t('wb.tasks.emptyCol')}</div>
                 ) : (
                   <div className="divide-y divide-line/70">
                     {items.map((task, idx) => (

@@ -1,5 +1,19 @@
 # 更新记录 / Changelog
 
+## 0.24.1
+
+### 中文
+
+- **多会话运行态保护与切号竞态修复**：全底层控制器（ACP / Claude / Codex / CodeBuddy / Pi / ZCode / dsh）补齐 `hasRunningSession()` 与 `isSessionRunning()`（含跨项目会话），防止单进程底层（如 Antigravity ACP）在窗口 1 生成回复时因新建空白窗口切换账号、外部配置变更或扩展/配置重载而被误停；排队切换若在落盘期间撞上新回合，自动回滚 `backendChannels`、`sessionChannels`、签名并重新推送界面状态；后台重载队列在执行期重新校验当前活跃底层，避免抢占焦点；修复 `upsertAccount(setActive: true)` 在 Claude 活跃会话运行中覆写其渠道绑定，以及后台会话结束后 `backends[].running` 残留的问题。
+- **Webview 设计令牌统一与 WCAG AA 对比度校准**：在 `beautifului-foundation.css` 中校准浅/深色与高对比度模式下的 `--ink-2` / `--ink-3` / `--ink-4` 文字层级对比度；补齐 `--color-ok` / `--color-warn` / `--color-err`（含 `-tint`）语义色别名，以及 CodeMirror `--syntax-*` 与内置终端 `--ansi-*` 主题变量（保留明暗回退色）；统一 9 档字阶（`text-label`～`text-display`）、`rounded-tight` 圆角与 4 档控件高度（`h-ctl-*` / `size-ctl-*` / `h-row`），并在 `cn()` 中通过 `extendTailwindMerge` 注册全部自定义工具类，避免字号与文字颜色互相覆盖；新增 `harness-deck/no-undefined-semantic-color` Oxlint 规则（支持变体前缀、`!` 与任意透明度且不重复报错）。
+- **无障碍动效与多端布局打磨**：全部入场动画及额度数字跳动（`UsageBadge`）迁移为稳定 `.animate-*` 类名并纳入 `prefers-reduced-motion: reduce` 关闭范围；保留 `LoaderGrid` 非圆形像素点 `rounded-[1px]` 形态；恢复 `CodeMirrorEditor` 更新监听中的 `update.state` 读取；优化 `ComposerFooter` 细线分层、`AgentsView` 底部按钮对齐、`OverviewView` `@container` 响应式双列与空卡片 `self-start`、`TasksView` 2 列中间档，以及 `WorkbenchSidebar` 搜索/筛选按钮在键盘聚焦、菜单展开与触屏无 hover 环境下的可见性。
+
+### English
+
+- **Multi-Session Running Protection & Account-Switch Race Fixes**: Implemented `hasRunningSession()` and `isSessionRunning()` (including cross-project sessions) across all backend controllers (ACP, Claude, Codex, CodeBuddy, Pi, ZCode, dsh) so single-process backends (e.g., Antigravity ACP) cannot be stopped while a background tab is replying due to new-tab account switches, external config updates, or extension/profile reloads; added full rollback of `backendChannels`, `sessionChannels`, signatures, and pushed UI state if a turn starts before a queued switch executes; re-checked the active backend inside queued reload transitions to prevent focus hijacking; prevented `upsertAccount(setActive: true)` from overwriting a running Claude session's channel binding; fixed stale `backends[].running` indicators when background sessions finish while viewing an idle tab.
+- **Unified Webview Design Tokens & WCAG AA Contrast Calibration**: Calibrated `--ink-2`, `--ink-3`, and `--ink-4` contrast across light, dark, and high-contrast themes in `beautifului-foundation.css`; added `--color-ok`, `--color-warn`, and `--color-err` (plus `-tint`) semantic aliases alongside `--syntax-*` (CodeMirror) and `--ansi-*` (terminal, with light/dark fallbacks); consolidated the 9-step typography scale (`text-label`–`text-display`), `rounded-tight`, and 4-tier control heights (`h-ctl-*` / `size-ctl-*` / `h-row`), and registered all custom utilities via `extendTailwindMerge` in `cn()` so font-size and color classes never clobber each other; added the `harness-deck/no-undefined-semantic-color` Oxlint rule supporting variant prefixes, `!`, and arbitrary opacity without duplicate diagnostics.
+- **Reduced-Motion & Responsive Layout Polish**: Migrated entrance animations and `UsageBadge` quota tick transitions to stable `.animate-*` classes disabled under `prefers-reduced-motion: reduce`; kept `rounded-[1px]` square pixels in `LoaderGrid`; restored `update.state` in `CodeMirrorEditor`'s change listener; refined `ComposerFooter` divider seam, `AgentsView` bottom-aligned card actions, `OverviewView` `@container` grid with symmetric `self-start` on empty cards, `TasksView` 2-column intermediate breakpoint, and `WorkbenchSidebar` search/filter button visibility for keyboard focus, open menus, and touch devices.
+
 ## 0.24.0
 
 ### 中文

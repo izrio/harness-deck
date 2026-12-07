@@ -155,7 +155,7 @@ export function McpServerCard({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="truncate font-mono text-[13.5px] font-semibold text-ink">
+              <span className="truncate font-mono text-body font-semibold text-ink">
                 {server.name}
               </span>
               <span
@@ -163,7 +163,7 @@ export function McpServerCard({
                 data-status={effectiveStatus}
                 title={statusMeta.title}
                 className={cn(
-                  'inline-flex shrink-0 items-center gap-1.5 rounded-full bg-canvas/80 px-2 py-0.5 text-[11px] leading-none font-medium dark:bg-page/55',
+                  'inline-flex shrink-0 items-center gap-1.5 rounded-full bg-canvas/80 px-2 py-0.5 text-caption leading-none font-medium dark:bg-page/55',
                   statusMeta.textCls,
                 )}
               >
@@ -174,19 +174,19 @@ export function McpServerCard({
                 )}
                 <span>{statusMeta.label}</span>
                 {effectiveStatus === 'connected' && status?.latencyMs !== undefined ? (
-                  <span className="font-mono text-[10px] text-ink-3 tabular-nums">
+                  <span className="font-mono text-micro text-ink-3 tabular-nums">
                     {status.latencyMs}ms
                   </span>
                 ) : null}
               </span>
-              <span className="truncate font-mono text-[11px] text-ink-3">
+              <span className="truncate font-mono text-caption text-ink-3">
                 {metaParts.join(' · ')}
               </span>
             </div>
 
             {summary ? (
               <div
-                className="mt-0.5 truncate font-mono text-[11.5px] text-ink-3"
+                className="mt-0.5 truncate font-mono text-caption text-ink-3"
                 title={summary}
               >
                 {summary}
@@ -196,7 +196,7 @@ export function McpServerCard({
             {effectiveStatus === 'error' && status?.error ? (
               <div
                 data-testid={`mcp-error-${server.id}`}
-                className="mt-1.5 rounded-lg bg-red-tint/65 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed break-all text-red"
+                className="mt-1.5 rounded-lg bg-red-tint/65 px-2.5 py-1.5 font-mono text-caption leading-relaxed break-all text-red"
               >
                 {status.error}
               </div>
@@ -241,7 +241,7 @@ export function McpServerCard({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-40">
               <DropdownMenuItem
-                className="gap-2 text-[12.5px]"
+                className="gap-2 text-body-sm"
                 disabled={isConnecting}
                 onSelect={() => onProbe(server.id)}
               >
@@ -249,7 +249,7 @@ export function McpServerCard({
                 <span>{t('settings.mcp.testConnection')}</span>
               </DropdownMenuItem>
               <DropdownMenuItem
-                className="gap-2 text-[12.5px]"
+                className="gap-2 text-body-sm"
                 data-testid={`edit-mcp-${server.id}`}
                 onSelect={() => openEdit(server)}
               >
@@ -259,7 +259,7 @@ export function McpServerCard({
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 variant="destructive"
-                className="gap-2 text-[12.5px]"
+                className="gap-2 text-body-sm"
                 data-testid={`delete-mcp-${server.id}`}
                 onSelect={() => deleteServer(server.id)}
               >
@@ -289,7 +289,7 @@ export function McpServerCard({
           data-testid={`mcp-tools-toggle-${server.id}`}
           aria-expanded={toolsOpen}
           onClick={handleToggleTools}
-          className="shrink-0 gap-1 text-[11.5px] text-ink-2 hover:text-ink"
+          className="shrink-0 gap-1 text-caption text-ink-2 hover:text-ink"
         >
           <ToolIcon className="size-3 shrink-0" />
           <span className="tabular-nums">
@@ -311,12 +311,12 @@ export function McpServerCard({
           className="mx-4 mb-3.5 overflow-hidden rounded-xl bg-canvas/70 dark:bg-page/50"
         >
           {isConnecting && tools.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 px-3 py-4 text-[12px] text-ink-3">
+            <div className="flex items-center justify-center gap-2 px-3 py-4 text-body-sm text-ink-3">
               <SpinnerIcon className="size-3.5" />
               <span>{t('settings.mcp.toolsLoading')}</span>
             </div>
           ) : tools.length === 0 ? (
-            <div className="flex items-center justify-between gap-2 px-3.5 py-3 text-[12px] text-ink-3">
+            <div className="flex items-center justify-between gap-2 px-3.5 py-3 text-body-sm text-ink-3">
               <span>
                 {status?.status === 'connected'
                   ? t('settings.mcp.toolsEmpty')
@@ -347,14 +347,14 @@ export function McpServerCard({
                       onChange={(e) => setToolQuery(e.target.value)}
                       placeholder={t('settings.mcp.toolsSearchPlaceholder')}
                       aria-label={t('settings.mcp.toolsSearchPlaceholder')}
-                      className="pl-6.5 text-[11.5px]"
+                      className="pl-6.5 text-caption"
                     />
                   </div>
                 </div>
               ) : null}
 
               {filteredTools.length === 0 ? (
-                <div className="px-3.5 py-4 text-center text-[12px] text-ink-3">
+                <div className="px-3.5 py-4 text-center text-body-sm text-ink-3">
                   {t('settings.mcp.toolsNoMatch')}
                 </div>
               ) : (
@@ -362,18 +362,18 @@ export function McpServerCard({
                   {filteredTools.map((tool) => (
                     <div key={tool.name} className="py-2.5">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="font-mono text-[12px] font-medium text-ink">
+                        <span className="font-mono text-body-sm font-medium text-ink">
                           {tool.name}
                         </span>
                         {tool.inputParams && tool.inputParams.length > 0 ? (
-                          <span className="font-mono text-[10.5px] text-ink-3">
+                          <span className="font-mono text-micro text-ink-3">
                             ({tool.inputParams.join(', ')})
                           </span>
                         ) : null}
                       </div>
                       {tool.description ? (
                         <p
-                          className="mt-0.5 mb-0 line-clamp-2 text-[11.5px] leading-relaxed text-ink-2"
+                          className="mt-0.5 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2"
                           title={tool.description}
                         >
                           {tool.description}

@@ -146,7 +146,7 @@ export function ModelPicker({
         <PopoverTrigger asChild>
           <button
             type="button"
-            className="toolbar-button flex h-7 max-w-full items-center gap-1.5 rounded-[8px] px-2 text-[12px] leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-55"
+            className="toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-55"
             disabled={disabled || options.length === 0}
             title={t('model.switch')}
             data-testid={testId}
@@ -176,7 +176,7 @@ export function ModelPicker({
             </span>
             {rate ? (
               <span
-                className="toolbar-button__rate ml-0.5 shrink-0 text-[11px] leading-4 font-normal tabular-nums text-ink-3"
+                className="toolbar-button__rate ml-0.5 shrink-0 text-caption leading-4 font-normal tabular-nums text-ink-3"
                 title={t('model.rate')}
                 data-testid="model-picker-rate"
               >
@@ -200,7 +200,7 @@ export function ModelPicker({
                 type="button"
                 data-testid="model-channel-toggle"
                 onClick={() => setChannelExpanded((v) => !v)}
-                className="flex w-full items-center justify-between gap-2 rounded-[6px] px-1.5 py-1 text-left text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                className="flex w-full items-center justify-between gap-2 rounded-chip px-1.5 py-1 text-left text-caption font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
               >
                 <span className="flex min-w-0 items-center gap-1.5 truncate">
                   {!channelSummary ? (
@@ -221,7 +221,7 @@ export function ModelPicker({
                 <div className="mt-1 flex flex-col gap-0.5 border-t border-line/70 pt-1" data-testid="model-channel-options">
                   {backendAccounts.length > 0 ? (
                     <>
-                      <div className="px-1.5 pt-0.5 text-[10.5px] font-medium text-ink-3">
+                      <div className="px-1.5 pt-0.5 text-micro font-medium text-ink-3">
                         {t('model.channel.officialGroup')}
                       </div>
                       {backendAccounts.map((acc) => {
@@ -231,7 +231,7 @@ export function ModelPicker({
                         return (
                           <div
                             key={acc.id}
-                            className="group/channel flex w-full items-center gap-0.5 rounded-[6px] transition-colors hover:bg-hover"
+                            className="group/channel flex w-full items-center gap-0.5 rounded-chip transition-colors hover:bg-hover"
                           >
                             <button
                               type="button"
@@ -251,7 +251,7 @@ export function ModelPicker({
                                 close();
                               }}
                               className={cn(
-                                'flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-left text-[12px]',
+                                'flex min-w-0 flex-1 items-center gap-1.5 rounded-chip px-1.5 py-1 text-left text-body-sm',
                                 isCur ? 'font-medium text-ink' : 'text-ink-2',
                               )}
                             >
@@ -289,7 +289,7 @@ export function ModelPicker({
 
                   {compatibleProviders.length > 0 ? (
                     <>
-                      <div className="px-1.5 pt-1 text-[10.5px] font-medium text-ink-3">
+                      <div className="px-1.5 pt-1 text-micro font-medium text-ink-3">
                         {t('model.channel.providerGroup')}
                       </div>
                       {compatibleProviders.map((p) => {
@@ -297,7 +297,7 @@ export function ModelPicker({
                         return (
                           <div
                             key={p.id}
-                            className="group/channel flex w-full items-center gap-0.5 rounded-[6px] transition-colors hover:bg-hover"
+                            className="group/channel flex w-full items-center gap-0.5 rounded-chip transition-colors hover:bg-hover"
                           >
                             <button
                               type="button"
@@ -317,7 +317,7 @@ export function ModelPicker({
                                 close();
                               }}
                               className={cn(
-                                'flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-left text-[12px]',
+                                'flex min-w-0 flex-1 items-center gap-1.5 rounded-chip px-1.5 py-1 text-left text-body-sm',
                                 isCur ? 'font-medium text-ink' : 'text-ink-2',
                               )}
                             >
@@ -358,10 +358,10 @@ export function ModelPicker({
           ) : null}
           <ScrollArea className="max-h-60">
             <div role="menu" className="model-menu__level p-1.5" data-testid="model-list">
-              <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-[6px] bg-hover">
+              <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-chip bg-hover">
                 {groups.map((group) => (
                   <div key={group} className="model-menu__group">
-                    {groups.length > 1 ? <div className="menu-heading px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-ink-3">{group}</div> : null}
+                    {groups.length > 1 ? <div className="menu-heading px-2.5 pt-1.5 pb-1 text-caption font-medium text-ink-3">{group}</div> : null}
                   {options
                     .filter((o) => o.group === group)
                     .map((o) => {
@@ -491,7 +491,7 @@ function EffortSlider({
       data-testid="effort-menu"
     >
       <div className="flex items-center justify-between px-0.5">
-        <span className="text-[11px] font-medium text-ink-3">{t('model.effort')}</span>
+        <span className="text-caption font-medium text-ink-3">{t('model.effort')}</span>
       </div>
 
       <div
@@ -542,7 +542,7 @@ function EffortSlider({
               onClick={() => onSelectEffort(e.id)}
               title={e.id === option.defaultEffort ? `${e.name} (${t('model.defaultEffort')})` : e.name}
               className={cn(
-                'model-effort-option flex h-6 min-w-0 items-center justify-center rounded-[6px] px-1 text-[11px] transition-colors duration-100',
+                'model-effort-option flex h-6 min-w-0 items-center justify-center rounded-chip px-1 text-caption transition-colors duration-100',
                 active
                   ? 'menu-item--active bg-field font-medium text-ink'
                   : 'text-ink-3 hover:bg-hover hover:text-ink',
@@ -582,7 +582,7 @@ function ModelItem({
       role="menuitemradio"
       aria-checked={active}
       className={cn(
-        'menu-item model-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2.5 text-left text-[12.5px] leading-4 transition-colors duration-100',
+        'menu-item model-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
         active ? 'menu-item--active bg-field font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent' : 'text-ink-2 hover:text-ink',
       )}
       onClick={onSelect}
@@ -593,7 +593,7 @@ function ModelItem({
       <span className="menu-item__label min-w-0 flex-1 truncate leading-4">{children}</span>
       {rate ? (
         <span
-          className={cn('menu-item__rate ml-1 shrink-0 text-[11px] leading-4 tabular-nums', active ? 'text-ink-2' : 'text-ink-3')}
+          className={cn('menu-item__rate ml-1 shrink-0 text-caption leading-4 tabular-nums', active ? 'text-ink-2' : 'text-ink-3')}
           title={t('model.rate')}
           data-testid="model-rate"
         >

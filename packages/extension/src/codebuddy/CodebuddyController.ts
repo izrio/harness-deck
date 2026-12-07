@@ -565,6 +565,13 @@ export class CodebuddyController implements ChatBackendController {
     return this.projections.get(key)?.running === true;
   }
 
+  hasRunningSession(): boolean {
+    for (const projection of this.projections.values()) {
+      if (projection.running) return true;
+    }
+    return false;
+  }
+
   async onSessionChannelChanged(sessionId?: string): Promise<void> {
     if (sessionId) {
       if (!(this.projections.get(sessionId)?.running ?? false)) {

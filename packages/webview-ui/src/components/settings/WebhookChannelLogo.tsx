@@ -42,7 +42,7 @@ export function WebhookChannelLogo({
         draggable={false}
         aria-hidden="true"
         data-webhook-channel={preset}
-        className={cn('inline-block shrink-0 object-contain', preset === 'bark' && 'rounded-[3px]', className)}
+        className={cn('inline-block shrink-0 object-contain', preset === 'bark' && 'rounded-xs', className)}
       />
     );
   }
@@ -52,7 +52,7 @@ export function WebhookChannelLogo({
       aria-hidden="true"
       data-webhook-channel="custom"
       className={cn(
-        'inline-flex shrink-0 items-center justify-center rounded-[4px] bg-field text-ink-2 ring-1 ring-inset ring-line',
+        'inline-flex shrink-0 items-center justify-center rounded-tight bg-field text-ink-2 ring-1 ring-inset ring-line',
         className,
       )}
     >

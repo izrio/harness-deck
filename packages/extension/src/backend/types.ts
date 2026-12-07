@@ -68,6 +68,8 @@ export interface ChatBackendController {
   onSessionChannelChanged?(sessionId?: string): Promise<void> | void;
   /** 指定会话当前是否正在执行回复（缺省时检查当前活动会话）。 */
   isSessionRunning?(sessionId?: string): boolean;
+  /** 该底层是否有任意会话正在执行回复（含非活动标签、跨项目与后台会话）。 */
+  hasRunningSession?(): boolean;
   /** 项目与 Worktree 配置变化（推送给 Webview）。 */
   projectsChanged(): void;
   /** 扩展（Agent Skills 与 MCP 服务器）配置变化（推送给 Webview）。 */

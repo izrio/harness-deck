@@ -93,7 +93,7 @@ function GoogleOAuthGuidePopover({ kind }: { readonly kind: 'google-drive' | 'go
         <button
           type="button"
           data-testid="remote-storage-oauth-help-toggle"
-          className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-accent-ink transition-colors hover:underline"
+          className="inline-flex shrink-0 items-center gap-1 text-caption font-medium text-accent-ink transition-colors hover:underline"
         >
           <QuestionIcon className="size-3 shrink-0" />
           <span>{t('storage.auth.howToGet')}</span>
@@ -106,8 +106,8 @@ function GoogleOAuthGuidePopover({ kind }: { readonly kind: 'google-drive' | 'go
         data-testid="remote-storage-oauth-help-popover"
       >
         <div className="flex flex-col gap-2.5">
-          <div className="text-[12.5px] leading-4 font-semibold text-ink">{t('storage.auth.oauthGuideTitle')}</div>
-          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-[11.5px] leading-relaxed text-ink-2">
+          <div className="text-body-sm leading-4 font-semibold text-ink">{t('storage.auth.oauthGuideTitle')}</div>
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0 text-caption leading-relaxed text-ink-2">
             {steps.map((line) => (
               <li key={line}>{line}</li>
             ))}
@@ -136,7 +136,7 @@ function GoogleOAuthGuidePopover({ kind }: { readonly kind: 'google-drive' | 'go
               <ExternalLinkIcon className="size-3" />
             </Button>
           </div>
-          <p className="m-0 border-t border-line pt-2 text-[11px] leading-relaxed text-ink-3">
+          <p className="m-0 border-t border-line pt-2 text-caption leading-relaxed text-ink-3">
             {t('storage.auth.oauthGuideNote')}
           </p>
         </div>
@@ -262,7 +262,7 @@ export function RemoteStorageDialog({
     <div className="flex flex-col gap-2">
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-2">
-          <Label htmlFor="rs-oauth-client-id" className="text-[11.5px] text-ink-2">
+          <Label htmlFor="rs-oauth-client-id" className="text-caption text-ink-2">
             {t('storage.auth.clientIdLabel')}
           </Label>
           <GoogleOAuthGuidePopover kind={googleKind} />
@@ -277,7 +277,7 @@ export function RemoteStorageDialog({
         />
       </div>
       <div className="flex flex-col gap-1">
-        <Label htmlFor="rs-oauth-client-secret" className="text-[11.5px] text-ink-2">
+        <Label htmlFor="rs-oauth-client-secret" className="text-caption text-ink-2">
           {t('storage.auth.clientSecretLabel')}
         </Label>
         <Input
@@ -294,7 +294,7 @@ export function RemoteStorageDialog({
           }
         />
       </div>
-      <p className="m-0 text-[11px] leading-relaxed text-ink-3">{t('storage.auth.clientIdHint')}</p>
+      <p className="m-0 text-caption leading-relaxed text-ink-3">{t('storage.auth.clientIdHint')}</p>
     </div>
   );
 
@@ -395,7 +395,7 @@ export function RemoteStorageDialog({
       <DialogContent className="sm:max-w-[420px]" data-testid="remote-storage-dialog">
         <div className="flex flex-col gap-5">
           <DialogHeader className="gap-1">
-            <DialogTitle className="flex items-center gap-2 pr-6 text-[15px]">
+            <DialogTitle className="flex items-center gap-2 pr-6 text-heading">
               {kind && !isEdit ? (
                 <Button
                   type="button"
@@ -435,8 +435,8 @@ export function RemoteStorageDialog({
                   className="w-80 p-3.5"
                   data-testid="remote-storage-guide-popover"
                 >
-                  <div className="flex flex-col gap-2.5 text-[12px] leading-relaxed text-ink-2">
-                    <div className="text-[12.5px] leading-4 font-semibold text-ink">
+                  <div className="flex flex-col gap-2.5 text-body-sm leading-relaxed text-ink-2">
+                    <div className="text-body-sm leading-4 font-semibold text-ink">
                       {t('storage.dialog.guideTitle')}
                     </div>
                     <div>
@@ -455,7 +455,7 @@ export function RemoteStorageDialog({
                 </PopoverContent>
               </Popover>
             </DialogTitle>
-            <DialogDescription className="text-[12px] text-ink-3">
+            <DialogDescription className="text-body-sm text-ink-3">
               {!kind ? t('storage.card.pickSubtitle') : t('storage.dialog.desc')}
             </DialogDescription>
           </DialogHeader>
@@ -475,10 +475,10 @@ export function RemoteStorageDialog({
                     <StorageVendorLogo kind={card.kind} size="md" />
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block text-[13.5px] leading-5 font-semibold text-ink">
+                    <span className="block text-body leading-5 font-semibold text-ink">
                       {t(card.titleKey)}
                     </span>
-                    <span className="mt-0.5 block truncate text-[12px] leading-4 text-ink-3">
+                    <span className="mt-0.5 block truncate text-body-sm leading-4 text-ink-3">
                       {t(card.descKey)}
                     </span>
                   </span>
@@ -491,7 +491,7 @@ export function RemoteStorageDialog({
             <div className="flex flex-col gap-4">
               {kind === 'google-cloud-storage' ? (
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="rs-bucket" className="text-[12px] text-ink-2">
+                  <Label htmlFor="rs-bucket" className="text-body-sm text-ink-2">
                     {t('storage.dialog.bucketLabel')}
                   </Label>
                   <Input
@@ -511,7 +511,7 @@ export function RemoteStorageDialog({
                 {isAuthorizing ? (
                   <div className="flex flex-col items-center gap-3 py-2 text-center">
                     <SpinnerIcon className="size-5 text-accent-ink" />
-                    <div className="text-[12.5px] text-ink-2">{t('storage.auth.waitingBrowser')}</div>
+                    <div className="text-body-sm text-ink-2">{t('storage.auth.waitingBrowser')}</div>
                     <Button
                       type="button"
                       variant="outline"
@@ -567,7 +567,7 @@ export function RemoteStorageDialog({
                           <button
                             type="button"
                             onClick={() => setShowOAuthConfig((v) => !v)}
-                            className="self-center text-[11px] text-ink-3 transition-colors hover:text-ink-2"
+                            className="self-center text-caption text-ink-3 transition-colors hover:text-ink-2"
                           >
                             {t('storage.auth.changeClientId')}
                           </button>
@@ -577,7 +577,7 @@ export function RemoteStorageDialog({
                       <button
                         type="button"
                         onClick={() => setShowOAuthConfig((v) => !v)}
-                        className="self-center text-[11.5px] text-ink-3 transition-colors hover:text-ink-2"
+                        className="self-center text-caption text-ink-3 transition-colors hover:text-ink-2"
                       >
                         {t('storage.auth.useCustomOAuth')}
                       </button>
@@ -602,7 +602,7 @@ export function RemoteStorageDialog({
                     ) : null}
 
                     {auth?.status === 'error' && auth.error ? (
-                      <div className="text-[11.5px] leading-4 text-red">{auth.error}</div>
+                      <div className="text-caption leading-4 text-red">{auth.error}</div>
                     ) : null}
                   </>
                 )}
@@ -614,7 +614,7 @@ export function RemoteStorageDialog({
                   type="button"
                   data-testid="remote-storage-manual-toggle"
                   onClick={() => setShowManual((v) => !v)}
-                  className="inline-flex items-center gap-1 self-start text-[12px] text-ink-3 transition-colors hover:text-ink"
+                  className="inline-flex items-center gap-1 self-start text-body-sm text-ink-3 transition-colors hover:text-ink"
                 >
                   {showManual ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
                   <span>{t('storage.auth.manualToggle')}</span>
@@ -624,7 +624,7 @@ export function RemoteStorageDialog({
                   <form onSubmit={handleManualSubmit} className="flex flex-col gap-3">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="flex flex-col gap-1.5">
-                        <Label htmlFor="rs-name" className="text-[12px] text-ink-2">
+                        <Label htmlFor="rs-name" className="text-body-sm text-ink-2">
                           {t('storage.dialog.nameLabel')}
                         </Label>
                         <Input
@@ -637,7 +637,7 @@ export function RemoteStorageDialog({
                         />
                       </div>
                       <div className="flex flex-col gap-1.5">
-                        <Label htmlFor="rs-root" className="text-[12px] text-ink-2">
+                        <Label htmlFor="rs-root" className="text-body-sm text-ink-2">
                           {kind === 'google-drive' ? t('storage.dialog.driveRootLabel') : t('storage.dialog.prefixLabel')}
                         </Label>
                         <Input
@@ -651,7 +651,7 @@ export function RemoteStorageDialog({
                     </div>
 
                     <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="rs-secret" className="text-[12px] text-ink-2">
+                      <Label htmlFor="rs-secret" className="text-body-sm text-ink-2">
                         {t('storage.dialog.googleSecretLabel')}
                       </Label>
                       <Textarea
@@ -661,7 +661,7 @@ export function RemoteStorageDialog({
                         value={secret}
                         onChange={(e) => setSecret(e.target.value)}
                         placeholder={isEdit ? t('storage.dialog.keepSecret') : t('storage.dialog.googleSecretPlaceholder')}
-                        className="font-mono text-[11.5px]"
+                        className="font-mono text-caption"
                       />
                     </div>
 
@@ -708,7 +708,7 @@ export function RemoteStorageDialog({
             /* 第二步（WebDAV）：精简 3 项表单 */
             <form onSubmit={handleManualSubmit} className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="rs-endpoint" className="text-[12px] text-ink-2">
+                <Label htmlFor="rs-endpoint" className="text-body-sm text-ink-2">
                   {t('storage.dialog.endpointLabel')}
                 </Label>
                 <Input
@@ -724,7 +724,7 @@ export function RemoteStorageDialog({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="rs-user" className="text-[12px] text-ink-2">
+                  <Label htmlFor="rs-user" className="text-body-sm text-ink-2">
                     {t('storage.dialog.usernameLabel')}
                   </Label>
                   <Input
@@ -736,7 +736,7 @@ export function RemoteStorageDialog({
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="rs-secret" className="text-[12px] text-ink-2">
+                  <Label htmlFor="rs-secret" className="text-body-sm text-ink-2">
                     {t('storage.dialog.passwordLabel')}
                   </Label>
                   <Input
@@ -753,7 +753,7 @@ export function RemoteStorageDialog({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="rs-name" className="text-[12px] text-ink-2">
+                  <Label htmlFor="rs-name" className="text-body-sm text-ink-2">
                     {t('storage.dialog.nameLabel')}
                   </Label>
                   <Input
@@ -766,7 +766,7 @@ export function RemoteStorageDialog({
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="rs-root" className="text-[12px] text-ink-2">
+                  <Label htmlFor="rs-root" className="text-body-sm text-ink-2">
                     {t('storage.dialog.rootPathLabel')}
                   </Label>
                   <Input

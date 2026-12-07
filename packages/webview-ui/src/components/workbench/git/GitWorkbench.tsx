@@ -456,7 +456,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
       data-testid="workbench-changes"
     >
       {/* 顶部单行工具栏：分支快速切换 + 领先/落后 + 增删统计 + 拉取/刷新/PR */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-sidebar-border px-2.5">
+      <div className="flex h-ctl-lg shrink-0 items-center justify-between gap-1.5 border-b border-sidebar-border px-2.5">
         <div className="flex min-w-0 items-center gap-1.5" title={branchTooltip}>
           {state?.available && !remoteReadOnly ? (
             <Popover open={branchPopoverOpen} onOpenChange={setBranchPopoverOpen}>
@@ -466,7 +466,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
                   variant="ghost"
                   size="xs"
                   data-testid="changes-branch-trigger"
-                  className="min-w-0 max-w-[168px] gap-1.5 px-2 font-mono text-[11.5px] leading-4 font-medium text-ink hover:bg-hover"
+                  className="min-w-0 max-w-[168px] gap-1.5 px-2 font-mono text-caption leading-4 font-medium text-ink hover:bg-hover"
                 >
                   <GitBranchIcon className="size-3.5 shrink-0 text-accent-ink" />
                   <span className="min-w-0 truncate leading-4">{state.branch ?? 'HEAD'}</span>
@@ -475,7 +475,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               </PopoverTrigger>
               <PopoverContent align="start" sideOffset={6} className="w-72 max-w-[calc(100vw-24px)] overflow-hidden p-1.5">
                 <div className="mb-1 flex items-center justify-between gap-2 px-1.5 pt-0.5">
-                  <span className="truncate text-[11px] font-medium text-ink-3">{t('wb.changes.switchBranch')}</span>
+                  <span className="truncate text-caption font-medium text-ink-3">{t('wb.changes.switchBranch')}</span>
                   {state.remote ? (
                     <Button
                       type="button"
@@ -518,9 +518,9 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
                             data-testid={`changes-branch-item-${b}`}
                             disabled={busy}
                             onClick={() => checkoutBranch(b)}
-                            className="flex w-full items-center justify-between gap-2 rounded-control bg-field px-2 py-1.5 text-left text-[12px] leading-4 font-medium text-ink transition-colors hover:bg-hover"
+                            className="flex w-full items-center justify-between gap-2 rounded-control bg-field px-2 py-1.5 text-left text-body-sm leading-4 font-medium text-ink transition-colors hover:bg-hover"
                           >
-                            <span className="truncate font-mono text-[11.5px] leading-4">{b}</span>
+                            <span className="truncate font-mono text-caption leading-4">{b}</span>
                             <CheckIcon className="size-3.5 shrink-0 text-accent-ink" />
                           </button>
                         );
@@ -535,9 +535,9 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
                             data-testid={`changes-branch-item-${b}`}
                             disabled={busy}
                             onClick={() => checkoutBranch(b)}
-                            className="flex min-w-0 flex-1 items-center rounded-control px-2 py-1.5 text-left text-[12px] leading-4 text-ink-2 transition-colors hover:text-ink"
+                            className="flex min-w-0 flex-1 items-center rounded-control px-2 py-1.5 text-left text-body-sm leading-4 text-ink-2 transition-colors hover:text-ink"
                           >
-                            <span className="truncate font-mono text-[11.5px] leading-4">{b}</span>
+                            <span className="truncate font-mono text-caption leading-4">{b}</span>
                           </button>
                           <Button
                             type="button"
@@ -558,7 +558,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
 
                     {filteredPopoverRemoteBranches.length > 0 ? (
                       <>
-                        <div className="mt-1 px-2 pt-1 text-[10.5px] font-medium text-ink-3">
+                        <div className="mt-1 px-2 pt-1 text-micro font-medium text-ink-3">
                           {t('wb.git.branchesRemote')}
                         </div>
                         {filteredPopoverRemoteBranches.slice(0, 20).map((rb) => (
@@ -567,7 +567,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
                             type="button"
                             disabled={busy}
                             onClick={() => checkoutBranch(rb)}
-                            className="flex w-full items-center rounded-control px-2 py-1.5 text-left text-[11.5px] leading-4 text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                            className="flex w-full items-center rounded-control px-2 py-1.5 text-left text-caption leading-4 text-ink-2 transition-colors hover:bg-hover hover:text-ink"
                           >
                             <span className="truncate font-mono">{rb}</span>
                           </button>
@@ -603,7 +603,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
           ) : (
             <div className="flex min-w-0 items-center gap-1.5 px-1">
               <GitBranchIcon className="size-3.5 shrink-0 text-accent-ink" />
-              <span className="truncate font-mono text-[11.5px] font-medium text-ink">
+              <span className="truncate font-mono text-caption font-medium text-ink">
                 {state?.available ? (state.branch ?? 'HEAD') : t('wb.changes.title')}
               </span>
             </div>
@@ -612,7 +612,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
           {/* 上下游领先 / 落后指示 */}
           {state?.available && ((state.ahead ?? 0) > 0 || (state.behind ?? 0) > 0) ? (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-[10.5px] leading-none tabular-nums"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-micro leading-none tabular-nums"
               data-testid="git-ahead-behind"
             >
               {(state.ahead ?? 0) > 0 ? (
@@ -629,7 +629,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
           ) : null}
 
           {state?.available && (state.additions > 0 || state.deletions > 0) ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-[10.5px] leading-none tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-micro leading-none tabular-nums">
               {state.additions > 0 ? <span className="text-green">+{state.additions}</span> : null}
               {state.deletions > 0 ? <span className="text-red">−{state.deletions}</span> : null}
             </span>
@@ -688,13 +688,13 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
       {/* PR 状态追踪与一键结单横幅 */}
       {pr ? (
         <div
-          className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-sidebar-border bg-inset/70 px-2.5 py-1.5 text-[11.5px]"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-sidebar-border bg-inset/70 px-2.5 py-1.5 text-caption"
           data-testid="changes-pr-status"
         >
           <div className="flex min-w-0 items-center gap-1.5">
             <span
               className={cn(
-                'inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10.5px] font-medium',
+                'inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-micro font-medium',
                 pr.state === 'MERGED'
                   ? 'bg-accent-tint text-accent-ink'
                   : pr.state === 'OPEN'
@@ -712,7 +712,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               )}
             </span>
             {pr.checks ? (
-              <span className="truncate font-mono text-[10.5px] text-ink-3 tabular-nums">
+              <span className="truncate font-mono text-micro text-ink-3 tabular-nums">
                 {t('wb.changes.prChecks', pr.checks.passed, pr.checks.total)}
                 {pr.checks.failed > 0 ? ` · ${t('wb.changes.prChecksFailed', pr.checks.failed)}` : ''}
               </span>
@@ -749,11 +749,11 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
 
       {/* 主内容区：加载 / 非仓库 / 4 子标签页工作台 */}
       {!state ? (
-        <div className="flex flex-1 items-center justify-center px-3 py-6 text-[12px] text-ink-3">
+        <div className="flex flex-1 items-center justify-center px-3 py-6 text-body-sm text-ink-3">
           {t('wb.changes.refreshing')}
         </div>
       ) : !state.available ? (
-        <div className="flex flex-1 items-center justify-center px-3 py-6 text-center text-[12px] text-ink-3">
+        <div className="flex flex-1 items-center justify-center px-3 py-6 text-center text-body-sm text-ink-3">
           {state.error ? t('wb.changes.error', state.error) : t('wb.changes.notRepo')}
         </div>
       ) : (
@@ -765,17 +765,17 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
           <div className="flex shrink-0 items-center border-b border-sidebar-border/80 px-2">
             <TabsList
               variant="line"
-              className="tabs h-8 min-w-0 flex-1 justify-start gap-0.5 overflow-x-auto overflow-y-hidden p-0"
+              className="tabs h-ctl-sm min-w-0 flex-1 justify-start gap-0.5 overflow-x-auto overflow-y-hidden p-0"
             >
               <TabsTrigger
                 value="commit"
                 data-testid="git-tab-commit"
-                className="h-8 flex-none gap-1 rounded-none px-2 text-[11.5px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-ctl-sm flex-none gap-1 rounded-none px-2 text-caption leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <GitCommitIcon className="size-3.5 shrink-0" />
                 <span>{t('wb.git.tab.commit')}</span>
                 {state.files.length > 0 ? (
-                  <span className="inline-flex h-4 items-center rounded-full bg-field px-1.5 font-mono text-[10px] leading-none text-ink-2 tabular-nums">
+                  <span className="inline-flex h-4 items-center rounded-full bg-field px-1.5 font-mono text-micro leading-none text-ink-2 tabular-nums">
                     {state.files.length}
                   </span>
                 ) : null}
@@ -783,7 +783,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               <TabsTrigger
                 value="log"
                 data-testid="git-tab-log"
-                className="h-8 flex-none gap-1 rounded-none px-2 text-[11.5px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-ctl-sm flex-none gap-1 rounded-none px-2 text-caption leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <HistoryIcon className="size-3.5 shrink-0" />
                 <span>{t('wb.git.tab.log')}</span>
@@ -791,7 +791,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               <TabsTrigger
                 value="branches"
                 data-testid="git-tab-branches"
-                className="h-8 flex-none gap-1 rounded-none px-2 text-[11.5px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-ctl-sm flex-none gap-1 rounded-none px-2 text-caption leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <GitBranchIcon className="size-3.5 shrink-0" />
                 <span>{t('wb.git.tab.branches')}</span>
@@ -799,12 +799,12 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               <TabsTrigger
                 value="stash"
                 data-testid="git-tab-stash"
-                className="h-8 flex-none gap-1 rounded-none px-2 text-[11.5px] leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-ctl-sm flex-none gap-1 rounded-none px-2 text-caption leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <ArchiveIcon className="size-3.5 shrink-0" />
                 <span>{t('wb.git.tab.stash')}</span>
                 {stashCount > 0 ? (
-                  <span className="inline-flex h-4 items-center rounded-full bg-field px-1.5 font-mono text-[10px] leading-none text-ink-2 tabular-nums">
+                  <span className="inline-flex h-4 items-center rounded-full bg-field px-1.5 font-mono text-micro leading-none text-ink-2 tabular-nums">
                     {stashCount}
                   </span>
                 ) : null}
@@ -1015,7 +1015,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               data-testid="git-stash-message-input"
               disabled={busy}
             />
-            <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-ink">
+            <label className="flex cursor-pointer items-center gap-2 text-body-sm text-ink">
               <Checkbox
                 checked={stashIncludeUntracked}
                 onCheckedChange={(v) => setStashIncludeUntracked(v === true)}
@@ -1142,7 +1142,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
             <DialogTitle>{t('wb.changes.prSettleTitle')}</DialogTitle>
             <DialogDescription>{t('wb.changes.prSettleDesc')}</DialogDescription>
           </DialogHeader>
-          <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-ink">
+          <label className="flex cursor-pointer items-center gap-2 text-body-sm text-ink">
             <Checkbox checked={settleRemoveWorktree} onCheckedChange={(v) => setSettleRemoveWorktree(v === true)} />
             <span>{t('wb.changes.prSettleRemoveWorktree')}</span>
           </label>
@@ -1194,7 +1194,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
             <Label htmlFor="pr-body">{t('wb.changes.prBodyLabel')}</Label>
             <Textarea id="pr-body" value={prBody} onChange={(event) => setPrBody(event.target.value)} rows={5} disabled={busy} />
             {state?.lastAction?.kind === 'pr' && !state.lastAction.ok && state.lastAction.message ? (
-              <p className="m-0 text-[11.5px] text-red">{state.lastAction.message}</p>
+              <p className="m-0 text-caption text-red">{state.lastAction.message}</p>
             ) : null}
           </div>
           <DialogFooter>

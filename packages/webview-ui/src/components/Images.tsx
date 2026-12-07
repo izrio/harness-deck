@@ -79,12 +79,11 @@ function Lightbox({ src, label, onClose }: { src: string; label: string; onClose
 
   return (
     <div
-      className="lightbox"
+      className="lightbox animate-fade-in"
       role="dialog"
       aria-modal="true"
       aria-label={label}
       onClick={onClose}
-      style={{ animation: 'fade-in 150ms ease-out both' }}
     >
       <img src={src} alt={label} onClick={(e) => e.stopPropagation()} />
       <button

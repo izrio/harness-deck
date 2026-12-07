@@ -394,7 +394,7 @@ export function SkillSettings() {
   return (
     <div className="flex flex-col gap-5" data-testid="settings-skills">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-1">
-        <h3 className="m-0 truncate text-[13px] font-semibold tracking-tight text-ink">
+        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">
           {t('settings.skills.title')}
         </h3>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -432,11 +432,11 @@ export function SkillSettings() {
             value="installed"
             data-testid="skills-tab-installed"
             onClick={() => setActiveTab('installed')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <PuzzleIcon className="size-3.5 shrink-0" />
             <span>{t('settings.skills.tabInstalled')}</span>
-            <span className="text-[11px] font-normal text-ink-3 tabular-nums">
+            <span className="text-caption font-normal text-ink-3 tabular-nums">
               {skills.items.length}
             </span>
           </TabsTrigger>
@@ -444,11 +444,11 @@ export function SkillSettings() {
             value="market"
             data-testid="skills-tab-market"
             onClick={() => setActiveTab('market')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-[12.5px] shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
           >
             <SparklesIcon className="size-3.5 shrink-0" />
             <span>{t('settings.skills.tabMarket')}</span>
-            <span className="text-[11px] font-normal text-ink-3 tabular-nums">
+            <span className="text-caption font-normal text-ink-3 tabular-nums">
               {marketItems.length}
             </span>
           </TabsTrigger>
@@ -457,7 +457,7 @@ export function SkillSettings() {
         <TabsContent value="installed" className="mt-0" data-testid="skills-panel-installed">
           {skills.items.length === 0 ? (
             <div
-              className="flex flex-col items-center gap-3 rounded-2xl bg-field/55 px-4 py-10 text-center text-[12px] text-ink-3 dark:bg-surface/65"
+              className="flex flex-col items-center gap-3 rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65"
               data-testid="skills-empty"
             >
               <span>{t('settings.skills.empty')}</span>
@@ -489,11 +489,11 @@ export function SkillSettings() {
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span className="font-mono text-[13.5px] font-semibold text-ink">
+                            <span className="font-mono text-body font-semibold text-ink">
                               /{skill.name}
                             </span>
                             <span
-                              className="inline-flex items-center gap-1 truncate font-mono text-[11px] text-ink-3"
+                              className="inline-flex items-center gap-1 truncate font-mono text-caption text-ink-3"
                               title={skill.repoUrl}
                             >
                               {skill.sourceKind === 'local' ? (
@@ -512,7 +512,7 @@ export function SkillSettings() {
                               )}
                             </span>
                             {skill.ref || skill.commit ? (
-                              <span className="font-mono text-[11px] text-ink-3">
+                              <span className="font-mono text-caption text-ink-3">
                                 {skill.ref ? `${skill.ref}${skill.commit ? `@${skill.commit}` : ''}` : skill.commit}
                               </span>
                             ) : null}
@@ -544,7 +544,7 @@ export function SkillSettings() {
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end" className="min-w-40">
                               <DropdownMenuItem
-                                className="gap-2 text-[12.5px]"
+                                className="gap-2 text-body-sm"
                                 data-testid={`preview-skill-${skill.id}`}
                                 onSelect={() => requestMarkdownPreview(skill.skillMdPath)}
                               >
@@ -552,7 +552,7 @@ export function SkillSettings() {
                                 <span>{t('settings.skills.preview')}</span>
                               </DropdownMenuItem>
                               <DropdownMenuItem
-                                className="gap-2 text-[12.5px]"
+                                className="gap-2 text-body-sm"
                                 disabled={busy}
                                 data-testid={`sync-skill-${skill.id}`}
                                 onSelect={() => postToHost({ type: 'syncSkill', payload: { id: skill.id } })}
@@ -569,7 +569,7 @@ export function SkillSettings() {
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
                                 variant="destructive"
-                                className="gap-2 text-[12.5px]"
+                                className="gap-2 text-body-sm"
                                 disabled={busy}
                                 data-testid={`delete-skill-${skill.id}`}
                                 onSelect={() => postToHost({ type: 'deleteSkill', payload: { id: skill.id } })}
@@ -583,7 +583,7 @@ export function SkillSettings() {
                       </div>
 
                       {skill.description ? (
-                        <p className="m-0 text-[12px] leading-relaxed text-ink-2">{skill.description}</p>
+                        <p className="m-0 text-body-sm leading-relaxed text-ink-2">{skill.description}</p>
                       ) : null}
                     </div>
 
@@ -625,7 +625,7 @@ export function SkillSettings() {
                   }}
                   placeholder={t('settings.skills.market.searchPlaceholder')}
                   aria-label={t('settings.skills.market.searchPlaceholder')}
-                  className="pl-8 text-[12px]"
+                  className="pl-8 text-body-sm"
                 />
               </div>
               <div className="flex items-center gap-1.5">
@@ -646,7 +646,7 @@ export function SkillSettings() {
                     data-testid="skill-market-source"
                     title={skills.market?.error}
                     className={cn(
-                      'px-1.5 text-[11px]',
+                      'px-1.5 text-caption',
                       marketSource === 'online' ? 'text-green' : 'text-ink-3',
                     )}
                   >
@@ -675,7 +675,7 @@ export function SkillSettings() {
               </div>
             </div>
             {marketSource === 'fallback' && !marketLoading && skills.market?.error ? (
-              <div className="truncate px-1 text-[11px] text-ink-3" data-testid="skill-market-error">
+              <div className="truncate px-1 text-caption text-ink-3" data-testid="skill-market-error">
                 {skills.market.error}
               </div>
             ) : null}
@@ -720,7 +720,7 @@ export function SkillSettings() {
             </div>
 
             {filteredMarket.length === 0 ? (
-              <div className="rounded-2xl bg-field/55 px-4 py-10 text-center text-[12px] text-ink-3 dark:bg-surface/65">
+              <div className="rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65">
                 {t('settings.skills.market.empty')}
               </div>
             ) : (
@@ -747,7 +747,7 @@ export function SkillSettings() {
                         <div className="min-w-0">
                           <div className="flex items-center justify-between gap-2">
                             <span className="inline-flex min-w-0 items-center gap-1.5">
-                              <span className="truncate font-mono text-[12.5px] font-semibold text-ink">
+                              <span className="truncate font-mono text-body-sm font-semibold text-ink">
                                 /{entry.name}
                               </span>
                               {entry.isOfficial ? (
@@ -758,12 +758,12 @@ export function SkillSettings() {
                               ) : null}
                             </span>
                             {entry.installs !== undefined && entry.installs > 0 ? (
-                              <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+                              <span className="shrink-0 font-mono text-micro text-ink-3 tabular-nums">
                                 {formatInstalls(entry.installs)}
                               </span>
                             ) : null}
                           </div>
-                          <p className="mt-1 mb-0 line-clamp-2 text-[11.5px] leading-relaxed text-ink-2">
+                          <p className="mt-1 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
                             {locale === 'en'
                               ? (entry.descEn ?? entry.description)
                               : (entry.descZh ?? entry.description)}
@@ -771,12 +771,12 @@ export function SkillSettings() {
                         </div>
 
                         <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-[10.5px] text-ink-3">
+                          <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-micro text-ink-3">
                             <GitBranchIcon className="size-3 shrink-0" />
                             <span className="truncate">{entry.repo}</span>
                           </span>
                           {installed ? (
-                            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-green">
+                            <span className="inline-flex shrink-0 items-center gap-1 text-caption font-medium text-green">
                               <CheckIcon className="size-3" />
                               <span>{t('settings.skills.market.installed')}</span>
                             </span>
@@ -835,7 +835,7 @@ export function SkillSettings() {
         {dialogOpen ? (
           <DialogContent data-testid="skill-install-dialog" aria-modal="true" className="sm:max-w-[560px]">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-[14px]">
+              <DialogTitle className="flex items-center gap-2 text-heading-sm">
                 <PuzzleIcon className="size-4 text-accent-ink" />
                 <span>{t('settings.skills.dialog.title')}</span>
               </DialogTitle>
@@ -844,12 +844,12 @@ export function SkillSettings() {
 
             <div className="flex flex-col gap-3">
               <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.skills.dialog.repoUrl')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.skills.dialog.repoUrl')}</span>
                 <div className="flex min-w-0 items-center gap-2">
                   <Input
                     size="sm"
                     data-testid="skill-repo-url"
-                    className="min-w-0 flex-1 font-mono text-[12px]"
+                    className="min-w-0 flex-1 font-mono text-body-sm"
                     value={repoUrl}
                     placeholder={t('settings.skills.dialog.repoUrlPlaceholder')}
                     onChange={(e) => setRepoUrl(e.target.value)}
@@ -872,22 +872,22 @@ export function SkillSettings() {
 
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.skills.dialog.ref')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.skills.dialog.ref')}</span>
                   <Input
                     size="sm"
                     data-testid="skill-repo-ref"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={ref}
                     placeholder={t('settings.skills.dialog.refPlaceholder')}
                     onChange={(e) => setRef(e.target.value)}
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[12px] font-medium text-ink-2">{t('settings.skills.dialog.subpath')}</span>
+                  <span className="text-body-sm font-medium text-ink-2">{t('settings.skills.dialog.subpath')}</span>
                   <Input
                     size="sm"
                     data-testid="skill-repo-subpath"
-                    className="font-mono text-[12px]"
+                    className="font-mono text-body-sm"
                     value={subpath}
                     placeholder={t('settings.skills.dialog.subpathPlaceholder')}
                     onChange={(e) => setSubpath(e.target.value)}
@@ -898,15 +898,15 @@ export function SkillSettings() {
               {hasScannedList ? (
                 <div className="flex flex-col gap-1.5" data-testid="skill-discovered-list">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-ink-2">
+                    <span className="text-body-sm font-medium text-ink-2">
                       {t('settings.skills.dialog.discovered', discovered.length)}
                     </span>
-                    <div className="flex items-center gap-1.5 text-[11px]">
+                    <div className="flex items-center gap-1.5 text-caption">
                       <Button
                         type="button"
                         variant="link"
                         size="xs"
-                        className="h-auto p-0 text-[11px] text-accent-ink"
+                        className="h-auto p-0 text-caption text-accent-ink"
                         onClick={() => setSelectedSubpaths(discovered.map((item) => item.subpath))}
                       >
                         {t('settings.skills.dialog.selectAll')}
@@ -916,7 +916,7 @@ export function SkillSettings() {
                         type="button"
                         variant="link"
                         size="xs"
-                        className="h-auto p-0 text-[11px] text-ink-3"
+                        className="h-auto p-0 text-caption text-ink-3"
                         onClick={() => setSelectedSubpaths([])}
                       >
                         {t('settings.skills.dialog.selectNone')}
@@ -941,18 +941,18 @@ export function SkillSettings() {
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-[12px] font-semibold text-ink">/{item.name}</span>
+                              <span className="font-mono text-body-sm font-semibold text-ink">/{item.name}</span>
                               {item.subpath ? (
-                                <ValuePill className="font-mono text-[10px]">{item.subpath}</ValuePill>
+                                <ValuePill className="font-mono text-micro">{item.subpath}</ValuePill>
                               ) : null}
                               {already ? (
-                                <ValuePill tone="accent" className="text-[10px]">
+                                <ValuePill tone="accent" className="text-micro">
                                   {t('settings.skills.dialog.alreadyInstalled')}
                                 </ValuePill>
                               ) : null}
                             </div>
                             {item.description ? (
-                              <p className="mt-0.5 mb-0 line-clamp-2 text-[11.5px] text-ink-3">
+                              <p className="mt-0.5 mb-0 line-clamp-2 text-caption text-ink-3">
                                 {item.description}
                               </p>
                             ) : null}
@@ -965,7 +965,7 @@ export function SkillSettings() {
               ) : null}
 
               <div className="flex flex-col gap-1.5">
-                <span className="text-[12px] font-medium text-ink-2">
+                <span className="text-body-sm font-medium text-ink-2">
                   {t('settings.skills.dialog.targetAgents')}
                 </span>
                 <AgentMultiSelect
@@ -980,7 +980,7 @@ export function SkillSettings() {
               </div>
 
               {formError || skills.error ? (
-                <div className="text-[11.5px] text-red" role="alert" data-testid="skill-install-error">
+                <div className="text-caption text-red" role="alert" data-testid="skill-install-error">
                   {formError ?? skills.error}
                 </div>
               ) : null}
@@ -1018,7 +1018,7 @@ export function SkillSettings() {
         {importOpen ? (
           <DialogContent data-testid="skill-import-dialog" aria-modal="true" className="sm:max-w-[600px]">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-[14px]">
+              <DialogTitle className="flex items-center gap-2 text-heading-sm">
                 <DownloadIcon className="size-4 text-accent-ink" />
                 <span>{t('settings.skills.import.title')}</span>
               </DialogTitle>
@@ -1027,7 +1027,7 @@ export function SkillSettings() {
 
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11.5px] text-ink-3">
+                <span className="text-caption text-ink-3">
                   {skills.scanningImport
                     ? t('settings.skills.import.scanning')
                     : importCandidates.length > 0
@@ -1060,25 +1060,25 @@ export function SkillSettings() {
               </div>
 
               {skills.scanningImport ? (
-                <div className="flex items-center justify-center gap-2 rounded-control bg-field py-6 text-[12px] text-ink-3">
+                <div className="flex items-center justify-center gap-2 rounded-control bg-field py-6 text-body-sm text-ink-3">
                   <SpinnerIcon className="size-4" />
                   <span>{t('settings.skills.import.scanning')}</span>
                 </div>
               ) : importCandidates.length === 0 ? (
                 <div
-                  className="rounded-xl bg-field/60 px-3 py-6 text-center text-[12px] text-ink-3"
+                  className="rounded-xl bg-field/60 px-3 py-6 text-center text-body-sm text-ink-3"
                   data-testid="skill-import-empty"
                 >
                   {t('settings.skills.import.empty')}
                 </div>
               ) : (
                 <div className="flex flex-col gap-1.5">
-                  <div className="flex justify-end gap-1.5 text-[11px]">
+                  <div className="flex justify-end gap-1.5 text-caption">
                     <Button
                       type="button"
                       variant="link"
                       size="xs"
-                      className="h-auto p-0 text-[11px] text-accent-ink"
+                      className="h-auto p-0 text-caption text-accent-ink"
                       onClick={() => setSelectedImportKeys(importCandidates.map((c) => c.key))}
                     >
                       {t('settings.skills.dialog.selectAll')}
@@ -1088,7 +1088,7 @@ export function SkillSettings() {
                       type="button"
                       variant="link"
                       size="xs"
-                      className="h-auto p-0 text-[11px] text-ink-3"
+                      className="h-auto p-0 text-caption text-ink-3"
                       onClick={() => setSelectedImportKeys([])}
                     >
                       {t('settings.skills.dialog.selectNone')}
@@ -1115,22 +1115,22 @@ export function SkillSettings() {
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-[12px] font-semibold text-ink">/{item.name}</span>
-                              <ValuePill tone="accent" className="text-[10px]">
+                              <span className="font-mono text-body-sm font-semibold text-ink">/{item.name}</span>
+                              <ValuePill tone="accent" className="text-micro">
                                 {item.sourceAgentName}
                               </ValuePill>
                               {item.conflict ? (
-                                <ValuePill className="text-[10px] text-ink-3">
+                                <ValuePill className="text-micro text-ink-3">
                                   {t('settings.skills.import.existsBadge')}
                                 </ValuePill>
                               ) : null}
                             </div>
                             {item.description ? (
-                              <p className="mt-0.5 mb-0 line-clamp-2 text-[11.5px] text-ink-2">
+                              <p className="mt-0.5 mb-0 line-clamp-2 text-caption text-ink-2">
                                 {item.description}
                               </p>
                             ) : null}
-                            <div className="truncate font-mono text-[10.5px] text-ink-4" title={item.sourceDir}>
+                            <div className="truncate font-mono text-micro text-ink-4" title={item.sourceDir}>
                               {item.sourceDir}
                             </div>
                           </div>
@@ -1142,7 +1142,7 @@ export function SkillSettings() {
               )}
 
               <div className="flex flex-col gap-1.5">
-                <span className="text-[12px] font-medium text-ink-2">{t('settings.skills.dialog.targetAgents')}</span>
+                <span className="text-body-sm font-medium text-ink-2">{t('settings.skills.dialog.targetAgents')}</span>
                 <AgentMultiSelect
                   agents={agents}
                   value={importAgents}

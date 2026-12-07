@@ -133,7 +133,7 @@ export function BackendCard({
 
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <span
-              className="truncate text-[13.5px] leading-5 font-semibold text-ink"
+              className="truncate text-body leading-5 font-semibold text-ink"
               title={backend.name}
             >
               {backend.name}
@@ -141,21 +141,21 @@ export function BackendCard({
 
             <div className="inline-flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
               {backend.busy ? (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-accent-ink">
+                <span className="inline-flex items-center gap-1.5 text-caption leading-none text-accent-ink">
                   <SpinnerIcon className="size-3 shrink-0" />
                   <span>{t(`settings.backend.busy.${backend.busy}` as MessageKey)}</span>
                 </span>
               ) : backend.available === undefined ? (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-ink-3">
+                <span className="inline-flex items-center gap-1.5 text-caption leading-none text-ink-3">
                   <SpinnerIcon className="size-3 shrink-0" />
                   <span>{t('backend.checking')}</span>
                 </span>
               ) : backend.available ? (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-green tabular-nums">
+                <span className="inline-flex items-center gap-1.5 text-caption leading-none text-green tabular-nums">
                   <span className="size-1.5 shrink-0 rounded-full bg-green" aria-label={t('backend.installed')} />
                   {backend.version ? (
                     <span
-                      className="font-mono text-[11.5px] leading-none text-green"
+                      className="font-mono text-caption leading-none text-green"
                       data-testid={`backend-version-${backend.id}`}
                     >
                       {t('settings.backend.version', backend.version)}
@@ -163,7 +163,7 @@ export function BackendCard({
                   ) : null}
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] leading-none text-orange">
+                <span className="inline-flex items-center gap-1.5 text-caption leading-none text-orange">
                   <span className="size-1.5 shrink-0 rounded-full bg-orange" />
                   <span>{t('backend.missing')}</span>
                 </span>
@@ -171,7 +171,7 @@ export function BackendCard({
 
               {isDefault ? (
                 <span
-                  className="inline-flex items-center text-[11.5px] leading-none text-ink-3"
+                  className="inline-flex items-center text-caption leading-none text-ink-3"
                   data-testid={`backend-default-badge-${backend.id}`}
                 >
                   {t('settings.backend.default')}
@@ -186,7 +186,7 @@ export function BackendCard({
                 type="button"
                 data-testid={`backend-bound-provider-${backend.id}`}
                 onClick={() => setSettingsTab('providers')}
-                className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-accent-tint/75 px-2.5 py-1 text-[11.5px] font-medium text-accent-ink transition-opacity hover:opacity-85"
+                className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-accent-tint/75 px-2.5 py-1 text-caption font-medium text-accent-ink transition-opacity hover:opacity-85"
               >
                 <KeyIcon className="size-3 shrink-0" />
                 <span className="truncate">{t('settings.providers.boundBadge', boundProvider.name)}</span>
@@ -196,7 +196,7 @@ export function BackendCard({
                 type="button"
                 data-testid={`backend-active-account-${backend.id}`}
                 onClick={() => setSettingsTab('accounts')}
-                className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-canvas/80 px-2.5 py-1 text-[11.5px] text-ink-2 transition-colors hover:bg-canvas hover:text-ink dark:bg-page/45 dark:hover:bg-page/75"
+                className="inline-flex max-w-44 cursor-pointer items-center gap-1.5 rounded-lg bg-canvas/80 px-2.5 py-1 text-caption text-ink-2 transition-colors hover:bg-canvas hover:text-ink dark:bg-page/45 dark:hover:bg-page/75"
               >
                 <UsersIcon className="size-3 shrink-0" />
                 <span className="truncate">{t('settings.accounts.officialBadge', activeAccount.label)}</span>
@@ -221,7 +221,7 @@ export function BackendCard({
                 <DropdownMenuContent align="end" className="min-w-44">
                   {showSetDefault ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`default-backend-${backend.id}`}
                       onSelect={() => postToHost({ type: 'selectBackend', payload: { id: backend.id } })}
                     >
@@ -231,7 +231,7 @@ export function BackendCard({
                   ) : null}
                   {showSwitchVersion ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`switch-version-menu-${backend.id}`}
                       disabled={!npmReady || isBusy}
                       onSelect={() => {
@@ -245,7 +245,7 @@ export function BackendCard({
                   ) : null}
                   {showInstall ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`install-backend-menu-${backend.id}`}
                       disabled={!npmReady || isBusy}
                       onSelect={() => {
@@ -259,7 +259,7 @@ export function BackendCard({
                   ) : null}
                   {showNativeInstall ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`install-backend-menu-${backend.id}`}
                       disabled={isBusy}
                       onSelect={() => postToHost({ type: 'installBackend', payload: { id: backend.id } })}
@@ -270,7 +270,7 @@ export function BackendCard({
                   ) : null}
                   {showNativeUpdate ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`update-backend-menu-${backend.id}`}
                       disabled={isBusy}
                       onSelect={() => postToHost({ type: 'installBackend', payload: { id: backend.id } })}
@@ -281,7 +281,7 @@ export function BackendCard({
                   ) : null}
                   {showCopyInstall ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`copy-install-${backend.id}`}
                       onSelect={() => {
                         void navigator.clipboard?.writeText(backend.installCommand!);
@@ -293,7 +293,7 @@ export function BackendCard({
                   ) : null}
                   {showApiKey ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       onSelect={() => postToHost({ type: 'configureApiKey', payload: {} })}
                     >
                       <KeyIcon className="size-3.5 text-ink-2" />
@@ -302,7 +302,7 @@ export function BackendCard({
                   ) : null}
                   {showWebUi ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`open-webui-${backend.id}`}
                       onSelect={() => postToHost({ type: 'openWebUI', payload: {} })}
                     >
@@ -312,7 +312,7 @@ export function BackendCard({
                   ) : null}
                   {showEdit ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`edit-backend-${backend.id}`}
                       onSelect={onEdit}
                     >
@@ -322,7 +322,7 @@ export function BackendCard({
                   ) : null}
                   {showReset ? (
                     <DropdownMenuItem
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`reset-backend-${backend.id}`}
                       onSelect={() => postToHost({ type: 'deleteBackendProfile', payload: { id: backend.id } })}
                     >
@@ -334,7 +334,7 @@ export function BackendCard({
                   {showUninstall ? (
                     <DropdownMenuItem
                       variant="destructive"
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`uninstall-backend-${backend.id}`}
                       disabled={!npmReady || isBusy}
                       onSelect={() => postToHost({ type: 'uninstallBackend', payload: { id: backend.id } })}
@@ -346,7 +346,7 @@ export function BackendCard({
                   {showDelete ? (
                     <DropdownMenuItem
                       variant="destructive"
-                      className="gap-2 text-[12.5px]"
+                      className="gap-2 text-body-sm"
                       data-testid={`delete-backend-${backend.id}`}
                       onSelect={() => postToHost({ type: 'deleteBackendProfile', payload: { id: backend.id } })}
                     >
@@ -362,7 +362,7 @@ export function BackendCard({
 
         {!backend.npmPackage && !backend.nativeInstaller && backend.available === false && (backend.installHint || backend.command) ? (
           <div className="mx-4 border-t border-line/55 py-2.5">
-            <p className="m-0 truncate font-mono text-[11.5px] leading-4 text-ink-3">
+            <p className="m-0 truncate font-mono text-caption leading-4 text-ink-3">
               {backend.installHint ?? backend.command}
             </p>
           </div>
@@ -397,7 +397,7 @@ export function BackendCard({
                   >
                     <SelectTrigger
                       size="sm"
-                      className="w-full bg-surface text-[12px]"
+                      className="w-full bg-surface text-body-sm"
                       aria-label={t('settings.backend.versionSelect', backend.name)}
                       data-testid={`version-select-${backend.id}`}
                     >
@@ -418,30 +418,30 @@ export function BackendCard({
               })()}
 
               {backend.versionsLoading ? (
-                <div className="flex items-center gap-1.5 text-[11.5px] text-ink-3">
+                <div className="flex items-center gap-1.5 text-caption text-ink-3">
                   <SpinnerIcon className="size-3" />
                   <span>{t('settings.backend.loadingVersions')}</span>
                 </div>
               ) : versionsError ? (
-                <div className="flex flex-col gap-0.5 text-[11.5px] text-red">
+                <div className="flex flex-col gap-0.5 text-caption text-red">
                   <div className="flex items-center gap-1.5">
                     <span>{t('settings.backend.versionsError')}</span>
                     <Button
                       type="button"
                       variant="link"
                       size="xs"
-                      className="h-auto p-0 text-[11.5px] font-medium text-ink"
+                      className="h-auto p-0 text-caption font-medium text-ink"
                       onClick={() => postToHost({ type: 'fetchBackendVersions', payload: { id: backend.id } })}
                     >
                       {t('settings.backend.retryVersions')}
                     </Button>
                   </div>
-                  <span className="break-all font-mono text-[11px] text-ink-3" title={versionsError}>
+                  <span className="break-all font-mono text-caption text-ink-3" title={versionsError}>
                     {versionsError}
                   </span>
                 </div>
               ) : !npmReady && nodeEnv?.checked ? (
-                <div className="text-[11.5px] text-ink-3">{t('settings.backend.needNpm')}</div>
+                <div className="text-caption text-ink-3">{t('settings.backend.needNpm')}</div>
               ) : null}
             </div>
 

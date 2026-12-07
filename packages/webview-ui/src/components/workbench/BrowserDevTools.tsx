@@ -193,7 +193,7 @@ export function BrowserDevTools({
               <TabsTrigger
                 value="elements"
                 data-testid="devtools-tab-elements"
-                className="h-6 flex-none gap-1 rounded-none px-1.5 text-[11px] after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-6 flex-none gap-1 rounded-none px-1.5 text-caption after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <CodeIcon className="size-3 shrink-0" />
                 <span>{t('wb.browser.devtools.elements')}</span>
@@ -201,16 +201,16 @@ export function BrowserDevTools({
               <TabsTrigger
                 value="console"
                 data-testid="devtools-tab-console"
-                className="h-6 flex-none gap-1 rounded-none px-1.5 text-[11px] after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-6 flex-none gap-1 rounded-none px-1.5 text-caption after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <TerminalIcon className="size-3 shrink-0" />
                 <span>{t('wb.browser.devtools.console')}</span>
                 {errorCount > 0 ? (
-                  <span className="rounded-full bg-red-tint px-1 font-mono text-[10px] font-medium text-red tabular-nums">
+                  <span className="rounded-full bg-red-tint px-1 font-mono text-micro font-medium text-red tabular-nums">
                     {errorCount}
                   </span>
                 ) : warnCount > 0 ? (
-                  <span className="rounded-full bg-orange-tint px-1 font-mono text-[10px] font-medium text-orange tabular-nums">
+                  <span className="rounded-full bg-orange-tint px-1 font-mono text-micro font-medium text-orange tabular-nums">
                     {warnCount}
                   </span>
                 ) : null}
@@ -218,12 +218,12 @@ export function BrowserDevTools({
               <TabsTrigger
                 value="network"
                 data-testid="devtools-tab-network"
-                className="h-6 flex-none gap-1 rounded-none px-1.5 text-[11px] after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
+                className="h-6 flex-none gap-1 rounded-none px-1.5 text-caption after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
               >
                 <NetworkIcon className="size-3 shrink-0" />
                 <span>{t('wb.browser.devtools.network')}</span>
                 {networkRequests.length > 0 ? (
-                  <span className="rounded-full bg-field px-1 font-mono text-[10px] text-ink-3 tabular-nums">
+                  <span className="rounded-full bg-field px-1 font-mono text-micro text-ink-3 tabular-nums">
                     {networkRequests.length}
                   </span>
                 ) : null}
@@ -430,7 +430,7 @@ function NetworkPane({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('wb.browser.networkFilterPlaceholder')}
             aria-label={t('wb.browser.networkFilterPlaceholder')}
-            className="bg-surface/80 pl-6 font-mono text-[11px]"
+            className="bg-surface/80 pl-6 font-mono text-caption"
           />
         </div>
         <div className="flex items-center gap-0.5">
@@ -450,7 +450,7 @@ function NetworkPane({
               data-testid={`devtools-network-type-${key}`}
               onClick={() => setTypeFilter(key)}
               className={cn(
-                'px-1.5 text-[10.5px]',
+                'px-1.5 text-micro',
                 typeFilter === key ? 'bg-hover font-medium text-ink' : 'text-ink-3 hover:text-ink',
               )}
             >
@@ -488,7 +488,7 @@ function NetworkPane({
         <ScrollArea
           style={selected && sideBySide ? { width: `${listWidthPct}%` } : undefined}
           className={cn(
-            'min-h-0 font-mono text-[11px]',
+            'min-h-0 font-mono text-caption',
             selected
               ? sideBySide
                 ? 'min-w-[180px] shrink-0'
@@ -497,7 +497,7 @@ function NetworkPane({
           )}
         >
           {filtered.length === 0 ? (
-            <div className="py-6 text-center font-sans text-[11.5px] text-ink-3">{t('wb.browser.networkEmpty')}</div>
+            <div className="py-6 text-center font-sans text-caption text-ink-3">{t('wb.browser.networkEmpty')}</div>
           ) : (
             filtered.map((entry) => {
               const isSelected = entry.requestId === selectedId;
@@ -521,18 +521,18 @@ function NetworkPane({
                     isSelected && 'bg-accent-tint/55',
                   )}
                 >
-                  <span className="w-10 shrink-0 text-[10px] font-semibold text-ink-2">{entry.method}</span>
-                  <span className={cn('w-9 shrink-0 text-[10.5px] font-medium tabular-nums', statusColor)}>
+                  <span className="w-10 shrink-0 text-micro font-semibold text-ink-2">{entry.method}</span>
+                  <span className={cn('w-9 shrink-0 text-micro font-medium tabular-nums', statusColor)}>
                     {entry.failed ? 'ERR' : entry.status ?? '…'}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-ink">{shortUrlName(entry.url)}</span>
                   {!compactCols ? (
                     <>
-                      <span className="hidden shrink-0 text-[10px] text-ink-3 sm:inline">{entry.resourceType}</span>
-                      <span className="w-14 shrink-0 text-right text-[10px] text-ink-3 tabular-nums">
+                      <span className="hidden shrink-0 text-micro text-ink-3 sm:inline">{entry.resourceType}</span>
+                      <span className="w-14 shrink-0 text-right text-micro text-ink-3 tabular-nums">
                         {entry.fromCache ? 'cache' : formatBytes(entry.encodedDataLength)}
                       </span>
-                      <span className="w-12 shrink-0 text-right text-[10px] text-ink-3 tabular-nums">
+                      <span className="w-12 shrink-0 text-right text-micro text-ink-3 tabular-nums">
                         {formatDuration(entry.durationMs)}
                       </span>
                     </>
@@ -575,7 +575,7 @@ function NetworkPane({
                     data-testid={`devtools-network-detail-${key}`}
                     onClick={() => setDetailTab(key)}
                     className={cn(
-                      'px-1.5 text-[10.5px]',
+                      'px-1.5 text-micro',
                       detailTab === key ? 'bg-hover font-medium text-ink' : 'text-ink-3 hover:text-ink',
                     )}
                   >
@@ -589,7 +589,7 @@ function NetworkPane({
                   variant="ghost"
                   size="xs"
                   onClick={() => copyText('url', selected.url)}
-                  className="px-1.5 text-[10.5px] text-ink-3 hover:text-ink"
+                  className="px-1.5 text-micro text-ink-3 hover:text-ink"
                 >
                   {copiedKey === 'url' ? <CheckIcon className="size-3 text-green" /> : <CopyIcon className="size-3" />}
                   <span>{t('wb.browser.networkCopyUrl')}</span>
@@ -599,7 +599,7 @@ function NetworkPane({
                   variant="ghost"
                   size="xs"
                   onClick={() => copyText('curl', buildCurlCommand(selected))}
-                  className="px-1.5 text-[10.5px] text-ink-3 hover:text-ink"
+                  className="px-1.5 text-micro text-ink-3 hover:text-ink"
                 >
                   {copiedKey === 'curl' ? <CheckIcon className="size-3 text-green" /> : <CopyIcon className="size-3" />}
                   <span>{t('wb.browser.networkCopyCurl')}</span>
@@ -618,11 +618,11 @@ function NetworkPane({
             </div>
 
             <ScrollArea className="min-h-0 flex-1">
-              <div className="p-2 font-mono text-[10.5px]">
+              <div className="p-2 font-mono text-micro">
               {detailTab === 'headers' ? (
                 <div className="space-y-2.5">
                   <div>
-                    <div className="mb-1 font-sans text-[10.5px] font-medium text-ink-3">{t('wb.browser.networkGeneral')}</div>
+                    <div className="mb-1 font-sans text-micro font-medium text-ink-3">{t('wb.browser.networkGeneral')}</div>
                     <div className="space-y-0.5 rounded-lg border border-line/60 bg-inset/50 p-2 break-all">
                       <div><span className="text-ink-3">URL: </span><span className="text-ink">{selected.url}</span></div>
                       <div><span className="text-ink-3">Method: </span><span className="text-ink">{selected.method}</span></div>
@@ -637,7 +637,7 @@ function NetworkPane({
                   </div>
                   {selected.responseHeaders && Object.keys(selected.responseHeaders).length > 0 ? (
                     <div>
-                      <div className="mb-1 font-sans text-[10.5px] font-medium text-ink-3">{t('wb.browser.networkResHeaders')}</div>
+                      <div className="mb-1 font-sans text-micro font-medium text-ink-3">{t('wb.browser.networkResHeaders')}</div>
                       <div className="space-y-0.5 rounded-lg border border-line/60 bg-inset/50 p-2 break-all">
                         {Object.entries(selected.responseHeaders).map(([k, v]) => (
                           <div key={k}><span className="text-accent-ink">{k}: </span><span className="text-ink-2">{v}</span></div>
@@ -647,7 +647,7 @@ function NetworkPane({
                   ) : null}
                   {selected.requestHeaders && Object.keys(selected.requestHeaders).length > 0 ? (
                     <div>
-                      <div className="mb-1 font-sans text-[10.5px] font-medium text-ink-3">{t('wb.browser.networkReqHeaders')}</div>
+                      <div className="mb-1 font-sans text-micro font-medium text-ink-3">{t('wb.browser.networkReqHeaders')}</div>
                       <div className="space-y-0.5 rounded-lg border border-line/60 bg-inset/50 p-2 break-all">
                         {Object.entries(selected.requestHeaders).map(([k, v]) => (
                           <div key={k}><span className="text-accent-ink">{k}: </span><span className="text-ink-2">{v}</span></div>
@@ -662,14 +662,14 @@ function NetworkPane({
                     {formatMaybeJson(selected.postData)}
                   </pre>
                 ) : (
-                  <div className="py-4 text-center font-sans text-[11px] text-ink-3">{t('wb.browser.networkNoPayload')}</div>
+                  <div className="py-4 text-center font-sans text-caption text-ink-3">{t('wb.browser.networkNoPayload')}</div>
                 )
               ) : !selectedBody ? (
-                <div className="py-4 text-center font-sans text-[11px] text-ink-3">{t('wb.browser.networkLoadingBody')}</div>
+                <div className="py-4 text-center font-sans text-caption text-ink-3">{t('wb.browser.networkLoadingBody')}</div>
               ) : selectedBody.error ? (
                 <div className="rounded-lg border border-red/25 bg-red-tint/60 p-2 text-red">{selectedBody.error}</div>
               ) : selectedBody.base64Encoded ? (
-                <div className="py-4 text-center font-sans text-[11px] text-ink-3">
+                <div className="py-4 text-center font-sans text-caption text-ink-3">
                   {t('wb.browser.networkBinaryBody', selectedBody.body?.length ?? 0)}
                 </div>
               ) : selectedBody.body ? (
@@ -694,7 +694,7 @@ function NetworkPane({
                   </pre>
                 </div>
               ) : (
-                <div className="py-4 text-center font-sans text-[11px] text-ink-3">{t('wb.browser.networkNoBody')}</div>
+                <div className="py-4 text-center font-sans text-caption text-ink-3">{t('wb.browser.networkNoBody')}</div>
               )}
               </div>
             </ScrollArea>

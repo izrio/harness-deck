@@ -88,7 +88,7 @@ function SemanticRefBadges({ labels }: { readonly labels: readonly GroupedRefLab
             key={label.tip}
             title={label.tip}
             className={cn(
-              'inline-flex max-w-[132px] items-center gap-1 rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] leading-none font-medium',
+              'inline-flex max-w-[132px] items-center gap-1 rounded-tight px-1.5 py-0.5 font-mono text-micro leading-none font-medium',
               REF_BADGE_CLASS[primaryKind],
             )}
           >
@@ -357,7 +357,7 @@ export function GitLogPane({
       <div
         key={file.path}
         data-testid={`git-commit-file-${normalized}`}
-        className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[11.5px] transition-colors select-none hover:bg-hover/80"
+        className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-caption transition-colors select-none hover:bg-hover/80"
         style={{ paddingLeft: `${padLeft}px` }}
         title={file.oldPath ? `${file.oldPath} → ${normalized}` : normalized}
         onClick={() => onOpenCommitFileDiff(detail.hash, file)}
@@ -373,17 +373,17 @@ export function GitLogPane({
         <FileTypeIcon path={file.path} className="size-3.5 shrink-0" />
         <span className={cn('max-w-[58%] shrink-0 truncate font-medium', style.nameCls)}>{name}</span>
         {!inDirTree && dir ? (
-          <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-3/85">{dir}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-micro text-ink-3/85">{dir}</span>
         ) : (
           <span className="flex-1" />
         )}
-        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] tabular-nums">
+        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-micro tabular-nums">
           {file.additions ? <span className="text-green">+{file.additions}</span> : null}
           {file.deletions ? <span className="text-red">−{file.deletions}</span> : null}
         </span>
         <span
           className={cn(
-            'inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] font-mono text-[10px] font-semibold',
+            'inline-flex size-4 shrink-0 items-center justify-center rounded-tight font-mono text-micro font-semibold',
             style.badgeCls,
           )}
         >
@@ -400,7 +400,7 @@ export function GitLogPane({
     return (
       <div key={node.fullPath}>
         <div
-          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
+          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-caption text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
           style={{ paddingLeft: `${padLeft}px` }}
           onClick={() => setCollapsedDirs((prev) => ({ ...prev, [node.fullPath]: !prev[node.fullPath] }))}
         >
@@ -461,17 +461,17 @@ export function GitLogPane({
           <SelectTrigger
             size="xs"
             data-testid="git-log-branch-filter"
-            className="w-28 shrink-0 font-mono text-[11px]"
+            className="w-28 shrink-0 font-mono text-caption"
             aria-label={t('wb.git.logAllBranches')}
           >
             <SelectValue />
           </SelectTrigger>
           <SelectContent align="end">
-            <SelectItem value="__all__" className="text-[12px]">
+            <SelectItem value="__all__" className="text-body-sm">
               {t('wb.git.logAllBranches')}
             </SelectItem>
             {branchOptions.map((b) => (
-              <SelectItem key={b} value={b} className="font-mono text-[11.5px]">
+              <SelectItem key={b} value={b} className="font-mono text-caption">
                 {b}
               </SelectItem>
             ))}
@@ -507,12 +507,12 @@ export function GitLogPane({
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col py-1" data-testid="git-log-list">
           {loading && commits.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-3">
+            <div className="flex items-center justify-center gap-2 py-8 text-body-sm text-ink-3">
               <SpinnerIcon className="size-3.5" />
               <span>{t('wb.git.logLoading')}</span>
             </div>
           ) : graph.rows.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-1.5 py-10 text-center text-[12px] text-ink-3">
+            <div className="flex flex-col items-center justify-center gap-1.5 py-10 text-center text-body-sm text-ink-3">
               <GitCommitIcon className="size-5 opacity-60" />
               <span>{t('wb.git.logEmpty')}</span>
             </div>
@@ -530,7 +530,7 @@ export function GitLogPane({
                         data-testid={`git-log-row-${commit.shortHash}`}
                         onClick={() => selectCommit(commit.hash)}
                         className={cn(
-                          'relative mx-1.5 flex h-7 cursor-pointer items-center gap-1 rounded-control pr-2 text-left text-[12px] transition-colors duration-100 select-none',
+                          'relative mx-1.5 flex h-7 cursor-pointer items-center gap-1 rounded-control pr-2 text-left text-body-sm transition-colors duration-100 select-none',
                           selected
                             ? 'bg-surface text-ink shadow-hairline before:absolute before:inset-y-0 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-brand dark:bg-white/[0.08]'
                             : 'hover:bg-hover/75',
@@ -545,12 +545,12 @@ export function GitLogPane({
                           <SemanticRefBadges labels={groupedRefs} />
                         </div>
                         <span
-                          className="ml-1.5 hidden w-20 shrink-0 truncate text-[11px] text-ink-2 sm:inline"
+                          className="ml-1.5 hidden w-20 shrink-0 truncate text-caption text-ink-2 sm:inline"
                           title={commit.email ? `${commit.author} <${commit.email}>` : commit.author}
                         >
                           {commit.author}
                         </span>
-                        <span className="ml-1 shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+                        <span className="ml-1 shrink-0 font-mono text-micro text-ink-3 tabular-nums">
                           {formatIdeaDate(commit.date)}
                         </span>
                       </div>
@@ -635,7 +635,7 @@ export function GitLogPane({
             data-testid="git-commit-detail"
           >
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sidebar-border/60 px-2.5 py-1">
-              <span className="truncate text-[11.5px] font-medium text-ink-2 tabular-nums">
+              <span className="truncate text-caption font-medium text-ink-2 tabular-nums">
                 {detail ? t('wb.git.commitFiles', detail.files.length) : selectedHash.slice(0, 8)}
               </span>
               <div className="flex shrink-0 items-center gap-0.5">
@@ -669,7 +669,7 @@ export function GitLogPane({
 
             <ScrollArea className="min-h-0 flex-1">
               {loadingDetail ? (
-                <div className="flex items-center justify-center gap-1.5 py-6 text-[11.5px] text-ink-3">
+                <div className="flex items-center justify-center gap-1.5 py-6 text-caption text-ink-3">
                   <SpinnerIcon className="size-3.5" />
                   <span>{t('wb.git.commitDetailLoading')}</span>
                 </div>
@@ -689,14 +689,14 @@ export function GitLogPane({
                     )}
                   </div>
 
-                  <div className="flex flex-col gap-1.5 px-3 py-2.5 text-[12px] select-text">
+                  <div className="flex flex-col gap-1.5 px-3 py-2.5 text-body-sm select-text">
                     <div className="font-mono font-semibold text-ink break-words">{detail.subject}</div>
                     {detail.body ? (
-                      <pre className="m-0 whitespace-pre-wrap rounded-lg bg-surface/75 px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-ink-2">
+                      <pre className="m-0 whitespace-pre-wrap rounded-lg bg-surface/75 px-2.5 py-1.5 font-mono text-caption leading-relaxed text-ink-2">
                         {detail.body}
                       </pre>
                     ) : null}
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 tabular-nums">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-ink-3 tabular-nums">
                       <button
                         type="button"
                         className="font-mono text-accent-ink hover:underline"

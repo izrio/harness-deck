@@ -86,7 +86,7 @@ function renderWordSegments(segments: readonly { readonly text: string; readonly
       <mark
         key={i}
         className={cn(
-          'rounded-[2px] px-0.5 text-inherit',
+          'rounded-xs px-0.5 text-inherit',
           kind === 'add' ? 'bg-green/25' : 'bg-red/25',
         )}
       >
@@ -178,7 +178,7 @@ function DiffLinesView({
   };
 
   if (lines.length === 0) {
-    return <div className="p-4 text-center text-[12.5px] text-ink-3">{t('diff.modal.empty')}</div>;
+    return <div className="p-4 text-center text-body-sm text-ink-3">{t('diff.modal.empty')}</div>;
   }
 
   const submitComment = () => {
@@ -193,7 +193,7 @@ function DiffLinesView({
     return (
       <div
         key={key}
-        className="flex items-center justify-between gap-2 bg-field px-3 py-1 text-[11px] text-accent-ink select-none"
+        className="flex items-center justify-between gap-2 bg-field px-3 py-1 text-caption text-accent-ink select-none"
       >
         <span className="truncate">{text}</span>
         {patch && !staged ? (
@@ -204,7 +204,7 @@ function DiffLinesView({
                 variant="ghost"
                 size="xs"
                 data-testid="diff-stage-hunk"
-                className="px-1.5 text-[11px] text-green hover:text-green"
+                className="px-1.5 text-caption text-green hover:text-green"
                 onClick={() => onStageHunk(patch)}
               >
                 <PlusIcon className="size-3" />
@@ -217,7 +217,7 @@ function DiffLinesView({
                 variant="ghost"
                 size="xs"
                 data-testid="diff-discard-hunk"
-                className="px-1.5 text-[11px] text-red hover:text-red"
+                className="px-1.5 text-caption text-red hover:text-red"
                 onClick={() => onDiscardHunk(patch)}
               >
                 <UndoIcon className="size-3" />
@@ -236,7 +236,7 @@ function DiffLinesView({
         className="flex flex-wrap items-center gap-1.5 border-y border-line bg-surface px-3 py-2"
         data-testid="diff-line-comment-box"
       >
-        <span className="font-mono text-[11px] text-accent-ink">
+        <span className="font-mono text-caption text-accent-ink">
           L{commentTarget.lineNum}
         </span>
         <Input
@@ -266,7 +266,7 @@ function DiffLinesView({
 
   if (mode === 'split') {
     return (
-      <div className="overflow-x-auto font-mono text-[12px] leading-[1.55]" data-testid="diff-split-view">
+      <div className="overflow-x-auto font-mono text-body-sm leading-[1.55]" data-testid="diff-split-view">
         <div className="min-w-[680px]">
           {splitRows.map((row, idx) => {
             if (row.kind === 'hunk') {
@@ -293,7 +293,7 @@ function DiffLinesView({
                       !left && 'bg-inset/40',
                     )}
                   >
-                    <span className="inline-block w-9 shrink-0 pr-2 text-right text-[11px] text-ink-4 select-none tabular-nums">
+                    <span className="inline-block w-9 shrink-0 pr-2 text-right text-caption text-ink-4 select-none tabular-nums">
                       {left?.oldLine ?? ''}
                     </span>
                     <span className="min-w-0 flex-1 overflow-x-hidden pr-2">
@@ -310,7 +310,7 @@ function DiffLinesView({
                       !right && 'bg-inset/40',
                     )}
                   >
-                    <span className="inline-block w-9 shrink-0 pr-2 text-right text-[11px] text-ink-4 select-none tabular-nums">
+                    <span className="inline-block w-9 shrink-0 pr-2 text-right text-caption text-ink-4 select-none tabular-nums">
                       {right?.newLine ?? ''}
                     </span>
                     <span className="min-w-0 flex-1 overflow-x-hidden pr-7">
@@ -342,7 +342,7 @@ function DiffLinesView({
   }
 
   return (
-    <div className="overflow-x-auto font-mono text-[12px] leading-[1.55]" data-testid="diff-lines-view">
+    <div className="overflow-x-auto font-mono text-body-sm leading-[1.55]" data-testid="diff-lines-view">
       <div className="min-w-max">
         {lines.map((line, index) => {
           if (line.kind === 'hunk') {
@@ -376,10 +376,10 @@ function DiffLinesView({
                 >
                   <MessageSquarePlusIcon className="size-3" />
                 </button>
-                <span className="inline-block w-9 shrink-0 pr-2 text-right text-[11px] text-ink-4 select-none tabular-nums">
+                <span className="inline-block w-9 shrink-0 pr-2 text-right text-caption text-ink-4 select-none tabular-nums">
                   {line.oldLine ?? ''}
                 </span>
-                <span className="inline-block w-9 shrink-0 pr-2 text-right text-[11px] text-ink-4 select-none tabular-nums">
+                <span className="inline-block w-9 shrink-0 pr-2 text-right text-caption text-ink-4 select-none tabular-nums">
                   {line.newLine ?? ''}
                 </span>
                 <span
@@ -546,9 +546,9 @@ export function DiffViewerModal() {
           ) : (
             <DiffIcon className="size-3.5 shrink-0 text-accent-ink" />
           )}
-          <span className="truncate text-[13px] font-semibold text-ink">{diff.title}</span>
+          <span className="truncate text-body font-semibold text-ink">{diff.title}</span>
           {dirty ? <ValuePill tone="orange">{t('diff.modal.unsaved')}</ValuePill> : null}
-          <ValuePill className="hidden truncate font-mono text-[10.5px] sm:inline-flex">{diff.path}</ValuePill>
+          <ValuePill className="hidden truncate font-mono text-micro sm:inline-flex">{diff.path}</ValuePill>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -557,7 +557,7 @@ export function DiffViewerModal() {
               <TabsList className="h-6 p-0.5">
                 <TabsTrigger
                   value="preview"
-                  className="px-2 py-0 text-[11px]"
+                  className="px-2 py-0 text-caption"
                   data-testid="diff-markdown-preview-tab"
                   onClick={() => setMarkdownMode('preview')}
                 >
@@ -565,7 +565,7 @@ export function DiffViewerModal() {
                 </TabsTrigger>
                 <TabsTrigger
                   value="source"
-                  className="px-2 py-0 text-[11px]"
+                  className="px-2 py-0 text-caption"
                   data-testid="diff-markdown-source-tab"
                   onClick={() => setMarkdownMode('source')}
                 >
@@ -613,7 +613,7 @@ export function DiffViewerModal() {
             </Button>
           ) : null}
           {isFile && !showMarkdownPreview && diff.language ? (
-            <span className="hidden font-mono text-[11px] text-ink-3 sm:inline">{diff.language}</span>
+            <span className="hidden font-mono text-caption text-ink-3 sm:inline">{diff.language}</span>
           ) : null}
           {isFile && !showMarkdownPreview ? (
             <Button
@@ -629,14 +629,14 @@ export function DiffViewerModal() {
             </Button>
           ) : null}
           {!canEdit && diff.readonly ? <ValuePill tone="neutral">{t('diff.modal.readonly')}</ValuePill> : null}
-          {diff.additions !== undefined ? <span className="text-[11.5px] font-medium text-green tabular-nums">+{diff.additions}</span> : null}
-          {diff.deletions !== undefined ? <span className="text-[11.5px] font-medium text-red tabular-nums">−{diff.deletions}</span> : null}
+          {diff.additions !== undefined ? <span className="text-caption font-medium text-green tabular-nums">+{diff.additions}</span> : null}
+          {diff.deletions !== undefined ? <span className="text-caption font-medium text-red tabular-nums">−{diff.deletions}</span> : null}
         </div>
       </div>
 
       {diff.truncated ? (
         <div
-          className="flex shrink-0 items-center gap-2 border-b border-line bg-orange-tint px-3 py-1.5 text-[11.5px] text-orange"
+          className="flex shrink-0 items-center gap-2 border-b border-line bg-orange-tint px-3 py-1.5 text-caption text-orange"
           data-testid="diff-truncated-banner"
         >
           <InfoIcon className="size-3.5 shrink-0" />
@@ -646,7 +646,7 @@ export function DiffViewerModal() {
 
       <div className="min-h-0 flex-1 overflow-y-auto bg-canvas">
         {diff.kind === 'cannotPreview' ? (
-          <div className="p-4 text-[13px] text-ink-2" data-testid="diff-cannot-preview">
+          <div className="p-4 text-body text-ink-2" data-testid="diff-cannot-preview">
             {diff.message ?? t('diff.modal.empty')}
           </div>
         ) : showMarkdownPreview ? (

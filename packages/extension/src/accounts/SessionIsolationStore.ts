@@ -237,6 +237,15 @@ export class SessionChannelStore {
     }
   }
 
+  clearSessionChannel(backendId: string, sessionId: string | undefined): void {
+    const cleanSid = sessionId?.trim();
+    if (!cleanSid) return;
+    const removed = this.sessionBindings.delete(sessionCompositeKey(backendId, cleanSid));
+    if (removed && !cleanSid.startsWith('pending:')) {
+      this.persist();
+    }
+  }
+
   /** 为尚未发出首条消息的草稿标签设置专属渠道。 */
   setDraftTabChannel(tabKey: string, backendId: string, binding: BackendChannelBinding): void {
     const cleanKey = tabKey.trim();

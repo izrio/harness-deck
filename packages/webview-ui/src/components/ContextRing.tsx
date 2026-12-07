@@ -130,12 +130,12 @@ function BreakdownRows({ b }: { readonly b: TokenBreakdown }) {
   return (
     <div className="flex flex-col gap-1">
       {rows.map((r) => (
-        <div key={r.key} className="flex min-w-0 items-baseline justify-between gap-2 text-[11.5px] leading-4">
+        <div key={r.key} className="flex min-w-0 items-baseline justify-between gap-2 text-caption leading-4">
           <span className="flex min-w-0 items-center gap-1.5">
             <span aria-hidden className={cn('size-2 shrink-0 rounded-full', r.dot)} />
             <span className="truncate text-ink-2">{r.label}</span>
             {r.hint ? (
-              <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-3" data-testid={r.hintTestId}>
+              <span className="shrink-0 font-mono text-micro tabular-nums text-ink-3" data-testid={r.hintTestId}>
                 ({r.hint})
               </span>
             ) : null}
@@ -163,7 +163,7 @@ function CompactBreakdownGrid({ b }: { readonly b: TokenBreakdown }) {
   return (
     <div className="grid grid-cols-2 gap-x-3 gap-y-1">
       {items.map((item) => (
-        <div key={item.key} className="flex items-baseline justify-between gap-1 text-[11px] leading-4">
+        <div key={item.key} className="flex items-baseline justify-between gap-1 text-caption leading-4">
           <span className="truncate text-ink-3">{item.label}</span>
           <span className="shrink-0 font-mono tabular-nums text-ink-2" data-testid={item.testId}>
             {item.text}
@@ -183,7 +183,7 @@ function PerformanceStrip({ perf }: { readonly perf: RequestPerformance }) {
   return (
     <div
       className={cn(
-        'border-t border-line pt-2 text-[11px] leading-4',
+        'border-t border-line pt-2 text-caption leading-4',
         hasTtft && hasSpeed ? 'grid grid-cols-2 gap-x-3' : 'flex items-center justify-between',
       )}
       data-testid="context-detail-performance"
@@ -223,7 +223,7 @@ function DetailSection({
   const total = breakdownTotal(b);
   return (
     <section className="flex flex-col gap-1.5 border-t border-line pt-2">
-      <div className="flex items-baseline justify-between gap-2 text-[11.5px] leading-4">
+      <div className="flex items-baseline justify-between gap-2 text-caption leading-4">
         <span className="min-w-0 truncate font-medium text-ink">
           {title}
           {hint ? <span className="ml-1.5 font-normal text-ink-3">{hint}</span> : null}
@@ -268,7 +268,7 @@ export function ContextRing({
   );
 
   const badgeClass = cn(
-    'context-ring flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-[12px] leading-4 font-medium tabular-nums transition-colors duration-150',
+    'context-ring flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium tabular-nums transition-colors duration-150',
     level === 'high' ? 'text-red' : level === 'medium' ? 'text-orange' : 'text-ink-2',
   );
 
@@ -335,9 +335,9 @@ export function ContextRing({
           <div className="flex flex-col gap-2 px-3 py-2.5" data-testid="context-detail">
           <header className="flex flex-col gap-1">
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[12px] font-semibold leading-4 text-ink">{t('context.detail.title')}</span>
+              <span className="text-body-sm font-semibold leading-4 text-ink">{t('context.detail.title')}</span>
               <span
-                className={cn('font-mono text-[12px] font-semibold tabular-nums', level === 'high' ? 'text-red' : level === 'medium' ? 'text-orange' : 'text-ink')}
+                className={cn('font-mono text-body-sm font-semibold tabular-nums', level === 'high' ? 'text-red' : level === 'medium' ? 'text-orange' : 'text-ink')}
               >
                 {percent}%
               </span>
@@ -346,7 +346,7 @@ export function ContextRing({
               <div className="h-full rounded-full bg-current opacity-80" style={{ width: `${clampedPercent}%` }} />
             </div>
             {tokens ? (
-              <div className="font-mono text-[11px] leading-4 tabular-nums text-ink-3">
+              <div className="font-mono text-caption leading-4 tabular-nums text-ink-3">
                 {formatTokens(tokens.used)} / {formatTokens(tokens.window)} tokens
               </div>
             ) : null}
@@ -362,7 +362,7 @@ export function ContextRing({
           ) : null}
           {detail?.performance ? <PerformanceStrip perf={detail.performance} /> : null}
           {detail?.cost ? (
-            <div className="flex items-center justify-between border-t border-line pt-2 text-[11.5px] leading-4">
+            <div className="flex items-center justify-between border-t border-line pt-2 text-caption leading-4">
               <span className="text-ink-3">{t('context.detail.cost')}</span>
               <span className="font-mono tabular-nums text-ink" data-testid="context-detail-cost">
                 {formatCost(detail.cost.amount, detail.cost.currency)}

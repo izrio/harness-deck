@@ -22,6 +22,7 @@ import {
 import { ValuePill } from '../beautifului/index.ts';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { cn } from '../../lib/utils.ts';
 
 function formatShortTime(ts: number, t: Translate): string {
   const diffMin = Math.round((ts - Date.now()) / 60_000);
@@ -57,11 +58,11 @@ export function OverviewView() {
   return (
     <ScrollArea className="min-h-0 flex-1" data-testid="workbench-overview">
       <div className="flex flex-col px-4 py-4">
-        <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-4">
+        <div className="@container mx-auto flex w-full max-w-[1040px] flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div>
-            <h2 className="m-0 text-[15px] font-semibold tracking-tight text-ink">{t('wb.overview.title')}</h2>
-            <p className="mt-0.5 mb-0 text-[12px] text-ink-3">{t('wb.overview.subtitle')}</p>
+            <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">{t('wb.overview.title')}</h2>
+            <p className="mt-0.5 mb-0 text-body-sm text-ink-3">{t('wb.overview.subtitle')}</p>
           </div>
           <Button
             type="button"
@@ -82,14 +83,14 @@ export function OverviewView() {
           <div className="primitive-card-bar flex items-center justify-between gap-2 border-b border-line bg-inset/50">
             <div className="flex items-center gap-2">
               <QuestionIcon className="size-3.5 shrink-0 text-orange" />
-              <h3 className="m-0 text-[13px] font-semibold text-ink">{t('wb.overview.waiting')}</h3>
+              <h3 className="m-0 text-body font-semibold text-ink">{t('wb.overview.waiting')}</h3>
               <ValuePill tone={overview.waiting.length > 0 ? 'accent' : 'neutral'}>{overview.waiting.length}</ValuePill>
             </div>
-            <span className="text-[11.5px] text-ink-3">{t('wb.overview.waitingHint')}</span>
+            <span className="text-caption text-ink-3">{t('wb.overview.waitingHint')}</span>
           </div>
           <div className="primitive-card-pad flex flex-col gap-2">
             {overview.waiting.length === 0 ? (
-              <div className="py-2 text-[12px] text-ink-3">{t('wb.overview.waitingEmpty')}</div>
+              <div className="py-2 text-body-sm text-ink-3">{t('wb.overview.waitingEmpty')}</div>
             ) : (
               overview.waiting.map((item) => (
                 <div
@@ -99,14 +100,14 @@ export function OverviewView() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="size-2 shrink-0 rounded-full bg-orange" />
-                      <span className="truncate text-[12.5px] font-medium text-ink">{item.title}</span>
+                      <span className="truncate text-body-sm font-medium text-ink">{item.title}</span>
                       {item.projectName ? (
-                        <span className="shrink-0 rounded-chip bg-surface px-1.5 py-0.5 text-[10.5px] text-ink-3 shadow-hairline">
+                        <span className="shrink-0 rounded-chip bg-surface px-1.5 py-0.5 text-micro text-ink-3 shadow-hairline">
                           {item.projectName}
                         </span>
                       ) : null}
                     </div>
-                    {item.subtitle ? <div className="mt-0.5 truncate text-[11.5px] text-ink-2">{item.subtitle}</div> : null}
+                    {item.subtitle ? <div className="mt-0.5 truncate text-caption text-ink-2">{item.subtitle}</div> : null}
                   </div>
                   <Button
                     type="button"
@@ -127,23 +128,27 @@ export function OverviewView() {
           </div>
         </section>
 
-        {/* 中部响应式双列网格：2. 在跑 + 3. 待办 + 4. 接下来 + 5. 未读 */}
-        <div className="grid grid-cols-1 gap-3.5 @[680px]:grid-cols-2 sm:grid-cols-2">
+        {/* 中部响应式双列网格：按内容区宽度（而非视口）断行，窄 IDE 面板下自动退为单列 */}
+        <div className="grid grid-cols-1 gap-3.5 @[680px]:grid-cols-2">
           {/* 2. 在跑 */}
           <section
-            className="flex flex-col overflow-hidden rounded-card bg-surface shadow-card"
+            className={cn(
+              'flex flex-col overflow-hidden rounded-card bg-surface shadow-card',
+              // 空态不参与等高拉伸，否则一行「当前没有运行中的工作」会撑出大片空白
+              overview.running.length === 0 && 'self-start',
+            )}
             data-testid="overview-block-running"
           >
             <div className="primitive-card-bar flex items-center justify-between gap-2 border-b border-line bg-inset/50">
               <div className="flex items-center gap-2">
                 <SpinnerIcon className="size-3.5 shrink-0 text-accent-ink" />
-                <h3 className="m-0 text-[13px] font-semibold text-ink">{t('wb.overview.running')}</h3>
+                <h3 className="m-0 text-body font-semibold text-ink">{t('wb.overview.running')}</h3>
                 <ValuePill tone={overview.running.length > 0 ? 'accent' : 'neutral'}>{overview.running.length}</ValuePill>
               </div>
             </div>
             <div className="primitive-card-pad flex flex-col gap-2">
               {overview.running.length === 0 ? (
-                <div className="py-2 text-[12px] text-ink-3">{t('wb.overview.runningEmpty')}</div>
+                <div className="py-2 text-body-sm text-ink-3">{t('wb.overview.runningEmpty')}</div>
               ) : (
                 overview.running.map((item) => (
                   <div
@@ -156,9 +161,9 @@ export function OverviewView() {
                           className="size-2 shrink-0 rounded-full bg-brand"
                           style={{ animation: 'pulse 1.4s ease-in-out infinite' }}
                         />
-                        <span className="truncate text-[12.5px] font-medium text-ink">{item.title}</span>
+                        <span className="truncate text-body-sm font-medium text-ink">{item.title}</span>
                       </div>
-                      <div className="mt-0.5 truncate text-[11px] text-ink-3">
+                      <div className="mt-0.5 truncate text-caption text-ink-3">
                         {[item.projectName, item.backendName].filter(Boolean).join(' · ')}
                       </div>
                     </div>
@@ -186,13 +191,16 @@ export function OverviewView() {
 
           {/* 3. 待办 */}
           <section
-            className="flex flex-col overflow-hidden rounded-card bg-surface shadow-card"
+            className={cn(
+              'flex flex-col overflow-hidden rounded-card bg-surface shadow-card',
+              overview.todos.length === 0 && 'self-start',
+            )}
             data-testid="overview-block-todos"
           >
             <div className="primitive-card-bar flex items-center justify-between gap-2 border-b border-line bg-inset/50">
               <div className="flex items-center gap-2">
                 <ChecklistIcon className="size-3.5 shrink-0 text-accent-ink" />
-                <h3 className="m-0 text-[13px] font-semibold text-ink">{t('wb.overview.todos')}</h3>
+                <h3 className="m-0 text-body font-semibold text-ink">{t('wb.overview.todos')}</h3>
                 <ValuePill>{overview.todos.length}</ValuePill>
               </div>
               <Button type="button" variant="ghost" size="xs" onClick={() => setActiveModule('tasks')}>
@@ -201,7 +209,7 @@ export function OverviewView() {
             </div>
             <div className="primitive-card-pad flex flex-col gap-1.5">
               {overview.todos.length === 0 ? (
-                <div className="py-2 text-[12px] text-ink-3">{t('wb.overview.todosEmpty')}</div>
+                <div className="py-2 text-body-sm text-ink-3">{t('wb.overview.todosEmpty')}</div>
               ) : (
                 overview.todos.slice(0, 8).map((todo) => (
                   <button
@@ -220,9 +228,9 @@ export function OverviewView() {
                       className={`mt-1 size-2 shrink-0 rounded-full ${todo.status === 'in_progress' ? 'bg-brand' : 'border border-ink-3'}`}
                     />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[12.5px] text-ink">{todo.content}</span>
+                      <span className="block truncate text-body-sm text-ink">{todo.content}</span>
                       {todo.contextLabel ? (
-                        <span className="block truncate text-[11px] text-ink-3">{todo.contextLabel}</span>
+                        <span className="block truncate text-caption text-ink-3">{todo.contextLabel}</span>
                       ) : null}
                     </span>
                   </button>
@@ -233,19 +241,22 @@ export function OverviewView() {
 
           {/* 4. 接下来 */}
           <section
-            className="flex flex-col overflow-hidden rounded-card bg-surface shadow-card"
+            className={cn(
+              'flex flex-col overflow-hidden rounded-card bg-surface shadow-card',
+              overview.upcoming.length === 0 && 'self-start',
+            )}
             data-testid="overview-block-upcoming"
           >
             <div className="primitive-card-bar flex items-center justify-between gap-2 border-b border-line bg-inset/50">
               <div className="flex items-center gap-2">
                 <ClockIcon className="size-3.5 shrink-0 text-accent-ink" />
-                <h3 className="m-0 text-[13px] font-semibold text-ink">{t('wb.overview.upcoming')}</h3>
+                <h3 className="m-0 text-body font-semibold text-ink">{t('wb.overview.upcoming')}</h3>
                 <ValuePill>{overview.upcoming.length}</ValuePill>
               </div>
             </div>
             <div className="primitive-card-pad flex flex-col gap-1.5">
               {overview.upcoming.length === 0 ? (
-                <div className="py-2 text-[12px] text-ink-3">{t('wb.overview.upcomingEmpty')}</div>
+                <div className="py-2 text-body-sm text-ink-3">{t('wb.overview.upcomingEmpty')}</div>
               ) : (
                 overview.upcoming.slice(0, 8).map((item) => (
                   <button
@@ -255,12 +266,12 @@ export function OverviewView() {
                     onClick={() => setActiveModule('tasks')}
                   >
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[12.5px] font-medium text-ink">{item.title}</span>
-                      <span className="block truncate text-[11px] text-ink-3">
+                      <span className="block truncate text-body-sm font-medium text-ink">{item.title}</span>
+                      <span className="block truncate text-caption text-ink-3">
                         {[item.projectName, item.backendName].filter(Boolean).join(' · ')}
                       </span>
                     </span>
-                    <span className="shrink-0 rounded-chip bg-field px-2 py-0.5 font-mono text-[11px] text-ink-2 shadow-hairline">
+                    <span className="shrink-0 rounded-chip bg-field px-2 py-0.5 font-mono text-caption text-ink-2 shadow-hairline">
                       {item.nextRunAt
                         ? formatShortTime(item.nextRunAt, t)
                         : t('wb.overview.queuePos', item.queuePosition ?? 1)}
@@ -273,13 +284,16 @@ export function OverviewView() {
 
           {/* 5. 未读 */}
           <section
-            className="flex flex-col overflow-hidden rounded-card bg-surface shadow-card"
+            className={cn(
+              'flex flex-col overflow-hidden rounded-card bg-surface shadow-card',
+              overview.unread.length === 0 && 'self-start',
+            )}
             data-testid="overview-block-unread"
           >
             <div className="primitive-card-bar flex items-center justify-between gap-2 border-b border-line bg-inset/50">
               <div className="flex items-center gap-2">
                 <BellIcon className="size-3.5 shrink-0 text-accent-ink" />
-                <h3 className="m-0 text-[13px] font-semibold text-ink">{t('wb.overview.unread')}</h3>
+                <h3 className="m-0 text-body font-semibold text-ink">{t('wb.overview.unread')}</h3>
                 <ValuePill tone={overview.unread.length > 0 ? 'accent' : 'neutral'}>{overview.unread.length}</ValuePill>
               </div>
               {overview.unread.length > 0 ? (
@@ -297,7 +311,7 @@ export function OverviewView() {
             </div>
             <div className="primitive-card-pad flex flex-col gap-2">
               {overview.unread.length === 0 ? (
-                <div className="py-2 text-[12px] text-ink-3">{t('wb.overview.unreadEmpty')}</div>
+                <div className="py-2 text-body-sm text-ink-3">{t('wb.overview.unreadEmpty')}</div>
               ) : (
                 overview.unread.map((item) => (
                   <div
@@ -318,9 +332,9 @@ export function OverviewView() {
                     >
                       <div className="flex items-center gap-1.5">
                         <span className="size-2 shrink-0 rounded-full bg-brand" />
-                        <span className="truncate text-[12.5px] font-medium text-ink">{item.title}</span>
+                        <span className="truncate text-body-sm font-medium text-ink">{item.title}</span>
                       </div>
-                      <div className="mt-0.5 truncate text-[11.5px] text-ink-2">{item.summary}</div>
+                      <div className="mt-0.5 truncate text-caption text-ink-2">{item.summary}</div>
                     </button>
                     <Button
                       type="button"

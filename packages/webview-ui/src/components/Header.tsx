@@ -137,7 +137,7 @@ export function Header({
                   <SidebarIcon className="size-3.5" />
                 </Button>
               ) : null}
-              <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] leading-4 font-medium text-ink">
+              <span className="flex min-w-0 items-center gap-1.5 text-body-sm leading-4 font-medium text-ink">
                 <span className="inline-flex shrink-0 items-center text-ink-2">
                   {settingsOpen ? (
                     <SettingsIcon className="size-3.5 shrink-0" />
@@ -220,7 +220,7 @@ export function Header({
               data-testid="mobile-conn-pill"
               onClick={reconnectMobileTransport}
               className={cn(
-                'mr-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium shadow-hairline transition-colors',
+                'mr-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-caption font-medium shadow-hairline transition-colors',
                 transport.status === 'connected'
                   ? 'bg-green-tint text-green'
                   : transport.status === 'reconnecting' || transport.status === 'connecting'
@@ -256,7 +256,7 @@ export function Header({
               {transport.pendingOutboxCount > 0 ? (
                 <span
                   data-testid="mobile-outbox-badge"
-                  className="rounded-full bg-canvas/80 px-1 text-[10px] font-semibold tabular-nums"
+                  className="rounded-full bg-canvas/80 px-1 text-micro font-semibold tabular-nums"
                   title={t('mobile.conn.pendingOutbox', transport.pendingOutboxCount)}
                 >
                   {transport.pendingOutboxCount}
@@ -351,7 +351,7 @@ function IdeRemoteQuickPopover() {
           }
           className={cn(
             'relative text-ink-2 hover:text-ink',
-            connectedCount > 0 && 'gap-1 px-1.5 text-[11px] text-green hover:text-green',
+            connectedCount > 0 && 'gap-1 px-1.5 text-caption text-green hover:text-green',
           )}
         >
           <SmartphoneIcon className="size-3.5" />
@@ -366,7 +366,7 @@ function IdeRemoteQuickPopover() {
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <span className={cn('size-2 shrink-0 rounded-full', running ? 'bg-green' : 'bg-ink-4')} />
-              <span className="truncate text-[12.5px] font-semibold text-ink">{t('remote.header.title')}</span>
+              <span className="truncate text-body-sm font-semibold text-ink">{t('remote.header.title')}</span>
             </div>
             <Switch
               data-testid="ide-remote-switch"
@@ -382,7 +382,7 @@ function IdeRemoteQuickPopover() {
                 <div className="flex flex-col items-center gap-2.5 rounded-xl bg-field/65 p-3 dark:bg-surface/80">
                   <QrCodeSvg value={pairing.url} size={156} />
                   <div className="flex w-full items-center justify-between gap-1.5">
-                    <span className="truncate text-[11px] text-ink-3">
+                    <span className="truncate text-caption text-ink-3">
                       {t(`remote.route.${pairing.routeKind}` as MessageKey)}
                     </span>
                     <Button
@@ -416,7 +416,7 @@ function IdeRemoteQuickPopover() {
               )}
 
               {connectedCount > 0 ? (
-                <div className="flex items-center justify-between text-[11.5px] text-ink-2">
+                <div className="flex items-center justify-between text-caption text-ink-2">
                   <span>{t('remote.header.onlineCount', connectedCount)}</span>
                   <Button
                     type="button"

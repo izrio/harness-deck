@@ -41,7 +41,7 @@ export function ThinkingTrace({
         data-testid="thinking-toggle"
         onClick={onToggle}
         className={cn(
-          'thinking__toggle flex w-fit max-w-full min-w-0 items-center gap-2 py-1 text-[13px] font-medium transition-colors duration-100 hover:text-ink',
+          'thinking__toggle flex w-fit max-w-full min-w-0 items-center gap-2 py-1 text-body font-medium transition-colors duration-100 hover:text-ink',
           active ? 'text-ink' : 'text-ink-2',
         )}
       >
