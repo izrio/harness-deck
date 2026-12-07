@@ -29,6 +29,7 @@ import {
   loadInstalledSkills,
   parseGitSkillSource,
   parseSkillMarkdown,
+  discoverWorkspaceSkillsForBackend,
   scanAgentSkills,
   scanLocalSkillDirectory,
   scanSkillsFromGit,
@@ -634,6 +635,37 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
     );
     const synced = await syncInstalledSkill({ storageRoot, id: 'code-review' });
     expect(synced.find((s) => s.id === 'code-review')?.description).toBe('Updated review guide');
+
+    // 验证 scanAgentSkills 与 discoverWorkspaceSkillsForBackend 支持工作区 .zcode/skills、.gemini/skills 等目录
+    const zcodeWsSkillDir = join(workspacePath, '.zcode', 'skills', 'zcode-helper');
+    await mkdir(zcodeWsSkillDir, { recursive: true });
+    await writeFile(
+      join(zcodeWsSkillDir, 'SKILL.md'),
+      '---\nname: zcode-helper\ndescription: Project ZCode skill\n---\nHelp with ZCode.\n',
+      'utf8',
+    );
+    const scannedWithZcode = await scanAgentSkills({ homeDir, workspacePath, storageRoot });
+    expect(scannedWithZcode.items.find((i) => i.name === 'zcode-helper')?.sourceAgentName).toBe('ZCode');
+
+    const zcodeLocal = await discoverWorkspaceSkillsForBackend(workspacePath, 'zcode', { homeDir });
+    expect(zcodeLocal.map((s) => s.name).sort()).toEqual(['ui-style', 'zcode-helper']);
+
+    const claudeLocal = await discoverWorkspaceSkillsForBackend(workspacePath, 'claude', {
+      homeDir,
+      includeUserHome: true,
+    });
+    expect(claudeLocal.map((s) => s.name).sort()).toEqual(['code-review', 'ui-style']);
+
+    // 自定义 ACP backendId（如 antigravity-2）也能识别到 .gemini/antigravity/skills
+    const agyWsSkillDir = join(workspacePath, '.gemini', 'antigravity', 'skills', 'agy-review');
+    await mkdir(agyWsSkillDir, { recursive: true });
+    await writeFile(
+      join(agyWsSkillDir, 'SKILL.md'),
+      '---\nname: agy-review\ndescription: Antigravity workspace skill\n---\nReview.\n',
+      'utf8',
+    );
+    const customAgyLocal = await discoverWorkspaceSkillsForBackend(workspacePath, 'antigravity-2', { homeDir });
+    expect(customAgyLocal.map((s) => s.name).sort()).toEqual(['agy-review', 'ui-style']);
   });
 
   it('在线扩展市场：支持 MCP Registry 实时解析、GitHub 技能实时拉取、缓存与离线兜底', async () => {

@@ -18,7 +18,9 @@ import type {
   BrowserConsoleFormattedSegment,
   BrowserConsoleLevel,
   BrowserConsoleProperty,
+  BrowserCssRule,
   BrowserDomElement,
+  BrowserDomTreeNode,
   BrowserNetworkEntry,
   BrowserState,
   BrowserStatus,
@@ -39,6 +41,13 @@ import {
   formatArgText,
   formatConsoleArgs,
 } from './consoleFormat.ts';
+import {
+  DOM_INSPECT_SERIALIZER,
+  buildGetDomChildrenScript,
+  buildSearchDomScript,
+  parseCdpMatchedStyles,
+  type RawCdpMatchedStyles,
+} from './domInspect.ts';
 
 const MAX_CONSOLE_LOGS = 500;
 const CONSOLE_OBJECT_GROUP = 'halo-console';
@@ -876,132 +885,6 @@ const SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
-const DOM_INSPECT_SERIALIZER = `function serializeElement(el) {
-  if (!el || el.nodeType !== 1) return null;
-  const esc = (s) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
-    ? CSS.escape(s)
-    : String(s).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
-  const labelOf = (node) => {
-    const tag = node.tagName.toLowerCase();
-    const idPart = node.id ? '#' + node.id : '';
-    const cls = typeof node.className === 'string'
-      ? node.className.trim().split(/\\s+/).filter(Boolean).slice(0, 3)
-      : [];
-    const clsPart = cls.length ? '.' + cls.join('.') : '';
-    return tag + idPart + clsPart;
-  };
-  const selectorOf = (node) => {
-    if (!node || node.nodeType !== 1) return '';
-    if (node === document.documentElement) return 'html';
-    if (node === document.body) return 'body';
-    if (node.id && document.querySelectorAll('#' + esc(node.id)).length === 1) {
-      return '#' + esc(node.id);
-    }
-    const parts = [];
-    let cur = node;
-    let depth = 0;
-    while (cur && cur.nodeType === 1 && depth < 12) {
-      if (cur === document.body) {
-        parts.unshift('body');
-        break;
-      }
-      if (cur === document.documentElement) {
-        parts.unshift('html');
-        break;
-      }
-      if (cur.id && document.querySelectorAll('#' + esc(cur.id)).length === 1) {
-        parts.unshift('#' + esc(cur.id));
-        break;
-      }
-      const tag = cur.tagName.toLowerCase();
-      let idx = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) idx++;
-        sib = sib.previousElementSibling;
-      }
-      let sameTagCount = idx;
-      sib = cur.nextElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) {
-          sameTagCount++;
-          break;
-        }
-        sib = sib.nextElementSibling;
-      }
-      parts.unshift(sameTagCount > 1 ? tag + ':nth-of-type(' + idx + ')' : tag);
-      cur = cur.parentElement;
-      depth++;
-    }
-    return parts.join(' > ');
-  };
-  const rect = el.getBoundingClientRect();
-  const cs = window.getComputedStyle(el);
-  const px = (v) => Math.round(parseFloat(v) || 0);
-  const styleKeys = [
-    'display', 'position', 'width', 'height', 'color', 'background-color',
-    'font-family', 'font-size', 'font-weight', 'line-height',
-    'margin', 'padding', 'border', 'border-radius',
-    'flex-direction', 'justify-content', 'align-items', 'gap',
-    'z-index', 'opacity', 'overflow'
-  ];
-  const computedStyles = {};
-  for (const k of styleKeys) {
-    const val = cs.getPropertyValue(k);
-    if (val) computedStyles[k] = val;
-  }
-  const attributes = Array.from(el.attributes || []).slice(0, 30).map((a) => ({
-    name: a.name,
-    value: String(a.value || '').slice(0, 300)
-  }));
-  const ancestors = [];
-  let anc = el.parentElement;
-  while (anc && anc.nodeType === 1 && ancestors.length < 10) {
-    ancestors.unshift({ label: labelOf(anc), selector: selectorOf(anc) });
-    anc = anc.parentElement;
-  }
-  const children = Array.from(el.children || []).slice(0, 40).map((child) => {
-    const txt = (child.innerText || child.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-    return {
-      label: labelOf(child),
-      selector: selectorOf(child),
-      childCount: child.children ? child.children.length : 0,
-      ...(txt ? { textPreview: txt } : {})
-    };
-  });
-  const classes = typeof el.className === 'string'
-    ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 20)
-    : [];
-  const textPreview = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
-  const rawHtml = String(el.outerHTML || '');
-  const outerHtml = rawHtml.length > 2000 ? rawHtml.slice(0, 2000) + '…' : rawHtml;
-  return {
-    tag: el.tagName.toLowerCase(),
-    ...(el.id ? { id: el.id } : {}),
-    classes,
-    selector: selectorOf(el),
-    label: labelOf(el),
-    rect: {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height)
-    },
-    boxModel: {
-      margin: [px(cs.marginTop), px(cs.marginRight), px(cs.marginBottom), px(cs.marginLeft)],
-      border: [px(cs.borderTopWidth), px(cs.borderRightWidth), px(cs.borderBottomWidth), px(cs.borderLeftWidth)],
-      padding: [px(cs.paddingTop), px(cs.paddingRight), px(cs.paddingBottom), px(cs.paddingLeft)]
-    },
-    attributes,
-    inlineStyle: el.getAttribute('style') || '',
-    computedStyles,
-    ...(textPreview ? { textPreview } : {}),
-    outerHtml,
-    ancestors,
-    children
-  };
-}`;
-
 function normalizeCdpHeaders(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const out: Record<string, string> = {};
@@ -1069,6 +952,9 @@ export class EmbeddedBrowserManager {
   private consoleGroupStack: number[] = [];
   private preserveConsoleLog = false;
   private lastSelectedSelector?: string;
+  private styleSheetUrls = new Map<string, string>();
+  private domCssEnabled = false;
+  private domDocumentReady = false;
   private lastCommittedFrameUrl = 'about:blank';
   private networkMap = new Map<string, MutableNetworkEntry>();
   private networkOrder: string[] = [];
@@ -1233,31 +1119,108 @@ export class EmbeddedBrowserManager {
     }
   }
 
-  async inspectAt(x: number, y: number): Promise<BrowserDomElement | undefined> {
+  private async ensureDomCssEnabled(client: CdpClient): Promise<boolean> {
+    try {
+      if (!this.domCssEnabled) {
+        await client.send('DOM.enable', undefined, 3_000);
+        await client.send('CSS.enable', undefined, 3_000);
+        this.domCssEnabled = true;
+      }
+      if (!this.domDocumentReady) {
+        // Chromium CDP 要求在 DOM.requestNode 前至少先请求一次文档根节点（导航触发 DOM.documentUpdated 后需重新拉取）
+        await client.send('DOM.getDocument', { depth: 0 }, 3_000);
+        this.domDocumentReady = true;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async collectMatchedRules(
+    client: CdpClient,
+    selector: string,
+    ancestorLabels: readonly string[],
+    resolveExpression?: string,
+  ): Promise<readonly BrowserCssRule[] | undefined> {
+    if (!selector && !resolveExpression) return undefined;
+    const ready = await this.ensureDomCssEnabled(client);
+    if (!ready) return undefined;
+    let objectId: string | undefined;
+    try {
+      const evalRes = await client.send<{ result?: { objectId?: string } }>(
+        'Runtime.evaluate',
+        {
+          expression: resolveExpression ?? `document.querySelector(${JSON.stringify(selector)})`,
+          returnByValue: false,
+          awaitPromise: false,
+        },
+        3_000,
+      );
+      objectId = evalRes.result?.objectId;
+      if (!objectId) return undefined;
+      const nodeRes = await client.send<{ nodeId?: number }>('DOM.requestNode', { objectId }, 3_000);
+      if (!nodeRes.nodeId) return undefined;
+      const matched = await client.send<RawCdpMatchedStyles>(
+        'CSS.getMatchedStylesForNode',
+        { nodeId: nodeRes.nodeId },
+        4_000,
+      );
+      return parseCdpMatchedStyles(matched, this.styleSheetUrls, ancestorLabels);
+    } catch {
+      return undefined;
+    } finally {
+      if (objectId) {
+        void client.send('Runtime.releaseObject', { objectId }, 1_000).catch(() => undefined);
+      }
+    }
+  }
+
+  private async enrichElementWithStyles(
+    client: CdpClient,
+    element: BrowserDomElement,
+    resolveExpression?: string,
+  ): Promise<BrowserDomElement> {
+    const ancestorLabels = element.ancestors.map((a) => a.label);
+    const matchedRules = await this.collectMatchedRules(client, element.selector, ancestorLabels, resolveExpression);
+    return matchedRules ? { ...element, matchedRules } : element;
+  }
+
+  async inspectAt(x: number, y: number, includeDetail = true): Promise<BrowserDomElement | undefined> {
     const client = this.client;
     if (!client?.connected) return undefined;
     const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x)));
     const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y)));
+    const pointLookupExpr = `(() => {
+      let el = document.elementFromPoint(${clampedX}, ${clampedY});
+      while (el && el.shadowRoot) {
+        const inner = el.shadowRoot.elementFromPoint(${clampedX}, ${clampedY});
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      return el;
+    })()`;
     try {
       const res = await client.send<{ result?: { value?: BrowserDomElement | null } }>(
         'Runtime.evaluate',
         {
           expression: `(() => {
             ${DOM_INSPECT_SERIALIZER}
-            let el = document.elementFromPoint(${clampedX}, ${clampedY});
-            while (el && el.shadowRoot) {
-              const inner = el.shadowRoot.elementFromPoint(${clampedX}, ${clampedY});
-              if (!inner || inner === el) break;
-              el = inner;
-            }
-            return serializeElement(el);
+            const el = ${pointLookupExpr};
+            return serializeElement(el, { includeDetail: ${includeDetail ? 'true' : 'false'} });
           })()`,
           returnByValue: true,
           awaitPromise: false,
         },
         4_000,
       );
-      return res.result?.value ?? undefined;
+      const el = res.result?.value ?? undefined;
+      if (!el) return undefined;
+      if (!includeDetail) return el;
+      if (el.selector) {
+        this.lastSelectedSelector = el.selector;
+      }
+      return this.enrichElementWithStyles(client, el, pointLookupExpr);
     } catch {
       return undefined;
     }
@@ -1277,7 +1240,7 @@ export class EmbeddedBrowserManager {
             if (${scrollIntoView ? 'true' : 'false'}) {
               el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
             }
-            return serializeElement(el);
+            return serializeElement(el, { includeDetail: true });
           })()`,
           returnByValue: true,
           awaitPromise: false,
@@ -1288,16 +1251,66 @@ export class EmbeddedBrowserManager {
         void this.captureQuickFrame('png');
       }
       const el = res.result?.value ?? undefined;
-      if (el?.selector) {
+      if (!el) return undefined;
+      if (el.selector) {
         this.lastSelectedSelector = el.selector;
       }
-      return el;
+      return this.enrichElementWithStyles(client, el);
     } catch {
       return undefined;
     }
   }
 
-  async editElementStyle(selector: string, property: string, value: string): Promise<BrowserDomElement | undefined> {
+  async hoverElement(selector?: string): Promise<BrowserDomElement | undefined> {
+    const client = this.client;
+    const trimmed = selector?.trim();
+    if (!client?.connected || !trimmed) return undefined;
+    try {
+      const res = await client.send<{ result?: { value?: BrowserDomElement | null } }>(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            ${DOM_INSPECT_SERIALIZER}
+            const el = document.querySelector(${JSON.stringify(trimmed)});
+            if (!el) return null;
+            return serializeElement(el, { includeDetail: false });
+          })()`,
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        3_000,
+      );
+      return res.result?.value ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async getDomChildren(selector: string): Promise<{ readonly children: readonly BrowserDomTreeNode[]; readonly hasMore: boolean }> {
+    const client = this.client;
+    if (!client?.connected) return { children: [], hasMore: false };
+    try {
+      const res = await client.send<{
+        result?: { value?: { children?: readonly BrowserDomTreeNode[]; hasMore?: boolean } };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression: buildGetDomChildrenScript(selector),
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        4_000,
+      );
+      return {
+        children: res.result?.value?.children ?? [],
+        hasMore: Boolean(res.result?.value?.hasMore),
+      };
+    } catch {
+      return { children: [], hasMore: false };
+    }
+  }
+
+  async deleteElement(selector: string): Promise<BrowserDomElement | undefined> {
     const client = this.client;
     if (!client?.connected) return undefined;
     try {
@@ -1307,20 +1320,81 @@ export class EmbeddedBrowserManager {
           expression: `(() => {
             ${DOM_INSPECT_SERIALIZER}
             const el = document.querySelector(${JSON.stringify(selector)});
-            if (!el) return null;
-            const prop = ${JSON.stringify(property.trim())};
-            const val = ${JSON.stringify(value.trim())};
-            if (val === '') el.style.removeProperty(prop);
-            else el.style.setProperty(prop, val);
-            return serializeElement(el);
+            if (!el || el === document.documentElement || el === document.body) return null;
+            const fallback = el.previousElementSibling || el.nextElementSibling || el.parentElement || document.body;
+            el.remove();
+            return serializeElement(fallback, { includeDetail: true });
           })()`,
           returnByValue: true,
           awaitPromise: false,
         },
         4_000,
       );
+      const el = res.result?.value ?? undefined;
+      if (!el) return undefined;
       await this.captureQuickFrame('png');
-      return res.result?.value ?? undefined;
+      if (el.selector) {
+        this.lastSelectedSelector = el.selector;
+      }
+      return this.enrichElementWithStyles(client, el);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async searchDom(query: string): Promise<BrowserDomElement | undefined> {
+    const client = this.client;
+    if (!client?.connected || !query.trim()) return undefined;
+    try {
+      const res = await client.send<{ result?: { value?: string | null } }>(
+        'Runtime.evaluate',
+        {
+          expression: buildSearchDomScript(query),
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        4_000,
+      );
+      const matchedSelector = res.result?.value;
+      if (!matchedSelector) return undefined;
+      return this.selectElement(matchedSelector, true);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async editElementStyle(selector: string, property: string, value: string): Promise<BrowserDomElement | undefined> {
+    const client = this.client;
+    if (!client?.connected) return undefined;
+    const rawVal = value.trim();
+    const isImportant = /!\s*important$/iu.test(rawVal);
+    const cleanVal = isImportant ? rawVal.replace(/\s*!\s*important$/iu, '').trim() : rawVal;
+    try {
+      const res = await client.send<{ result?: { value?: BrowserDomElement | null } }>(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            ${DOM_INSPECT_SERIALIZER}
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return null;
+            const prop = ${JSON.stringify(property.trim())};
+            const val = ${JSON.stringify(cleanVal)};
+            if (val === '') {
+              el.style.removeProperty(prop);
+            } else {
+              el.style.setProperty(prop, val, ${isImportant ? "'important'" : "''"});
+            }
+            return serializeElement(el, { includeDetail: true });
+          })()`,
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        4_000,
+      );
+      const el = res.result?.value ?? undefined;
+      if (!el) return undefined;
+      await this.captureQuickFrame('png');
+      return this.enrichElementWithStyles(client, el);
     } catch {
       return undefined;
     }
@@ -1667,7 +1741,21 @@ export class EmbeddedBrowserManager {
       this.emitState();
 
       if (targetUrl !== 'about:blank') {
-        await this.navigate(targetUrl);
+        try {
+          await this.navigate(targetUrl);
+        } catch (navError) {
+          if (!this.client?.connected) {
+            throw navError;
+          }
+          // 浏览器进程与 CDP 已成功就绪；初始页面导航失败（如本地端口尚未启动）仅记录页面错误，不终止浏览器实例
+          this.options.log?.(
+            `EmbeddedBrowser initial navigation failed: ${navError instanceof Error ? navError.message : String(navError)}`,
+          );
+          await this.syncNavigationState();
+          if (!this.lastFrame) {
+            await this.captureQuickFrame('png');
+          }
+        }
       } else {
         await this.syncNavigationState();
         await this.captureQuickFrame('png');
@@ -1687,6 +1775,7 @@ export class EmbeddedBrowserManager {
   }
 
   async stop(): Promise<void> {
+    this.error = undefined;
     await this.stopInternal(true);
   }
 
@@ -1722,6 +1811,9 @@ export class EmbeddedBrowserManager {
     this.pendingMouseMove = undefined;
     this.mouseWheelInFlight = false;
     this.pendingMouseWheel = undefined;
+    this.styleSheetUrls.clear();
+    this.domCssEnabled = false;
+    this.domDocumentReady = false;
 
     const client = this.client;
     this.client = undefined;
@@ -1777,11 +1869,7 @@ export class EmbeddedBrowserManager {
       );
       if (navResult.errorText) {
         loadWait.cancel();
-        if (navSeq === this.navigationSeq) {
-          this.loading = false;
-          this.error = navResult.errorText;
-          this.emitState();
-        }
+        await this.captureQuickFrame('png');
         throw new Error(`Navigation failed: ${navResult.errorText}`);
       }
       if (!navResult.loaderId) {
@@ -1872,7 +1960,11 @@ export class EmbeddedBrowserManager {
 
   async reload(): Promise<{ readonly url: string; readonly title: string }> {
     const client = this.requireClient();
+    if (this.error && this.url && this.url !== 'about:blank') {
+      return this.navigate(this.url);
+    }
     this.loading = true;
+    this.error = undefined;
     this.emitState();
     const loadWait = this.waitForLoadEvent(client, 15_000);
     try {
@@ -2546,9 +2638,8 @@ export class EmbeddedBrowserManager {
     });
 
     child.once('exit', () => {
-      if (this.child === child) {
-        this.child = undefined;
-      }
+      if (this.child !== child) return;
+      this.child = undefined;
       if (!this.disposed && this.status !== 'stopped') {
         void this.stopInternal(true);
       }
@@ -2627,7 +2718,11 @@ export class EmbeddedBrowserManager {
     client.on('Page.frameNavigated', (params) => {
       const frame = params.frame as { parentId?: string; url?: string } | undefined;
       if (frame && !frame.parentId && frame.url) {
+        if (frame.url.startsWith('chrome-error://')) {
+          return;
+        }
         this.url = frame.url;
+        this.error = undefined;
         if (frame.url !== 'about:blank') {
           if (this.preserveConsoleLog) {
             if (this.lastCommittedFrameUrl !== 'about:blank' || this.consoleLogs.length > 0) {
@@ -2957,6 +3052,23 @@ export class EmbeddedBrowserManager {
       }
       this.scheduleNetworkEmit();
     });
+
+    client.on('DOM.documentUpdated', () => {
+      this.domDocumentReady = false;
+    });
+
+    client.on('CSS.styleSheetAdded', (params) => {
+      const header = params.header as { styleSheetId?: unknown; sourceURL?: unknown } | undefined;
+      if (typeof header?.styleSheetId === 'string' && typeof header.sourceURL === 'string' && header.sourceURL) {
+        this.styleSheetUrls.set(header.styleSheetId, header.sourceURL);
+      }
+    });
+
+    client.on('CSS.styleSheetRemoved', (params) => {
+      if (typeof params.styleSheetId === 'string') {
+        this.styleSheetUrls.delete(params.styleSheetId);
+      }
+    });
   }
 
   private async applyViewportMetrics(client: CdpClient): Promise<void> {
@@ -3165,7 +3277,14 @@ export class EmbeddedBrowserManager {
       }>('Page.getNavigationHistory', undefined, 5_000);
       const current = history.entries[history.currentIndex];
       if (current) {
-        this.url = current.url || this.url;
+        const nextUrl = current.url;
+        if (
+          nextUrl &&
+          !nextUrl.startsWith('chrome-error://') &&
+          !(this.error && nextUrl === 'about:blank' && this.url !== 'about:blank')
+        ) {
+          this.url = nextUrl;
+        }
         this.title = current.title || '';
       }
       this.canGoBack = history.currentIndex > 0;

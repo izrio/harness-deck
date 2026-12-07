@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 0.24.0
+
+### 中文
+
+- **内置浏览器 DevTools Elements 与 Network 全面升级**：新增对标 Chrome DevTools 的 `BrowserElements` 面板，支持可折叠 DOM 树、按需懒加载子节点、DOM 搜索、右键操作与删除元素、悬停联动高亮、CDP 匹配样式与继承级联覆盖展示（`DOM.getDocument` + Shadow DOM 定位 + `!important` 编辑）及 4 层盒模型；Network 面板支持 Chrome 风格左右分栏与可拖动分隔线；初始导航失败（如本地服务未启动）保持浏览器存活、保留原地址并展示顶部重试条；内置浏览器 MCP 服务统一更名为 `halo-browser`（兼容旧环境变量）。
+- **MCP 服务器实时连通性探测与工具列表查看**：新增 `mcpProber`（支持 Streamable HTTP、Legacy SSE 同源校验与 Stdio 跨平台进程树探测，含 `tools/list` 分页与代理兼容），设置页 MCP 卡片实时展示连接状态、延迟、报错与可搜索的工具清单，并支持批量/单台探测与导入后自动检测。
+- **周期定时看板任务派生独立执行记录**：每日 / 每周 / 间隔周期定时任务触发（到期或点「立即执行」）后，原定时计划卡片始终留在「待执行」并推进下次执行时间，同时派生独立执行记录卡片进入「执行中 → 待验收 → 已完成」；「清空已完成」不会误删周期计划，并自动迁移旧版已落入「已完成」的周期定时任务。
+- **输入框 `/skill` 与 `@文件` 内联标识及本地工作区技能发现**：对话输入框（带 IME 组合态安全降级）与用户消息气泡高亮显示已识别的 `/skill` 与 `@文件`；全底层（Claude / Codex / CodeBuddy / ZCode / Pi / dsh / ACP）支持自动扫描工作区本地技能目录并随工作区与扩展变化实时刷新。
+- **内置终端、附件选择与多项交互体验打磨**：内置终端 `@xterm/xterm` 支持闪烁竖线光标、严格 Webview CSP `style-src 'nonce-...'` 兼容与 Canvas 颜色安全回退；文件/文件夹附件拆分独立菜单入口（`AttachMenuButton`）避免 Windows/Linux 系统对话框退化；Google OAuth 补齐桌面应用 `Client Secret` 必填校验与并发取消防竞态；ACP 原生 `allow_always` 收窄宿主侧缓存到安全 MCP 工具；思考轨迹卡片仅末尾活跃分组保持展开，Git 目录树新增层级缩进参考线。
+
+### English
+
+- **Chrome-Style Browser Elements & Split-Pane Network DevTools**: Replaced the Elements inspector with a full `BrowserElements` panel featuring a collapsible DOM tree, lazy child loading, DOM search, context actions/deletion, hover sync, CDP matched & inherited CSS cascade rules (with `DOM.getDocument`, Shadow DOM lookup, and `!important` editing), and a 4-layer box model; upgraded Network to a resizable side-by-side layout; kept the embedded browser alive with an inline retry banner when initial navigation fails; renamed the built-in browser MCP to `halo-browser` (with legacy env fallback).
+- **Live MCP Server Probing & Tool Discovery**: Added `mcpProber` supporting Streamable HTTP, same-origin Legacy SSE, and cross-platform Stdio probing (with `tools/list` pagination and proxy awareness); MCP settings cards now show live connection status, latency, errors, and a searchable tool list with auto-probing on open, save, toggle, and import.
+- **Recurring Scheduled Kanban Tasks Spawn Independent Run Cards**: When recurring (`daily` / `weekly` / `interval`) Kanban tasks trigger on schedule or via "Run now", the template card stays in "To Do" with the next `scheduledAt` while spawning an independent run card through "In Progress → Review → Done"; "Clear Done" preserves recurring plans, and legacy completed recurring tasks are automatically migrated on load.
+- **Inline `/skill` & `@file` Highlighting & Workspace Skill Discovery**: Added inline token highlighting for recognized `/skill` and `@file` mentions in both Composer (with safe IME composition fallback) and user bubbles; added workspace-local skill discovery across all backends (Claude, Codex, CodeBuddy, ZCode, Pi, dsh, ACP) with automatic refresh on workspace and extension updates.
+- **Terminal CSP Nonce, Split File/Folder Picker & Polish**: Added blinking bar cursor, strict CSP `style-src 'nonce-...'` support, and safe color fallback for `@xterm/xterm`; introduced `AttachMenuButton` with separate file and folder pickers for Windows/Linux dialog compatibility; hardened Google OAuth Desktop `Client Secret` validation and cancellation sequencing; narrowed ACP host `allow_always` caching to safe MCP tools; refined ThinkingTrace auto-collapse and Git tree indent guides.
+
 ## 0.23.0
 
 ### 中文

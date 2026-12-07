@@ -55,6 +55,8 @@
   --accent: oklch(0.488 0.217 264);
   --accent-ink: oklch(0.44 0.2 264);
   --accent-tint: oklch(0.488 0.217 264 / 0.1);
+  --composer-skill-bg: color-mix(in oklch, var(--accent) 13%, transparent);
+  --composer-mention-bg: color-mix(in oklch, var(--ink) 8%, transparent);
 
   /* Semantic feedback */
   --green: oklch(0.603 0.155 150.883);
@@ -71,6 +73,14 @@
   --console-keyword: oklch(0.5 0.19 325);
   --console-null: oklch(0.56 0.01 260);
   --console-node: oklch(0.48 0.16 205);
+
+  /* Browser Elements DOM syntax & Box Model tokens (Light) */
+  --dom-tag: oklch(0.44 0.18 318);
+  --dom-attr-name: oklch(0.49 0.14 48);
+  --dom-attr-value: oklch(0.46 0.19 262);
+  --dom-comment: oklch(0.48 0.13 148);
+  --dom-box-border: oklch(0.74 0.14 88);
+  --dom-box-border-tint: oklch(0.95 0.04 92);
 
   /* Layered shadows */
   --shadow-hairline: 0 0 0 1px var(--line);
@@ -143,6 +153,8 @@
   --accent: oklch(0.571 0.21 264);
   --accent-ink: oklch(0.74 0.14 260);
   --accent-tint: oklch(0.571 0.21 264 / 0.16);
+  --composer-skill-bg: color-mix(in oklch, var(--accent) 22%, transparent);
+  --composer-mention-bg: color-mix(in oklch, var(--ink) 12%, transparent);
 
   --green: oklch(0.705 0.154 153.814);
   --green-tint: oklch(0.705 0.154 153.814 / 0.14);
@@ -158,6 +170,14 @@
   --console-keyword: oklch(0.78 0.14 330);
   --console-null: oklch(0.62 0.012 260);
   --console-node: oklch(0.76 0.12 200);
+
+  /* Browser Elements DOM syntax & Box Model tokens (Dark) */
+  --dom-tag: oklch(0.75 0.14 232);
+  --dom-attr-name: oklch(0.82 0.09 212);
+  --dom-attr-value: oklch(0.76 0.14 36);
+  --dom-comment: oklch(0.67 0.12 148);
+  --dom-box-border: oklch(0.78 0.14 88);
+  --dom-box-border-tint: oklch(0.78 0.14 88 / 0.16);
 
   --shadow-hairline: 0 0 0 1px var(--line);
   --shadow-btn: 0 0 0 1px var(--line-strong), 0 1px 2px oklch(0 0 0 / 0.3);
@@ -303,6 +323,12 @@
   --color-orange-tint: var(--orange-tint);
   --color-red: var(--red);
   --color-red-tint: var(--red-tint);
+  --color-dom-tag: var(--dom-tag);
+  --color-dom-attr-name: var(--dom-attr-name);
+  --color-dom-attr-value: var(--dom-attr-value);
+  --color-dom-comment: var(--dom-comment);
+  --color-dom-box-border: var(--dom-box-border);
+  --color-dom-box-border-tint: var(--dom-box-border-tint);
 
   /* micro-typography */
   --text-2xs: 0.6875rem;
@@ -796,4 +822,103 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   .spin {
     animation-duration: 1.5s !important;
   }
+}
+
+/* ── Embedded Terminal (@xterm/xterm) CSP-safe cursor & typography fallbacks ── */
+
+@keyframes halo-xterm-blink-bar {
+  50% {
+    box-shadow: none;
+  }
+}
+
+@keyframes halo-xterm-blink-underline {
+  50% {
+    border-bottom-color: transparent;
+  }
+}
+
+@keyframes halo-xterm-blink-block {
+  0% {
+    background-color: var(--accent);
+    color: var(--canvas);
+  }
+  50% {
+    background-color: inherit;
+    color: var(--accent);
+  }
+}
+
+.xterm .xterm-viewport {
+  background-color: transparent;
+}
+
+.xterm .xterm-rows {
+  pointer-events: none;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--terminal-font-size, 12px);
+  font-kerning: none;
+  white-space: pre;
+}
+
+.xterm .xterm-rows .xterm-bold {
+  font-weight: 700;
+}
+
+.xterm .xterm-rows .xterm-italic {
+  font-style: italic;
+}
+
+.xterm .xterm-rows .xterm-dim {
+  opacity: 0.55;
+}
+
+.xterm-rows .xterm-cursor.xterm-cursor-bar {
+  box-shadow: 2px 0 0 var(--accent) inset;
+}
+
+.xterm-rows.xterm-focus .xterm-cursor.xterm-cursor-blink.xterm-cursor-bar {
+  animation: halo-xterm-blink-bar 1s step-end infinite;
+}
+
+.xterm-rows .xterm-cursor.xterm-cursor-block {
+  background-color: var(--accent);
+  color: var(--canvas);
+}
+
+.xterm-rows.xterm-focus .xterm-cursor.xterm-cursor-blink.xterm-cursor-block {
+  animation: halo-xterm-blink-block 1s step-end infinite;
+}
+
+.xterm-rows .xterm-cursor.xterm-cursor-outline {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.xterm-rows .xterm-cursor.xterm-cursor-underline {
+  border-bottom: 1px solid var(--accent);
+  height: calc(100% - 1px);
+}
+
+.xterm-rows.xterm-focus .xterm-cursor.xterm-cursor-blink.xterm-cursor-underline {
+  animation: halo-xterm-blink-underline 1s step-end infinite;
+}
+
+.xterm .xterm-selection {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.xterm.focus .xterm-selection div {
+  position: absolute;
+  background-color: var(--accent-tint);
+}
+
+.xterm .xterm-selection div {
+  position: absolute;
+  background-color: var(--accent-tint);
 }

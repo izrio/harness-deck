@@ -11,8 +11,8 @@ import { dirname, join } from 'node:path';
 import type { McpServerConfig } from '@harness-deck/shared';
 import type { EmbeddedBrowserManager } from './EmbeddedBrowserManager.ts';
 
-export const BUILTIN_BROWSER_MCP_ID = '__harness_browser__';
-export const BUILTIN_BROWSER_MCP_NAME = 'harness-browser';
+export const BUILTIN_BROWSER_MCP_ID = '__halo_browser__';
+export const BUILTIN_BROWSER_MCP_NAME = 'halo-browser';
 
 interface JsonRpcRequest {
   readonly jsonrpc?: string;
@@ -30,7 +30,7 @@ interface McpToolDefinition {
 const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'browser_status',
-    description: 'Get the current state of the Harness Deck built-in browser (status, URL, title, viewport, console error count).',
+    description: 'Get the current state of the Halo built-in browser (status, URL, title, viewport, console error count).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -171,11 +171,11 @@ const STDIO_MCP_BRIDGE_SCRIPT = `'use strict';
 const http = require('node:http');
 const readline = require('node:readline');
 
-const targetUrl = process.env.HARNESS_BROWSER_MCP_URL;
-const token = process.env.HARNESS_BROWSER_MCP_TOKEN || '';
+const targetUrl = process.env.HALO_BROWSER_MCP_URL || process.env.HARNESS_BROWSER_MCP_URL;
+const token = process.env.HALO_BROWSER_MCP_TOKEN || process.env.HARNESS_BROWSER_MCP_TOKEN || '';
 
 if (!targetUrl) {
-  process.stderr.write('HARNESS_BROWSER_MCP_URL is not set\\n');
+  process.stderr.write('HALO_BROWSER_MCP_URL is not set\\n');
   process.exit(1);
 }
 
@@ -216,7 +216,7 @@ function forward(line) {
             JSON.stringify({
               jsonrpc: '2.0',
               id: parsedReq.id,
-              error: { code: -32000, message: 'Harness browser MCP bridge error: ' + err.message },
+              error: { code: -32000, message: 'Halo browser MCP bridge error: ' + err.message },
             }) + '\\n',
           );
         }
@@ -263,8 +263,8 @@ export function buildBuiltinBrowserMcpConfig(params: {
       command,
       args: [params.bridgeScriptPath],
       env: {
-        HARNESS_BROWSER_MCP_URL: params.mcpUrl,
-        HARNESS_BROWSER_MCP_TOKEN: params.token,
+        HALO_BROWSER_MCP_URL: params.mcpUrl,
+        HALO_BROWSER_MCP_TOKEN: params.token,
         ...(isElectronExec ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
       },
       enabled: true,
@@ -478,7 +478,7 @@ export class BrowserMcpServer {
     if (!this.browser.isAiEnabled()) {
       return {
         isError: true,
-        content: [{ type: 'text', text: 'AI browser control is currently disabled by the user in Harness Deck.' }],
+        content: [{ type: 'text', text: 'AI browser control is currently disabled by the user in Halo.' }],
       };
     }
 

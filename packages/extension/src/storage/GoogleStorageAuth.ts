@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describeFetchError, isWslEnvironment, type FetchLike } from '../providers/proxyFetch.ts';
+import { t } from '../i18n.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -268,7 +269,10 @@ export async function startGoogleLoopbackOAuth(options: {
         });
         const tokenJson = (await tokenRes.json().catch(() => ({}))) as Record<string, unknown>;
         if (!tokenRes.ok || typeof tokenJson.access_token !== 'string') {
-          const detail = String(tokenJson.error_description ?? tokenJson.error ?? `HTTP ${tokenRes.status}`);
+          const rawDetail = String(tokenJson.error_description ?? tokenJson.error ?? `HTTP ${tokenRes.status}`);
+          const detail = /client_secret\s+is\s+missing/iu.test(rawDetail)
+            ? t('storage.authClientSecretMissingCallback', rawDetail)
+            : rawDetail;
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(renderCallbackHtml(false, `换取授权令牌失败：${detail}`));
           finishErr(new Error(`Google token exchange failed: ${detail}`));

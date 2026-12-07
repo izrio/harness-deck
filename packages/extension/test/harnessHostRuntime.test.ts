@@ -1648,4 +1648,58 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
       expect(accountsMsg.payload.channels.claude).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
     }
   });
+
+  it('pickFiles 与 pickTaskFiles 按 kind 分别打开仅文件或仅文件夹对话框，避免 Windows/Linux 退化为仅选目录', async () => {
+    const dialogCalls: Array<{
+      readonly canSelectFiles: boolean;
+      readonly canSelectFolders: boolean;
+      readonly canSelectMany: boolean;
+      readonly title: string;
+    }> = [];
+    const env = createFakePlatform();
+    const platformWithSpy: HostPlatform = {
+      ...env.platform,
+      pickOpenDialog: async (options) => {
+        dialogCalls.push({
+          canSelectFiles: options.canSelectFiles,
+          canSelectFolders: options.canSelectFolders,
+          canSelectMany: options.canSelectMany,
+          title: options.title,
+        });
+        return options.canSelectFolders ? ['/repo/alpha/src'] : ['/repo/alpha/README.md'];
+      },
+    };
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(platformWithSpy, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+
+    const inst = factory.created[0]!;
+    const controllerOpts = inst.host.controllerOptions();
+    await controllerOpts.pickFiles?.();
+    await controllerOpts.pickFiles?.('files');
+    await controllerOpts.pickFiles?.('folders');
+
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'pickTaskFiles', payload: { projectPath: '/repo/alpha', kind: 'files' } });
+    runtime.handleWebviewMessage({ type: 'pickTaskFiles', payload: { projectPath: '/repo/alpha', kind: 'folders' } });
+    await flushAsync();
+
+    expect(dialogCalls).toHaveLength(5);
+    // 默认 / files：仅允许选择文件，不允许同时开启 canSelectFolders
+    expect(dialogCalls[0]).toMatchObject({ canSelectFiles: true, canSelectFolders: false, canSelectMany: true });
+    expect(dialogCalls[1]).toMatchObject({ canSelectFiles: true, canSelectFolders: false, canSelectMany: true });
+    expect(dialogCalls[3]).toMatchObject({ canSelectFiles: true, canSelectFolders: false, canSelectMany: true });
+    // folders：仅允许选择文件夹
+    expect(dialogCalls[2]).toMatchObject({ canSelectFiles: false, canSelectFolders: true, canSelectMany: true });
+    expect(dialogCalls[4]).toMatchObject({ canSelectFiles: false, canSelectFolders: true, canSelectMany: true });
+    // 任何情况下都不应同时把 canSelectFiles 与 canSelectFolders 置为 true
+    expect(dialogCalls.every((c) => !(c.canSelectFiles && c.canSelectFolders))).toBe(true);
+
+    const taskPicked = env.posted.filter((m) => m.type === 'taskFilesPicked');
+    expect(taskPicked).toEqual([
+      { type: 'taskFilesPicked', payload: { paths: ['README.md'] } },
+      { type: 'taskFilesPicked', payload: { paths: ['src'] } },
+    ]);
+  });
 });

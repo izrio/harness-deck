@@ -30,6 +30,7 @@ import {
   buildBuiltinBrowserMcpConfig,
   ensureBrowserMcpBridgeScript,
 } from '../src/browser/BrowserMcpServer.ts';
+import { isInheritedCssProperty, parseCdpMatchedStyles } from '../src/browser/domInspect.ts';
 
 class FakeSocket extends EventEmitter implements CdpSocketLike {
   readyState = 1; // OPEN
@@ -238,6 +239,7 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     };
 
     const init = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    expect(BUILTIN_BROWSER_MCP_NAME).toBe('halo-browser');
     expect((init.result as { serverInfo: { name: string } }).serverInfo.name).toBe(BUILTIN_BROWSER_MCP_NAME);
 
     const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
@@ -925,5 +927,180 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     expect(stateEmitCount).toBe(emitsBeforeConsole);
     await vi.advanceTimersByTimeAsync(150);
     expect(stateEmitCount).toBe(emitsBeforeConsole + 1);
+  });
+
+  it('启动时初始网址触发 ERR_CONNECTION_REFUSED 时保持浏览器运行、保留原地址并支持重试恢复', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'hd-browser-nav-fail-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    let refuseLocalhost = true;
+    let socket!: FakeSocket;
+
+    const origConnect = CdpClient.connect.bind(CdpClient);
+    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation(async (wsUrl) => {
+      return origConnect(wsUrl, {
+        socketFactory: () => {
+          socket = new FakeSocket();
+          const origSend = socket.send.bind(socket);
+          socket.send = (raw: string) => {
+            origSend(raw);
+            const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
+            queueMicrotask(() => {
+              if (msg.method === 'Page.navigate') {
+                const target = String(msg.params?.url ?? '');
+                if (refuseLocalhost && target.includes('localhost:5173')) {
+                  socket.emit(
+                    'message',
+                    JSON.stringify({ id: msg.id, result: { frameId: 'f1', errorText: 'net::ERR_CONNECTION_REFUSED' } }),
+                  );
+                  socket.emit(
+                    'message',
+                    JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { url: 'chrome-error://chromewebdata/' } } }),
+                  );
+                  return;
+                }
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { frameId: 'f1', loaderId: 'l-ok' } }));
+                socket.emit('message', JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { url: target } } }));
+                socket.emit('message', JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
+                return;
+              }
+              if (msg.method === 'Page.getNavigationHistory') {
+                const entryUrl = refuseLocalhost ? 'about:blank' : 'http://localhost:5173';
+                socket.emit(
+                  'message',
+                  JSON.stringify({
+                    id: msg.id,
+                    result: { currentIndex: 0, entries: [{ id: 1, url: entryUrl, title: refuseLocalhost ? '' : 'Vite App' }] },
+                  }),
+                );
+                return;
+              }
+              if (msg.method === 'Page.captureScreenshot') {
+                socket.emit(
+                  'message',
+                  JSON.stringify({ id: msg.id, result: { data: refuseLocalhost ? 'err-frame' : 'ok-frame' } }),
+                );
+                return;
+              }
+              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+            });
+          };
+          queueMicrotask(() => socket.emit('open'));
+          return socket;
+        },
+      });
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    const manager = new EmbeddedBrowserManager({
+      storageRoot: tmpRoot,
+      onStateChange: () => undefined,
+      onFrame: () => undefined,
+    });
+    cleanups.push(() => manager.dispose());
+
+    // 1. 启动并访问未启动的 localhost:5173：浏览器必须保持 running，不销毁进程，不变成 chrome-error://，且已捕获画面帧
+    const launched = await manager.launch({
+      cdpUrl: 'ws://127.0.0.1:9222/devtools/page/1',
+      url: 'http://localhost:5173',
+    });
+    expect(launched.status).toBe('running');
+    expect(launched.url).toBe('http://localhost:5173');
+    expect(launched.error).toContain('ERR_CONNECTION_REFUSED');
+    expect(manager.getLastFrame()?.data).toBe('err-frame');
+
+    // 2. 服务就绪后直接 reload 即可重新导航成功并清除错误状态
+    refuseLocalhost = false;
+    const reloaded = await manager.reload();
+    expect(reloaded.url).toBe('http://localhost:5173');
+    expect(reloaded.title).toBe('Vite App');
+    expect(manager.getState().status).toBe('running');
+    expect(manager.getState().error).toBeUndefined();
+    expect(manager.getLastFrame()?.data).toBe('ok-frame');
+  });
+
+  it('parseCdpMatchedStyles 按 Chrome DevTools 优先级排序并标记被覆盖的 CSS 属性与继承规则', () => {
+    const sheets = new Map<string, string>([
+      ['s1', 'https://example.com/assets/app.css'],
+      ['s2', 'https://example.com/assets/base.css'],
+    ]);
+    const rules = parseCdpMatchedStyles(
+      {
+        inlineStyle: {
+          cssProperties: [
+            { name: 'color', value: 'red', text: 'color: red;' },
+          ],
+        },
+        matchedCSSRules: [
+          {
+            rule: {
+              origin: 'user-agent',
+              selectorList: { text: 'div' },
+              style: {
+                cssProperties: [{ name: 'display', value: 'block' }],
+              },
+            },
+          },
+          {
+            rule: {
+              styleSheetId: 's1',
+              origin: 'regular',
+              selectorList: { text: '.card' },
+              style: {
+                range: { startLine: 41 },
+                cssProperties: [
+                  { name: 'color', value: 'blue', text: 'color: blue;' },
+                  { name: 'display', value: 'flex', text: 'display: flex;' },
+                  { name: 'padding', value: '8px', important: true, text: 'padding: 8px !important;' },
+                ],
+              },
+            },
+          },
+        ],
+        inherited: [
+          {
+            matchedCSSRules: [
+              {
+                rule: {
+                  styleSheetId: 's2',
+                  origin: 'regular',
+                  selectorList: { text: 'body' },
+                  style: {
+                    range: { startLine: 0 },
+                    cssProperties: [
+                      { name: 'color', value: 'green', important: true, text: 'color: green !important;' },
+                      { name: 'font-size', value: '14px', text: 'font-size: 14px;' },
+                      { name: 'margin', value: '0px', text: 'margin: 0px;' },
+                      { name: '--brand', value: '#346bf1', text: '--brand: #346bf1;' },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+      sheets,
+      ['html', 'body.home'],
+    );
+
+    // 顺序：element.style -> .card (app.css:42) -> div (user agent) -> inherited body (base.css:1)
+    expect(rules.map((r) => r.selector)).toEqual(['element.style', '.card', 'div', 'body']);
+    expect(rules[1]!.source).toBe('app.css:42');
+    expect(rules[2]!.source).toBe('user agent stylesheet');
+    expect(rules[3]!.inheritedFrom).toBe('body.home');
+
+    // 元素自身声明始终优先于祖先继承的 !important：element.style 的 color 不被覆盖，祖先 body 的 color !important 被标记覆盖
+    expect(rules[0]!.declarations.find((d) => d.name === 'color')?.overridden).toBeUndefined();
+    expect(rules[1]!.declarations.find((d) => d.name === 'color')?.overridden).toBe(true);
+    expect(rules[1]!.declarations.find((d) => d.name === 'display')?.overridden).toBeUndefined();
+    expect(rules[2]!.declarations.find((d) => d.name === 'display')?.overridden).toBe(true);
+    expect(rules[3]!.declarations.find((d) => d.name === 'color')?.overridden).toBe(true);
+
+    // 继承规则仅保留可继承属性（color、font-size、--brand），不保留非继承属性 margin
+    expect(rules[3]!.declarations.map((d) => d.name)).toEqual(['color', 'font-size', '--brand']);
+    expect(isInheritedCssProperty('color')).toBe(true);
+    expect(isInheritedCssProperty('--theme-bg')).toBe(true);
+    expect(isInheritedCssProperty('margin')).toBe(false);
   });
 });

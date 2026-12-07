@@ -6,13 +6,14 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
 import type { HostSnapshot, HostToWebview } from '@harness-deck/shared';
-import { activeAtToken, extractFileTrigger, splitMentions } from '../src/mentions.ts';
+import { activeAtToken, collectSkillNames, extractFileTrigger, splitMentions } from '../src/mentions.ts';
 import type { PersistedState } from '../src/vscode.ts';
 
 const posted: { type: string; payload: unknown }[] = [];
 /** Webview 保存的状态（草稿等）；每个用例之后清掉。 */
 let state: unknown;
 let Composer: typeof import('../src/components/Composer.tsx').Composer;
+let UserText: typeof import('../src/components/items/UserBubble.tsx').UserText;
 let store: typeof import('../src/store.ts');
 
 beforeAll(async () => {
@@ -25,6 +26,7 @@ beforeAll(async () => {
   globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => (callback(0), 0)) as typeof requestAnimationFrame;
   store = await import('../src/store.ts');
   ({ Composer } = await import('../src/components/Composer.tsx'));
+  ({ UserText } = await import('../src/components/items/UserBubble.tsx'));
 });
 
 afterEach(() => {
@@ -104,13 +106,22 @@ describe('输入框', () => {
     expect(posted.at(-1)).toMatchObject({ type: 'interrupt' });
   });
 
-  it('点击附件按钮直接发送 pickFiles，支持通过 Host 回传或隐藏 input 添加图片', async () => {
+  it('点击附件按钮展示文件与文件夹菜单，分别发送对应 kind 的 pickFiles，并支持通过 Host 回传或隐藏 input 添加图片', async () => {
     render(createElement(Composer));
     host({ type: 'snapshot', payload: snapshot() });
 
+    // 选择文件 -> 发送 pickFiles({ kind: 'files' })
     fireEvent.click(screen.getByTestId('composer-attach-btn'));
+    expect(screen.getByTestId('composer-attach-menu')).toBeTruthy();
+    expect(screen.getAllByRole('menuitem')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('menuitem', { name: '选择文件' }));
+    expect(posted.at(-1)).toEqual({ type: 'pickFiles', payload: { kind: 'files' } });
     expect(screen.queryByTestId('composer-attach-menu')).toBeNull();
-    expect(posted.at(-1)).toEqual({ type: 'pickFiles', payload: {} });
+
+    // 选择文件夹 -> 发送 pickFiles({ kind: 'folders' })
+    fireEvent.click(screen.getByTestId('composer-attach-btn'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '选择文件夹' }));
+    expect(posted.at(-1)).toEqual({ type: 'pickFiles', payload: { kind: 'folders' } });
 
     // Host 通过 attachImages 传入选中的图片 -> 展示缩略图并随消息发出
     host({
@@ -407,6 +418,65 @@ describe('输入框', () => {
     act(() => store.requestPrefill(resendHuge, 'replace'));
     expect(box2.value).toBe('');
     expect(screen.getAllByTestId('pasted-text-chip')).toHaveLength(1);
+  });
+
+  it('输入框与用户消息气泡为 /skill 和 @文件 添加背景标识，普通文本与输入法组合态安全降级', () => {
+    // 1. 纯分词与逐字符无损拼接校验
+    const skillNames = collectSkillNames(
+      [
+        { name: 'gencom', source: 'skill' },
+        { name: 'plan', source: 'plugin' },
+      ],
+      [{ name: '/frontend-design' }],
+    );
+    const sample = '/gencom 请参考 @src/index.vue、@"my dir/a.ts" 和 /frontend-design，忽略 /plan 与 user@example.com';
+    const parts = splitMentions(sample, skillNames);
+    expect(parts.map((p) => p.text).join('')).toBe(sample);
+    expect(parts.filter((p) => p.kind === 'skill').map((p) => p.text)).toEqual(['/gencom', '/frontend-design']);
+    expect(parts.filter((p) => p.kind === 'mention').map((p) => p.text)).toEqual(['@src/index.vue', '@"my dir/a.ts"']);
+
+    // 2. Composer 输入框高亮层
+    render(createElement(Composer));
+    host({
+      type: 'snapshot',
+      payload: snapshot({
+        commands: [
+          { name: 'gencom', description: '生成提交信息并推送', source: 'skill' },
+          { name: 'plan', description: '计划模式', source: 'plugin' },
+        ],
+      }),
+    });
+
+    const box = input();
+    // 纯文本不挂载高亮镜像层
+    fireEvent.change(box, { target: { value: '普通问题 /plan user@example.com' } });
+    expect(screen.queryByTestId('composer-highlight-backdrop')).toBeNull();
+    expect(box.className).toContain('text-ink');
+
+    // 包含 skill 和 @文件 时渲染背景标识
+    fireEvent.change(box, { target: { value: '/gencom @src/index.vue 提交并推送' } });
+    const backdrop = screen.getByTestId('composer-highlight-backdrop');
+    expect(backdrop.querySelectorAll('[data-token="skill"]')).toHaveLength(1);
+    expect(backdrop.querySelector('[data-token="skill"]')?.textContent).toBe('/gencom');
+    expect(backdrop.querySelectorAll('[data-token="mention"]')).toHaveLength(1);
+    expect(backdrop.querySelector('[data-token="mention"]')?.textContent).toBe('@src/index.vue');
+    expect(box.className).toContain('text-transparent');
+
+    // 输入法组合态时保留原生下划线渲染，背景层仍保留底色块
+    fireEvent.compositionStart(box);
+    expect(backdrop.className).toContain('composer__backdrop--composing');
+    expect(box.className).toContain('text-ink');
+    fireEvent.compositionEnd(box);
+    expect(backdrop.className).not.toContain('composer__backdrop--composing');
+    expect(box.className).toContain('text-transparent');
+
+    // 3. 已发送的用户消息气泡同样标识 /skill 与 @文件
+    cleanup();
+    render(createElement(UserText, { text: '/gencom @src/index.vue 提交并推送' }));
+    const bubbleSkill = document.querySelector('[data-token="skill"]');
+    const bubbleMention = document.querySelector('[data-token="mention"]');
+    expect(bubbleSkill?.textContent).toBe('/gencom');
+    expect(bubbleMention?.textContent).toBe('@src/index.vue');
   });
 });
 

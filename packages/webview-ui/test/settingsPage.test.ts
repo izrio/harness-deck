@@ -1388,4 +1388,97 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.getByTestId('mcp-form-dialog')).toBeTruthy();
     expect((screen.getByTestId('mcp-form-name') as HTMLInputElement).value).toBe('github');
   });
+
+  it('MCP 卡片展示实时连接状态、错误信息、刷新探测与可展开工具列表', () => {
+    render(createElement(App));
+    host({
+      type: 'snapshot',
+      payload: {
+        ...baseSnapshot(),
+        extensions: {
+          skills: { items: [] },
+          mcp: {
+            servers: [
+              {
+                id: 'torna',
+                name: 'torna',
+                transport: 'http',
+                url: 'http://mcp.example.test/mcp',
+                headers: { Authorization: 'Bearer xxx' },
+                enabled: true,
+                agents: ['dsh', 'claude'],
+              },
+            ],
+          },
+        },
+      },
+    });
+    posted.length = 0;
+
+    fireEvent.click(screen.getByTestId('settings-button'));
+    fireEvent.click(screen.getByTestId('settings-tab-mcp'));
+
+    // 进入 MCP 设置页自动对已启用且未检测的服务器发起探测
+    expect(posted).toContainEqual({ type: 'probeMcpServers', payload: {} });
+
+    // 宿主推送连接成功状态与工具目录
+    host({
+      type: 'extensions',
+      payload: {
+        skills: { items: [] },
+        mcp: {
+          servers: store.getState().extensions.mcp.servers,
+          statuses: {
+            torna: {
+              status: 'connected',
+              latencyMs: 42,
+              tools: [
+                { name: 'get_doc', description: '获取接口文档详情', inputParams: ['docId*', 'format'] },
+                { name: 'list_modules', description: '列出模块' },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    const badge = screen.getByTestId('mcp-status-torna');
+    expect(badge.getAttribute('data-status')).toBe('connected');
+    expect(badge.textContent).toContain('已连接');
+    expect(badge.textContent).toContain('42ms');
+
+    // 点击展开工具列表，可见所有工具名、参数与说明
+    const toggleBtn = screen.getByTestId('mcp-tools-toggle-torna');
+    expect(toggleBtn.textContent).toContain('2');
+    fireEvent.click(toggleBtn);
+    const panel = screen.getByTestId('mcp-tools-panel-torna');
+    expect(panel.textContent).toContain('get_doc');
+    expect(panel.textContent).toContain('docId*, format');
+    expect(panel.textContent).toContain('获取接口文档详情');
+    expect(panel.textContent).toContain('list_modules');
+
+    // 点击单台刷新按钮触发单台探测
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('probe-mcp-torna'));
+    expect(posted).toContainEqual({ type: 'probeMcpServers', payload: { id: 'torna' } });
+
+    // 宿主推送错误状态时显示红色错误条
+    host({
+      type: 'extensions',
+      payload: {
+        skills: { items: [] },
+        mcp: {
+          servers: store.getState().extensions.mcp.servers,
+          statuses: {
+            torna: {
+              status: 'error',
+              error: 'HTTP 401: Unauthorized',
+            },
+          },
+        },
+      },
+    });
+    expect(screen.getByTestId('mcp-status-torna').getAttribute('data-status')).toBe('error');
+    expect(screen.getByTestId('mcp-error-torna').textContent).toContain('HTTP 401');
+  });
 });

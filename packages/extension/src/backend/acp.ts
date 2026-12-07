@@ -54,6 +54,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
   const controller = new AcpController({
     ...common,
     workspacePath: host.workspacePath(),
+    backendId: profile.id,
     backendName: profile.name,
     restartRuntime: () => void restart(),
     loadActiveSessionId: () => state.get<string>(key('activeSessionId')),

@@ -252,6 +252,41 @@ body.resizing {
   user-select: none;
 }
 
+/* ---------- Composer inline token highlight backdrop ---------- */
+
+.composer__backdrop {
+  scrollbar-color: transparent transparent;
+}
+
+html .composer__backdrop::-webkit-scrollbar-thumb,
+html .composer__backdrop:hover::-webkit-scrollbar-thumb {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+
+.composer__token {
+  border-radius: 4px;
+  padding-block: 1px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.composer__token--skill {
+  background-color: var(--composer-skill-bg);
+  color: var(--accent-ink);
+  box-shadow: 0 0 0 2px var(--composer-skill-bg);
+}
+
+.composer__token--mention {
+  background-color: var(--composer-mention-bg);
+  color: var(--ink);
+  box-shadow: 0 0 0 2px var(--composer-mention-bg);
+}
+
+.composer__backdrop--composing .composer__token {
+  color: transparent;
+}
+
 /* ---------- Utility ---------- */
 
 .tabs {

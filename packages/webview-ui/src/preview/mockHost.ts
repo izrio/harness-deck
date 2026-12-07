@@ -1012,7 +1012,12 @@ function installMockHost(): void {
       case 'clearDoneTasks':
         workbench = {
           ...workbench,
-          tasks: { ...workbench.tasks, items: workbench.tasks.items.filter((item) => item.status !== 'done') },
+          tasks: {
+            ...workbench.tasks,
+            items: workbench.tasks.items.filter(
+              (item) => item.status !== 'done' || (item.schedule !== undefined && item.schedule.kind !== 'once' && !item.sourceTaskId),
+            ),
+          },
         };
         postToWebview({ type: 'workbench', payload: workbench });
         return;

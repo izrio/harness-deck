@@ -664,4 +664,42 @@ describe('GoogleStorageAuth 一键浏览器 OAuth PKCE 回环与 gcloud ADC 探�
     expect(nonWslMsg).toContain('ECONNRESET');
     expect(nonWslMsg).toContain('http.proxy');
   });
+
+  it('Google 返回 client_secret is missing 时在回调页与错误消息中提示补充 Client Secret', async () => {
+    let openedUrl = '';
+    const missingSecretFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          error: 'invalid_request',
+          error_description: 'client_secret is missing.',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const handle = await startGoogleLoopbackOAuth({
+      kind: 'google-drive',
+      clientId: 'demo-client.apps.googleusercontent.com',
+      openExternal: async (url) => {
+        openedUrl = url;
+        return true;
+      },
+      fetchImpl: missingSecretFetch,
+    });
+    cleanups.push(() => handle.cancel());
+
+    const authParsed = new URL(openedUrl);
+    const redirectUri = authParsed.searchParams.get('redirect_uri')!;
+    const state = authParsed.searchParams.get('state')!;
+    const rejectPromise = handle.promise.catch((err: unknown) => err);
+
+    const cbRes = await fetch(`${redirectUri}?code=auth_code_no_secret&state=${encodeURIComponent(state)}`);
+    expect(cbRes.status).toBe(200);
+    const html = await cbRes.text();
+    expect(html).toContain('client_secret is missing.');
+    expect(html).toContain('Client Secret');
+
+    const rejected = await rejectPromise;
+    expect(rejected).toBeInstanceOf(Error);
+    expect((rejected as Error).message).toContain('Client Secret');
+  });
 });

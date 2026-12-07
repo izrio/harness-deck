@@ -40,7 +40,7 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
-import { skillsForBackend } from '../extensions/skillService.ts';
+import { discoverWorkspaceSkillsForBackend, mergeCommandSkills, skillsForBackend } from '../extensions/skillService.ts';
 import { getLocale, t } from '../i18n.ts';
 import {
   CONTEXT_OPEN,
@@ -234,6 +234,8 @@ export class CodebuddyController implements ChatBackendController {
   private discoveredDefaultModelId: string | undefined;
   private readonly modelMultipliers = new Map<string, number>();
   private discoveredCommands: { readonly name: string; readonly description: string }[] = [];
+  private workspaceSkills: CommandView[] = [];
+  private workspaceSkillsSeq = 0;
   private readonly editorContext: EditorContext;
   private readonly tabs: TabsModel;
   private readonly interactions: CodebuddyInteractionManager;
@@ -290,6 +292,7 @@ export class CodebuddyController implements ChatBackendController {
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
   }
 
   private get workbench(): Workbench {
@@ -609,6 +612,7 @@ export class CodebuddyController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
 
@@ -616,14 +620,30 @@ export class CodebuddyController implements ChatBackendController {
     if (path === this.workspacePath) return;
     // 新会话切换项目与其他标签完全隔离：保留其他标签正在运行或存活的子进程、投影与待审批交互
     this.workspacePath = path;
+    this.discoveredCommands = [];
+    this.workspaceSkills = [];
     this.editorContext.clearPinned();
     this.stored = [...(this.options.loadSessions() ?? [])].filter((s) => !s.id.startsWith('pending:'));
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
     if (this.spawner) {
       void this.refreshDiskSessions();
       if (this.activeId) void this.openExisting(this.activeId);
     }
+    this.scheduleRender();
+  }
+
+  private async refreshWorkspaceSkills(): Promise<void> {
+    const seq = ++this.workspaceSkillsSeq;
+    const cwd = this.workspacePath;
+    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'codebuddy', { includeUserHome: true }).catch(() => []);
+    if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
+    this.workspaceSkills = discovered.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
     this.scheduleRender();
   }
 
@@ -811,7 +831,7 @@ export class CodebuddyController implements ChatBackendController {
         this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
         return;
       case 'pickFiles': {
-        const picked = await this.options.pickFiles?.();
+        const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
           post: (msg) => this.options.post(msg),
           toast: (level, text) => this.toast(level, text),
@@ -1645,11 +1665,9 @@ export class CodebuddyController implements ChatBackendController {
         .filter((c) => c.name !== 'new' && c.name !== 'plan')
         .map((c) => ({ name: c.name, description: c.description, source: 'agent' as const })),
     ];
-    const takenNames = new Set(baseCommands.map((c) => c.name));
     const extraSkills: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'codebuddy')
-      .filter((s) => !takenNames.has(s.name))
       .map((s) => ({ name: s.name, description: s.description, source: 'skill' as const }));
-    const commands: CommandView[] = [...baseCommands, ...extraSkills];
+    const commands: CommandView[] = mergeCommandSkills(baseCommands, this.workspaceSkills, extraSkills);
 
     return {
       sessionKey: sessionKey ?? '',

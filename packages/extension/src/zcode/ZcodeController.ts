@@ -38,7 +38,12 @@ import {
 } from '../backend/types.ts';
 import { getLocale, t } from '../i18n.ts';
 import { mcpServersForBackend, toAcpMcpServers } from '../extensions/mcpService.ts';
-import { formatSkillsPromptCatalog, skillsForBackend } from '../extensions/skillService.ts';
+import {
+  discoverWorkspaceSkillsForBackend,
+  formatSkillsPromptCatalog,
+  mergeCommandSkills,
+  skillsForBackend,
+} from '../extensions/skillService.ts';
 import {
   CONTEXT_OPEN,
   isTemplate,
@@ -129,6 +134,9 @@ export class ZcodeController implements ChatBackendController {
   /** 回复进行中用户切换的权限模式，延后到下一轮发送前生效。 */
   private readonly pendingModes = new Map<string, string>();
   private agentCommands: CommandView[] = [];
+  private workspaceSkills: CommandView[] = [];
+  private catalogSeq = 0;
+  private workspaceSkillsSeq = 0;
   private readonly skillCatalogInjected = new Set<string>();
   private readonly editorContext: EditorContext;
   private readonly tabs: TabsModel;
@@ -170,6 +178,7 @@ export class ZcodeController implements ChatBackendController {
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
   }
 
   private get workbench(): Workbench {
@@ -418,6 +427,7 @@ export class ZcodeController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
 
@@ -425,11 +435,15 @@ export class ZcodeController implements ChatBackendController {
     if (path === this.workspacePath) return;
     // 切换项目不影响其他标签正在运行的会话：保留其投影、订阅与待审批交互
     this.workspacePath = path;
+    this.agentCommands = [];
+    this.workspaceSkills = [];
     this.editorContext.clearPinned();
     this.stored = [...(this.options.loadSessions() ?? [])];
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
     if (this.link) {
+      void this.refreshCatalogs();
       void this.refreshList();
       if (this.activeId) void this.openExisting(this.activeId);
     }
@@ -593,7 +607,7 @@ export class ZcodeController implements ChatBackendController {
         this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
         return;
       case 'pickFiles': {
-        const picked = await this.options.pickFiles?.();
+        const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
           post: (msg) => this.options.post(msg),
           toast: (level, text) => this.toast(level, text),
@@ -739,14 +753,34 @@ export class ZcodeController implements ChatBackendController {
     }
   }
 
+  private async refreshWorkspaceSkills(): Promise<void> {
+    const seq = ++this.workspaceSkillsSeq;
+    const cwd = this.workspacePath;
+    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'zcode', { includeUserHome: true }).catch(() => []);
+    if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
+    this.workspaceSkills = discovered.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
+    this.scheduleRender();
+  }
+
   private async refreshCatalogs(): Promise<void> {
     const link = this.link;
     if (!link) return;
+    const seq = ++this.catalogSeq;
+    const cwd = this.workspacePath;
     const [modelsRes, commandsRes, skillsRes] = await Promise.all([
       link.request<unknown>('model/list', {}).catch(() => undefined),
       link.request<unknown>('commands/list', {}).catch(() => undefined),
-      link.request<unknown>('skills/list', {}).catch(() => undefined),
+      link
+        .request<unknown>('skills/referenceCatalog', {
+          workspace: { workspacePath: cwd, workspaceKey: cwd },
+        })
+        .catch(() => link.request<unknown>('skills/list', {}).catch(() => undefined)),
     ]);
+    if (seq !== this.catalogSeq || cwd !== this.workspacePath) return;
     const parsedModels = parseZcodeModels(modelsRes);
     if (parsedModels.length > 0) {
       this.modelOptions = parsedModels;
@@ -1345,11 +1379,9 @@ export class ZcodeController implements ChatBackendController {
       ...pluginCommands().map((c) => ({ ...c, source: 'plugin' as const })),
       ...this.agentCommands,
     ];
-    const takenNames = new Set(baseCommands.map((c) => c.name));
     const extraSkills: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'zcode')
-      .filter((s) => !takenNames.has(s.name))
       .map((s) => ({ name: s.name, description: s.description, source: 'skill' as const }));
-    const commands: CommandView[] = [...baseCommands, ...extraSkills];
+    const commands: CommandView[] = mergeCommandSkills(baseCommands, this.workspaceSkills, extraSkills);
 
     return {
       sessionKey: sessionId ?? '',

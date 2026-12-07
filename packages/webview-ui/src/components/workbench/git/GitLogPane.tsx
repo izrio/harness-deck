@@ -50,6 +50,9 @@ import {
   buildChangeDirTree,
   computeCommitGraph,
   formatIdeaDate,
+  gitTreeDirPadLeft,
+  gitTreeGuideLefts,
+  gitTreeLeafPadLeft,
   groupRefLabels,
   laneColor,
   splitFilePath,
@@ -348,16 +351,25 @@ export function GitLogPane({
     if (!detail) return null;
     const { normalized, name, dir } = splitFilePath(file.path);
     const style = STATUS_STYLE[file.status];
-    const padLeft = 8 + depth * 14;
+    const padLeft = inDirTree ? gitTreeLeafPadLeft(depth) : 8;
+    const guideLefts = inDirTree ? gitTreeGuideLefts(depth) : [];
     return (
       <div
         key={file.path}
         data-testid={`git-commit-file-${normalized}`}
-        className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[11.5px] transition-colors select-none hover:bg-hover/80"
+        className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[11.5px] transition-colors select-none hover:bg-hover/80"
         style={{ paddingLeft: `${padLeft}px` }}
         title={file.oldPath ? `${file.oldPath} → ${normalized}` : normalized}
         onClick={() => onOpenCommitFileDiff(detail.hash, file)}
       >
+        {guideLefts.map((left) => (
+          <span
+            key={left}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 w-px bg-line/55"
+            style={{ left: `${left}px` }}
+          />
+        ))}
         <FileTypeIcon path={file.path} className="size-3.5 shrink-0" />
         <span className={cn('max-w-[58%] shrink-0 truncate font-medium', style.nameCls)}>{name}</span>
         {!inDirTree && dir ? (
@@ -383,14 +395,23 @@ export function GitLogPane({
 
   const renderDetailDirNode = (node: ChangeDirNode, depth: number) => {
     const collapsed = Boolean(collapsedDirs[node.fullPath]);
-    const padLeft = 8 + depth * 14;
+    const padLeft = gitTreeDirPadLeft(depth);
+    const guideLefts = gitTreeGuideLefts(depth);
     return (
       <div key={node.fullPath}>
         <div
-          className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
+          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
           style={{ paddingLeft: `${padLeft}px` }}
           onClick={() => setCollapsedDirs((prev) => ({ ...prev, [node.fullPath]: !prev[node.fullPath] }))}
         >
+          {guideLefts.map((left) => (
+            <span
+              key={left}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 w-px bg-line/55"
+              style={{ left: `${left}px` }}
+            />
+          ))}
           <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink-3">
             {collapsed ? <ChevronRightIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
           </span>

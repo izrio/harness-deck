@@ -11,7 +11,7 @@ import { postToHost } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
 import { Button } from '@/components/ui/button';
 import { useVirtualThread } from '../hooks/useVirtualThread.ts';
-import { buildThreadRows, rowIsRunning, rowToolCount, type ThreadRow } from '../threadRows.ts';
+import { buildThreadRows, rowIsRunning, rowToolCount, trailingActiveTraceRowId, type ThreadRow } from '../threadRows.ts';
 import { LoaderGrid, Shimmer, ThinkingTrace } from './beautifului/index.ts';
 import { InteractionCard } from './Interactions.tsx';
 import { ItemView } from './Items.tsx';
@@ -116,21 +116,14 @@ export function Thread() {
   }, [items]);
   const lastTurnHasChanges = (turns.at(-1)?.authoredPaths.length ?? 0) > 0;
   const canRollbackFiles = activeBackend ? (activeBackend.capabilities ?? backendCapabilities(activeBackend)).rollback === 'files' : false;
-  // 本轮条目（最后一条非排队用户消息之后）：运行期间这些轨迹行保持展开，整轮操作结束后再统一收起
-  const currentTurnItemIds = useMemo(() => {
-    let turnStart = -1;
-    for (let index = items.length - 1; index >= 0; index -= 1) {
-      const item = items[index]!;
-      if (item.kind === 'user' && item.pending !== 'queued') {
-        turnStart = index;
-        break;
-      }
-    }
-    return new Set(items.slice(turnStart + 1).map((item) => item.id));
-  }, [items]);
+  // 只有组内仍在运行，或位于末尾且会话仍在运行的轨迹行才自动展开并显示「执行中」；后面已有正文或新行后即刻收起
+  const trailingActiveTraceId = useMemo(
+    () => trailingActiveTraceRowId(rows, session.running),
+    [rows, session.running],
+  );
   const isRowAutoOpen = useCallback(
-    (row: ThreadRow) => rowIsRunning(row) || (session.running && currentTurnItemIds.has(row.items[0]!.id)),
-    [session.running, currentTurnItemIds],
+    (row: ThreadRow) => rowIsRunning(row) || (row.grouped && row.id === trailingActiveTraceId),
+    [trailingActiveTraceId],
   );
   // 按 sessionKey 隔离手动展开状态，切换会话时在首次 render 即刻清空，避免不同会话的轨迹行 id 冲突或闪烁
   const [openOverrides, setOpenOverrides] = useState<{

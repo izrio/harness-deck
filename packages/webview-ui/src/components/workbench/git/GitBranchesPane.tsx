@@ -33,7 +33,13 @@ import {
   ContextMenuTrigger,
 } from '../../ui/context-menu.tsx';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { buildBranchFolderTree, type BranchFolderNode } from './gitHelpers.ts';
+import {
+  buildBranchFolderTree,
+  gitTreeDirPadLeft,
+  gitTreeGuideLefts,
+  gitTreeLeafPadLeft,
+  type BranchFolderNode,
+} from './gitHelpers.ts';
 
 export interface GitBranchesPaneProps {
   readonly state: SourceControlState;
@@ -122,7 +128,8 @@ export function GitBranchesPane({
     const isLocal = b.kind === 'local';
     const isTag = b.kind === 'tag';
     const selected = selectedId === rowId;
-    const padLeft = 8 + depth * 14;
+    const padLeft = gitTreeLeafPadLeft(depth);
+    const guideLefts = gitTreeGuideLefts(depth);
 
     return (
       <ContextMenu key={rowId}>
@@ -130,7 +137,7 @@ export function GitBranchesPane({
           <div
             data-testid={`git-branch-row-${b.kind}-${b.name}`}
             className={cn(
-              'group mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[12px] transition-colors select-none',
+              'group relative mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[12px] transition-colors select-none',
               selected || isCurrent ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.08]' : 'text-ink-2 hover:bg-hover/80 hover:text-ink',
             )}
             style={{ paddingLeft: `${padLeft}px` }}
@@ -140,6 +147,14 @@ export function GitBranchesPane({
               if (!isCurrent && !busy && !remoteReadOnly) onCheckoutBranch(b.name);
             }}
           >
+            {guideLefts.map((left) => (
+              <span
+                key={left}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 w-px bg-line/55"
+                style={{ left: `${left}px` }}
+              />
+            ))}
             <span className="inline-flex size-4 shrink-0 items-center justify-center">
               {isTag ? (
                 <TagIcon className="size-3.5 text-ink-3" />
@@ -237,14 +252,23 @@ export function GitBranchesPane({
   const renderFolderNode = (sectionKey: string, node: BranchFolderNode, depth: number) => {
     const key = `${sectionKey}:${node.fullPath}`;
     const isCollapsed = !q && Boolean(collapsedFolders[key]);
-    const padLeft = 8 + depth * 14;
+    const padLeft = gitTreeDirPadLeft(depth);
+    const guideLefts = gitTreeGuideLefts(depth);
     return (
       <div key={key}>
         <div
-          className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
+          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
           style={{ paddingLeft: `${padLeft}px` }}
           onClick={() => setCollapsedFolders((prev) => ({ ...prev, [key]: !prev[key] }))}
         >
+          {guideLefts.map((left) => (
+            <span
+              key={left}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 w-px bg-line/55"
+              style={{ left: `${left}px` }}
+            />
+          ))}
           <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink-3">
             {isCollapsed ? <ChevronRightIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
           </span>

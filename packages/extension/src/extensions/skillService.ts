@@ -580,6 +580,9 @@ export async function scanAgentSkills(options: ScanAgentSkillsOptions = {}): Pro
           { agentId: 'pi', agentName: 'Pi', path: join(ws, '.pi', 'skills') },
           { agentId: 'pi', agentName: 'Pi', path: join(ws, '.omp', 'skills') },
           { agentId: 'opencode', agentName: 'OpenCode', path: join(ws, '.opencode', 'skills') },
+          { agentId: 'zcode', agentName: 'ZCode', path: join(ws, '.zcode', 'skills') },
+          { agentId: 'antigravity', agentName: 'Antigravity', path: join(ws, '.gemini', 'antigravity', 'skills') },
+          { agentId: 'gemini', agentName: 'Gemini CLI', path: join(ws, '.gemini', 'skills') },
           { agentId: 'cursor', agentName: 'Cursor', path: join(ws, '.cursor', 'skills') },
         ]
       : []),
@@ -998,4 +1001,133 @@ function toPosixRel(root: string, target: string): string {
   const rel = relative(root, target);
   if (!rel) return '';
   return rel.split(sep).join('/');
+}
+
+export interface WorkspaceSkillSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly skillMdPath: string;
+}
+
+const KNOWN_SKILL_BACKENDS = [
+  'antigravity',
+  'codebuddy',
+  'opencode',
+  'claude',
+  'gemini',
+  'zcode',
+  'codex',
+  'dsh',
+  'pi',
+] as const;
+
+type KnownSkillBackend = (typeof KNOWN_SKILL_BACKENDS)[number];
+
+/** 识别底层配置所属的技能目录族（支持用户自定义 ACP profile id/name，如 `antigravity-2`、`my-gemini`）。 */
+function resolveSkillBackendFamily(backendId: string, backendName?: string): KnownSkillBackend | undefined {
+  for (const raw of [backendId, backendName ?? '']) {
+    const clean = raw.trim().toLowerCase();
+    if (!clean) continue;
+    for (const candidate of KNOWN_SKILL_BACKENDS) {
+      if (clean === candidate) return candidate;
+    }
+    const tokens = clean.split(/[^a-z0-9]+/u).filter(Boolean);
+    for (const candidate of KNOWN_SKILL_BACKENDS) {
+      if (tokens.includes(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/** 将基础命令、工作区本地技能与已安装扩展技能按优先级去重合并为统一斜杠命令列表。 */
+export function mergeCommandSkills<T extends { readonly name: string }>(
+  baseCommands: readonly T[],
+  localSkills: readonly T[],
+  extraSkills: readonly T[],
+): T[] {
+  const taken = new Set(baseCommands.map((c) => c.name));
+  const merged: T[] = [...baseCommands];
+  for (const skill of localSkills) {
+    if (taken.has(skill.name)) continue;
+    taken.add(skill.name);
+    merged.push(skill);
+  }
+  for (const skill of extraSkills) {
+    if (taken.has(skill.name)) continue;
+    taken.add(skill.name);
+    merged.push(skill);
+  }
+  return merged;
+}
+
+/**
+ * 扫描某个运行时在当前工作区（及可选用户目录）下原生可读取的本地技能目录，
+ * 供各控制器在新建会话或切换工作区时立即补齐 `/` 斜杠技能补全列表。
+ *
+ * 说明：`includeUserHome` 仅用于协议/CLI 在首条消息前不主动返回用户级技能的底层（如 Claude / CodeBuddy / ZCode）；
+ * dsh / Codex / Pi / 通用 ACP 的用户级技能由其运行时目录或扩展中心 `skillsContext` 负责提供。
+ */
+export async function discoverWorkspaceSkillsForBackend(
+  workspacePath: string,
+  backendId: string,
+  options?: { readonly includeUserHome?: boolean; readonly homeDir?: string; readonly backendName?: string },
+): Promise<readonly WorkspaceSkillSummary[]> {
+  const ws = workspacePath.trim();
+  const home = options?.homeDir ?? homedir();
+  const key = resolveSkillBackendFamily(backendId, options?.backendName);
+  const dirs: string[] = [];
+
+  if (ws) {
+    if (key === 'zcode') dirs.push(join(ws, '.zcode', 'skills'));
+    else if (key === 'claude') dirs.push(join(ws, '.claude', 'skills'));
+    else if (key === 'codebuddy') dirs.push(join(ws, '.codebuddy', 'skills'));
+    else if (key === 'codex') dirs.push(join(ws, '.codex', 'skills'));
+    else if (key === 'dsh') dirs.push(join(ws, '.dsh', 'skills'));
+    else if (key === 'pi') dirs.push(join(ws, '.pi', 'skills'), join(ws, '.omp', 'skills'));
+    else if (key === 'opencode') dirs.push(join(ws, '.opencode', 'skills'));
+    else if (key === 'gemini') dirs.push(join(ws, '.gemini', 'skills'));
+    else if (key === 'antigravity') dirs.push(join(ws, '.gemini', 'antigravity', 'skills'));
+    // `.agents/skills` 是跨智能体通用约定目录
+    dirs.push(join(ws, '.agents', 'skills'));
+  }
+
+  if (options?.includeUserHome) {
+    if (key === 'zcode') dirs.push(join(home, '.zcode', 'skills'));
+    else if (key === 'claude') dirs.push(join(home, '.claude', 'skills'));
+    else if (key === 'codebuddy') dirs.push(join(home, '.codebuddy', 'skills'));
+    else if (key === 'codex') dirs.push(join(home, '.codex', 'skills'));
+    else if (key === 'pi') dirs.push(join(home, '.pi', 'agent', 'skills'), join(home, '.omp', 'agent', 'skills'));
+    else if (key === 'opencode') dirs.push(join(home, '.config', 'opencode', 'skills'));
+    else if (key === 'gemini') dirs.push(join(home, '.gemini', 'skills'));
+    else if (key === 'antigravity') {
+      dirs.push(join(home, '.gemini', 'antigravity', 'skills'), join(home, '.gemini', 'antigravity-cli', 'skills'));
+    }
+    dirs.push(join(home, '.agents', 'skills'));
+  }
+
+  const results: WorkspaceSkillSummary[] = [];
+  const seenNames = new Set<string>();
+  const seenDirs = new Set<string>();
+
+  for (const dir of dirs) {
+    const info = await stat(dir).catch(() => undefined);
+    if (!info || !info.isDirectory()) continue;
+    const real = await realpath(dir).catch(() => resolve(dir));
+    if (seenDirs.has(real)) continue;
+    seenDirs.add(real);
+
+    const discovered = await discoverSkillsInDir(dir).catch(() => []);
+    for (const skill of discovered) {
+      const cleanName = skill.name.replace(/^\/+/u, '').trim();
+      if (!cleanName || seenNames.has(cleanName)) continue;
+      seenNames.add(cleanName);
+      results.push({
+        name: cleanName,
+        description: skill.description,
+        skillMdPath: join(dir, skill.subpath, skill.skillFileName),
+      });
+    }
+  }
+
+  return results;
 }

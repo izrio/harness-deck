@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item } from '@harness-deck/shared';
-import { buildThreadRows, rowIsRunning, rowToolCount } from '../src/threadRows.ts';
+import { buildThreadRows, rowIsRunning, rowToolCount, trailingActiveTraceRowId } from '../src/threadRows.ts';
 
 const edit: Item = { kind: 'activity', id: 'a1', tool: 'edit', variant: 'edit', label: 'src/a.ts', status: 'ok' };
 const run: Item = { kind: 'activity', id: 'a2', tool: 'bash', variant: 'command', label: 'bash pnpm test', status: 'ok' };
@@ -58,5 +58,35 @@ describe('buildThreadRows', () => {
     expect(rowIsRunning(running[0]!)).toBe(true);
     expect(rowIsRunning(done[0]!)).toBe(false);
     expect(rowIsRunning(streaming[0]!)).toBe(true);
+  });
+
+  it('仅会话运行中且处于末尾的轨迹行（忽略排队用户消息与空流式占位）保持尾部活跃态', () => {
+    const prompt: Item = { kind: 'user', id: 'u1', text: '继续' };
+    const queued: Item = { kind: 'user', id: 'u2', text: '下一条', pending: 'queued' };
+    const emptyStreaming: Item = { kind: 'assistant', id: 'empty-1', markdown: '', streaming: true };
+
+    const trailingTrace = buildThreadRows([prompt, reasoning, edit, run]);
+    expect(trailingActiveTraceRowId(trailingTrace, true)).toBe('r1');
+    expect(trailingActiveTraceRowId(trailingTrace, false)).toBeUndefined();
+
+    const withQueuedAndEmpty = buildThreadRows([prompt, reasoning, edit, run, emptyStreaming, queued]);
+    expect(trailingActiveTraceRowId(withQueuedAndEmpty, true)).toBe('r1');
+
+    const withAnswerAfter = buildThreadRows([prompt, reasoning, edit, run, answer]);
+    expect(trailingActiveTraceRowId(withAnswerAfter, true)).toBeUndefined();
+
+    const withSecondGroup = buildThreadRows([
+      prompt,
+      reasoning,
+      edit,
+      run,
+      answer,
+      { ...reasoning, id: 'r2' },
+      { ...edit, id: 'a3' },
+    ]);
+    expect(trailingActiveTraceRowId(withSecondGroup, true)).toBe('r2');
+
+    const withNewUserTurn = buildThreadRows([prompt, reasoning, edit, run, { kind: 'user', id: 'u3', text: '新的一轮' }]);
+    expect(trailingActiveTraceRowId(withNewUserTurn, true)).toBeUndefined();
   });
 });

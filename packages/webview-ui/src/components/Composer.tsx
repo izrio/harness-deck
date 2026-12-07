@@ -8,9 +8,10 @@ import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { useView } from '../store.ts';
 import { extractImageFiles, extractPastedImages, preparePromptImages } from '../lib/imageInput.ts';
 import { ImageThumb } from './Images.tsx';
-import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../mentions.ts';
+import { collectSkillNames, extractFileTrigger, formatFileMention, splitMentions, type ActiveAtToken } from '../mentions.ts';
 import { loadState, MAX_PERSISTED_DRAFT_CHARS, postToHost, saveState } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
+import { AttachMenuButton } from './AttachMenuButton.tsx';
 import { Completion, type CompletionItem } from './Completion.tsx';
 import { ContextChips } from './ContextChips.tsx';
 import { ContextRing } from './ContextRing.tsx';
@@ -26,6 +27,7 @@ export const LARGE_PASTE_CHAR_THRESHOLD = 12_000;
 export const LARGE_PASTE_LINE_THRESHOLD = 200;
 const DRAFT_SAVE_DEBOUNCE_MS = 250;
 const SPELLCHECK_MAX_CHARS = 4_000;
+const HIGHLIGHT_MAX_CHARS = 4_000;
 
 interface PastedTextAttachment {
   readonly id: string;
@@ -137,9 +139,11 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const pendingImages = useView((s) => s.pendingImages);
   const context = useView((s) => s.context);
   const backendCommands = useView((s) => s.commands);
+  const installedSkills = useView((s) => s.extensions.skills.items);
   const chatCommands = useView((s) => s.preferences.chatCommands);
   const candidates = useView((s) => s.fileCandidates);
   const t = useT();
+  const skillNames = useMemo(() => collectSkillNames(backendCommands, installedSkills), [backendCommands, installedSkills]);
   const commands = useMemo<readonly CommandView[]>(() => {
     const custom: CommandView[] = (chatCommands ?? []).map((c) => ({
       name: c.name,
@@ -163,9 +167,25 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const [requestId, setRequestId] = useState(-1);
   const [toggledKey, setToggledKey] = useState<string | undefined>();
   const ref = useRef<HTMLTextAreaElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const [composing, setComposing] = useState(false);
   const [inputHeight, setInputHeight] = useState<number | undefined>(() => loadState().inputHeight);
+
+  const highlightParts = useMemo(
+    () => (text && text.length <= HIGHLIGHT_MAX_CHARS ? splitMentions(text, skillNames) : []),
+    [text, skillNames],
+  );
+  const showBackdrop = useMemo(() => highlightParts.some((part) => part.kind !== 'text'), [highlightParts]);
+
+  const syncBackdropScroll = () => {
+    const el = ref.current;
+    const backdrop = backdropRef.current;
+    if (!el || !backdrop) return;
+    backdrop.scrollTop = el.scrollTop;
+    backdrop.scrollLeft = el.scrollLeft;
+  };
 
   const latestTextRef = useRef(text);
   latestTextRef.current = text;
@@ -238,6 +258,10 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     // 大文本必然超出最大可视高度：直接钳位到 max，跳过 height:auto 触发的 Blink 全量重排
     if (exceedsMaxHeightFast(text, max)) {
       el.style.height = `${max}px`;
+      if (backdropRef.current) {
+        backdropRef.current.scrollTop = el.scrollTop;
+        backdropRef.current.scrollLeft = el.scrollLeft;
+      }
       return;
     }
     const prevComposerHeight = composerEl?.offsetHeight ?? 0;
@@ -257,8 +281,12 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
       if (composerEl && prevComposerHeight > 0) {
         composerEl.style.minHeight = '';
       }
+      if (backdropRef.current) {
+        backdropRef.current.scrollTop = el.scrollTop;
+        backdropRef.current.scrollLeft = el.scrollLeft;
+      }
     }
-  }, [text, inputHeight]);
+  }, [text, inputHeight, showBackdrop]);
 
   const commitHeight = (height: number | undefined) => {
     setInputHeight(height);
@@ -584,71 +612,114 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
             ))}
           </div>
         ) : null}
-        <textarea
-          ref={ref}
-          className="composer__input block min-h-10 w-full resize-none border-0 bg-transparent px-2 pt-1.5 pb-1 text-ink outline-none leading-[1.5] placeholder:truncate placeholder:text-ink-3"
-          value={text}
-          spellCheck={text.length < SPELLCHECK_MAX_CHARS}
-          onChange={(event) => {
-            setText(event.target.value);
-            setCaret(event.target.selectionStart);
-          }}
-          onSelect={syncCaret}
-          onClick={syncCaret}
-          onKeyDown={onKeyDown}
-          onPaste={(event) => {
-            const files = extractPastedImages(event.clipboardData);
-            const pasted = event.clipboardData.getData('text/plain');
-            if (pasted && isLargeText(pasted)) {
-              event.preventDefault();
-              if (/\S/u.test(pasted)) {
-                setPastedTexts((current) => [...current, buildPastedAttachment(pasted)]);
+        <div className="composer__editor relative w-full">
+          {showBackdrop ? (
+            <div
+              ref={backdropRef}
+              aria-hidden="true"
+              data-testid="composer-highlight-backdrop"
+              className={cn(
+                'composer__backdrop pointer-events-none absolute inset-0 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words border-0 px-2 pt-1.5 pb-1 leading-[1.5]',
+                composing ? 'composer__backdrop--composing text-transparent' : 'text-ink',
+              )}
+            >
+              {highlightParts.map((part, index) =>
+                part.kind === 'text' ? (
+                  part.text
+                ) : (
+                  <span
+                    key={index}
+                    data-token={part.kind}
+                    className={cn(
+                      'composer__token',
+                      part.kind === 'skill' ? 'composer__token--skill' : 'composer__token--mention',
+                    )}
+                  >
+                    {part.text}
+                  </span>
+                ),
+              )}
+              {text.endsWith('\n') ? '\u200B' : null}
+            </div>
+          ) : null}
+          <textarea
+            ref={ref}
+            className={cn(
+              'composer__input relative z-[1] block min-h-10 w-full resize-none border-0 bg-transparent px-2 pt-1.5 pb-1 outline-none leading-[1.5] whitespace-pre-wrap break-words placeholder:truncate placeholder:text-ink-3',
+              showBackdrop && !composing
+                ? 'text-transparent caret-ink selection:bg-brand/25 selection:text-transparent'
+                : 'text-ink',
+            )}
+            value={text}
+            spellCheck={text.length < SPELLCHECK_MAX_CHARS}
+            onChange={(event) => {
+              setText(event.target.value);
+              setCaret(event.target.selectionStart);
+            }}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
+            onBlur={() => setComposing(false)}
+            onScroll={syncBackdropScroll}
+            onSelect={syncCaret}
+            onClick={syncCaret}
+            onKeyDown={onKeyDown}
+            onPaste={(event) => {
+              const files = extractPastedImages(event.clipboardData);
+              const pasted = event.clipboardData.getData('text/plain');
+              if (pasted && isLargeText(pasted)) {
+                event.preventDefault();
+                if (/\S/u.test(pasted)) {
+                  setPastedTexts((current) => [...current, buildPastedAttachment(pasted)]);
+                }
+                if (files.length > 0) void addImages(files);
+                return;
               }
-              if (files.length > 0) void addImages(files);
-              return;
+              if (files.length > 0) {
+                if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
+                void addImages(files);
+              }
+            }}
+            disabled={readOnly}
+            placeholder={
+              readOnly
+                ? remoteReadOnly
+                  ? t('mobile.readOnlyBanner')
+                  : t('subagent.readOnlyHint')
+                : connected
+                  ? session.running
+                    ? t('composer.placeholderRunning')
+                    : t('composer.placeholder')
+                  : t('composer.placeholderOffline')
             }
-            if (files.length > 0) {
-              if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
-              void addImages(files);
-            }
-          }}
-          disabled={readOnly}
-          placeholder={
-            readOnly
-              ? remoteReadOnly
-                ? t('mobile.readOnlyBanner')
-                : t('subagent.readOnlyHint')
-              : connected
-                ? session.running
-                  ? t('composer.placeholderRunning')
-                  : t('composer.placeholder')
-                : t('composer.placeholderOffline')
-          }
-          rows={1}
-          aria-label={t('composer.label')}
-          aria-autocomplete="list"
-          aria-expanded={menuOpen}
-          {...(menuOpen ? { 'aria-controls': 'composer-completion', 'aria-activedescendant': `completion-${selected}` } : {})}
-        />
+            rows={1}
+            aria-label={t('composer.label')}
+            aria-autocomplete="list"
+            aria-expanded={menuOpen}
+            {...(menuOpen ? { 'aria-controls': 'composer-completion', 'aria-activedescendant': `completion-${selected}` } : {})}
+          />
+        </div>
         <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1.5 [&>*]:flex-none [&>.model-picker]:min-w-0 [&>.model-picker]:flex-[0_1_auto]">
           <div className="relative flex items-center">
-            <button
-              type="button"
-              data-testid="composer-attach-btn"
-              disabled={!connected || readOnly}
-              aria-label={t('composer.attach')}
-              title={t('composer.attach')}
-              onClick={() => {
-                if (clientSurface === 'mobile-web') {
-                  imageInputRef.current?.click();
-                } else {
-                  postToHost({ type: 'pickFiles', payload: {} });
-                }
-              }}
-              className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40"
-            >
-              <PaperclipIcon className="size-4" strokeWidth={1.75} />
-            </button>
+            {clientSurface === 'mobile-web' ? (
+              <button
+                type="button"
+                data-testid="composer-attach-btn"
+                disabled={!connected || readOnly}
+                aria-label={t('composer.attach')}
+                title={t('composer.attach')}
+                onClick={() => imageInputRef.current?.click()}
+                className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40"
+              >
+                <PaperclipIcon className="size-4" strokeWidth={1.75} />
+              </button>
+            ) : (
+              <AttachMenuButton
+                disabled={!connected || readOnly}
+                testId="composer-attach-btn"
+                menuTestId="composer-attach-menu"
+                onPick={(kind) => postToHost({ type: 'pickFiles', payload: { kind } })}
+              />
+            )}
             <input
               ref={imageInputRef}
               type="file"

@@ -42,6 +42,7 @@ describe('ChatViewProvider', () => {
     const nonce = /nonce-([A-Za-z0-9+/=]+)/u.exec(html)?.[1];
     expect(nonce).toBeDefined();
     expect(html).toContain("default-src 'none'");
+    expect(html).toContain(`style-src 'nonce-${nonce}' vscode-webview://csp`);
     expect(html).toContain(`script-src 'nonce-${nonce}' vscode-webview://csp`);
     expect(html).toContain(`<script type="module" nonce="${nonce}" src="vscode-resource:/ext/dist/webview/index.js">`);
     expect(html).not.toContain('unsafe-inline');

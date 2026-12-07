@@ -14,10 +14,11 @@ import { cn } from '../../../lib/utils.ts';
 import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
 import { useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
+import { AttachMenuButton } from '../../AttachMenuButton.tsx';
 import { BackendLogo } from '../../BackendLogo.tsx';
 import { focusActiveMenuRow, GlideMenu } from '../../beautifului/index.ts';
 import { Completion, type CompletionItem } from '../../Completion.tsx';
-import { CheckIcon, ChecklistIcon, ChevronDownIcon, CloseIcon, ImageIcon, PaperclipIcon, PlayIcon, PlusIcon } from '../../icons.tsx';
+import { CheckIcon, ChecklistIcon, ChevronDownIcon, CloseIcon, ImageIcon, PlayIcon, PlusIcon } from '../../icons.tsx';
 import { ImageThumb } from '../../Images.tsx';
 import { ModelPicker, type ModelPickerSelection } from '../../ModelPicker.tsx';
 import { PermissionPicker } from '../../PermissionPicker.tsx';
@@ -407,16 +408,11 @@ export function TaskCreateDialog({
                 />
 
                 <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1.5 [&>*]:flex-none [&>.model-picker]:min-w-0 [&>.model-picker]:flex-[0_1_auto]">
-                  <button
-                    type="button"
-                    data-testid="task-attach-btn"
-                    aria-label={t('composer.attach')}
-                    title={t('composer.attach')}
-                    onClick={() => postToHost({ type: 'pickTaskFiles', payload: { projectPath } })}
-                    className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink"
-                  >
-                    <PaperclipIcon className="size-4" strokeWidth={1.75} />
-                  </button>
+                  <AttachMenuButton
+                    testId="task-attach-btn"
+                    menuTestId="task-attach-menu"
+                    onPick={(kind) => postToHost({ type: 'pickTaskFiles', payload: { projectPath, kind } })}
+                  />
 
                   {/* 运行时选择器（置于模型选择器前面，带运行时图标；切换时刷新模型列表） */}
                   <div className="relative flex min-w-0 items-center">

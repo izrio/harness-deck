@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { HostSnapshot, HostToWebview, ProjectsState } from '@harness-deck/shared';
 import type { BackendProfile, ProgrammaticSessionRequest } from '../src/backend/types.ts';
 import { composeAgentPrompt, deleteStoredAgent, parseStoredAgentData, resolveAgentProfiles, upsertStoredAgent } from '../src/hub/AgentStore.ts';
@@ -919,17 +919,104 @@ describe('带定时设置的看板任务调度', () => {
     expect(created.status).toBe('todo');
     expect(created.scheduledAt).toBe(new Date('2026-05-04T09:00:00').getTime());
 
-    // 推进到 09:01，tickSchedules 自动触发执行并推进下一次计划到次日 09:00
+    // 推进到 09:01，tickSchedules 自动触发：原周期任务留在 todo 并推进下一次计划到次日 09:00，派生独立执行记录进入 in_progress
     nowMs = new Date('2026-05-04T09:01:00').getTime();
     await hub.tickSchedules();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(hub.state().tasks.items.find((t) => t.sourceTaskId === created.id)?.sessionId).toBeTruthy();
+    });
 
     expect(startedReqs).toHaveLength(1);
     expect(startedReqs[0]?.permissionPreset).toBe('danger-full-access');
-    const runningTask = hub.state().tasks.items[0]!;
-    expect(runningTask.status).toBe('in_progress');
-    expect(runningTask.scheduledAt).toBe(new Date('2026-05-05T09:00:00').getTime());
+    const itemsAfterTick = hub.state().tasks.items;
+    expect(itemsAfterTick).toHaveLength(2);
+    const templateAfterTick = itemsAfterTick.find((t) => t.id === created.id)!;
+    const spawnedRun = itemsAfterTick.find((t) => t.sourceTaskId === created.id)!;
+    expect(templateAfterTick.status).toBe('todo');
+    expect(templateAfterTick.scheduledAt).toBe(new Date('2026-05-05T09:00:00').getTime());
+    expect(templateAfterTick.lastRunAt).toBe(nowMs);
+    expect(spawnedRun.status).toBe('in_progress');
+    expect(spawnedRun.schedule).toBeUndefined();
+    expect(spawnedRun.scheduledAt).toBeUndefined();
+
+    // 验收完成并点「清空已完成」：仅清掉派生执行记录，周期定时任务仍稳留在待执行
+    await hub.handleMessage({ type: 'updateTaskStatus', payload: { id: spawnedRun.id, status: 'done' } });
+    await hub.handleMessage({ type: 'clearDoneTasks', payload: {} });
+    expect(hub.state().tasks.items).toHaveLength(1);
+    expect(hub.state().tasks.items[0]!.id).toBe(created.id);
+    expect(hub.state().tasks.items[0]!.status).toBe('todo');
+
+    // 手动点「立即执行」（未到次日 09:00）：原周期任务依然留在 todo 且保留次日 09:00 排期，另派生一条执行记录进入 in_progress
+    nowMs = new Date('2026-05-04T14:30:00').getTime();
+    await hub.handleMessage({ type: 'runTaskNow', payload: { id: created.id } });
+    await vi.waitFor(() => {
+      expect(hub.state().tasks.items.find((t) => t.sourceTaskId === created.id)?.sessionId).toBeTruthy();
+    });
+
+    expect(startedReqs).toHaveLength(2);
+    const afterManualRun = hub.state().tasks.items;
+    expect(afterManualRun).toHaveLength(2);
+    const templateAfterManual = afterManualRun.find((t) => t.id === created.id)!;
+    const manualRun = afterManualRun.find((t) => t.sourceTaskId === created.id)!;
+    expect(templateAfterManual.status).toBe('todo');
+    expect(templateAfterManual.scheduledAt).toBe(new Date('2026-05-05T09:00:00').getTime());
+    expect(manualRun.status).toBe('in_progress');
+    expect(manualRun.id).not.toBe(spawnedRun.id);
+
+    // 验证旧版已落在 done 的周期定时任务在反序列化时自动拆分为「待执行定时计划 + 已完成历史记录」
+    const migrated = parseTaskBoardState({
+      autoRun: true,
+      items: [
+        {
+          id: 'task-legacy-daily',
+          title: '定时代码审查',
+          prompt: '审查代码',
+          status: 'done',
+          projectPath: '/repo/alpha',
+          projectName: 'alpha',
+          backendId: 'dsh',
+          schedule: { kind: 'daily', time: '01:00' },
+          scheduledAt: new Date('2026-05-05T01:00:00').getTime(),
+          lastRunAt: new Date('2026-05-04T14:00:00').getTime(),
+          sessionId: 'ses-old-1',
+          summary: '审查完成',
+          createdAt: 1000,
+          completedAt: 2000,
+        },
+      ],
+    });
+    expect(migrated.items).toHaveLength(2);
+    const migratedTemplate = migrated.items.find((t) => t.id === 'task-legacy-daily')!;
+    const migratedHistory = migrated.items.find((t) => t.sourceTaskId === 'task-legacy-daily')!;
+    expect(migratedTemplate.status).toBe('todo');
+    expect(migratedTemplate.schedule).toEqual({ kind: 'daily', time: '01:00' });
+    expect(migratedTemplate.scheduledAt).toBe(new Date('2026-05-05T01:00:00').getTime());
+    expect(migratedTemplate.sessionId).toBeUndefined();
+    expect(migratedHistory.status).toBe('done');
+    expect(migratedHistory.sessionId).toBe('ses-old-1');
+    expect(migratedHistory.summary).toBe('审查完成');
+    expect(migratedHistory.schedule).toBeUndefined();
+
+    // 单次定时任务（once）仍直接流转自身，不派生多余卡片
+    await hub.handleMessage({ type: 'updateTaskStatus', payload: { id: manualRun.id, status: 'done' } });
+    await hub.handleMessage({
+      type: 'createTask',
+      payload: {
+        title: '一次性发布',
+        prompt: '发布版本',
+        projectPath: '/repo/alpha',
+        backendId: 'dsh',
+        schedule: { kind: 'once', runAt: new Date('2026-05-04T16:00:00').getTime() },
+      },
+    });
+    const onceTask = hub.state().tasks.items.find((t) => t.title === '一次性发布')!;
+    const countBeforeOnce = hub.state().tasks.items.length;
+    await hub.handleMessage({ type: 'runTaskNow', payload: { id: onceTask.id } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hub.state().tasks.items).toHaveLength(countBeforeOnce);
+    expect(hub.state().tasks.items.find((t) => t.id === onceTask.id)?.status).toBe('in_progress');
+    expect(hub.state().tasks.items.find((t) => t.id === onceTask.id)?.scheduledAt).toBeUndefined();
     hub.dispose();
   });
 

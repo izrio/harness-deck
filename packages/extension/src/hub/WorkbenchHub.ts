@@ -116,12 +116,14 @@ import {
   createKanbanTask,
   deleteKanbanTask,
   findDueScheduledTasks,
+  isRecurringScheduledTask,
   markKanbanTaskRead,
   markScheduledTaskTriggered,
   nextQueuedTask,
   parseTaskBoardState,
   reorderKanbanTask,
   setKanbanAutoRun,
+  spawnScheduledTaskRun,
   updateKanbanTask,
   updateKanbanTaskStatus,
 } from './TaskBoardStore.ts';
@@ -1752,7 +1754,9 @@ export class WorkbenchHub {
       }
 
       case 'clearDoneTasks': {
-        const removedIds = this.taskBoard.items.filter((item) => item.status === 'done').map((item) => item.id);
+        const removedIds = this.taskBoard.items
+          .filter((item) => item.status === 'done' && !isRecurringScheduledTask(item))
+          .map((item) => item.id);
         this.taskBoard = clearDoneKanbanTasks(this.taskBoard);
         if (removedIds.length > 0) {
           await this.deleteTaskImages(removedIds);
@@ -1990,28 +1994,50 @@ export class WorkbenchHub {
     if (!target) return;
 
     this.taskDispatching = true;
+    let activeTask = target;
     try {
       const agents = resolveAgentProfiles(this.agentData, this.host.locale());
       const agent: AgentProfile | undefined = target.agentId ? agents.find((a) => a.id === target.agentId) : undefined;
       const fullPrompt = agent ? composeAgentPrompt(agent, target.prompt) : target.prompt;
       const resolvedPermission = normalizeTaskPermissionPreset(target.permissionPreset) ?? agent?.tools.permissionPreset;
 
-      if (target.schedule) {
-        this.taskBoard = markScheduledTaskTriggered(this.taskBoard, target.id, now);
+      let preloadedImages: readonly PromptImage[] | undefined;
+      if (isRecurringScheduledTask(target)) {
+        // 周期定时任务：原定时计划卡片留在「待执行」并推进下次 scheduledAt，派生独立的执行记录卡片进入执行流转
+        const prevIds = new Set(this.taskBoard.items.map((item) => item.id));
+        const spawned = spawnScheduledTaskRun(this.taskBoard, target.id, now);
+        if (!spawned.run) return;
+        this.taskBoard = spawned.board;
+        activeTask = spawned.run;
+        const nextIds = new Set(spawned.board.items.map((item) => item.id));
+        const prunedIds = [...prevIds].filter((id) => !nextIds.has(id));
+        if (prunedIds.length > 0) {
+          void this.deleteTaskImages(prunedIds);
+        }
+        if (target.images?.length) {
+          preloadedImages = await this.loadTaskImages(target.id);
+          if (preloadedImages && preloadedImages.length > 0) {
+            await this.saveTaskImages(activeTask.id, preloadedImages);
+          }
+        }
+      } else {
+        if (target.schedule) {
+          this.taskBoard = markScheduledTaskTriggered(this.taskBoard, target.id, now);
+        }
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'in_progress', now);
       }
-      this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'in_progress', now);
       await this.saveTaskBoard();
       this.pushNow();
 
-      let executionProjectPath = target.projectPath;
-      let resolvedWorktreePath = target.worktreePath;
-      let resolvedWorktreeBranch = target.worktreeBranch;
-      if (target.useWorktree && !resolvedWorktreePath && this.host.prepareTaskWorktree) {
-        const wt = await this.host.prepareTaskWorktree(target.projectPath, target.worktreeBranch);
+      let executionProjectPath = activeTask.projectPath;
+      let resolvedWorktreePath = activeTask.worktreePath;
+      let resolvedWorktreeBranch = activeTask.worktreeBranch;
+      if (activeTask.useWorktree && !resolvedWorktreePath && this.host.prepareTaskWorktree) {
+        const wt = await this.host.prepareTaskWorktree(activeTask.projectPath, activeTask.worktreeBranch);
         resolvedWorktreePath = wt.worktreePath;
         resolvedWorktreeBranch = wt.branch;
         executionProjectPath = wt.worktreePath;
-        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'in_progress', now, {
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, activeTask.id, 'in_progress', now, {
           worktreePath: wt.worktreePath,
           worktreeBranch: wt.branch,
         });
@@ -2021,18 +2047,18 @@ export class WorkbenchHub {
         executionProjectPath = resolvedWorktreePath;
       }
 
-      await this.host.switchProjectAndBackend(executionProjectPath, target.backendId);
-      const taskImages = target.images?.length ? await this.loadTaskImages(target.id) : undefined;
+      await this.host.switchProjectAndBackend(executionProjectPath, activeTask.backendId);
+      const taskImages = preloadedImages ?? (activeTask.images?.length ? await this.loadTaskImages(activeTask.id) : undefined);
       const sessionId = await this.host.startProgrammaticSession({
         prompt: fullPrompt,
         ...(taskImages && taskImages.length > 0 ? { images: taskImages } : {}),
-        title: target.title,
-        ...(target.model
+        title: activeTask.title,
+        ...(activeTask.model
           ? {
               model: {
-                ...(target.provider ? { provider: target.provider } : {}),
-                model: target.model,
-                ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+                ...(activeTask.provider ? { provider: activeTask.provider } : {}),
+                model: activeTask.model,
+                ...(activeTask.reasoningEffort ? { reasoningEffort: activeTask.reasoningEffort } : {}),
               },
             }
           : {}),
@@ -2045,7 +2071,7 @@ export class WorkbenchHub {
           this.host.locale() === 'zh'
             ? '无法创建任务会话，请检查底层代理是否已安装并就绪'
             : 'Failed to start task session; check if the harness backend is installed and ready';
-        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'todo', this.now(), { error: errText });
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, activeTask.id, 'todo', this.now(), { error: errText });
         this.taskBoard = setKanbanAutoRun(this.taskBoard, false);
         await this.saveTaskBoard();
         this.host.post({ type: 'toast', payload: { level: 'error', text: errText } });
@@ -2054,19 +2080,25 @@ export class WorkbenchHub {
       }
 
       if (agent) {
-        this.recordAgentOnSession(target.backendId, sessionId, executionProjectPath, target.title, agent.name);
+        this.recordAgentOnSession(activeTask.backendId, sessionId, executionProjectPath, activeTask.title, agent.name);
       }
-      this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'in_progress', this.now(), {
-        sessionId,
-        ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
-        ...(resolvedWorktreeBranch ? { worktreeBranch: resolvedWorktreeBranch } : {}),
-      });
-      this.activeTaskTracker = { taskId: target.id, sessionId, sawRunning: false };
-      await this.saveTaskBoard();
-      this.pushNow();
+      const latest = this.taskBoard.items.find((t) => t.id === activeTask.id);
+      if (latest) {
+        const nextStatus = latest.status === 'in_progress' ? 'in_progress' : latest.status;
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, activeTask.id, nextStatus, this.now(), {
+          sessionId,
+          ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
+          ...(resolvedWorktreeBranch ? { worktreeBranch: resolvedWorktreeBranch } : {}),
+        });
+        if (nextStatus === 'in_progress') {
+          this.activeTaskTracker = { taskId: activeTask.id, sessionId, sawRunning: false };
+        }
+        await this.saveTaskBoard();
+        this.pushNow();
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'todo', this.now(), { error: msg });
+      this.taskBoard = updateKanbanTaskStatus(this.taskBoard, activeTask.id, 'todo', this.now(), { error: msg });
       this.taskBoard = setKanbanAutoRun(this.taskBoard, false);
       await this.saveTaskBoard();
       this.pushNow();

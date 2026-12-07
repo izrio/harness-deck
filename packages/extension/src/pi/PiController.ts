@@ -38,7 +38,12 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
-import { formatSkillsPromptCatalog, skillsForBackend } from '../extensions/skillService.ts';
+import {
+  discoverWorkspaceSkillsForBackend,
+  formatSkillsPromptCatalog,
+  mergeCommandSkills,
+  skillsForBackend,
+} from '../extensions/skillService.ts';
 import { getLocale, t } from '../i18n.ts';
 import {
   CONTEXT_OPEN,
@@ -145,6 +150,9 @@ export class PiController implements ChatBackendController {
   private readonly sessionModels = new Map<string, PiPreferredModel>();
   private draftMode = 'auto';
   private agentCommands: CommandView[] = [];
+  private workspaceSkills: CommandView[] = [];
+  private catalogSeq = 0;
+  private workspaceSkillsSeq = 0;
   private readonly skillCatalogInjected = new Set<string>();
   private readonly editorContext: EditorContext;
   private readonly tabs: TabsModel;
@@ -186,6 +194,7 @@ export class PiController implements ChatBackendController {
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
   }
 
   private get workbench(): Workbench {
@@ -431,6 +440,7 @@ export class PiController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
 
@@ -444,10 +454,13 @@ export class PiController implements ChatBackendController {
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
+    this.agentCommands = [];
+    this.workspaceSkills = [];
     this.editorContext.clearPinned();
     this.stored = [...(this.options.loadSessions() ?? [])];
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
     if (this.hasRunningSession()) {
       // 有其他标签会话正在运行时绝不强制重启子进程，等运行结束后再对准新目录
       this.pendingWorkspaceRestart = this.linkWorkspacePath !== path;
@@ -646,7 +659,7 @@ export class PiController implements ChatBackendController {
         this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
         return;
       case 'pickFiles': {
-        const picked = await this.options.pickFiles?.();
+        const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
           post: (msg) => this.options.post(msg),
           toast: (level, text) => this.toast(level, text),
@@ -769,13 +782,29 @@ export class PiController implements ChatBackendController {
     }
   }
 
+  private async refreshWorkspaceSkills(): Promise<void> {
+    const seq = ++this.workspaceSkillsSeq;
+    const cwd = this.workspacePath;
+    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'pi').catch(() => []);
+    if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
+    this.workspaceSkills = discovered.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
+    this.scheduleRender();
+  }
+
   private async refreshCatalogs(initialState?: PiRpcState): Promise<void> {
     const link = this.link;
     if (!link) return;
+    const seq = ++this.catalogSeq;
+    const cwd = this.workspacePath;
     const [modelsRes, commandsRes] = await Promise.all([
       link.request<unknown>('get_available_models').catch(() => undefined),
       link.request<unknown>('get_commands').catch(() => undefined),
     ]);
+    if (seq !== this.catalogSeq || cwd !== this.workspacePath) return;
 
     this.modelOptions = parsePiModels(modelsRes);
     if (!this.selectedModel) {
@@ -1307,11 +1336,9 @@ export class PiController implements ChatBackendController {
       ...pluginCommands().map((c) => ({ ...c, source: 'plugin' as const })),
       ...this.agentCommands,
     ];
-    const takenNames = new Set(baseCommands.map((c) => c.name));
     const extraSkills: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'pi')
-      .filter((s) => !takenNames.has(s.name))
       .map((s) => ({ name: s.name, description: s.description, source: 'skill' as const }));
-    const commands: CommandView[] = [...baseCommands, ...extraSkills];
+    const commands: CommandView[] = mergeCommandSkills(baseCommands, this.workspaceSkills, extraSkills);
 
     return {
       sessionKey: sessionId ?? '',

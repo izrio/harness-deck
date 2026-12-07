@@ -2,7 +2,7 @@
  * 右侧栏「浏览器」标签页（BrowserView）：
  * - 基于宿主 CDP 真实 Chromium 实例渲染实时交互画面，零 X-Frame-Options / 跨域限制；
  * - 完整支持地址栏导航、前进/后退/刷新、鼠标点击/拖拽/滚轮、键盘输入、自适应/桌面/移动视口切换、控制台日志面板；
- * - 内置 AI MCP 连接控制面板：实时显示 `harness-browser` MCP 注入状态、CDP/MCP 端点、自定义路径或远程 CDP 附着，
+ * - 内置 AI MCP 连接控制面板：实时显示 `halo-browser` MCP 注入状态、CDP/MCP 端点、自定义路径或远程 CDP 附着，
  *   并在 AI 自动点击或操作页面时显示操作摘要与视口点击高亮环。
  */
 import {
@@ -113,8 +113,8 @@ export default function BrowserView() {
   const [devtoolsOpen, setDevtoolsOpen] = useState(false);
   const [devtoolsTab, setDevtoolsTab] = useState<BrowserDevToolsTab>('console');
   const [devtoolsDock, setDevtoolsDock] = useState<BrowserDevToolsDock>('bottom');
-  const [devtoolsBottomHeight, setDevtoolsBottomHeight] = useState(220);
-  const [devtoolsSideWidth, setDevtoolsSideWidth] = useState(280);
+  const [devtoolsBottomHeight, setDevtoolsBottomHeight] = useState(260);
+  const [devtoolsSideWidth, setDevtoolsSideWidth] = useState(320);
   const [inspectMode, setInspectMode] = useState(false);
   const [hoveredElement, setHoveredElement] = useState<BrowserDomElement | undefined>();
   const [selectedElement, setSelectedElement] = useState<BrowserDomElement | undefined>();
@@ -241,7 +241,7 @@ export default function BrowserView() {
       setHoveredElement(undefined);
       setConsoleObjects({});
       requestedConsoleObjectsRef.current.clear();
-      if (browser.status === 'stopped') {
+      if (browser.status === 'stopped' || browser.status === 'error') {
         latestFrameRef.current = undefined;
         lastAppliedSrcRef.current = '';
         setHasFrame(false);
@@ -255,6 +255,28 @@ export default function BrowserView() {
       requestedConsoleObjectsRef.current.clear();
     }
   }, [browser.consoleLogs.length]);
+
+  // 切换到 Elements 标签（非拾取态）且尚无选中元素时自动拉取 body DOM 树，对标 Chrome DevTools 打开即见 DOM 树
+  useEffect(() => {
+    if (
+      browser.status === 'running' &&
+      !browser.loading &&
+      !remoteReadOnly &&
+      devtoolsOpen &&
+      devtoolsTab === 'elements' &&
+      !inspectMode &&
+      !selectedElement
+    ) {
+      postToHost({ type: 'browserSelectElement', payload: { selector: 'body' } });
+    }
+  }, [browser.status, browser.loading, remoteReadOnly, devtoolsOpen, devtoolsTab, inspectMode, selectedElement]);
+
+  // 浏览器停止或异常退出时清空旧元素快照
+  useEffect(() => {
+    if (browser.status === 'stopped' || browser.status === 'error') {
+      setSelectedElement(undefined);
+    }
+  }, [browser.status]);
 
   const requestConsoleObject = (objectId: string) => {
     if (consoleObjects[objectId] || requestedConsoleObjectsRef.current.has(objectId)) return;
@@ -1006,6 +1028,29 @@ export default function BrowserView() {
         </div>
       </div>
 
+      {/* 页面导航错误提示条（浏览器保持运行，不阻断重新输入地址或重试） */}
+      {isRunning && browser.error ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-red/25 bg-red-tint/70 px-2.5 py-1 text-[11px] text-red"
+          data-testid="browser-nav-error-banner"
+        >
+          <span className="min-w-0 flex-1 truncate font-mono" title={browser.error}>
+            {browser.error}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            disabled={remoteReadOnly}
+            onClick={() => postToHost({ type: 'browserReload', payload: {} })}
+            className="shrink-0 text-red hover:bg-red/10 hover:text-red"
+          >
+            <RefreshIcon className="size-3" />
+            <span>{t('wb.browser.reload')}</span>
+          </Button>
+        </div>
+      ) : null}
+
       {/* AI 操作实时反馈条 */}
       {isRunning && browser.lastAiAction ? (
         <div
@@ -1026,8 +1071,8 @@ export default function BrowserView() {
       {(() => {
         const activeOverlayEl = inspectMode
           ? hoveredElement
-          : devtoolsOpen && highlightSelected && devtoolsTab === 'elements'
-            ? selectedElement
+          : devtoolsOpen && devtoolsTab === 'elements'
+            ? (hoveredElement ?? (highlightSelected ? selectedElement : undefined))
             : undefined;
         const isSideDock = devtoolsDock === 'left' || devtoolsDock === 'right';
         const devtoolsNode = devtoolsOpen ? (

@@ -234,12 +234,15 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(browserBody.className).toContain('flex-row');
     expect(browserBody.className).not.toContain('flex-row-reverse');
 
-    // 切换到网络面板，点击请求并查看响应体
+    // 切换到网络面板，底部停靠时点击请求应在右侧面板展示详情并出现可拖动分隔线
+    fireEvent.click(screen.getByTestId('devtools-dock-bottom'));
     fireEvent.mouseDown(screen.getByTestId('devtools-tab-network'));
     fireEvent.click(screen.getByTestId('devtools-tab-network'));
     const netRow = await screen.findByTestId('devtools-network-row-net-1');
     expect(netRow.textContent).toContain('users');
     fireEvent.click(netRow);
+    expect(screen.getByTestId('devtools-network-body').getAttribute('data-layout')).toBe('horizontal');
+    expect(screen.getByTestId('devtools-network-splitter')).toBeTruthy();
     fireEvent.click(screen.getByTestId('devtools-network-detail-response'));
     expect(posted).toContainEqual({
       type: 'browserGetNetworkBody',
@@ -306,6 +309,31 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(screen.queryByTestId('browser-advanced-panel')).toBeNull();
     fireEvent.click(screen.getByTestId('browser-advanced-toggle'));
     expect(screen.getByTestId('browser-advanced-panel')).toBeTruthy();
+
+    // 运行中发生页面导航错误（如 localhost 端口未启动）时展示顶部错误条并支持点击重试，不退回启动页
+    host({
+      type: 'browserState',
+      payload: {
+        status: 'running',
+        url: 'http://localhost:5173',
+        title: '',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1000,
+        viewportHeight: 600,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        error: 'Navigation failed: net::ERR_CONNECTION_REFUSED',
+        consoleLogs: [],
+      },
+    });
+    const navErrBanner = await screen.findByTestId('browser-nav-error-banner');
+    expect(navErrBanner.textContent).toContain('ERR_CONNECTION_REFUSED');
+    expect(screen.queryByTestId('browser-launch-btn')).toBeNull();
+    posted.length = 0;
+    fireEvent.click(navErrBanner.querySelector('button')!);
+    expect(posted).toContainEqual({ type: 'browserReload', payload: {} });
   });
 
   it('控制台对标 Chrome：过滤（负向与正则）、级别/计数快捷筛选、重复合并、对象懒展开、表格/堆栈/分组、设置与多行 REPL 补全', async () => {
@@ -609,5 +637,197 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       globalThis.requestAnimationFrame = origRaf;
       globalThis.cancelAnimationFrame = origCancelRaf;
     }
+  });
+
+  it('Elements 面板以 Chrome 风格展示可折叠 DOM 树、懒加载子节点、Styles 匹配规则、4 层盒模型与底部面包屑', async () => {
+    host({ type: 'snapshot', payload: baseSnapshot() });
+    render(createElement(App));
+
+    fireEvent.click(screen.getByTestId('toggle-right-panel'));
+    fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
+    await screen.findByTestId('right-panel-browser');
+
+    host({
+      type: 'browserState',
+      payload: {
+        status: 'running',
+        url: 'https://example.com',
+        title: 'Example',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1000,
+        viewportHeight: 600,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        consoleLogs: [],
+      },
+    });
+    host({
+      type: 'browserFrame',
+      payload: { data: 'dGVzdA==', width: 1000, height: 600, timestamp: 2001 },
+    });
+
+    // 打开 DevTools 并切到 Elements 标签：自动拉取 body DOM 树
+    fireEvent.click(screen.getByTestId('browser-console-toggle'));
+    fireEvent.mouseDown(screen.getByTestId('devtools-tab-elements'));
+    fireEvent.click(screen.getByTestId('devtools-tab-elements'));
+    await waitFor(() => {
+      expect(posted).toContainEqual({
+        type: 'browserSelectElement',
+        payload: { selector: 'body' },
+      });
+    });
+
+    // 宿主返回含真实 domTree 与 matchedRules 的选中元素
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'select',
+        element: {
+          tag: 'div',
+          id: 'lg',
+          classes: ['s-p-top'],
+          selector: '#lg',
+          label: 'div#lg.s-p-top',
+          doctype: '<!DOCTYPE html>',
+          rect: { x: 72, y: 0, width: 800, height: 218 },
+          boxModel: { margin: [0, 0, 12, 0], border: [1, 1, 1, 1], padding: [8, 16, 8, 16] },
+          attributes: [
+            { name: 'id', value: 'lg' },
+            { name: 'class', value: 's-p-top' },
+          ],
+          inlineStyle: 'color: rgb(255, 0, 0);',
+          computedStyles: { display: 'block', color: 'rgb(255, 0, 0)' },
+          allComputedStyles: { display: 'block', color: 'rgb(255, 0, 0)', 'z-index': '10' },
+          matchedRules: [
+            {
+              selector: 'element.style',
+              origin: 'inline',
+              declarations: [{ name: 'color', value: 'rgb(255, 0, 0)' }],
+            },
+            {
+              selector: '.s-p-top',
+              source: 'main.css:42',
+              origin: 'regular',
+              declarations: [
+                { name: 'color', value: 'blue', overridden: true },
+                { name: 'display', value: 'block' },
+              ],
+            },
+            {
+              selector: 'body',
+              source: 'main.css:1',
+              origin: 'inherited',
+              inheritedFrom: 'body',
+              declarations: [{ name: 'font-size', value: '14px' }],
+            },
+          ],
+          outerHtml: '<div id="lg" class="s-p-top"><div id="child-box"></div></div>',
+          ancestors: [
+            { label: 'html', selector: 'html' },
+            { label: 'body', selector: 'body' },
+          ],
+          children: [],
+          domTree: {
+            selector: 'html',
+            nodeType: 'element',
+            tag: 'html',
+            childCount: 1,
+            children: [
+              {
+                selector: 'body',
+                nodeType: 'element',
+                tag: 'body',
+                childCount: 1,
+                children: [
+                  {
+                    selector: '#lg',
+                    nodeType: 'element',
+                    tag: 'div',
+                    attributes: [
+                      { name: 'id', value: 'lg' },
+                      { name: 'class', value: 's-p-top' },
+                    ],
+                    childCount: 1,
+                    children: [
+                      {
+                        selector: '#child-box',
+                        nodeType: 'element',
+                        tag: 'div',
+                        attributes: [{ name: 'id', value: 'child-box' }],
+                        childCount: 1,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const tree = await screen.findByTestId('devtools-dom-tree');
+    expect(tree.textContent).toContain('<!DOCTYPE html>');
+    expect(tree.textContent).toContain('id="lg"');
+    expect(tree.textContent).toContain('== $0');
+
+    // 底部面包屑显示完整祖先路径
+    const breadcrumbs = screen.getByTestId('devtools-dom-breadcrumbs');
+    expect(breadcrumbs.textContent).toContain('html');
+    expect(breadcrumbs.textContent).toContain('div#lg.s-p-top');
+
+    // Styles 面板展示 element.style、匹配规则、来源文件与继承区
+    const stylesList = screen.getByTestId('devtools-styles-list');
+    expect(stylesList.textContent).toContain('element.style');
+    expect(stylesList.textContent).toContain('.s-p-top');
+    expect(stylesList.textContent).toContain('main.css:42');
+    expect(stylesList.textContent).toContain('font-size');
+
+    // 点击折叠子节点触发懒加载 browserGetDomChildren，收到 browserDomChildren 后展开渲染
+    fireEvent.click(screen.getByTestId('devtools-dom-toggle-#lg'));
+    fireEvent.click(screen.getByTestId('devtools-dom-toggle-#child-box'));
+    expect(posted).toContainEqual({
+      type: 'browserGetDomChildren',
+      payload: { selector: '#child-box' },
+    });
+    host({
+      type: 'browserDomChildren',
+      payload: {
+        selector: '#child-box',
+        children: [
+          {
+            selector: '#leaf-span',
+            nodeType: 'element',
+            tag: 'span',
+            attributes: [{ name: 'id', value: 'leaf-span' }],
+            inlineText: 'Hello Halo',
+            childCount: 0,
+          },
+        ],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('devtools-dom-tree').textContent).toContain('Hello Halo');
+    });
+
+    // 切换到 Computed 标签：展示标准 4 层盒模型（margin/border/padding/content）
+    fireEvent.mouseDown(screen.getByTestId('devtools-elements-tab-computed'));
+    fireEvent.click(screen.getByTestId('devtools-elements-tab-computed'));
+    const boxModel = await screen.findByTestId('devtools-box-model');
+    expect(boxModel.textContent).toContain('margin');
+    expect(boxModel.textContent).toContain('border');
+    expect(boxModel.textContent).toContain('padding');
+    expect(boxModel.textContent).toContain('800 × 218');
+
+    // DOM 搜索栏提交后发送 browserSearchDom
+    const domSearch = screen.getByTestId('devtools-dom-search');
+    fireEvent.change(domSearch, { target: { value: '#leaf-span' } });
+    fireEvent.submit(domSearch.closest('form')!);
+    expect(posted).toContainEqual({
+      type: 'browserSearchDom',
+      payload: { query: '#leaf-span' },
+    });
   });
 });

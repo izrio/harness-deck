@@ -218,8 +218,21 @@ export function RemoteStorageDialog({
   const kind = selectedKind;
   const isGoogle = kind === 'google-drive' || kind === 'google-cloud-storage';
   const isAuthorizing = auth?.status === 'authorizing';
-  const hasSavedClientId = Boolean(remoteStorages.googleOAuthConfigured || oauthClientId.trim());
+  const savedClientId = remoteStorages.googleClientId?.trim() ?? '';
+  const hasSavedSecret = Boolean(remoteStorages.googleOAuthHasSecret);
+  const hasCompleteSavedOAuth = Boolean(remoteStorages.googleOAuthConfigured && hasSavedSecret);
+  const effectiveClientId = oauthClientId.trim() || savedClientId;
+  const clientIdUnchanged = Boolean(savedClientId) && effectiveClientId === savedClientId;
+  const hasEffectiveSecret = Boolean(oauthClientSecret.trim()) || (hasSavedSecret && clientIdUnchanged);
+  const canStartOAuth = Boolean(effectiveClientId) && hasEffectiveSecret;
+  const hasSavedClientId = Boolean(hasCompleteSavedOAuth || oauthClientId.trim() || savedClientId);
   const canUseGcloud = Boolean(remoteStorages.gcloudAvailable || remoteStorages.gcloudAdcReady);
+
+  useEffect(() => {
+    if (open && auth?.status === 'error' && auth.error && /client_secret|Client Secret/iu.test(auth.error)) {
+      setShowOAuthConfig(true);
+    }
+  }, [open, auth?.status, auth?.error]);
 
   const handleOAuthClientIdChange = (raw: string): void => {
     const parsed = parseGoogleOAuthClientJson(raw);
@@ -231,6 +244,18 @@ export function RemoteStorageDialog({
       return;
     }
     setOauthClientId(raw);
+  };
+
+  const handleOAuthClientSecretChange = (raw: string): void => {
+    const parsed = parseGoogleOAuthClientJson(raw);
+    if (parsed) {
+      setOauthClientId(parsed.clientId);
+      if (parsed.clientSecret) {
+        setOauthClientSecret(parsed.clientSecret);
+      }
+      return;
+    }
+    setOauthClientSecret(raw);
   };
 
   const renderOAuthClientFields = (googleKind: 'google-drive' | 'google-cloud-storage') => (
@@ -261,8 +286,12 @@ export function RemoteStorageDialog({
           size="sm"
           data-testid="remote-storage-oauth-client-secret"
           value={oauthClientSecret}
-          onChange={(e) => setOauthClientSecret(e.target.value)}
-          placeholder={t('storage.auth.clientSecretPlaceholder')}
+          onChange={(e) => handleOAuthClientSecretChange(e.target.value)}
+          placeholder={
+            hasSavedSecret && clientIdUnchanged
+              ? t('storage.auth.clientSecretSavedPlaceholder')
+              : t('storage.auth.clientSecretPlaceholder')
+          }
         />
       </div>
       <p className="m-0 text-[11px] leading-relaxed text-ink-3">{t('storage.auth.clientIdHint')}</p>
@@ -518,13 +547,13 @@ export function RemoteStorageDialog({
                     {/* OAuth Client ID 浏览器直连授权 */}
                     {hasSavedClientId || !canUseGcloud ? (
                       <div className="flex flex-col gap-2.5">
-                        {!remoteStorages.googleOAuthConfigured || showOAuthConfig ? renderOAuthClientFields(kind) : null}
+                        {!hasCompleteSavedOAuth || showOAuthConfig ? renderOAuthClientFields(kind) : null}
 
                         <Button
                           type="button"
                           variant={canUseGcloud ? 'outline' : 'default'}
                           size="default"
-                          disabled={gcsBucketMissing || !hasSavedClientId}
+                          disabled={gcsBucketMissing || !canStartOAuth}
                           data-testid="remote-storage-oauth-btn"
                           onClick={() => startGoogleAuth('oauth')}
                           className="w-full gap-2"
@@ -534,7 +563,7 @@ export function RemoteStorageDialog({
                           <ExternalLinkIcon className="size-3.5 opacity-80" />
                         </Button>
 
-                        {remoteStorages.googleOAuthConfigured ? (
+                        {hasCompleteSavedOAuth ? (
                           <button
                             type="button"
                             onClick={() => setShowOAuthConfig((v) => !v)}
@@ -561,7 +590,7 @@ export function RemoteStorageDialog({
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={gcsBucketMissing || !oauthClientId.trim()}
+                          disabled={gcsBucketMissing || !canStartOAuth}
                           data-testid="remote-storage-oauth-btn"
                           onClick={() => startGoogleAuth('oauth')}
                           className="w-full gap-1.5"
@@ -573,7 +602,7 @@ export function RemoteStorageDialog({
                     ) : null}
 
                     {auth?.status === 'error' && auth.error ? (
-                      <div className="text-[11.5px] leading-4 text-err">{auth.error}</div>
+                      <div className="text-[11.5px] leading-4 text-red">{auth.error}</div>
                     ) : null}
                   </>
                 )}

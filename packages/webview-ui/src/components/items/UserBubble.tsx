@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { splitMentions } from '../../mentions.ts';
+import { collectSkillNames, splitMentions } from '../../mentions.ts';
 import { requestMarkdownPreview, requestPrefill, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { cn } from '../../lib/utils.ts';
@@ -274,16 +274,30 @@ function cappedLineCount(text: string, limit: number): number {
 
 export function UserText({ text }: { text: string }) {
   const t = useT();
-  const parts = useMemo(() => splitMentions(text), [text]);
+  const commands = useView((s) => s.commands);
+  const installedSkills = useView((s) => s.extensions.skills.items);
+  const skillNames = useMemo(() => collectSkillNames(commands, installedSkills), [commands, installedSkills]);
+  const parts = useMemo(() => splitMentions(text, skillNames), [text, skillNames]);
   return (
     <>
-      {parts.map((part, index) =>
-        part.kind === 'text' ? (
-          part.text
-        ) : (
+      {parts.map((part, index) => {
+        if (part.kind === 'text') return part.text;
+        if (part.kind === 'skill') {
+          return (
+            <span
+              key={index}
+              data-token="skill"
+              className="skill-mention mx-0.5 inline-flex items-center rounded-[5px] bg-accent-tint px-1.5 py-px font-medium text-accent-ink shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--accent)_24%,transparent)] align-baseline"
+            >
+              {part.text}
+            </span>
+          );
+        }
+        return (
           <span key={index} className="mx-0.5 inline-flex items-center gap-0.5 align-baseline">
             <button
               type="button"
+              data-token="mention"
               className="mention inline-flex items-center rounded-[5px] bg-inset px-1.5 py-px font-mono text-[0.9em] text-accent-ink shadow-hairline hover:bg-hover"
               onClick={() => postToHost({ type: 'openFile', payload: { path: part.path } })}
               title={t('common.open', part.path)}
@@ -302,8 +316,8 @@ export function UserText({ text }: { text: string }) {
               </button>
             ) : null}
           </span>
-        ),
-      )}
+        );
+      })}
     </>
   );
 }

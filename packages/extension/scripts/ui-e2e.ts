@@ -225,7 +225,7 @@ connection.onStatus((status) => controller.setConnectionStatus(status));
 const NONCE = 'e2e-nonce';
 const harnessHtml = (theme: 'dark' | 'light', origin: string) => `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${origin}; img-src ${origin} data:; font-src ${origin}; script-src 'nonce-${NONCE}' ${origin}">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${NONCE}' ${origin}; img-src ${origin} data:; font-src ${origin}; script-src 'nonce-${NONCE}' ${origin}">
 <link rel="stylesheet" href="/theme-${theme}.css">
 <link rel="stylesheet" href="/index.css">
 <script nonce="${NONCE}">

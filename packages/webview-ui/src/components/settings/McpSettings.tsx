@@ -267,6 +267,19 @@ export function McpSettings() {
   };
 
   const marketRetriedRef = useRef(false);
+  const autoProbedRef = useRef(false);
+
+  useEffect(() => {
+    if (activeTab !== 'installed') {
+      autoProbedRef.current = false;
+      return;
+    }
+    if (autoProbedRef.current) return;
+    const hasUncheckedEnabled = mcp.servers.some((s) => s.enabled && !mcp.statuses?.[s.id]);
+    if (!hasUncheckedEnabled) return;
+    autoProbedRef.current = true;
+    postToHost({ type: 'probeMcpServers', payload: {} });
+  }, [activeTab, mcp.servers, mcp.statuses]);
 
   useEffect(() => {
     if (activeTab !== 'market') {
@@ -494,7 +507,17 @@ export function McpSettings() {
           ) : (
             <div className="flex flex-col gap-4">
               {mcp.servers.map((server) => (
-                <McpServerCard key={server.id} agents={agents} openEdit={openEdit} toggleServerEnabled={toggleServerEnabled} setServerAgents={setServerAgents} deleteServer={deleteServer} server={server} />
+                <McpServerCard
+                  key={server.id}
+                  agents={agents}
+                  openEdit={openEdit}
+                  toggleServerEnabled={toggleServerEnabled}
+                  setServerAgents={setServerAgents}
+                  deleteServer={deleteServer}
+                  onProbe={(id) => postToHost({ type: 'probeMcpServers', payload: { id } })}
+                  status={mcp.statuses?.[server.id]}
+                  server={server}
+                />
               ))}
             </div>
           )}

@@ -20,8 +20,9 @@ import { useT } from '@/i18n';
 import { extractFileTrigger, formatFileMention, type ActiveAtToken } from '../../../mentions.ts';
 import { useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
+import { AttachMenuButton } from '../../AttachMenuButton.tsx';
 import { Completion, type CompletionItem } from '../../Completion.tsx';
-import { AgentIcon, PaperclipIcon, SendIcon } from '../../icons.tsx';
+import { AgentIcon, SendIcon } from '../../icons.tsx';
 
 const SEARCH_DELAY_MS = 60;
 
@@ -214,16 +215,11 @@ export function AgentDelegateDialog({
               />
 
               <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1">
-                <button
-                  type="button"
-                  data-testid={`agent-delegate-attach-${agent.id}`}
-                  aria-label={t('composer.attach')}
-                  title={t('composer.attach')}
-                  onClick={() => postToHost({ type: 'pickTaskFiles', payload: { projectPath } })}
-                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink"
-                >
-                  <PaperclipIcon className="size-4" />
-                </button>
+                <AttachMenuButton
+                  testId={`agent-delegate-attach-${agent.id}`}
+                  menuTestId={`agent-delegate-attach-menu-${agent.id}`}
+                  onPick={(kind) => postToHost({ type: 'pickTaskFiles', payload: { projectPath, kind } })}
+                />
 
                 {projectOptions.length > 0 ? (
                   <div className="min-w-0 flex-[0_1_220px]">

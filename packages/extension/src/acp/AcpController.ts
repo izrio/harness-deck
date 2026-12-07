@@ -42,6 +42,7 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
+import { discoverWorkspaceSkillsForBackend, mergeCommandSkills } from '../extensions/skillService.ts';
 import { getLocale, t } from '../i18n.ts';
 import { isPathInsideProject } from '../projects/ProjectService.ts';
 import {
@@ -103,6 +104,7 @@ export interface StoredSession {
 
 export interface AcpControllerOptions extends ControllerHostOptions {
   readonly workspacePath: string;
+  readonly backendId?: string;
   readonly backendName?: string;
   readonly restartRuntime: () => void;
   readonly loadActiveSessionId: () => string | undefined;
@@ -197,7 +199,7 @@ export class AcpController implements ChatBackendController {
   private stored: StoredSession[];
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private readonly permissions = new Map<string, PendingPermission>();
-  /** 会话级「始终允许」兜底白名单（当 ACP 代理未提供原生 allow_always 选项时生效）。 */
+  /** 会话级「始终允许」白名单（代理未提供原生 allow_always 或未对 MCP/非命令工具生效时在宿主侧自动放行）。 */
   private readonly alwaysAllowedTools = new Map<string, Set<string>>();
   private permissionCounter = 0;
   private queueCounter = 0;
@@ -212,6 +214,8 @@ export class AcpController implements ChatBackendController {
   /** 同一进程里最近收到的选项和命令：切换/新建标签等待 session/new 或 session/load 返回期间沿用，避免反复显示「正在读取模型…」。 */
   private cachedConfigOptions: readonly AcpConfigOption[] = [];
   private cachedCommands: readonly AcpCommand[] = [];
+  private workspaceSkills: CommandView[] = [];
+  private workspaceSkillsSeq = 0;
   /** 通用 ACP 代理下已注入过 `<available_skills>` 目录索引的会话 id。 */
   private readonly skillCatalogInjected = new Set<string>();
   /** 按会话隔离保存的模型/思考档位（特别用于绑定第三方服务商或延迟加载会话）。 */
@@ -264,6 +268,7 @@ export class AcpController implements ChatBackendController {
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
   }
 
   private get workbench(): Workbench {
@@ -544,6 +549,7 @@ export class AcpController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
 
@@ -551,17 +557,37 @@ export class AcpController implements ChatBackendController {
     if (path === this.workspacePath) return;
     // 切换项目与其他标签完全隔离：绝不取消其他运行中会话的权限请求或清空其投影
     this.workspacePath = path;
+    this.cachedCommands = [];
+    this.workspaceSkills = [];
     this.editorContext.clearPinned();
     this.stored = [...(this.options.loadSessions() ?? [])];
     this.creatingDraft = undefined;
     this.draftId = undefined;
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
     if (this.link) {
       void this.refreshList();
       if (this.activeId) void this.load(this.activeId);
       else if (!options?.skipAutoOpen) void this.ensureDraft();
     }
+    this.scheduleRender();
+  }
+
+  private async refreshWorkspaceSkills(): Promise<void> {
+    const seq = ++this.workspaceSkillsSeq;
+    const cwd = this.workspacePath;
+    const discovered = await discoverWorkspaceSkillsForBackend(
+      cwd,
+      this.options.backendId ?? this.options.backendName ?? '',
+      { ...(this.options.backendName ? { backendName: this.options.backendName } : {}) },
+    ).catch(() => []);
+    if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
+    this.workspaceSkills = discovered.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
     this.scheduleRender();
   }
 
@@ -771,7 +797,7 @@ export class AcpController implements ChatBackendController {
       case 'fetchProviderModels':
         return;
       case 'pickFiles': {
-        const picked = await this.options.pickFiles?.();
+        const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
           post: (msg) => this.options.post(msg),
           toast: (level, text) => this.toast(level, text),
@@ -1508,9 +1534,32 @@ export class AcpController implements ChatBackendController {
     return options.find((o) => o.kind === `${prefix}_once`) ?? options.find((o) => o.kind?.startsWith(prefix));
   }
 
-  /** 为同一会话的兜底「始终允许」生成稳定的工具归类键；无法归类时返回 undefined，避免误放行未知工具。 */
+  private rawCommandOf(call: AcpToolCall): string | undefined {
+    const args = (call.rawInput ?? {}) as { command?: unknown; CommandLine?: unknown };
+    const raw = typeof args.command === 'string' ? args.command : typeof args.CommandLine === 'string' ? args.CommandLine : undefined;
+    const trimmed = raw?.trim();
+    return trimmed || undefined;
+  }
+
+  private resolvedToolName(call: AcpToolCall): string | undefined {
+    const direct = call.name?.trim();
+    if (direct) return direct;
+    if (call._meta) {
+      const key = Object.keys(call._meta).find((k) => k === 'toolName' || k.endsWith('/toolName'));
+      const metaName = key ? call._meta[key] : undefined;
+      if (typeof metaName === 'string' && metaName.trim()) return metaName.trim();
+    }
+    const title = call.title?.trim();
+    if (title) {
+      const mcpMatch = /^(?:Run\s+)?(mcp_[a-zA-Z0-9._-]+)(?:\b|$)/u.exec(title);
+      if (mcpMatch?.[1]) return mcpMatch[1];
+    }
+    return undefined;
+  }
+
+  /** 为同一会话的「始终允许」生成稳定的工具归类键；无法归类时返回 undefined，避免误放行未知工具。 */
   private approvalToolKey(call: AcpToolCall): string | undefined {
-    const name = call.name?.trim();
+    const name = this.resolvedToolName(call);
     if (name) return `name:${name}`;
     const kind = call.kind?.trim();
     if (kind && kind !== 'other') return `kind:${kind}`;
@@ -1519,12 +1568,39 @@ export class AcpController implements ChatBackendController {
     return undefined;
   }
 
+  /**
+   * 判断该工具是否适合在宿主侧按 toolKey 记住「始终允许」：
+   * - 代理未提供原生 allow_always 时全量兜底；
+   * - 代理提供原生 allow_always 时，仅对非命令/非文件改动的 MCP 工具在宿主侧缓存
+   *   （防止代理未对 MCP 持久化 allow_always 导致每次重复弹窗），而命令执行、文件改动与内置 fetch/read 等仍交给代理按细粒度规则授权。
+   */
+  private canCacheAlwaysAllow(call: AcpToolCall, hasNativeAlways: boolean): boolean {
+    if (!hasNativeAlways) return true;
+    const name = this.resolvedToolName(call);
+    if (!name?.startsWith('mcp_')) return false;
+    return (
+      call.kind !== 'execute' &&
+      call.kind !== 'edit' &&
+      call.kind !== 'delete' &&
+      call.kind !== 'move' &&
+      this.rawCommandOf(call) === undefined &&
+      this.editTargetForCall(call) === undefined
+    );
+  }
+
   private askPermission(params: unknown): Promise<unknown> {
     const { sessionId, toolCall, options } = (params ?? {}) as { sessionId?: string; toolCall?: AcpToolCall; options?: PendingPermission['options'] };
     if (!sessionId || !toolCall || !options?.length) return Promise.resolve({ outcome: { outcome: 'cancelled' } });
-    // 请求里可能只有 toolCallId 和参数（CodeBuddy）：用已经收到的工具调用补上标题、类型和位置
+    // 请求里可能只有 toolCallId 和参数（CodeBuddy）：用已经收到的工具调用补上标题、类型和位置，避免空字符串覆盖已知字段
     const known = this.projections.get(sessionId)?.toolCall(toolCall.toolCallId);
-    const call: AcpToolCall = known ? { ...known, ...Object.fromEntries(Object.entries(toolCall).filter(([, v]) => v !== undefined && v !== null)) } : toolCall;
+    const patch = Object.fromEntries(
+      Object.entries(toolCall).filter(([, v]) => v !== undefined && v !== null && v !== ''),
+    );
+    const mergedMeta =
+      known?._meta || toolCall._meta ? { ...(known?._meta ?? {}), ...(toolCall._meta ?? {}) } : undefined;
+    const call: AcpToolCall = known
+      ? { ...known, ...patch, ...(mergedMeta ? { _meta: mergedMeta } : {}) }
+      : toolCall;
     const toolKey = this.approvalToolKey(call);
     if (toolKey && this.alwaysAllowedTools.get(sessionId)?.has(toolKey) && this.dirtyTargetsForCall(call).length === 0) {
       const autoOption = options.find((o) => o.kind === 'allow_always') ?? this.pickOption(options, 'allow');
@@ -1560,8 +1636,8 @@ export class AcpController implements ChatBackendController {
     this.permissions.delete(id);
     pending.resolve(option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : { outcome: { outcome: 'cancelled' } });
 
-    // 代理未提供原生 allow_always 时，在宿主侧记住本会话的该工具并自动放行当前队列里同会话同类请求
-    if (decision === 'allowAlways' && !nativeAlways && option) {
+    // 在宿主侧记住本会话的该工具并自动放行当前队列及后续同会话同类请求（覆盖代理不记忆 MCP allow_always 的场景）
+    if (decision === 'allowAlways' && option && this.canCacheAlwaysAllow(pending.toolCall, Boolean(nativeAlways))) {
       const toolKey = this.approvalToolKey(pending.toolCall);
       if (toolKey) {
         let allowed = this.alwaysAllowedTools.get(pending.sessionId);
@@ -1603,12 +1679,11 @@ export class AcpController implements ChatBackendController {
 
   private interactionOf(pending: PendingPermission): PendingInteraction {
     const call = pending.toolCall;
-    const args = (call.rawInput ?? {}) as { command?: unknown; CommandLine?: unknown };
-    const rawCommand = typeof args.command === 'string' ? args.command : typeof args.CommandLine === 'string' ? args.CommandLine : undefined;
+    const rawCommand = this.rawCommandOf(call);
     const path = call.locations?.[0]?.path ?? inputFilePath(call.rawInput);
     const subject =
-      rawCommand && rawCommand.trim()
-        ? { subject: rawCommand.trim(), subjectKind: 'command' as const }
+      rawCommand
+        ? { subject: rawCommand, subjectKind: 'command' as const }
         : path
           ? { subject: displayPath(path, this.workspacePath), subjectKind: 'file' as const }
           : undefined;
@@ -1621,7 +1696,7 @@ export class AcpController implements ChatBackendController {
     return {
       kind: 'approval',
       id: pending.id,
-      toolName: call.name ?? call.kind ?? 'tool',
+      toolName: this.resolvedToolName(call) ?? call.kind ?? 'tool',
       reason: call.title ?? '',
       ...(subject ?? {}),
       previewable: false,
@@ -1831,11 +1906,12 @@ export class AcpController implements ChatBackendController {
         source: c._meta?.type === 'skill' ? ('skill' as const) : ('agent' as const),
       })),
     ];
-    const takenNames = new Set(baseCommands.map((c) => c.name));
-    const extraSkills: CommandView[] = (this.options.skillsContext?.().skills ?? [])
-      .filter((s) => !takenNames.has(s.name))
-      .map((s) => ({ name: s.name, description: s.description, source: 'skill' as const }));
-    const commands: CommandView[] = [...baseCommands, ...extraSkills];
+    const extraSkills: CommandView[] = (this.options.skillsContext?.().skills ?? []).map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
+    const commands: CommandView[] = mergeCommandSkills(baseCommands, this.workspaceSkills, extraSkills);
     return {
       sessionKey: this.activeId ?? '',
       sessions,

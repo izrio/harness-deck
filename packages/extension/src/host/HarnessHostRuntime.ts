@@ -34,12 +34,14 @@ import {
   type CloudEnvironmentStatus,
   type DiscoveredGitSkill,
   type ExtensionsState,
+  type FilePickKind,
   type HostSnapshot,
   type HostToWebview,
   type InstalledSkillView,
   type McpImportCandidate,
   type McpMarketState,
   type McpServerConfig,
+  type McpServerStatusView,
   type NodeEnvState,
   type NotificationPreferences,
   type PreferencesState,
@@ -168,6 +170,7 @@ import { locateClaude } from '../claude/locate.ts';
 import { locateCodebuddy } from '../codebuddy/locate.ts';
 import { locateCodex } from '../codex/locate.ts';
 import { parseMcpConfigFileContent, scanAgentMcpConfigs } from '../extensions/mcpImporter.ts';
+import { probeMcpServer } from '../extensions/mcpProber.ts';
 import {
   backendExtensionsSignature,
   deleteMcpServerSetting,
@@ -444,8 +447,16 @@ export function createHarnessHostRuntime(
   const remoteStorageStore = new RemoteStorageStore(platform.globalState, platform.secrets);
   const remoteStorageAdapters = new Map<string, { readonly signature: string; readonly adapter: RemoteStorageAdapter }>();
   let gcloudProbeCache: GcloudProbeResult | undefined;
+  let googleOAuthHasSecretCache = Boolean(process.env.HALO_GOOGLE_OAUTH_CLIENT_SECRET?.trim());
   let remoteStorageAuthState: RemoteStorageAuthState = { status: 'idle' };
   let activeGoogleAuthHandle: ActiveGoogleAuthHandle | undefined;
+  let googleAuthSeq = 0;
+
+  const refreshGoogleOAuthSecretStatus = async (): Promise<boolean> => {
+    const stored = (await platform.secrets.get(GOOGLE_OAUTH_CLIENT_SECRET_KEY))?.trim();
+    googleOAuthHasSecretCache = Boolean(stored || process.env.HALO_GOOGLE_OAUTH_CLIENT_SECRET?.trim());
+    return googleOAuthHasSecretCache;
+  };
 
   const resolveGoogleOAuthClientId = (): string | undefined => {
     const saved = platform.globalState.get<unknown>(GOOGLE_OAUTH_CLIENT_ID_KEY);
@@ -456,9 +467,11 @@ export function createHarnessHostRuntime(
 
   const buildRemoteStoragesState = (): RemoteStoragesState => {
     const googleClientId = resolveGoogleOAuthClientId();
+    const googleOAuthHasSecret = googleOAuthHasSecretCache;
     return {
       ...remoteStorageStore.toState(),
-      googleOAuthConfigured: Boolean(googleClientId),
+      googleOAuthConfigured: Boolean(googleClientId && googleOAuthHasSecret),
+      googleOAuthHasSecret,
       ...(googleClientId ? { googleClientId } : {}),
       ...(gcloudProbeCache ? { gcloudAvailable: gcloudProbeCache.gcloudAvailable, gcloudAdcReady: gcloudProbeCache.adcReady } : {}),
       ...(remoteStorageAuthState.status !== 'idle' ? { auth: remoteStorageAuthState } : {}),
@@ -1258,8 +1271,8 @@ export function createHarnessHostRuntime(
     post({ type: 'remoteStorageAuthProgress', payload: next });
     pushRemoteStorages();
   };
-  void remoteStorageStore.hydrateSecretPresence().then(() => {
-    if (remoteStorageStore.list().length > 0) {
+  void Promise.all([remoteStorageStore.hydrateSecretPresence(), refreshGoogleOAuthSecretStatus()]).then(([, hasSecret]) => {
+    if (remoteStorageStore.list().length > 0 || hasSecret) {
       pushRemoteStorages();
     }
   });
@@ -1893,30 +1906,90 @@ export function createHarnessHostRuntime(
   let skillMarketSeq = 0;
   let mcpMarket: McpMarketState | undefined;
   let mcpMarketSeq = 0;
+  const mcpStatuses = new Map<string, McpServerStatusView>();
+  const mcpProbeSeq = new Map<string, number>();
 
-  const extensionsState = (): ExtensionsState => ({
-    skills: {
-      items: installedSkills.map((s) => {
-        const busy = skillBusy.get(s.id);
-        return busy ? { ...s, busy } : s;
-      }),
-      ...(skillsInstalling ? { installing: true } : {}),
-      ...(skillsScanning ? { scanning: true } : {}),
-      ...(skillsScanned ? { scanned: skillsScanned } : {}),
-      ...(skillsScanningImport ? { scanningImport: true } : {}),
-      ...(skillImportCandidates !== undefined ? { importCandidates: skillImportCandidates } : {}),
-      ...(skillScannedSources !== undefined ? { scannedSources: skillScannedSources } : {}),
-      ...(skillMarket ? { market: skillMarket } : {}),
-      ...(skillsError ? { error: skillsError } : {}),
-    },
-    mcp: {
-      servers: readMcpServers(),
-      ...(mcpScanningImport ? { scanningImport: true } : {}),
-      ...(mcpImportCandidates !== undefined ? { importCandidates: mcpImportCandidates } : {}),
-      ...(mcpScannedSources !== undefined ? { scannedSources: mcpScannedSources } : {}),
-      ...(mcpMarket ? { market: mcpMarket } : {}),
-    },
-  });
+  const extensionsState = (): ExtensionsState => {
+    const servers = readMcpServers();
+    const validIds = new Set(servers.map((s) => s.id));
+    const statuses: Record<string, McpServerStatusView> = {};
+    for (const [id, status] of mcpStatuses.entries()) {
+      if (validIds.has(id)) statuses[id] = status;
+    }
+    return {
+      skills: {
+        items: installedSkills.map((s) => {
+          const busy = skillBusy.get(s.id);
+          return busy ? { ...s, busy } : s;
+        }),
+        ...(skillsInstalling ? { installing: true } : {}),
+        ...(skillsScanning ? { scanning: true } : {}),
+        ...(skillsScanned ? { scanned: skillsScanned } : {}),
+        ...(skillsScanningImport ? { scanningImport: true } : {}),
+        ...(skillImportCandidates !== undefined ? { importCandidates: skillImportCandidates } : {}),
+        ...(skillScannedSources !== undefined ? { scannedSources: skillScannedSources } : {}),
+        ...(skillMarket ? { market: skillMarket } : {}),
+        ...(skillsError ? { error: skillsError } : {}),
+      },
+      mcp: {
+        servers,
+        ...(Object.keys(statuses).length > 0 ? { statuses } : {}),
+        ...(mcpScanningImport ? { scanningImport: true } : {}),
+        ...(mcpImportCandidates !== undefined ? { importCandidates: mcpImportCandidates } : {}),
+        ...(mcpScannedSources !== undefined ? { scannedSources: mcpScannedSources } : {}),
+        ...(mcpMarket ? { market: mcpMarket } : {}),
+      },
+    };
+  };
+
+  const MCP_PROBE_CONCURRENCY = 4;
+
+  const probeOneMcpServer = async (server: McpServerConfig): Promise<void> => {
+    const seq = (mcpProbeSeq.get(server.id) ?? 0) + 1;
+    mcpProbeSeq.set(server.id, seq);
+    const prev = mcpStatuses.get(server.id);
+    mcpStatuses.set(server.id, {
+      ...(prev?.tools ? { tools: prev.tools } : {}),
+      ...(prev?.serverInfo ? { serverInfo: prev.serverInfo } : {}),
+      status: 'connecting',
+    });
+    pushExtensions();
+    if (server.transport === 'stdio' && !platform.isWorkspaceTrusted()) {
+      if (mcpProbeSeq.get(server.id) !== seq) return;
+      mcpStatuses.set(server.id, {
+        status: 'error',
+        error: t('mcp.probeUntrusted'),
+        checkedAt: Date.now(),
+      });
+      pushExtensions();
+      return;
+    }
+    const fetchImpl = runtimeOptions.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
+    const res = await probeMcpServer(server, {
+      fetchImpl,
+      cwd: workspacePath,
+      env: processEnv(),
+    });
+    if (mcpProbeSeq.get(server.id) !== seq) return;
+    mcpStatuses.set(server.id, res);
+    pushExtensions();
+  };
+
+  const probeMcpServerBatch = (servers: readonly McpServerConfig[]): void => {
+    const queue = servers.filter((s) => s.enabled && mcpStatuses.get(s.id)?.status !== 'connecting');
+    if (queue.length === 0) return;
+    let cursor = 0;
+    const workerCount = Math.min(MCP_PROBE_CONCURRENCY, queue.length);
+    for (let i = 0; i < workerCount; i += 1) {
+      void (async () => {
+        while (cursor < queue.length) {
+          const next = queue[cursor++];
+          if (!next) break;
+          await probeOneMcpServer(next);
+        }
+      })();
+    }
+  };
 
   const pushExtensions = (): void => {
     if (active?.backend.controller.extensionsChanged) {
@@ -2415,14 +2488,16 @@ export function createHarnessHostRuntime(
       openSettings: () => platform.openHostSettings(),
       setAppearance: applyAppearancePatch,
       setPreferences: applyPreferencesPatch,
-      pickFiles: () =>
-        platform.pickOpenDialog({
+      pickFiles: (kind?: FilePickKind) => {
+        const selectFolders = kind === 'folders';
+        return platform.pickOpenDialog({
           canSelectMany: true,
-          canSelectFiles: true,
-          canSelectFolders: true,
+          canSelectFiles: !selectFolders,
+          canSelectFolders: selectFolders,
           defaultPath: managedBackends.get(profile.id)?.workspacePath ?? workspacePath,
-          title: t('files.pickTitle'),
-        }),
+          title: t(selectFolders ? 'files.pickFoldersTitle' : 'files.pickFilesTitle'),
+        });
+      },
       onSessionObserve: (obs) => {
         const entry = managedBackends.get(profile.id);
         if (entry && obs.sessionId) entry.lastObservedSessionId = obs.sessionId;
@@ -4282,12 +4357,14 @@ export function createHarnessHostRuntime(
     }
     if (message.type === 'probeRemoteStorageAuth') {
       void (async () => {
-        gcloudProbeCache = await probeGcloudAuth();
+        const [probe] = await Promise.all([probeGcloudAuth(), refreshGoogleOAuthSecretStatus()]);
+        gcloudProbeCache = probe;
         pushRemoteStorages();
       })();
       return;
     }
     if (message.type === 'cancelRemoteStorageOAuth') {
+      googleAuthSeq += 1;
       activeGoogleAuthHandle?.cancel();
       activeGoogleAuthHandle = undefined;
       setRemoteStorageAuthState({ status: 'idle' });
@@ -4303,11 +4380,15 @@ export function createHarnessHostRuntime(
           return;
         }
 
+        const seq = ++googleAuthSeq;
         activeGoogleAuthHandle?.cancel();
         activeGoogleAuthHandle = undefined;
 
-        let resolvedClientId = clientId?.trim() || resolveGoogleOAuthClientId();
-        let resolvedClientSecret = clientSecret?.trim() || undefined;
+        const previousClientId = resolveGoogleOAuthClientId();
+        const incomingClientId = clientId?.trim();
+        const incomingClientSecret = clientSecret?.trim();
+        const resolvedClientId = incomingClientId || previousClientId;
+        let resolvedClientSecret = incomingClientSecret || undefined;
         if (method === 'oauth') {
           if (!resolvedClientId) {
             const err = t('storage.authClientIdMissing');
@@ -4315,24 +4396,46 @@ export function createHarnessHostRuntime(
             post({ type: 'toast', payload: { level: 'error', text: err } });
             return;
           }
-          if (clientId?.trim()) {
-            await platform.globalState.update(GOOGLE_OAUTH_CLIENT_ID_KEY, resolvedClientId);
+          const clientIdChanged = Boolean(incomingClientId && previousClientId && incomingClientId !== previousClientId);
+          if (clientIdChanged && !incomingClientSecret) {
+            // 更换了新的 Client ID 但未同时填写新的 Client Secret：先直接拦截提示，不破坏此前已保存的旧凭据
+            const err = t('storage.authClientSecretMissing');
+            setRemoteStorageAuthState({ status: 'error', kind, method, error: err });
+            post({ type: 'toast', payload: { level: 'error', text: err } });
+            return;
           }
-          if (clientSecret?.trim()) {
-            await platform.secrets.store(GOOGLE_OAUTH_CLIENT_SECRET_KEY, clientSecret.trim());
+          if (incomingClientSecret) {
+            await platform.secrets.store(GOOGLE_OAUTH_CLIENT_SECRET_KEY, incomingClientSecret);
+            googleOAuthHasSecretCache = true;
           } else {
             resolvedClientSecret =
-              (await platform.secrets.get(GOOGLE_OAUTH_CLIENT_SECRET_KEY)) ||
+              (await platform.secrets.get(GOOGLE_OAUTH_CLIENT_SECRET_KEY))?.trim() ||
               process.env.HALO_GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
               undefined;
+            googleOAuthHasSecretCache = Boolean(resolvedClientSecret);
           }
+          if (seq !== googleAuthSeq) return;
+          if (!resolvedClientSecret) {
+            if (incomingClientId) {
+              await platform.globalState.update(GOOGLE_OAUTH_CLIENT_ID_KEY, resolvedClientId);
+            }
+            const err = t('storage.authClientSecretMissing');
+            setRemoteStorageAuthState({ status: 'error', kind, method, error: err });
+            post({ type: 'toast', payload: { level: 'error', text: err } });
+            return;
+          }
+          if (incomingClientId) {
+            await platform.globalState.update(GOOGLE_OAUTH_CLIENT_ID_KEY, resolvedClientId);
+          }
+          if (seq !== googleAuthSeq) return;
         }
 
         setRemoteStorageAuthState({ status: 'authorizing', kind, method });
 
+        let handle: ActiveGoogleAuthHandle | undefined;
         try {
           const fetchImpl = runtimeOptions.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
-          const handle =
+          handle =
             method === 'oauth'
               ? await startGoogleLoopbackOAuth({
                   kind,
@@ -4343,11 +4446,16 @@ export function createHarnessHostRuntime(
                 })
               : startGcloudAdcAuth({ kind, env: processEnv() });
 
+          if (seq !== googleAuthSeq) {
+            handle.cancel();
+            return;
+          }
           activeGoogleAuthHandle = handle;
           const result = await handle.promise;
-          if (activeGoogleAuthHandle === handle) {
-            activeGoogleAuthHandle = undefined;
+          if (seq !== googleAuthSeq || activeGoogleAuthHandle !== handle) {
+            return;
           }
+          activeGoogleAuthHandle = undefined;
 
           const defaultName =
             kind === 'google-drive'
@@ -4375,6 +4483,10 @@ export function createHarnessHostRuntime(
           });
           post({ type: 'toast', payload: { level: 'info', text: t('storage.authSucceeded', saved.name) } });
         } catch (error) {
+          if (seq !== googleAuthSeq || (handle && activeGoogleAuthHandle !== handle)) {
+            // 已被用户取消或被新一轮授权取代的旧句柄，静默忽略其延迟报错/超时
+            return;
+          }
           activeGoogleAuthHandle = undefined;
           const detail = describeFetchError(error);
           if (detail === 'Authorization cancelled') {
@@ -4732,12 +4844,13 @@ export function createHarnessHostRuntime(
     if (message.type === 'pickTaskFiles') {
       void (async () => {
         const basePath = message.payload.projectPath?.trim() || workspacePath;
+        const selectFolders = message.payload.kind === 'folders';
         const picked = await platform.pickOpenDialog({
           canSelectMany: true,
-          canSelectFiles: true,
-          canSelectFolders: true,
+          canSelectFiles: !selectFolders,
+          canSelectFolders: selectFolders,
           defaultPath: basePath,
-          title: t('files.pickTitle'),
+          title: t(selectFolders ? 'files.pickFoldersTitle' : 'files.pickFilesTitle'),
         });
         if (!picked || picked.length === 0) return;
         const paths = picked.map((rawPath) => {
@@ -6130,9 +6243,16 @@ export function createHarnessHostRuntime(
       void (async () => {
         const next = upsertMcpServerSetting(platform.settings.get<unknown>('mcpServers', []), message.payload);
         await writeSetting(undefined, 'mcpServers', next.length > 0 ? next : undefined);
+        const savedId = normalizeMcpId(message.payload.id?.trim() || message.payload.name);
+        mcpProbeSeq.set(savedId, (mcpProbeSeq.get(savedId) ?? 0) + 1);
+        mcpStatuses.delete(savedId);
         pushExtensions();
         post({ type: 'toast', payload: { level: 'info', text: t('mcp.saved', message.payload.name) } });
         reloadActiveIfExtensionsChanged();
+        const savedServer = readMcpServers().find((s) => s.id === savedId);
+        if (savedServer?.enabled) {
+          void probeOneMcpServer(savedServer);
+        }
       })();
       return;
     }
@@ -6140,8 +6260,16 @@ export function createHarnessHostRuntime(
       void (async () => {
         const next = toggleMcpServerSetting(platform.settings.get<unknown>('mcpServers', []), message.payload);
         await writeSetting(undefined, 'mcpServers', next.length > 0 ? next : undefined);
+        if (message.payload.enabled === false) {
+          mcpProbeSeq.set(message.payload.id, (mcpProbeSeq.get(message.payload.id) ?? 0) + 1);
+          mcpStatuses.delete(message.payload.id);
+        }
         pushExtensions();
         reloadActiveIfExtensionsChanged();
+        if (message.payload.enabled === true) {
+          const target = readMcpServers().find((s) => s.id === message.payload.id);
+          if (target) void probeOneMcpServer(target);
+        }
       })();
       return;
     }
@@ -6151,10 +6279,23 @@ export function createHarnessHostRuntime(
         const oldName = readMcpServers().find((s) => s.id === id)?.name ?? id;
         const next = deleteMcpServerSetting(platform.settings.get<unknown>('mcpServers', []), id);
         await writeSetting(undefined, 'mcpServers', next.length > 0 ? next : undefined);
+        mcpProbeSeq.set(id, (mcpProbeSeq.get(id) ?? 0) + 1);
+        mcpStatuses.delete(id);
         pushExtensions();
         post({ type: 'toast', payload: { level: 'info', text: t('mcp.deleted', oldName) } });
         reloadActiveIfExtensionsChanged();
       })();
+      return;
+    }
+    if (message.type === 'probeMcpServers') {
+      const servers = readMcpServers();
+      const targetId = message.payload.id;
+      if (targetId) {
+        const target = servers.find((s) => s.id === targetId);
+        if (target) void probeOneMcpServer(target);
+      } else {
+        probeMcpServerBatch(servers);
+      }
       return;
     }
     if (message.type === 'scanAgentMcpConfigs') {
@@ -6332,12 +6473,18 @@ export function createHarnessHostRuntime(
         );
         await writeSetting(undefined, 'mcpServers', next.length > 0 ? next : undefined);
         mcpImportCandidates = undefined;
+        const importedIds = new Set(message.payload.servers.map((s) => normalizeMcpId(s.name)));
+        for (const id of importedIds) {
+          mcpProbeSeq.set(id, (mcpProbeSeq.get(id) ?? 0) + 1);
+          mcpStatuses.delete(id);
+        }
         pushExtensions();
         post({
           type: 'toast',
           payload: { level: 'info', text: t('mcp.imported', message.payload.servers.length) },
         });
         reloadActiveIfExtensionsChanged();
+        probeMcpServerBatch(readMcpServers().filter((s) => importedIds.has(s.id)));
       })();
       return;
     }
@@ -7010,7 +7157,11 @@ export function createHarnessHostRuntime(
     if (message.type === 'browserInspectAt') {
       if (!platform.isWorkspaceTrusted()) return;
       void (async () => {
-        const element = await browserManager.inspectAt(message.payload.x, message.payload.y);
+        const element = await browserManager.inspectAt(
+          message.payload.x,
+          message.payload.y,
+          Boolean(message.payload.select),
+        );
         post({
           type: 'browserInspectResult',
           payload: {
@@ -7043,6 +7194,64 @@ export function createHarnessHostRuntime(
           message.payload.property,
           message.payload.value,
         );
+        if (element) {
+          post({
+            type: 'browserInspectResult',
+            payload: { mode: 'select', element },
+          });
+        }
+      })();
+      return;
+    }
+    if (message.type === 'browserGetDomChildren') {
+      if (!platform.isWorkspaceTrusted()) return;
+      void (async () => {
+        const res = await browserManager.getDomChildren(message.payload.selector);
+        post({
+          type: 'browserDomChildren',
+          payload: {
+            selector: message.payload.selector,
+            children: res.children,
+            ...(res.hasMore ? { hasMore: true } : {}),
+          },
+        });
+      })();
+      return;
+    }
+    if (message.type === 'browserHoverElement') {
+      if (!platform.isWorkspaceTrusted()) return;
+      void (async () => {
+        const element = await browserManager.hoverElement(message.payload.selector);
+        post({
+          type: 'browserInspectResult',
+          payload: {
+            mode: 'hover',
+            ...(element ? { element } : {}),
+          },
+        });
+      })();
+      return;
+    }
+    if (message.type === 'browserDeleteElement') {
+      if (!platform.isWorkspaceTrusted()) return;
+      void (async () => {
+        const element = await browserManager.deleteElement(message.payload.selector);
+        if (element) {
+          post({
+            type: 'browserInspectResult',
+            payload: {
+              mode: 'select',
+              element,
+            },
+          });
+        }
+      })();
+      return;
+    }
+    if (message.type === 'browserSearchDom') {
+      if (!platform.isWorkspaceTrusted()) return;
+      void (async () => {
+        const element = await browserManager.searchDom(message.payload.query);
         if (element) {
           post({
             type: 'browserInspectResult',
@@ -7630,6 +7839,7 @@ export function createHarnessHostRuntime(
     setRemoteRelayEnabled: (enabled) => remoteBridge.setRelayEnabled(enabled),
     configureTailscaleServe: (enabled) => remoteBridge.configureTailscaleServe(enabled),
     dispose: async () => {
+      googleAuthSeq += 1;
       activeGoogleAuthHandle?.cancel();
       activeGoogleAuthHandle = undefined;
       cloudProxyBox.connection?.dispose();

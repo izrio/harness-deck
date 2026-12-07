@@ -36,6 +36,32 @@ export function rowIsRunning(row: ThreadRow): boolean {
   });
 }
 
+function isQueuedUserRow(row: ThreadRow): boolean {
+  if (row.grouped) return false;
+  const item = row.items[0];
+  return item?.kind === 'user' && (item.pending === 'queued' || Boolean(item.queue));
+}
+
+function isEmptyStreamingAssistantRow(row: ThreadRow): boolean {
+  if (row.grouped) return false;
+  const item = row.items[0];
+  return item?.kind === 'assistant' && item.streaming && !item.markdown && !item.reasoning;
+}
+
+/**
+ * 会话运行期间，位于对话流末尾（忽略排队中的用户消息与空流式占位）的轨迹行仍可能继续追加工具操作，
+ * 保持其展开与运行态可避免连续工具调用间隙反复折叠抖动；一旦后面已有正文或新行，前面的已完成轨迹即刻收起。
+ */
+export function trailingActiveTraceRowId(rows: readonly ThreadRow[], sessionRunning: boolean): string | undefined {
+  if (!sessionRunning) return undefined;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    if (isQueuedUserRow(row) || isEmptyStreamingAssistantRow(row)) continue;
+    return row.grouped ? row.id : undefined;
+  }
+  return undefined;
+}
+
 export function buildThreadRows(items: readonly Item[]): ThreadRow[] {
   const rows: ThreadRow[] = [];
   let buffer: Item[] = [];

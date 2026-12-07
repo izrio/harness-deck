@@ -105,7 +105,46 @@ export function deriveTaskTitle(
   return 'Untitled Task';
 }
 
-/** 解析持久化的看板数据；宿主重启时把中断的 `in_progress` 任务退回 `todo` 队首以便继续执行。 */
+/** 是否为周期定时计划任务（daily / weekly / interval；不包含单次 once 与派生执行记录）。 */
+export function isRecurringScheduledTask(
+  task: Pick<KanbanTask, 'schedule' | 'sourceTaskId'>,
+): boolean {
+  return Boolean(task.schedule && task.schedule.kind !== 'once' && !task.sourceTaskId);
+}
+
+/** 超过上限时优先保留周期定时计划与进行中任务，先裁剪最老的已完成/普通条目。 */
+function trimKanbanItems(items: readonly KanbanTask[]): KanbanTask[] {
+  if (items.length <= MAX_KANBAN_TASKS) return [...items];
+  const protectedIndices = new Set<number>();
+  items.forEach((item, index) => {
+    if (item.status === 'in_progress' || isRecurringScheduledTask(item)) {
+      protectedIndices.add(index);
+    }
+  });
+  let overflow = items.length - MAX_KANBAN_TASKS;
+  const drop = new Set<number>();
+  for (let i = 0; i < items.length && overflow > 0; i += 1) {
+    if (!protectedIndices.has(i) && items[i]!.status === 'done') {
+      drop.add(i);
+      overflow -= 1;
+    }
+  }
+  for (let i = 0; i < items.length && overflow > 0; i += 1) {
+    if (!protectedIndices.has(i) && !drop.has(i)) {
+      drop.add(i);
+      overflow -= 1;
+    }
+  }
+  for (let i = 0; i < items.length && overflow > 0; i += 1) {
+    if (!drop.has(i)) {
+      drop.add(i);
+      overflow -= 1;
+    }
+  }
+  return items.filter((_, index) => !drop.has(index));
+}
+
+/** 解析持久化的看板数据；宿主重启时把中断的 `in_progress` 任务退回 `todo`，并将旧版留在 `review`/`done` 的周期定时任务拆分为待执行计划与历史执行记录。 */
 export function parseTaskBoardState(raw: unknown): TaskBoardState {
   if (!raw || typeof raw !== 'object') {
     return { items: [], autoRun: true };
@@ -125,7 +164,7 @@ export function parseTaskBoardState(raw: unknown): TaskBoardState {
       const status: TaskColumn = rawStatus === 'in_progress' ? 'todo' : rawStatus;
       const projectPath = normalizeProjectPath(t.projectPath) || t.projectPath;
       const images = sanitizeImageViews(t.images);
-      items.push({
+      const parsed: KanbanTask = {
         id: t.id,
         title: typeof t.title === 'string' && t.title.trim() ? t.title : deriveTaskTitle(t.prompt, undefined, images),
         prompt: t.prompt,
@@ -147,6 +186,7 @@ export function parseTaskBoardState(raw: unknown): TaskBoardState {
         ...(isScheduleFrequency(t.schedule) ? { schedule: t.schedule } : {}),
         ...(typeof t.scheduledAt === 'number' && Number.isFinite(t.scheduledAt) ? { scheduledAt: t.scheduledAt } : {}),
         ...(typeof t.lastRunAt === 'number' && Number.isFinite(t.lastRunAt) ? { lastRunAt: t.lastRunAt } : {}),
+        ...(typeof t.sourceTaskId === 'string' && t.sourceTaskId ? { sourceTaskId: t.sourceTaskId } : {}),
         ...(typeof t.sessionId === 'string' && t.sessionId ? { sessionId: t.sessionId } : {}),
         createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
         ...(typeof t.startedAt === 'number' ? { startedAt: t.startedAt } : {}),
@@ -154,10 +194,49 @@ export function parseTaskBoardState(raw: unknown): TaskBoardState {
         ...(typeof t.summary === 'string' && t.summary ? { summary: t.summary } : {}),
         ...(typeof t.error === 'string' && t.error ? { error: t.error } : {}),
         ...(t.unread ? { unread: true } : {}),
-      });
+      };
+
+      // 兼容旧版单卡片持久化数据：已在 review/done 的周期定时任务自动拆分为「留在待执行的定时计划」+「保留在原列的执行记录」
+      if (isRecurringScheduledTask(parsed) && (parsed.status === 'review' || parsed.status === 'done')) {
+        const {
+          sessionId,
+          summary,
+          startedAt,
+          completedAt,
+          unread,
+          worktreePath,
+          error: _err,
+          ...templateBase
+        } = parsed;
+        items.push({
+          ...templateBase,
+          status: 'todo',
+        });
+        if (sessionId || summary) {
+          const {
+            schedule: _sched,
+            scheduledAt: _schedAt,
+            lastRunAt: _lastRun,
+            ...runBase
+          } = parsed;
+          items.push({
+            ...runBase,
+            id: `${parsed.id}-run`,
+            sourceTaskId: parsed.id,
+            ...(sessionId ? { sessionId } : {}),
+            ...(summary ? { summary } : {}),
+            ...(startedAt !== undefined ? { startedAt } : {}),
+            ...(completedAt !== undefined ? { completedAt } : {}),
+            ...(unread ? { unread: true } : {}),
+            ...(worktreePath ? { worktreePath } : {}),
+          });
+        }
+      } else {
+        items.push(parsed);
+      }
     }
   }
-  return { items: items.slice(0, MAX_KANBAN_TASKS), autoRun };
+  return { items: trimKanbanItems(items), autoRun };
 }
 
 export function createKanbanTask(
@@ -191,7 +270,7 @@ export function createKanbanTask(
   };
   // 新建的待执行任务排在待执行队列末尾，保证按顺序 FIFO 执行
   return {
-    board: { ...board, items: [...board.items, task].slice(-MAX_KANBAN_TASKS) },
+    board: { ...board, items: trimKanbanItems([...board.items, task]) },
     task,
   };
 }
@@ -235,6 +314,7 @@ export function updateKanbanTask(
     ...(schedule ? { schedule } : {}),
     ...(scheduledAt !== undefined ? { scheduledAt } : {}),
     ...(existing.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+    ...(existing.sourceTaskId && !schedule ? { sourceTaskId: existing.sourceTaskId } : {}),
     ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
     createdAt: existing.createdAt,
     ...(existing.startedAt !== undefined ? { startedAt: existing.startedAt } : {}),
@@ -319,7 +399,10 @@ export function deleteKanbanTask(board: TaskBoardState, id: string): TaskBoardSt
 }
 
 export function clearDoneKanbanTasks(board: TaskBoardState): TaskBoardState {
-  return { ...board, items: board.items.filter((item) => item.status !== 'done') };
+  return {
+    ...board,
+    items: board.items.filter((item) => item.status !== 'done' || isRecurringScheduledTask(item)),
+  };
 }
 
 export function setKanbanAutoRun(board: TaskBoardState, autoRun: boolean): TaskBoardState {
@@ -351,10 +434,19 @@ export function nextQueuedTask(board: TaskBoardState, nowMs = Date.now()): Kanba
   );
 }
 
-/** 找出已到触发时间且当前未在运行中的定时任务（支持周期任务在完成后再次到期触发）。 */
+/** 找出已到触发时间且当前未在运行中的定时任务（周期任务若已有派生实例正在运行中则跳过）。 */
 export function findDueScheduledTasks(board: TaskBoardState, nowMs: number): KanbanTask[] {
+  const runningSourceIds = new Set(
+    board.items
+      .filter((item) => item.status === 'in_progress' && item.sourceTaskId)
+      .map((item) => item.sourceTaskId!),
+  );
   return board.items.filter(
-    (item) => item.status !== 'in_progress' && item.scheduledAt !== undefined && item.scheduledAt <= nowMs,
+    (item) =>
+      item.status !== 'in_progress' &&
+      !runningSourceIds.has(item.id) &&
+      item.scheduledAt !== undefined &&
+      item.scheduledAt <= nowMs,
   );
 }
 
@@ -372,5 +464,63 @@ export function markScheduledTaskTriggered(board: TaskBoardState, id: string, no
         ...(nextAt !== undefined ? { scheduledAt: nextAt } : {}),
       };
     }),
+  };
+}
+
+/**
+ * 为周期定时任务派生一条独立的执行记录卡片：
+ * - 原定时计划卡片留在 `todo`（待执行），记录 `lastRunAt` 并推进下一次 `scheduledAt`；
+ * - 新派生的执行记录卡片进入 `in_progress`（无 `schedule` / `scheduledAt`，带 `sourceTaskId`），
+ *   流转至 `review` / `done` 供查看会话与验收，点「清空已完成」不会影响原定时计划。
+ */
+export function spawnScheduledTaskRun(
+  board: TaskBoardState,
+  templateId: string,
+  nowMs: number,
+): {
+  readonly board: TaskBoardState;
+  readonly template?: KanbanTask;
+  readonly run?: KanbanTask;
+} {
+  const template = board.items.find((item) => item.id === templateId);
+  if (!template || !isRecurringScheduledTask(template) || !template.schedule) {
+    return { board };
+  }
+  const nextAt = computeNextRunAt(template.schedule, nowMs);
+  const { scheduledAt: _prevAt, error: _prevErr, unread: _prevUnread, ...templateRest } = template;
+  const updatedTemplate: KanbanTask = {
+    ...templateRest,
+    status: 'todo',
+    lastRunAt: nowMs,
+    ...(nextAt !== undefined ? { scheduledAt: nextAt } : {}),
+  };
+  const run: KanbanTask = {
+    id: `task-${randomUUID().slice(0, 8)}`,
+    title: template.title,
+    prompt: template.prompt,
+    ...(template.images ? { images: template.images } : {}),
+    status: 'in_progress',
+    projectPath: template.projectPath,
+    projectName: template.projectName,
+    backendId: template.backendId,
+    ...(template.provider ? { provider: template.provider } : {}),
+    ...(template.model ? { model: template.model } : {}),
+    ...(template.reasoningEffort ? { reasoningEffort: template.reasoningEffort } : {}),
+    ...(template.agentId ? { agentId: template.agentId } : {}),
+    ...(template.permissionPreset ? { permissionPreset: template.permissionPreset } : {}),
+    ...(template.useWorktree === true ? { useWorktree: true } : {}),
+    ...(template.useWorktree === true && template.worktreeBranch ? { worktreeBranch: template.worktreeBranch } : {}),
+    sourceTaskId: template.id,
+    createdAt: nowMs,
+    startedAt: nowMs,
+  };
+  const nextItems = trimKanbanItems([
+    ...board.items.map((item) => (item.id === template.id ? updatedTemplate : item)),
+    run,
+  ]);
+  return {
+    board: { ...board, items: nextItems },
+    template: updatedTemplate,
+    run,
   };
 }

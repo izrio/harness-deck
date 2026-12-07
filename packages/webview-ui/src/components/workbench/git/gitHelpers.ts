@@ -385,3 +385,24 @@ export function computeCommitGraph(commits: readonly SourceControlCommitView[]):
 
   return { rows, maxLanes };
 }
+
+/** Git 目录树统一缩进参数：每层步进 18px，叶节点（无折叠箭头）额外补齐 20px（14px 箭头 + 6px 间距）使勾选框/图标落于父目录之后。 */
+export const GIT_TREE_BASE_PAD = 6;
+export const GIT_TREE_INDENT_STEP = 18;
+export const GIT_TREE_CHEVRON_OFFSET = 20;
+
+export function gitTreeDirPadLeft(depth: number): number {
+  return GIT_TREE_BASE_PAD + depth * GIT_TREE_INDENT_STEP;
+}
+
+export function gitTreeLeafPadLeft(depth: number): number {
+  return GIT_TREE_BASE_PAD + depth * GIT_TREE_INDENT_STEP + GIT_TREE_CHEVRON_OFFSET;
+}
+
+export function gitTreeGuideLefts(depth: number): readonly number[] {
+  const out: number[] = [];
+  for (let level = 0; level < depth; level += 1) {
+    out.push(GIT_TREE_BASE_PAD + level * GIT_TREE_INDENT_STEP + 7);
+  }
+  return out;
+}

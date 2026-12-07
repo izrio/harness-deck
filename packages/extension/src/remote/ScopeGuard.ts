@@ -55,6 +55,7 @@ const REMOTE_BLOCKED_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'upsertMcpServer',
   'toggleMcpServer',
   'deleteMcpServer',
+  'probeMcpServers',
   'importMcpServers',
   'scanAgentMcpConfigs',
   'pickMcpConfigFile',

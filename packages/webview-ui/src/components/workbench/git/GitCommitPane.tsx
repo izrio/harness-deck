@@ -44,7 +44,15 @@ import {
 } from '../../ui/context-menu.tsx';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Textarea } from '@/components/ui/textarea';
-import { buildChangeDirTree, splitFilePath, STATUS_STYLE, type ChangeDirNode } from './gitHelpers.ts';
+import {
+  buildChangeDirTree,
+  gitTreeDirPadLeft,
+  gitTreeGuideLefts,
+  gitTreeLeafPadLeft,
+  splitFilePath,
+  STATUS_STYLE,
+  type ChangeDirNode,
+} from './gitHelpers.ts';
 
 interface ChangeGroup {
   readonly id: 'conflicted' | 'staged' | 'changes' | 'untracked';
@@ -272,7 +280,8 @@ export function GitCommitPane({
     const active = activeDiffPath === file.path;
     const isConflict = file.status === 'conflicted';
     const checked = !isConflict && isFileChecked(file.path);
-    const padLeft = 8 + depth * 14;
+    const padLeft = inDirTree ? gitTreeLeafPadLeft(depth) : 8;
+    const guideLefts = inDirTree ? gitTreeGuideLefts(depth) : [];
 
     return (
       <ContextMenu key={`${file.staged ? 's' : 'u'}:${file.path}`}>
@@ -281,13 +290,21 @@ export function GitCommitPane({
             data-testid={`changes-file-${normalized}`}
             data-active={active ? 'true' : undefined}
             className={cn(
-              'group mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[12px] transition-colors duration-100 select-none',
+              'group relative mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-control pr-1.5 text-[12px] transition-colors duration-100 select-none',
               active ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.08]' : 'hover:bg-hover/80',
             )}
             style={{ paddingLeft: `${padLeft}px` }}
             title={file.path}
             onClick={() => onOpenDiff(file)}
           >
+            {guideLefts.map((left) => (
+              <span
+                key={left}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 w-px bg-line/55"
+                style={{ left: `${left}px` }}
+              />
+            ))}
             {!remoteReadOnly && !isConflict ? (
               <span className="inline-flex shrink-0 items-center" onClick={(e) => e.stopPropagation()}>
                 <Checkbox
@@ -452,15 +469,25 @@ export function GitCommitPane({
   const renderDirNode = (groupId: string, node: ChangeDirNode, depth: number) => {
     const dirKey = `${groupId}:${node.fullPath}`;
     const collapsed = Boolean(collapsedDirs[dirKey]);
-    const padLeft = 8 + depth * 14;
+    const padLeft = gitTreeDirPadLeft(depth);
+    const guideLefts = gitTreeGuideLefts(depth);
     return (
       <div key={dirKey}>
         <div
-          className="mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
+          data-testid={`changes-dir-${groupId}-${node.fullPath}`}
+          className="relative mx-1.5 flex h-6 cursor-pointer items-center gap-1.5 rounded-control pr-2 text-[11.5px] text-ink-2 transition-colors select-none hover:bg-hover/80 hover:text-ink"
           style={{ paddingLeft: `${padLeft}px` }}
           onClick={() => toggleDir(dirKey)}
           title={node.fullPath}
         >
+          {guideLefts.map((left) => (
+            <span
+              key={left}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 w-px bg-line/55"
+              style={{ left: `${left}px` }}
+            />
+          ))}
           <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink-3">
             {collapsed ? <ChevronRightIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
           </span>

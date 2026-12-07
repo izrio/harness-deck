@@ -87,27 +87,44 @@ describe('思考轨迹卡片', () => {
     expect(container.querySelectorAll('.activity')).toHaveLength(0);
   });
 
-  it('运行期间轨迹行保持展开，整轮操作结束后才收起', () => {
+  it('本轮后续出现正文或下一组操作后，前面已完成分组立即收起；仅末尾活跃分组保持展开', () => {
     const midAnswer: Item = { kind: 'assistant', id: 'm0', markdown: '先处理第一个文件', streaming: false };
     const nextReasoning: Item = { kind: 'assistant', id: 'r2', markdown: '', reasoning: '继续处理', streaming: false };
     const nextEdit: Item = { kind: 'activity', id: 'a3', tool: 'edit', variant: 'edit', label: 'src/b.ts', status: 'running' };
 
-    // 本轮两组轨迹：中间夹着一段有正文的回复，第一组操作已全部完成但整轮还在跑
-    pushItems([prompt, reasoning, edit, run, midAnswer, nextReasoning, nextEdit], true);
+    // 第一组操作全部完成后处于本轮末尾且会话仍在跑：工具间隙保持展开与「执行中」不抖动
+    pushItems([prompt, reasoning, edit, run], true);
     const { container } = render(<Thread />);
+    expect(screen.getByTestId('thinking-trace').getAttribute('data-active')).toBe('true');
+    expect(screen.getByTestId('thinking-trace').textContent).toContain('执行中 · 2 项操作');
+    expect(screen.getByTestId('thinking-toggle').getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelectorAll('.activity')).toHaveLength(2);
 
+    // 后面出现正文与第二组轨迹：第一组立即收起并变为「已执行」，仅第二组保持展开与「执行中」
+    pushItems([prompt, reasoning, edit, run, midAnswer, nextReasoning, nextEdit], true);
     const traces = screen.getAllByTestId('thinking-trace');
+    const toggles = screen.getAllByTestId('thinking-toggle');
     expect(traces).toHaveLength(2);
-    expect(traces[0]!.getAttribute('data-active')).toBe('true');
-    expect(traces[0]!.textContent).toContain('执行中 · 2 项操作');
-    expect(screen.getAllByTestId('thinking-toggle')[0]!.getAttribute('aria-expanded')).toBe('true');
-    expect(container.querySelectorAll('.activity')).toHaveLength(3);
+    expect(traces[0]!.getAttribute('data-active')).toBeNull();
+    expect(traces[0]!.textContent).toContain('已执行 2 项操作');
+    expect(toggles[0]!.getAttribute('aria-expanded')).toBe('false');
+    expect(traces[1]!.getAttribute('data-active')).toBe('true');
+    expect(traces[1]!.textContent).toContain('执行中 · 1 项操作');
+    expect(toggles[1]!.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelectorAll('.activity')).toHaveLength(1);
 
-    // 整轮结束：两组轨迹统一收起
+    // 第二组工具全部完成但仍是末尾且会话仍在跑（后面仅挂排队用户消息）：继续保持展开
+    const queued: Item = { kind: 'user', id: 'u2', text: '排队消息', pending: 'queued' };
+    pushItems([prompt, reasoning, edit, run, midAnswer, nextReasoning, { ...nextEdit, status: 'ok' }, queued], true);
+    expect(screen.getAllByTestId('thinking-toggle')[0]!.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getAllByTestId('thinking-toggle')[1]!.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getAllByTestId('thinking-trace')[1]!.textContent).toContain('执行中 · 1 项操作');
+
+    // 整轮结束：所有轨迹统一收起
     pushItems([prompt, reasoning, edit, run, midAnswer, nextReasoning, { ...nextEdit, status: 'ok' }], false);
     expect(screen.getAllByTestId('thinking-toggle').every((toggle) => toggle.getAttribute('aria-expanded') === 'false')).toBe(true);
     expect(container.querySelectorAll('.activity')).toHaveLength(0);
-    expect(screen.getAllByTestId('thinking-trace')[0]!.textContent).toContain('已执行 2 项操作');
+    expect(screen.getAllByTestId('thinking-trace')[1]!.textContent).toContain('已执行 1 项操作');
   });
 
   it('单条工具操作与有正文的回复不套卡片', () => {

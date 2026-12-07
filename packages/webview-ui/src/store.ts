@@ -10,6 +10,7 @@ import {
   type AppearanceState,
   type BrowserConsoleProperty,
   type BrowserDomElement,
+  type BrowserDomTreeNode,
   type BrowserState,
   type ClientSurface,
   type CommandView,
@@ -83,6 +84,12 @@ export interface BrowserFrameEvent {
 export interface BrowserInspectEvent {
   readonly mode: 'hover' | 'select';
   readonly element?: BrowserDomElement;
+}
+
+export interface BrowserDomChildrenEvent {
+  readonly selector: string;
+  readonly children: readonly BrowserDomTreeNode[];
+  readonly hasMore?: boolean;
 }
 
 export interface BrowserNetworkBodyEvent {
@@ -417,6 +424,7 @@ export function getTerminalBuffer(id: string): string {
 const browserFrameListeners = new Set<(frame: BrowserFrameEvent) => void>();
 let lastBrowserFrame: BrowserFrameEvent | undefined;
 const browserInspectListeners = new Set<(event: BrowserInspectEvent) => void>();
+const browserDomChildrenListeners = new Set<(event: BrowserDomChildrenEvent) => void>();
 const browserNetworkBodyListeners = new Set<(event: BrowserNetworkBodyEvent) => void>();
 const browserClipboardListeners = new Set<(text: string) => void>();
 const browserConsoleObjectListeners = new Set<(event: BrowserConsoleObjectEvent) => void>();
@@ -434,6 +442,11 @@ export function getLastBrowserFrame(): BrowserFrameEvent | undefined {
 export function subscribeBrowserInspect(listener: (event: BrowserInspectEvent) => void): () => void {
   browserInspectListeners.add(listener);
   return () => browserInspectListeners.delete(listener);
+}
+
+export function subscribeBrowserDomChildren(listener: (event: BrowserDomChildrenEvent) => void): () => void {
+  browserDomChildrenListeners.add(listener);
+  return () => browserDomChildrenListeners.delete(listener);
 }
 
 export function subscribeBrowserNetworkBody(listener: (event: BrowserNetworkBodyEvent) => void): () => void {
@@ -1192,6 +1205,9 @@ export function applyHostMessage(message: HostToWebview): void {
       return;
     case 'browserInspectResult':
       for (const listener of browserInspectListeners) listener(message.payload);
+      return;
+    case 'browserDomChildren':
+      for (const listener of browserDomChildrenListeners) listener(message.payload);
       return;
     case 'browserNetworkBody':
       for (const listener of browserNetworkBodyListeners) listener(message.payload);

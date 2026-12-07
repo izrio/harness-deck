@@ -402,15 +402,15 @@ describe('Antigravity 内置 ACP 底层', () => {
       sessionId: 'ses_perm_1',
       toolCall: {
         toolCallId: 'tc_mcp_1',
-        name: 'mcp_harness-browser_browser_screenshot',
+        name: 'mcp_halo-browser_browser_screenshot',
         kind: 'other',
-        title: 'Run mcp_harness-browser_browser_screenshot',
+        title: 'Run mcp_halo-browser_browser_screenshot',
       },
       options: mcpOptions,
     });
     const mcpCard = controller
       .snapshot()
-      .interactions.find((i) => i.kind === 'approval' && i.toolName === 'mcp_harness-browser_browser_screenshot');
+      .interactions.find((i) => i.kind === 'approval' && i.toolName === 'mcp_halo-browser_browser_screenshot');
     expect(mcpCard && mcpCard.kind === 'approval' ? mcpCard.allowAlways : undefined).toBe('始终允许');
     await controller.handle({ type: 'respondApproval', payload: { id: mcpCard!.id, decision: 'allowAlways' } });
     await expect(mcp1).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } });
@@ -419,9 +419,9 @@ describe('Antigravity 内置 ACP 底层', () => {
       sessionId: 'ses_perm_1',
       toolCall: {
         toolCallId: 'tc_mcp_2',
-        name: 'mcp_harness-browser_browser_screenshot',
+        name: 'mcp_halo-browser_browser_screenshot',
         kind: 'other',
-        title: 'Run mcp_harness-browser_browser_screenshot',
+        title: 'Run mcp_halo-browser_browser_screenshot',
       },
       options: mcpOptions,
     });
@@ -431,18 +431,118 @@ describe('Antigravity 内置 ACP 底层', () => {
       sessionId: 'ses_perm_1',
       toolCall: {
         toolCallId: 'tc_mcp_3',
-        name: 'mcp_harness-browser_browser_click',
+        name: 'mcp_halo-browser_browser_click',
         kind: 'other',
-        title: 'Run mcp_harness-browser_browser_click',
+        title: 'Run mcp_halo-browser_browser_click',
       },
       options: mcpOptions,
     });
     expect(
-      controller.snapshot().interactions.some((i) => i.kind === 'approval' && i.toolName === 'mcp_harness-browser_browser_click'),
+      controller.snapshot().interactions.some((i) => i.kind === 'approval' && i.toolName === 'mcp_halo-browser_browser_click'),
+    ).toBe(true);
+
+    // 针对代理原生提供 allow_always 但不记忆 MCP 工具的场景：勾选「始终允许」后，宿主侧仍记住该 MCP 工具并自动放行（兼容仅传 title 缺少 name）
+    const nativeAlwaysOptions = [
+      { optionId: 'allow_once', kind: 'allow_once', name: 'Allow' },
+      { optionId: 'allow_always', kind: 'allow_always', name: 'Always allow' },
+      { optionId: 'reject_once', kind: 'reject_once', name: 'Deny' },
+    ];
+    const mcpStatus1 = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_mcp_status_1',
+        name: 'mcp_halo-browser_browser_status',
+        kind: 'other',
+        title: 'Run mcp_halo-browser_browser_status',
+      },
+      options: nativeAlwaysOptions,
+    });
+    const statusCard = controller
+      .snapshot()
+      .interactions.find((i) => i.kind === 'approval' && i.toolName === 'mcp_halo-browser_browser_status');
+    expect(statusCard).toBeTruthy();
+    await controller.handle({ type: 'respondApproval', payload: { id: statusCard!.id, decision: 'allowAlways' } });
+    await expect(mcpStatus1).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_always' } });
+
+    const mcpStatus2 = await controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_mcp_status_2',
+        kind: 'other',
+        title: 'Run mcp_halo-browser_browser_status',
+      },
+      options: nativeAlwaysOptions,
+    });
+    expect(mcpStatus2).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_always' } });
+
+    // 命令执行类工具带原生 allow_always 时，不按工具名全量放行不同命令（避免放行安全命令后误放行危险命令）
+    const nativeCmd1 = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_native_cmd_1',
+        name: 'run_command',
+        kind: 'execute',
+        title: 'Git status',
+        rawInput: { CommandLine: 'git status' },
+      },
+      options: nativeAlwaysOptions,
+    });
+    const nativeCmdCard = controller
+      .snapshot()
+      .interactions.find((i) => i.kind === 'approval' && i.subject === 'git status');
+    expect(nativeCmdCard).toBeTruthy();
+    await controller.handle({ type: 'respondApproval', payload: { id: nativeCmdCard!.id, decision: 'allowAlways' } });
+    await expect(nativeCmd1).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_always' } });
+
+    const nativeCmd2 = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_native_cmd_2',
+        name: 'run_command',
+        kind: 'execute',
+        title: 'Remove files',
+        rawInput: { CommandLine: 'rm -rf tmp' },
+      },
+      options: nativeAlwaysOptions,
+    });
+    expect(
+      controller.snapshot().interactions.some((i) => i.kind === 'approval' && i.subject === 'rm -rf tmp'),
+    ).toBe(true);
+
+    // 非 MCP 内置工具（如 fetch）带原生 allow_always 时，不在宿主侧按整类缓存，避免跨域名静默放行
+    const nativeFetch1 = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_native_fetch_1',
+        name: 'web_fetch',
+        kind: 'fetch',
+        title: 'Fetch docs.example.com',
+      },
+      options: nativeAlwaysOptions,
+    });
+    const fetchCard = controller
+      .snapshot()
+      .interactions.find((i) => i.kind === 'approval' && i.toolName === 'web_fetch');
+    expect(fetchCard).toBeTruthy();
+    await controller.handle({ type: 'respondApproval', payload: { id: fetchCard!.id, decision: 'allowAlways' } });
+    await expect(nativeFetch1).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_always' } });
+
+    const nativeFetch2 = controller.onAgentRequest('session/request_permission', {
+      sessionId: 'ses_perm_1',
+      toolCall: {
+        toolCallId: 'tc_native_fetch_2',
+        name: 'web_fetch',
+        kind: 'fetch',
+        title: 'Fetch internal.local',
+      },
+      options: nativeAlwaysOptions,
+    });
+    expect(
+      controller.snapshot().interactions.some((i) => i.kind === 'approval' && i.toolName === 'web_fetch'),
     ).toBe(true);
 
     controller.dispose();
-    await Promise.all([cmdPerm, editPerm, otherMcp]);
+    await Promise.all([cmdPerm, editPerm, otherMcp, nativeCmd2, nativeFetch2]);
   });
 
   it('Skills 挂载使用 --add-dir（cli 模式），并能扫描 Antigravity 原生 MCP 配置', async () => {

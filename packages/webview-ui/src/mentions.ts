@@ -2,7 +2,7 @@
  * `@路径` 引用的语法，与 dsh 的 `@deepseek-ai/dsh-file-reference/grammar` 保持一致：
  * `@path` 或 `@"带空格的 path"`；目录以 `/` 结尾；邮箱地址里的 `@` 不算。
  */
-import type { FileCandidate } from '@harness-deck/shared';
+import type { CommandView, FileCandidate } from '@harness-deck/shared';
 
 export interface ActiveAtToken {
   /** 接受补全时要替换掉的整段（含 `@`）。 */
@@ -80,29 +80,78 @@ export function formatFileMention(candidate: FileCandidate, preserveQuote: boole
   return `@"${path}"`;
 }
 
-export type TextPart = { readonly kind: 'text'; readonly text: string } | { readonly kind: 'mention'; readonly text: string; readonly path: string };
+export type TextPart =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'mention'; readonly text: string; readonly path: string }
+  | { readonly kind: 'skill'; readonly text: string; readonly name: string };
 
-/** 把消息正文切成普通文本和 `@` 引用，用于在气泡里显示成可点击的路径。 */
-export function splitMentions(text: string): TextPart[] {
-  if (!text || text.length > MAX_SPLIT_MENTIONS_CHARS || !text.includes('@')) {
+const TRAILING_PUNCTUATION = /[，。、；：！？,.;:!?)）\]】]+$/u;
+
+/** 汇总当前会话与本机已安装的 skill 名称集合（去前导 `/` 并转小写，用于识别 `/skill` 标识）。 */
+export function collectSkillNames(
+  commands: readonly Pick<CommandView, 'name' | 'source'>[],
+  installedSkills?: readonly { readonly name: string }[],
+): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const command of commands) {
+    if (command.source !== 'skill') continue;
+    const normalized = command.name.replace(/^\/+/u, '').trim().toLowerCase();
+    if (normalized) names.add(normalized);
+  }
+  if (installedSkills) {
+    for (const skill of installedSkills) {
+      const normalized = skill.name.replace(/^\/+/u, '').trim().toLowerCase();
+      if (normalized) names.add(normalized);
+    }
+  }
+  return names;
+}
+
+/** 把消息正文切成普通文本、`@` 文件引用与已识别的 `/skill`，保持逐字符无损拼接。 */
+export function splitMentions(text: string, skillNames?: ReadonlySet<string>): TextPart[] {
+  if (!text || text.length > MAX_SPLIT_MENTIONS_CHARS) {
     return text ? [{ kind: 'text', text }] : [];
+  }
+  const hasSkills = Boolean(skillNames && skillNames.size > 0 && text.includes('/'));
+  const hasMentions = text.includes('@');
+  if (!hasSkills && !hasMentions) {
+    return [{ kind: 'text', text }];
   }
   const parts: TextPart[] = [];
   let last = 0;
-  for (const match of text.matchAll(/(^|\s)@(?:"([^"\n]+)"|([^\s"]+))/gu)) {
+  const pattern = hasSkills
+    ? /(^|[\s，。、；：！？,;!?()（）[\]【】「」『』《》〈〉])(?:@(?:"([^"\n]+)"|([^\s"，。、；：！？（）【】「」『』《》〈〉]+))|\/([^\s，。、；：！？,;!?()（）[\]【】「」『』《》〈〉"']+))/gu
+    : /(^|[\s，。、；：！？,;!?()（）[\]【】「」『』《》〈〉])@(?:"([^"\n]+)"|([^\s"，。、；：！？（）【】「」『』《》〈〉]+))/gu;
+  for (const match of text.matchAll(pattern)) {
     const lead = match[1] ?? '';
+    const start = (match.index ?? 0) + lead.length;
     let raw = match[0].slice(lead.length);
-    let path = match[2] ?? match[3] ?? '';
-    if (match[3]) {
+    const quotedPath = match[2];
+    const barePath = match[3];
+    const bareSkill = match[4];
+
+    if (bareSkill !== undefined) {
+      const trimmed = bareSkill.replace(TRAILING_PUNCTUATION, '');
+      const normalized = trimmed.toLowerCase();
+      if (!normalized || !skillNames?.has(normalized)) continue;
+      raw = raw.slice(0, raw.length - (bareSkill.length - trimmed.length));
+      if (start > last) parts.push({ kind: 'text', text: text.slice(last, start) });
+      parts.push({ kind: 'skill', text: raw, name: trimmed });
+      last = start + raw.length;
+      continue;
+    }
+
+    let path = quotedPath ?? barePath ?? '';
+    if (barePath) {
       // 句末的标点不属于路径
-      const trimmed = path.replace(/[，。、；：！？,.;:!?)）\]】]+$/u, '');
+      const trimmed = path.replace(TRAILING_PUNCTUATION, '');
       raw = raw.slice(0, raw.length - (path.length - trimmed.length));
       path = trimmed;
     }
-    if (!path) continue;
-    const start = (match.index ?? 0) + lead.length;
+    const cleanPath = path.replace(/\/$/u, '');
+    if (!cleanPath) continue;
     if (start > last) parts.push({ kind: 'text', text: text.slice(last, start) });
-    parts.push({ kind: 'mention', text: raw, path: path.replace(/\/$/u, '') });
+    parts.push({ kind: 'mention', text: raw, path: cleanPath });
     last = start + raw.length;
   }
   if (last < text.length) parts.push({ kind: 'text', text: text.slice(last) });

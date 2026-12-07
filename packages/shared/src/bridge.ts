@@ -7,6 +7,7 @@ import type {
   AppearanceState,
   BrowserConsoleProperty,
   BrowserDomElement,
+  BrowserDomTreeNode,
   BrowserState,
   ClientSurface,
   CommandView,
@@ -65,6 +66,10 @@ const imageSchema = z.object({
 });
 
 export type PromptImage = z.infer<typeof imageSchema>;
+
+/** 附件选择器目标类型：Windows/Linux 原生对话框不支持同时选择文件与文件夹，需显式区分。 */
+export const filePickKindSchema = z.enum(['files', 'folders']);
+export type FilePickKind = z.infer<typeof filePickKindSchema>;
 
 const diffRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('tool'), callId: z.string().min(1) }),
@@ -464,6 +469,30 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     }),
   }),
   z.object({
+    type: z.literal('browserGetDomChildren'),
+    payload: z.object({
+      selector: z.string().min(1).max(2_048),
+    }),
+  }),
+  z.object({
+    type: z.literal('browserHoverElement'),
+    payload: z.object({
+      selector: z.string().max(2_048).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('browserDeleteElement'),
+    payload: z.object({
+      selector: z.string().min(1).max(2_048),
+    }),
+  }),
+  z.object({
+    type: z.literal('browserSearchDom'),
+    payload: z.object({
+      query: z.string().min(1).max(512),
+    }),
+  }),
+  z.object({
     type: z.literal('browserEvalConsole'),
     payload: z.object({
       expression: z.string().min(1).max(8_192),
@@ -748,8 +777,8 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   }),
   /** 执行项目的验收命令。 */
   z.object({ type: z.literal('runProjectVerify'), payload: z.object({ path: z.string().min(1).max(4_096) }) }),
-  /** 输入框 `+` 菜单：选择文件加入上下文。 */
-  z.object({ type: z.literal('pickFiles'), payload: empty }),
+  /** 输入框附件菜单：选择文件或文件夹加入上下文（`kind` 缺省按 `files` 处理）。 */
+  z.object({ type: z.literal('pickFiles'), payload: z.object({ kind: filePickKindSchema.optional() }) }),
   z.object({
     type: z.literal('openFile'),
     payload: z.object({ path: z.string().min(1), startLine: z.number().int().positive().optional(), endLine: z.number().int().positive().optional() }),
@@ -874,7 +903,10 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('pickTaskFiles'),
-    payload: z.object({ projectPath: z.string().max(4_096).optional() }),
+    payload: z.object({
+      projectPath: z.string().max(4_096).optional(),
+      kind: filePickKindSchema.optional(),
+    }),
   }),
   /** 按需拉取指定运行时的可用模型与权限列表（如新建任务切换运行时时刷新模型列表，不切换当前会话底层）。 */
   z.object({
@@ -995,6 +1027,12 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     }),
   }),
   z.object({ type: z.literal('deleteMcpServer'), payload: z.object({ id: z.string().min(1).max(120) }) }),
+  z.object({
+    type: z.literal('probeMcpServers'),
+    payload: z.object({
+      id: z.string().min(1).max(120).optional(),
+    }),
+  }),
   z.object({ type: z.literal('scanAgentMcpConfigs'), payload: empty }),
   z.object({ type: z.literal('pickMcpConfigFile'), payload: empty }),
   z.object({
@@ -1639,6 +1677,14 @@ export type HostToWebview =
       readonly payload: {
         readonly mode: 'hover' | 'select';
         readonly element?: BrowserDomElement;
+      };
+    }
+  | {
+      readonly type: 'browserDomChildren';
+      readonly payload: {
+        readonly selector: string;
+        readonly children: readonly BrowserDomTreeNode[];
+        readonly hasMore?: boolean;
       };
     }
   | {

@@ -119,6 +119,23 @@ describe('parseWebviewMessage', () => {
       },
     });
     expect(parseWebviewMessage({ type: 'pickFiles', payload: {} })).toEqual({ type: 'pickFiles', payload: {} });
+    expect(parseWebviewMessage({ type: 'pickFiles', payload: { kind: 'files' } })).toEqual({
+      type: 'pickFiles',
+      payload: { kind: 'files' },
+    });
+    expect(parseWebviewMessage({ type: 'pickFiles', payload: { kind: 'folders' } })).toEqual({
+      type: 'pickFiles',
+      payload: { kind: 'folders' },
+    });
+    expect(parseWebviewMessage({ type: 'pickFiles', payload: { kind: 'invalid' } })).toBeUndefined();
+    expect(parseWebviewMessage({ type: 'pickTaskFiles', payload: { projectPath: '/repo', kind: 'files' } })).toEqual({
+      type: 'pickTaskFiles',
+      payload: { projectPath: '/repo', kind: 'files' },
+    });
+    expect(parseWebviewMessage({ type: 'pickTaskFiles', payload: { projectPath: '/repo', kind: 'folders' } })).toEqual({
+      type: 'pickTaskFiles',
+      payload: { projectPath: '/repo', kind: 'folders' },
+    });
     expect(
       parseWebviewMessage({
         type: 'upsertProvider',

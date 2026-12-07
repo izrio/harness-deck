@@ -9,6 +9,7 @@ import type {
   AppearanceState,
   BackendsState,
   ExtensionsState,
+  FilePickKind,
   HostSnapshot,
   HostToWebview,
   McpServerConfig,
@@ -149,8 +150,8 @@ export interface ControllerHostOptions {
     readonly advanced?: Partial<NonNullable<PreferencesState['advanced']>>;
     readonly chatCommands?: PreferencesState['chatCommands'];
   }) => Promise<void>;
-  /** 输入框 `+` 菜单选择磁盘文件加入上下文。 */
-  readonly pickFiles?: () => Promise<readonly string[]>;
+  /** 输入框附件菜单选择磁盘文件或文件夹加入上下文。 */
+  readonly pickFiles?: (kind?: FilePickKind) => Promise<readonly string[]>;
   /** 会话视图每次刷新后通知上层（用于系统通知检测与工作台同步）。 */
   readonly onSessionObserve?: (observation: SessionObservation) => void;
   /** 会话临时 key 替换为真实会话 id 时通知上层（例如 Claude 首条消息 pending key -> session_id）。 */

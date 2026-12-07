@@ -113,7 +113,7 @@ function renderHtml(webview: vscode.Webview, root: vscode.Uri, locale: 'zh' | 'e
   const style = webview.asWebviewUri(vscode.Uri.joinPath(root, 'index.css'));
   const csp = [
     "default-src 'none'",
-    `style-src ${webview.cspSource}`,
+    `style-src 'nonce-${nonce}' ${webview.cspSource}`,
     `img-src ${webview.cspSource} data:`,
     `font-src ${webview.cspSource}`,
     // 入口脚本带 nonce；代码高亮的语言包按需从插件目录加载

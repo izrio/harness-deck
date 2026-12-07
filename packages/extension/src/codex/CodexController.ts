@@ -35,7 +35,12 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
-import { formatSkillsPromptCatalog, skillsForBackend } from '../extensions/skillService.ts';
+import {
+  discoverWorkspaceSkillsForBackend,
+  formatSkillsPromptCatalog,
+  mergeCommandSkills,
+  skillsForBackend,
+} from '../extensions/skillService.ts';
 import { getLocale, t } from '../i18n.ts';
 import { isPathInsideProject } from '../projects/ProjectService.ts';
 import {
@@ -187,6 +192,9 @@ export class CodexController implements ChatBackendController {
   private readonly sessionModels = new Map<string, CodexPreferredModel>();
   private draftMode: CodexPermissionMode = 'workspace-write';
   private agentCommands: CommandView[] = [];
+  private workspaceSkills: CommandView[] = [];
+  private catalogSeq = 0;
+  private workspaceSkillsSeq = 0;
   private readonly skillCatalogInjected = new Set<string>();
   private readonly editorContext: EditorContext;
   private readonly tabs: TabsModel;
@@ -240,6 +248,7 @@ export class CodexController implements ChatBackendController {
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
   }
 
   private get workbench(): Workbench {
@@ -502,6 +511,7 @@ export class CodexController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
 
@@ -509,10 +519,13 @@ export class CodexController implements ChatBackendController {
     if (path === this.workspacePath) return;
     // 切换项目不影响其他标签正在运行的 thread：保留其投影、已恢复状态与待审批交互
     this.workspacePath = path;
+    this.agentCommands = [];
+    this.workspaceSkills = [];
     this.editorContext.clearPinned();
     this.stored = [...(this.options.loadSessions() ?? [])];
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
     if (this.link) {
       void this.refreshCatalogs();
       void this.refreshList();
@@ -690,7 +703,7 @@ export class CodexController implements ChatBackendController {
         this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
         return;
       case 'pickFiles': {
-        const picked = await this.options.pickFiles?.();
+        const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
           post: (msg) => this.options.post(msg),
           toast: (level, text) => this.toast(level, text),
@@ -806,13 +819,30 @@ export class CodexController implements ChatBackendController {
     }
   }
 
+  private async refreshWorkspaceSkills(): Promise<void> {
+    const seq = ++this.workspaceSkillsSeq;
+    const cwd = this.workspacePath;
+    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'codex').catch(() => []);
+    if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
+    this.workspaceSkills = discovered.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
+    this.scheduleRender();
+  }
+
   private async refreshCatalogs(): Promise<void> {
     const link = this.link;
     if (!link) return;
+    const seq = ++this.catalogSeq;
+    const cwd = this.workspacePath;
+    void this.refreshWorkspaceSkills();
     const [modelsRes, skillsRes] = await Promise.all([
       link.request<unknown>('model/list', {}).catch(() => undefined),
-      link.request<unknown>('skills/list', { cwds: [this.workspacePath] }).catch(() => undefined),
+      link.request<unknown>('skills/list', { cwds: [cwd] }).catch(() => undefined),
     ]);
+    if (seq !== this.catalogSeq || cwd !== this.workspacePath) return;
     const parsedModels = parseCodexModels(modelsRes);
     this.modelOptions = parsedModels;
     if (!this.selectedModel && this.modelOptions.length > 0) {
@@ -1338,11 +1368,9 @@ export class CodexController implements ChatBackendController {
       ...pluginCommands().map((c) => ({ ...c, source: 'plugin' as const })),
       ...this.agentCommands,
     ];
-    const takenNames = new Set(baseCommands.map((c) => c.name));
     const extraSkills: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'codex')
-      .filter((s) => !takenNames.has(s.name))
       .map((s) => ({ name: s.name, description: s.description, source: 'skill' as const }));
-    const commands: CommandView[] = [...baseCommands, ...extraSkills];
+    const commands: CommandView[] = mergeCommandSkills(baseCommands, this.workspaceSkills, extraSkills);
 
     return {
       sessionKey: threadId ?? '',

@@ -999,8 +999,33 @@ export interface McpMarketDetail {
   readonly error?: string;
 }
 
+export type McpConnectionStatus = 'idle' | 'connecting' | 'connected' | 'error';
+
+/** MCP 服务器暴露的单个工具摘要信息。 */
+export interface McpToolInfo {
+  readonly name: string;
+  readonly description?: string;
+  /** 工具输入参数的顶层字段名列表（必填字段可带 `*` 标记）。 */
+  readonly inputParams?: readonly string[];
+}
+
+/** 单台 MCP 服务器的实时探测状态与可用工具列表。 */
+export interface McpServerStatusView {
+  readonly status: McpConnectionStatus;
+  readonly tools?: readonly McpToolInfo[];
+  readonly serverInfo?: {
+    readonly name?: string;
+    readonly version?: string;
+  };
+  readonly latencyMs?: number;
+  readonly checkedAt?: number;
+  readonly error?: string;
+}
+
 export interface McpState {
   readonly servers: readonly McpServerConfig[];
+  /** 按 server.id 索引的实时连接状态与工具目录。 */
+  readonly statuses?: Readonly<Record<string, McpServerStatusView>>;
   readonly scanningImport?: boolean;
   readonly importCandidates?: readonly McpImportCandidate[];
   readonly scannedSources?: readonly string[];
@@ -1114,6 +1139,8 @@ export interface KanbanTask {
   readonly schedule?: ScheduleFrequency;
   readonly scheduledAt?: number;
   readonly lastRunAt?: number;
+  /** 由周期定时任务派生出的单次执行记录卡片时，指向原定时计划任务 id。 */
+  readonly sourceTaskId?: string;
   readonly sessionId?: string;
   readonly createdAt: number;
   readonly startedAt?: number;
@@ -1934,6 +1961,35 @@ export interface BrowserDomChildSummary {
   readonly textPreview?: string;
 }
 
+export interface BrowserDomTreeNode {
+  readonly selector: string;
+  readonly nodeType: 'doctype' | 'element' | 'text' | 'comment';
+  readonly tag?: string;
+  readonly label?: string;
+  readonly attributes?: readonly { readonly name: string; readonly value: string }[];
+  readonly text?: string;
+  readonly inlineText?: string;
+  readonly childCount: number;
+  readonly children?: readonly BrowserDomTreeNode[];
+  readonly hasMoreChildren?: boolean;
+}
+
+export interface BrowserCssDeclaration {
+  readonly name: string;
+  readonly value: string;
+  readonly important?: boolean;
+  readonly disabled?: boolean;
+  readonly overridden?: boolean;
+}
+
+export interface BrowserCssRule {
+  readonly selector: string;
+  readonly source?: string;
+  readonly origin: 'inline' | 'regular' | 'user-agent' | 'inherited';
+  readonly inheritedFrom?: string;
+  readonly declarations: readonly BrowserCssDeclaration[];
+}
+
 export interface BrowserDomElement {
   readonly tag: string;
   readonly id?: string;
@@ -1949,10 +2005,14 @@ export interface BrowserDomElement {
   readonly attributes: readonly { readonly name: string; readonly value: string }[];
   readonly inlineStyle: string;
   readonly computedStyles: Readonly<Record<string, string>>;
+  readonly allComputedStyles?: Readonly<Record<string, string>>;
+  readonly matchedRules?: readonly BrowserCssRule[];
   readonly textPreview?: string;
   readonly outerHtml: string;
   readonly ancestors: readonly BrowserDomBreadcrumb[];
   readonly children: readonly BrowserDomChildSummary[];
+  readonly domTree?: BrowserDomTreeNode;
+  readonly doctype?: string;
 }
 
 export interface BrowserNetworkEntry {
@@ -2072,8 +2132,10 @@ export interface RemoteStorageAuthState {
 /** 已配置的远端存储源列表状态。 */
 export interface RemoteStoragesState {
   readonly items: readonly RemoteStorageView[];
-  /** 是否已配置 Google OAuth 桌面端 Client ID（来自本地保存或环境变量）。 */
+  /** 是否已完整配置 Google OAuth 桌面端凭据（同时具备 Client ID 与 Client Secret）。 */
   readonly googleOAuthConfigured?: boolean;
+  /** 本机安全存储或环境变量中是否已保存 Google OAuth Client Secret（明文绝不下发到 Webview）。 */
+  readonly googleOAuthHasSecret?: boolean;
   /** 已保存的 Google OAuth Client ID（非敏感，用于表单回显）。 */
   readonly googleClientId?: string;
   /** 本机是否检测到 gcloud CLI（可零配置拉起官方浏览器授权）。 */

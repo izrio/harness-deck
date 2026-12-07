@@ -728,9 +728,13 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
       },
     });
 
-    // 点击附件按钮请求宿主选文件，并插入返回的 @文件 引用
+    // 点击附件按钮展开文件/文件夹菜单，分别请求宿主选文件或选文件夹，并插入返回的 @引用
     fireEvent.click(screen.getByTestId('task-attach-btn'));
-    expect(posted).toContainEqual({ type: 'pickTaskFiles', payload: { projectPath: '/repo/beta' } });
+    fireEvent.click(screen.getByTestId('task-attach-menu-files'));
+    expect(posted).toContainEqual({ type: 'pickTaskFiles', payload: { projectPath: '/repo/beta', kind: 'files' } });
+    fireEvent.click(screen.getByTestId('task-attach-btn'));
+    fireEvent.click(screen.getByTestId('task-attach-menu-folders'));
+    expect(posted).toContainEqual({ type: 'pickTaskFiles', payload: { projectPath: '/repo/beta', kind: 'folders' } });
     host({ type: 'taskFilesPicked', payload: { paths: ['src/search.ts'] } });
     expect((screen.getByTestId('task-input-prompt') as HTMLTextAreaElement).value).toContain('@src/search.ts');
 

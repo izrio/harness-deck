@@ -66,7 +66,7 @@ import {
 
 export { friendlyError, plainTitle } from './viewHelpers.ts';
 import { getLocale, t } from '../../i18n.ts';
-import { skillsForBackend } from '../../extensions/skillService.ts';
+import { discoverWorkspaceSkillsForBackend, mergeCommandSkills, skillsForBackend } from '../../extensions/skillService.ts';
 
 export interface ChatControllerOptions extends ControllerHostOptions {
   readonly workspacePath: string;
@@ -183,6 +183,9 @@ export class ChatController implements ChatBackendController {
 
   /** 后台标签的 follow 流（会话 id → 流），按切走的先后排列。 */
   private readonly background = new Map<string, SessionStream>();
+  private workspaceSkills: CommandView[] = [];
+  private workspaceSkillsSeq = 0;
+  private commandsSeq = 0;
 
   constructor(private readonly options: ChatControllerOptions) {
     this.workspacePath = options.workspacePath;
@@ -211,6 +214,7 @@ export class ChatController implements ChatBackendController {
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
+    void this.refreshWorkspaceSkills();
   }
 
   private disposeBackground(): void {
@@ -255,7 +259,12 @@ export class ChatController implements ChatBackendController {
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
+    this.dshCommands = [];
+    this.loadingCommands = undefined;
+    this.commandsSeq += 1;
+    this.workspaceSkills = [];
     this.editorContext.clearPinned();
+    void this.refreshWorkspaceSkills();
     if (this.service && this.client) {
       // 就地切换工作区目录：保留后台标签的跟随流与挂起审批，绝不中断其他标签会话
       this.parkStream();
@@ -276,6 +285,19 @@ export class ChatController implements ChatBackendController {
     this.disposeBackground();
     this.tabs.restore(this.activeId);
     this.setClient(this.client);
+  }
+
+  private async refreshWorkspaceSkills(): Promise<void> {
+    const seq = ++this.workspaceSkillsSeq;
+    const cwd = this.workspacePath;
+    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'dsh').catch(() => []);
+    if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
+    this.workspaceSkills = discovered.map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: 'skill' as const,
+    }));
+    this.scheduleRender();
   }
 
   private get workbench(): Workbench {
@@ -480,6 +502,7 @@ export class ChatController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
 
@@ -653,7 +676,7 @@ export class ChatController implements ChatBackendController {
       case 'fetchProviderModels':
         return;
       case 'pickFiles': {
-        const picked = await this.options.pickFiles?.();
+        const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
           post: (msg) => this.options.post(msg),
           toast: (level, text) => this.toast(level, text),
@@ -1200,6 +1223,8 @@ export class ChatController implements ChatBackendController {
     const client = this.service?.client;
     if (!client || this.loadingCommands === sessionId) return;
     this.loadingCommands = sessionId;
+    const seq = ++this.commandsSeq;
+    const cwd = this.workspacePath;
     // 放进 then 里调用：读取失败（包括同步抛错）都不能影响打开会话
     const commands = Promise.resolve().then(() => client.commands(sessionId));
     const skills = Promise.resolve()
@@ -1211,6 +1236,7 @@ export class ChatController implements ChatBackendController {
     void Promise.all([commands, skills])
       .then(
         ([list, skillList]) => {
+          if (seq !== this.commandsSeq || cwd !== this.workspacePath) return;
           const views: CommandView[] = list
             .filter((c) => !HIDDEN_DSH_COMMANDS.has(c.name) && !(PLUGIN_COMMAND_NAMES as readonly string[]).includes(c.name))
             .map((c) => ({ name: c.name, description: c.description ?? '', ...(c.input?.hint ? { hint: c.input.hint } : {}), source: 'agent' as const }));
@@ -1447,10 +1473,9 @@ export class ChatController implements ChatBackendController {
       ...pluginCommands().map((c) => ({ ...c, source: 'plugin' as const })),
       ...this.dshCommands,
     ];
-    const takenNames = new Set(baseCommands.map((c) => c.name));
     const extraSkillCommands: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'dsh')
-      .filter((s) => !takenNames.has(s.name))
       .map((s) => ({ name: s.name, description: s.description, source: 'skill' as const }));
+    const commands = mergeCommandSkills(baseCommands, this.workspaceSkills, extraSkillCommands);
 
     const view: ControllerView = {
       sessionKey: sessionId ?? '',
@@ -1463,7 +1488,7 @@ export class ChatController implements ChatBackendController {
       permissions,
       workspace: { dirtyFiles: this.workbench.dirtyFiles().length },
       context: this.editorContext.state(),
-      commands: [...baseCommands, ...extraSkillCommands],
+      commands,
     };
     return { view, projection, sessionId, service, canLoadChanges: streamLive && !showingStale };
   }

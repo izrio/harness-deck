@@ -133,6 +133,14 @@ describe('GitWorkbench（IDEA 风格 Git 工作台）', () => {
     expect(screen.getByTestId('git-ahead-behind').textContent).toContain('↑2');
     expect(screen.getByTestId('git-ahead-behind').textContent).toContain('↓1');
 
+    // 切换到目录树模式，验证子文件行的缩进（勾选框位置）明显大于父目录图标起点，清晰体现父子层级
+    fireEvent.click(screen.getByTestId('changes-group-toggle'));
+    const srcDirRow = screen.getByTestId('changes-dir-changes-src');
+    const fileRow = screen.getByTestId('changes-file-src/a.ts');
+    const dirPad = Number.parseInt(srcDirRow.style.paddingLeft, 10);
+    const filePad = Number.parseInt(fileRow.style.paddingLeft, 10);
+    expect(filePad).toBeGreaterThanOrEqual(dirPad + 36);
+
     // 取消勾选 src/b.ts，仅提交 src/a.ts
     fireEvent.click(screen.getByTestId('changes-check-src/b.ts'));
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'only commit a' } });

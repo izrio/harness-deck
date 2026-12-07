@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostToWebview, Item, ProviderConfig } from '@harness-deck/shared';
 import { UnattendedRunner } from '../src/hub/UnattendedRunner.ts';
 import { setLocale } from '../src/i18n.ts';
@@ -723,5 +723,86 @@ rl.on('line', (line) => {
     });
 
     controller.dispose();
+  });
+
+  it('refreshCatalogs 调用 skills/referenceCatalog 并按 workspacePath 同步项目技能，切换项目时自动刷新', async () => {
+    const dirA = await mkdtemp(join(tmpdir(), 'zcode-ws-a-'));
+    const dirB = await mkdtemp(join(tmpdir(), 'zcode-ws-b-'));
+    tempDirs.push(dirA, dirB);
+
+    // 项目 B 放一个本地 .zcode/skills 技能
+    const localSkillDir = join(dirB, '.zcode', 'skills', 'deploy-check');
+    await mkdir(localSkillDir, { recursive: true });
+    await writeFile(
+      join(localSkillDir, 'SKILL.md'),
+      '---\nname: deploy-check\ndescription: Verify deploy config\n---\nCheck env.\n',
+      'utf8',
+    );
+
+    const catalogCalls: { method: string; params: Record<string, unknown> }[] = [];
+    const link: ZcodeLink = {
+      async request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+        if (method === 'skills/referenceCatalog' || method === 'skills/list') {
+          catalogCalls.push({ method, params: params ?? {} });
+        }
+        if (method === 'skills/referenceCatalog') {
+          const ws = (params?.workspace as { workspacePath?: string } | undefined)?.workspacePath;
+          if (ws === dirA) {
+            return {
+              authority: 'workspace',
+              skills: [{ id: 'glm:workspace:a', name: 'skill-a', description: 'Skill from project A', scope: 'workspace' }],
+            } as T;
+          }
+          return {
+            authority: 'workspace',
+            skills: [{ id: 'glm:workspace:b', name: 'skill-b', description: 'Skill from project B', scope: 'workspace' }],
+          } as T;
+        }
+        if (method === 'session/list') return { sessions: [] } as T;
+        return {} as T;
+      },
+      notify: () => undefined,
+    };
+
+    const controller = new ZcodeController({
+      workspacePath: dirA,
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      renderDelayMs: 0,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+
+    try {
+      controller.setLink(link);
+      await vi.waitFor(() => {
+        expect(controller.snapshot().commands.some((c) => c.name === 'skill-a' && c.source === 'skill')).toBe(true);
+      });
+      expect(catalogCalls).toContainEqual({
+        method: 'skills/referenceCatalog',
+        params: { workspace: { workspacePath: dirA, workspaceKey: dirA } },
+      });
+
+      // 切换到项目 B：清空项目 A 技能、重新调用 skills/referenceCatalog 并扫描项目 B 的 .zcode/skills
+      controller.setWorkspace(dirB);
+      await vi.waitFor(() => {
+        const names = controller.snapshot().commands.map((c) => c.name);
+        expect(names).toContain('skill-b');
+        expect(names).toContain('deploy-check');
+        expect(names).not.toContain('skill-a');
+      });
+      expect(catalogCalls).toContainEqual({
+        method: 'skills/referenceCatalog',
+        params: { workspace: { workspacePath: dirB, workspaceKey: dirB } },
+      });
+    } finally {
+      controller.dispose();
+    }
   });
 });

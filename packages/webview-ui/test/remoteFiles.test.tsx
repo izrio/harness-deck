@@ -66,6 +66,9 @@ describe('工作区文件面板（本地与远端存储）', () => {
     fireEvent.change(screen.getByTestId('remote-storage-oauth-client-id'), {
       target: { value: 'demo.apps.googleusercontent.com' },
     });
+    fireEvent.change(screen.getByTestId('remote-storage-oauth-client-secret'), {
+      target: { value: 'GOCSPX-demo-secret' },
+    });
     fireEvent.click(screen.getByTestId('remote-storage-oauth-btn'));
     expect(vscode.posted.at(-1)).toEqual({
       type: 'startRemoteStorageOAuth',
@@ -74,6 +77,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
         method: 'oauth',
         bucket: 'halo-files',
         clientId: 'demo.apps.googleusercontent.com',
+        clientSecret: 'GOCSPX-demo-secret',
       },
     });
 
@@ -171,6 +175,51 @@ describe('工作区文件面板（本地与远端存储）', () => {
         method: 'oauth',
         clientId: '12345.apps.googleusercontent.com',
         clientSecret: 'GOCSPX-demo-secret',
+      },
+    });
+  });
+
+  it('仅保存了 Google Client ID 但缺少 Client Secret 时自动展开表单并禁用登录按钮，补填 Secret 后可发起授权', () => {
+    render(<WorkbenchRightPanel />);
+    act(() => {
+      setRightPanelOpen(true);
+      setRightPanelTab('files');
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          remoteStorages: {
+            items: [],
+            googleClientId: 'saved-only-id.apps.googleusercontent.com',
+            googleOAuthConfigured: false,
+            googleOAuthHasSecret: false,
+          },
+        }),
+      });
+    });
+    vscode.posted.length = 0;
+
+    fireEvent.click(screen.getByTestId('right-panel-files-add-storage'));
+    fireEvent.click(screen.getByTestId('remote-storage-card-google-drive'));
+
+    // Client ID 已回显，Client Secret 输入框自动可见，且未填 Secret 前登录按钮禁用
+    expect((screen.getByTestId('remote-storage-oauth-client-id') as HTMLInputElement).value).toBe(
+      'saved-only-id.apps.googleusercontent.com',
+    );
+    const secretInput = screen.getByTestId('remote-storage-oauth-client-secret') as HTMLInputElement;
+    const oauthBtn = screen.getByTestId('remote-storage-oauth-btn') as HTMLButtonElement;
+    expect(oauthBtn.disabled).toBe(true);
+
+    // 补充填写 Client Secret 后按钮启用并携带 clientSecret 发起授权
+    fireEvent.change(secretInput, { target: { value: 'GOCSPX-filled-secret' } });
+    expect(oauthBtn.disabled).toBe(false);
+    fireEvent.click(oauthBtn);
+    expect(vscode.posted.at(-1)).toEqual({
+      type: 'startRemoteStorageOAuth',
+      payload: {
+        kind: 'google-drive',
+        method: 'oauth',
+        clientId: 'saved-only-id.apps.googleusercontent.com',
+        clientSecret: 'GOCSPX-filled-secret',
       },
     });
   });

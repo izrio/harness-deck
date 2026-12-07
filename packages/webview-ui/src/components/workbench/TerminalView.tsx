@@ -15,12 +15,77 @@ import { getTerminalBuffer, subscribeTerminalOutput, useView } from '../../store
 import { postToHost } from '../../vscode.ts';
 import { CloseIcon, PlusIcon, RefreshIcon, TerminalIcon, TrashIcon } from '../icons.tsx';
 
+export function resolveCssColorForXterm(raw: string, fallback: string): string {
+  const value = raw.trim();
+  if (!value) return fallback;
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/iu.test(value) || /^rgba?\(/iu.test(value)) {
+    return value;
+  }
+  if (typeof document === 'undefined') return fallback;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return fallback;
+    ctx.clearRect(0, 0, 1, 1);
+    // 先将 fillStyle 置为透明：Canvas 2D 默认是 #000000，若 value 无效或不被引擎支持，赋值会被静默忽略
+    ctx.fillStyle = 'rgba(0, 0, 0, 0)';
+    ctx.fillStyle = value;
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+    if (!a) return fallback;
+    if (a === 255) {
+      return `#${[r, g, b].map((n) => (n ?? 0).toString(16).padStart(2, '0')).join('')}`;
+    }
+    return `rgba(${r ?? 0}, ${g ?? 0}, ${b ?? 0}, ${Math.round((a / 255) * 1_000) / 1_000})`;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * 为 `@xterm/xterm` DOM 渲染器动态创建的 `<style>` 标签自动注入页面 CSP `nonce`，
+ * 使其在 VS Code Webview 严格 CSP（无 `'unsafe-inline'`）下正常生效（闪烁竖线光标、256 色 ANSI 与选区高亮）。
+ */
+export function createNonceDocumentOverride(): Document | undefined {
+  if (typeof document === 'undefined') return undefined;
+  let nonce = '';
+  for (const script of document.querySelectorAll<HTMLScriptElement>('script[nonce]')) {
+    const candidate = script.nonce || script.getAttribute('nonce') || '';
+    if (candidate) {
+      nonce = candidate;
+      break;
+    }
+  }
+  if (!nonce) return undefined;
+  return new Proxy(document, {
+    get(target, prop) {
+      if (prop === 'createElement') {
+        return (tagName: string, options?: ElementCreationOptions) => {
+          const el = target.createElement(tagName, options);
+          if (tagName.toLowerCase() === 'style') {
+            el.setAttribute('nonce', nonce);
+          }
+          return el;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target);
+    },
+  });
+}
+
 function readXtermTheme(): Record<string, string> {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return { background: '#1b1d24', foreground: '#eef1f7', cursor: '#346bf1' };
   }
   const style = getComputedStyle(document.documentElement);
-  const get = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+  const get = (name: string, fallback: string) =>
+    resolveCssColorForXterm(style.getPropertyValue(name), fallback);
   const dark = document.documentElement.classList.contains('dark');
   return {
     background: get('--canvas', dark ? '#1b1d24' : '#fcfcfc'),
@@ -62,8 +127,12 @@ export default function TerminalView() {
       appearance.codeFontFamily ||
       'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
 
+    const docOverride = createNonceDocumentOverride();
     const xterm = new Terminal({
       cursorBlink: true,
+      cursorStyle: 'bar',
+      cursorWidth: 2,
+      cursorInactiveStyle: 'bar',
       fontSize,
       lineHeight,
       fontFamily,
@@ -71,6 +140,7 @@ export default function TerminalView() {
       convertEol: true,
       theme: readXtermTheme(),
       disableStdin: remoteReadOnly,
+      ...(docOverride ? { documentOverride: docOverride } : {}),
     });
     const fitAddon = new FitAddon();
     xterm.loadAddon(fitAddon);
@@ -115,7 +185,12 @@ export default function TerminalView() {
 
     const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => safeFit()) : undefined;
     ro?.observe(el);
-    requestAnimationFrame(safeFit);
+    requestAnimationFrame(() => {
+      safeFit();
+      if (!remoteReadOnly) {
+        xterm.focus();
+      }
+    });
 
     const themeObserver =
       typeof MutationObserver === 'function'
@@ -267,6 +342,9 @@ export default function TerminalView() {
         ref={containerRef}
         className="min-h-0 flex-1 overflow-hidden p-1.5"
         data-testid="terminal-canvas"
+        onMouseDown={() => {
+          if (!remoteReadOnly) termRef.current?.focus();
+        }}
       />
     </div>
   );
