@@ -12,7 +12,13 @@ let store: typeof import('../src/store.ts');
 const quota: QuotaView = {
   windows: [
     { kind: 'session', label: '', usedPercent: 42, remainingPercent: 58 },
-    { kind: 'weekly', label: '', usedPercent: 76, remainingPercent: 24, resetsAt: Date.now() + 3 * 86_400_000 },
+    {
+      kind: 'weekly',
+      label: '',
+      usedPercent: 76,
+      remainingPercent: 24,
+      resetsAt: Date.now() + 4 * 86_400_000 + 18 * 3_600_000 + 60_000,
+    },
     { kind: 'weeklyModel', label: 'Fable', usedPercent: 91, remainingPercent: 9 },
   ],
   extraUsage: { usedPercent: 18, remainingPercent: 82 },
@@ -94,8 +100,9 @@ describe('订阅用量标识', () => {
     act(() => store.applyHostMessage({ type: 'quotaFetched', payload: { requestId, quota } }));
 
     const badge = screen.getByTestId('usage-badge');
-    expect(badge.textContent).toContain('58%'); // 只取 5 小时窗口，不被每周/单模型窗口拉低
-    // 双圆环：外环周用量（24%），内环 5 小时用量（58%）
+    expect(screen.getByTestId('usage-badge-5h').textContent).toBe('5h58%');
+    expect(screen.getByTestId('usage-badge-7d').textContent).toBe('7d24%');
+    // 独立迷你圆环：7d（24%）与 5h（58%）各自配对展示
     expect(screen.getByTestId('usage-dual-ring')).toBeTruthy();
     expect(screen.getByTestId('usage-ring-outer').getAttribute('data-percent')).toBe('24');
     expect(screen.getByTestId('usage-ring-inner').getAttribute('data-percent')).toBe('58');
@@ -106,20 +113,20 @@ describe('订阅用量标识', () => {
       await vi.advanceTimersByTimeAsync(300);
     });
     const body = screen.getByTestId('usage-popover');
-    expect(screen.getByTestId('usage-ring-legend').textContent).toContain('外环：每周');
-    expect(screen.getByTestId('usage-ring-legend').textContent).toContain('内环：5 小时');
-    expect(body.textContent).toContain('5 小时');
-    expect(body.textContent).toContain('每周');
+    expect(body.textContent).toContain('用量');
+    expect(body.textContent).toContain('5 小时限额');
+    expect(body.textContent).toContain('每周限额');
+    expect(body.textContent).toContain('4 天 18 小时后重置');
     expect(body.textContent).toContain('Fable');
     expect(body.textContent).not.toContain('已用');
-    expect(body.textContent).toContain('剩余 58%');
-    expect(body.textContent).toContain('剩余 24%');
-    expect(body.textContent).toContain('剩余 9%');
+    expect(body.textContent).toContain('58% 剩余');
+    expect(body.textContent).toContain('24% 剩余');
+    expect(body.textContent).toContain('9% 剩余');
     expect(body.textContent).toContain('额外用量');
-    expect(body.textContent).toContain('剩余 82%');
+    expect(body.textContent).toContain('82% 剩余');
 
-    const fills = screen.getAllByTestId('usage-bar-fill').map((el) => (el as HTMLElement).style.width);
-    expect(fills).toEqual(['58%', '24%', '9%']);
+    const rings = screen.getAllByTestId('usage-window-ring').map((el) => el.getAttribute('data-percent'));
+    expect(rings).toEqual(['58', '24', '9', '82']);
 
     fireEvent.pointerLeave(badge);
     await act(async () => {
@@ -147,14 +154,14 @@ describe('订阅用量标识', () => {
     expect(body).toContain('本计费周期 · Pro');
     expect(body).toContain('Gemini 模型');
     expect(body).not.toContain('Gemini 4 Neon · Gemini 3.8 Flash');
-    expect(body).toContain('剩余 96%');
-    expect(body).toContain('剩余 88%');
+    expect(body).toContain('96% 剩余');
+    expect(body).toContain('88% 剩余');
     expect(body).toContain('Claude 与 GPT 模型');
     expect(body).not.toContain('Claude Opus 5.5 · GPT-OSS 120B');
-    expect(body).toContain('剩余 8%');
+    expect(body).toContain('8% 剩余');
     expect(body).toContain('Gemini 4 Argon');
-    expect(body).toContain('剩余 100%');
-    expect(body).toContain('每周 · Fable');
+    expect(body).toContain('100% 剩余');
+    expect(body).toContain('每周限额 · Fable');
     expect(body).not.toContain('已用');
   });
 
@@ -462,15 +469,15 @@ describe('订阅用量标识', () => {
     const badge = screen.getByTestId('usage-badge');
     expect(badge.textContent).toContain('80%');
 
-    // 打开浮层以便观察进度条与数字动画
+    // 打开浮层以便观察圆环进度与数字动画
     fireEvent.pointerEnter(badge);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(300);
     });
-    const fillsBefore = screen.getAllByTestId('usage-bar-fill');
-    expect(fillsBefore[0]!.className).toContain('transition-[width]');
-    expect((fillsBefore[0] as HTMLElement).style.width).toBe('50%');
-    expect((fillsBefore[1] as HTMLElement).style.width).toBe('80%');
+    const ringsBefore = screen.getAllByTestId('usage-window-ring');
+    expect(ringsBefore[0]!.getAttribute('class')).toContain('transition-[stroke-dashoffset,color]');
+    expect(ringsBefore[0]!.getAttribute('data-percent')).toBe('50');
+    expect(ringsBefore[1]!.getAttribute('data-percent')).toBe('80');
 
     // 开始一轮对话（running: false -> true），不触发额度刷新
     vscode.reset();
@@ -493,7 +500,7 @@ describe('订阅用量标识', () => {
     expect(refreshReq).toBeTruthy();
     expect(refreshReq && refreshReq.type === 'fetchQuota' ? refreshReq.payload.force : undefined).toBe(true);
 
-    // 宿主返回更新后的额度：进度条目标宽度立即更新，数字经动画过渡到目标值
+    // 宿主返回更新后的额度：圆环目标百分比立即更新，数字经动画过渡到目标值
     const refreshId = refreshReq && refreshReq.type === 'fetchQuota' ? refreshReq.payload.requestId : -1;
     act(() =>
       store.applyHostMessage({
@@ -511,15 +518,15 @@ describe('订阅用量标识', () => {
       }),
     );
 
-    const fillsAfter = screen.getAllByTestId('usage-bar-fill').map((el) => (el as HTMLElement).style.width);
-    expect(fillsAfter).toEqual(['47%', '71%']);
+    const ringsAfter = screen.getAllByTestId('usage-window-ring').map((el) => el.getAttribute('data-percent'));
+    expect(ringsAfter).toEqual(['47', '71']);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(screen.getByTestId('usage-badge').textContent).toContain('71%');
-    expect(screen.getByTestId('usage-popover').textContent).toContain('剩余 47%');
-    expect(screen.getByTestId('usage-popover').textContent).toContain('剩余 71%');
+    expect(screen.getByTestId('usage-popover').textContent).toContain('47% 剩余');
+    expect(screen.getByTestId('usage-popover').textContent).toContain('71% 剩余');
   });
 
   it('积分模式（如 CodeBuddy）展示积分胶囊与 5 格能量条，悬浮展示主积分卡与资源包明细并支持数值动画', async () => {

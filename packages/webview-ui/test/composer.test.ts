@@ -582,20 +582,30 @@ describe('输入框上方的状态栏', () => {
     const footer = screen.getByTestId('composer-footer');
     expect(footer).toBeTruthy();
 
-    // 1. 切换项目（就地切换 inPlace: true）
+    // 1. 切换项目（就地切换 inPlace: true），触发按钮与下拉面板均宽度自适应且不省略
     const projectBtn = screen.getByTestId('composer-project-trigger');
     expect(projectBtn.textContent).toContain('harness-deck');
+    expect(projectBtn.className).not.toContain('max-w-[');
+    expect(projectBtn.querySelector('.truncate')).toBeNull();
     fireEvent.click(projectBtn);
+    const projectPopover = screen.getByTestId('composer-project-popover');
+    expect(projectPopover.className).toContain('w-max');
+    expect(projectPopover.querySelector('.truncate')).toBeNull();
     fireEvent.click(screen.getByTestId('composer-project-item-other-app'));
     expect(posted.at(-1)).toEqual({
       type: 'openProject',
       payload: { path: '/repo/other-app', inPlace: true },
     });
 
-    // 2. 切换分支与新建分支
+    // 2. 切换分支与新建分支，触发按钮与下拉面板均宽度自适应且不省略
     const branchBtn = screen.getByTestId('composer-branch-trigger');
     expect(branchBtn.textContent).toContain('main');
+    expect(branchBtn.className).not.toContain('max-w-[');
+    expect(branchBtn.querySelector('.truncate')).toBeNull();
     fireEvent.click(branchBtn);
+    const branchPopover = screen.getByTestId('composer-branch-popover');
+    expect(branchPopover.className).toContain('w-max');
+    expect(branchPopover.querySelector('.truncate')).toBeNull();
     fireEvent.click(screen.getByTestId('composer-branch-item-feat/composer-footer'));
     expect(posted.at(-1)).toEqual({
       type: 'sourceControlCheckoutBranch',

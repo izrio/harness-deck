@@ -42,6 +42,7 @@ export class ZcodeSessionProjection {
   version = 0;
   title?: string;
   mode?: string;
+  planEnabled?: boolean;
   todos?: readonly Todo[];
   goal?: SessionHeader['goal'];
   usage?: { readonly used: number; readonly size: number };
@@ -103,6 +104,7 @@ export class ZcodeSessionProjection {
     this.toolIndex.clear();
     this.tools.clear();
     this.runningSince = undefined;
+    this.planEnabled = undefined;
     this.todos = undefined;
     this.goal = undefined;
     this.usage = undefined;
@@ -217,6 +219,19 @@ export class ZcodeSessionProjection {
         if (todos) this.todos = todos;
         const goal = extractGoalFromTool(call);
         if (goal) this.goal = goal;
+        if (call.status === 'ok') {
+          const canon = canonicalTool(call.toolName);
+          if (canon === 'enter_plan_mode') {
+            this.planEnabled = true;
+          } else if (canon === 'exit_plan_mode') {
+            this.planEnabled = false;
+          }
+          if (call.output && typeof call.output === 'object') {
+            const out = call.output as { mode?: unknown; planEnabled?: unknown };
+            if (typeof out.planEnabled === 'boolean') this.planEnabled = out.planEnabled;
+            if (typeof out.mode === 'string' && out.mode) this.mode = out.mode;
+          }
+        }
         this.upsertTool(call);
         break;
       }
@@ -366,7 +381,10 @@ export class ZcodeSessionProjection {
       this.title = rawTitle.trim();
     }
     const settings = meta.settings && typeof meta.settings === 'object' ? (meta.settings as Record<string, unknown>) : undefined;
-    const modeObj = settings?.mode && typeof settings.mode === 'object' ? (settings.mode as { current?: unknown }) : undefined;
+    const modeObj =
+      settings?.mode && typeof settings.mode === 'object'
+        ? (settings.mode as { current?: unknown; planEnabled?: unknown })
+        : undefined;
     const nextMode =
       typeof meta.mode === 'string'
         ? meta.mode
@@ -380,6 +398,23 @@ export class ZcodeSessionProjection {
                 ? modeObj.current
                 : undefined;
     if (nextMode) this.mode = nextMode;
+    const rawPlanEnabled =
+      typeof meta.planEnabled === 'boolean'
+        ? meta.planEnabled
+        : typeof proj?.planEnabled === 'boolean'
+          ? proj.planEnabled
+          : typeof sess?.planEnabled === 'boolean'
+            ? sess.planEnabled
+            : typeof settings?.planEnabled === 'boolean'
+              ? settings.planEnabled
+              : typeof modeObj?.planEnabled === 'boolean'
+                ? modeObj.planEnabled
+                : undefined;
+    if (rawPlanEnabled !== undefined) {
+      this.planEnabled = rawPlanEnabled;
+    } else if (nextMode === 'plan') {
+      this.planEnabled = true;
+    }
 
     const usageObj =
       meta.usage && typeof meta.usage === 'object'

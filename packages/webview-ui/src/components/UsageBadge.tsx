@@ -188,15 +188,28 @@ function windowTitle(w: QuotaWindowView, t: ReturnType<typeof useT>): string {
   return t('usage.weeklyModel', pool || t('usage.modelFallback'));
 }
 
-function resetLabel(resetsAt: number | undefined, t: ReturnType<typeof useT>): string | undefined {
+function resetText(resetsAt: number | undefined, t: ReturnType<typeof useT>): string | undefined {
   if (!resetsAt) return undefined;
   const diff = resetsAt - Date.now();
   if (diff <= 0) return t('usage.resetSoon');
-  const minutes = Math.ceil(diff / 60_000);
-  if (minutes < 60) return t('usage.resetMinutes', minutes);
-  const hours = Math.round(diff / 3_600_000);
-  if (hours < 48) return t('usage.resetHours', hours);
-  return t('usage.resetDays', Math.round(diff / 86_400_000));
+  const totalMinutes = Math.ceil(diff / 60_000);
+  if (totalMinutes < 60) return t('usage.resets', t('usage.resetMinutes', totalMinutes));
+  const totalHours = Math.floor(diff / 3_600_000);
+  if (totalHours < 24) {
+    const remMinutes = Math.floor((diff % 3_600_000) / 60_000);
+    const duration =
+      remMinutes > 0
+        ? t('usage.resetHoursMinutes', totalHours, remMinutes)
+        : t('usage.resetHours', totalHours);
+    return t('usage.resets', duration);
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  const duration =
+    remHours > 0
+      ? t('usage.resetDaysHours', days, remHours)
+      : t('usage.resetDays', days);
+  return t('usage.resets', duration);
 }
 
 /** 把带池名的 5h/weekly 窗口按池聚合，保留首次出现顺序；无池名或周期/单模型窗口保持独立条目。 */
@@ -227,109 +240,21 @@ function buildSections(windows: readonly QuotaWindowView[]): readonly WindowSect
   });
 }
 
-/** 双同心圆环几何参数（viewBox 20×20，外环每周、内环 5h）。 */
-const RING_CENTER = 10;
-const OUTER_RADIUS = 8.25;
-const INNER_RADIUS = 4.65;
-const RING_STROKE = 2.1;
-const OUTER_CIRCUMFERENCE = 2 * Math.PI * OUTER_RADIUS;
-const INNER_CIRCUMFERENCE = 2 * Math.PI * INNER_RADIUS;
-
 function clampPercent(value: number): number {
   return Math.min(100, Math.max(0, value));
+}
+
+function severityOf(remaining: number): 'normal' | 'warning' | 'critical' {
+  const clamped = clampPercent(remaining);
+  if (clamped <= 10) return 'critical';
+  if (clamped <= 30) return 'warning';
+  return 'normal';
 }
 
 function ringToneClass(remaining: number, normalClass: string): string {
   if (remaining <= 10) return 'text-red';
   if (remaining <= 30) return 'text-orange';
   return normalClass;
-}
-
-/**
- * 双圆环订阅用量可视化：外层展示周用量（或无周/5h 时回退周期用量），内层展示 5 小时用量。
- */
-function DualUsageRing({
-  outerPercent,
-  innerPercent,
-}: {
-  readonly outerPercent?: number;
-  readonly innerPercent?: number;
-}) {
-  const outer = outerPercent !== undefined ? clampPercent(outerPercent) : undefined;
-  const inner = innerPercent !== undefined ? clampPercent(innerPercent) : undefined;
-
-  return (
-    <svg
-      viewBox="0 0 20 20"
-      className="size-[18px] shrink-0"
-      aria-hidden="true"
-      data-testid="usage-dual-ring"
-    >
-      {/* 外环轨道（周用量） */}
-      <circle
-        cx={RING_CENTER}
-        cy={RING_CENTER}
-        r={OUTER_RADIUS}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={RING_STROKE}
-        className="text-ink-3/25"
-      />
-      {outer !== undefined ? (
-        <circle
-          cx={RING_CENTER}
-          cy={RING_CENTER}
-          r={OUTER_RADIUS}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={RING_STROKE}
-          strokeDasharray={OUTER_CIRCUMFERENCE}
-          strokeDashoffset={OUTER_CIRCUMFERENCE * (1 - outer / 100)}
-          strokeLinecap="round"
-          strokeOpacity={outer > 0 ? 1 : 0}
-          transform={`rotate(-90 ${RING_CENTER} ${RING_CENTER})`}
-          data-testid="usage-ring-outer"
-          data-percent={Math.round(outer)}
-          className={cn(
-            'transition-[stroke-dashoffset,color] duration-500 ease-[var(--ease-out-strong)]',
-            ringToneClass(outer, 'text-accent-ink'),
-          )}
-        />
-      ) : null}
-
-      {/* 内环轨道（5h 用量） */}
-      <circle
-        cx={RING_CENTER}
-        cy={RING_CENTER}
-        r={INNER_RADIUS}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={RING_STROKE}
-        className="text-ink-3/25"
-      />
-      {inner !== undefined ? (
-        <circle
-          cx={RING_CENTER}
-          cy={RING_CENTER}
-          r={INNER_RADIUS}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={RING_STROKE}
-          strokeDasharray={INNER_CIRCUMFERENCE}
-          strokeDashoffset={INNER_CIRCUMFERENCE * (1 - inner / 100)}
-          strokeLinecap="round"
-          strokeOpacity={inner > 0 ? 1 : 0}
-          transform={`rotate(-90 ${RING_CENTER} ${RING_CENTER})`}
-          data-testid="usage-ring-inner"
-          data-percent={Math.round(inner)}
-          className={cn(
-            'transition-[stroke-dashoffset,color] duration-500 ease-[var(--ease-out-strong)]',
-            ringToneClass(inner, 'text-green'),
-          )}
-        />
-      ) : null}
-    </svg>
-  );
 }
 
 /** 提取主窗口的最低剩余百分比，默认排除 Antigravity 3p 池以免掩盖主模型池剩余额度。 */
@@ -358,7 +283,107 @@ function resolveRingMetrics(windows: readonly QuotaWindowView[]): {
   };
 }
 
-function WindowBar({
+/** 单窗口迷你圆环几何参数（viewBox 18×18 用于浮层行，viewBox 22×22 用于底栏内嵌标签圆环）。 */
+const SINGLE_RING_CENTER = 9;
+const SINGLE_RING_RADIUS = 7;
+const SINGLE_RING_CIRCUMFERENCE = 2 * Math.PI * SINGLE_RING_RADIUS;
+const LABELED_RING_CENTER = 11;
+const LABELED_RING_RADIUS = 9.8;
+const LABELED_RING_CIRCUMFERENCE = 2 * Math.PI * LABELED_RING_RADIUS;
+
+function QuotaRing({
+  percent,
+  severity,
+  label,
+  ringTestId = 'usage-window-ring',
+}: {
+  readonly percent: number;
+  readonly severity: 'normal' | 'warning' | 'critical';
+  readonly label?: string;
+  readonly ringTestId?: string;
+}) {
+  const clamped = clampPercent(percent);
+  const toneClass = severity === 'critical' ? 'text-red' : severity === 'warning' ? 'text-orange' : 'text-green';
+
+  if (label) {
+    return (
+      <span className="relative inline-flex size-[22px] shrink-0 items-center justify-center">
+        <svg viewBox="0 0 22 22" className="size-[22px]" aria-hidden="true">
+          <circle
+            cx={LABELED_RING_CENTER}
+            cy={LABELED_RING_CENTER}
+            r={LABELED_RING_RADIUS}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.55}
+            className="text-ink-3/25"
+          />
+          <circle
+            cx={LABELED_RING_CENTER}
+            cy={LABELED_RING_CENTER}
+            r={LABELED_RING_RADIUS}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={1.55}
+            strokeDasharray={LABELED_RING_CIRCUMFERENCE}
+            strokeDashoffset={LABELED_RING_CIRCUMFERENCE * (1 - clamped / 100)}
+            strokeLinecap="round"
+            strokeOpacity={clamped > 0 ? 1 : 0}
+            transform={`rotate(-90 ${LABELED_RING_CENTER} ${LABELED_RING_CENTER})`}
+            data-testid={ringTestId}
+            data-percent={Math.round(clamped)}
+            className={cn(
+              'transition-[stroke-dashoffset,color] duration-500 ease-[var(--ease-out-strong)]',
+              toneClass,
+            )}
+          />
+        </svg>
+        <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[8.5px] leading-none font-semibold tracking-tight text-ink-3 select-none group-hover:text-ink-2">
+          {label}
+        </span>
+      </span>
+    );
+  }
+
+  return (
+    <svg
+      viewBox="0 0 18 18"
+      className="size-4 shrink-0"
+      aria-hidden="true"
+    >
+      <circle
+        cx={SINGLE_RING_CENTER}
+        cy={SINGLE_RING_CENTER}
+        r={SINGLE_RING_RADIUS}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.8}
+        className="text-ink-3/25"
+      />
+      <circle
+        cx={SINGLE_RING_CENTER}
+        cy={SINGLE_RING_CENTER}
+        r={SINGLE_RING_RADIUS}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.8}
+        strokeDasharray={SINGLE_RING_CIRCUMFERENCE}
+        strokeDashoffset={SINGLE_RING_CIRCUMFERENCE * (1 - clamped / 100)}
+        strokeLinecap="round"
+        strokeOpacity={clamped > 0 ? 1 : 0}
+        transform={`rotate(-90 ${SINGLE_RING_CENTER} ${SINGLE_RING_CENTER})`}
+        data-testid={ringTestId}
+        data-percent={Math.round(clamped)}
+        className={cn(
+          'transition-[stroke-dashoffset,color] duration-500 ease-[var(--ease-out-strong)]',
+          toneClass,
+        )}
+      />
+    </svg>
+  );
+}
+
+function WindowRow({
   title,
   window: w,
   t,
@@ -367,31 +392,26 @@ function WindowBar({
   readonly window: QuotaWindowView;
   readonly t: ReturnType<typeof useT>;
 }) {
-  const remaining = Math.min(100, Math.max(0, w.remainingPercent));
+  const remaining = clampPercent(w.remainingPercent);
   const severity = w.severity ?? (remaining <= 10 ? 'critical' : remaining <= 30 ? 'warning' : 'normal');
-  const barColor = severity === 'critical' ? 'text-red' : severity === 'warning' ? 'text-orange' : 'text-green';
-  const reset = resetLabel(w.resetsAt, t);
+  const reset = resetText(w.resetsAt, t);
   return (
-    <div className="flex flex-col gap-0.5">
-      <div className="flex items-baseline justify-between gap-2 text-caption leading-4">
-        <span className="min-w-0 truncate text-ink-2">{title}</span>
+    <div className="flex items-start justify-between gap-3">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="truncate text-body-sm leading-4 text-ink-2">{title}</span>
+        {reset ? <span className="text-caption leading-4 text-ink-3">{reset}</span> : null}
+      </div>
+      <div className="inline-flex shrink-0 items-center gap-2">
         <AnimatedNumber
           value={remaining}
           format={(n) => t('usage.remaining', n)}
           className={cn(
-            'shrink-0 font-mono transition-colors duration-300',
-            severity === 'critical' ? 'text-red' : severity === 'warning' ? 'text-orange' : 'text-ink',
+            'text-body-sm leading-4 transition-colors duration-300',
+            severity === 'critical' ? 'text-red' : severity === 'warning' ? 'text-orange' : 'text-ink-2',
           )}
         />
+        <QuotaRing percent={remaining} severity={severity} />
       </div>
-      <div className={cn('h-1.5 w-full overflow-hidden rounded-full bg-field shadow-hairline transition-colors duration-300', barColor)}>
-        <div
-          className="h-full rounded-full bg-current opacity-80 transition-[width] duration-500 ease-[var(--ease-out-strong)]"
-          data-testid="usage-bar-fill"
-          style={{ width: `${remaining}%` }}
-        />
-      </div>
-      {reset ? <div className="text-micro leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
     </div>
   );
 }
@@ -449,7 +469,7 @@ function CreditsHeroCard({
   const severity = w.severity ?? (remaining <= 10 ? 'critical' : remaining <= 30 ? 'warning' : 'normal');
   const unit = w.unit?.trim() || t('usage.credits.unit');
   const title = w.label.trim() ? poolName(w.label.trim(), t) : t('usage.credits.available');
-  const reset = resetLabel(w.resetsAt, t);
+  const reset = resetText(w.resetsAt, t);
   const barColor = severity === 'critical' ? 'text-red' : severity === 'warning' ? 'text-orange' : 'text-green';
   const pillClass =
     severity === 'critical'
@@ -521,7 +541,7 @@ function CreditsHeroCard({
         </div>
       </div>
 
-      {reset ? <div className="text-micro leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
+      {reset ? <div className="text-micro leading-3.5 text-ink-3">{reset}</div> : null}
     </div>
   );
 }
@@ -539,7 +559,7 @@ function CreditPackRow({
   const barColor = severity === 'critical' ? 'text-red' : severity === 'warning' ? 'text-orange' : 'text-green';
   const unit = w.unit?.trim() || t('usage.credits.unit');
   const title = w.label.trim() ? poolName(w.label.trim(), t) : windowTitle(w, t);
-  const reset = resetLabel(w.resetsAt, t);
+  const reset = resetText(w.resetsAt, t);
   const hasDecimals = w.remainingAmount !== undefined && !Number.isInteger(w.remainingAmount);
 
   return (
@@ -582,7 +602,7 @@ function CreditPackRow({
           style={{ width: `${remaining}%` }}
         />
       </div>
-      {reset ? <div className="text-micro leading-3.5 text-ink-3">{t('usage.resets', reset)}</div> : null}
+      {reset ? <div className="text-micro leading-3.5 text-ink-3">{reset}</div> : null}
     </div>
   );
 }
@@ -947,7 +967,7 @@ export function UsageBadge() {
           title={badgeAriaLabel}
           data-quota-mode={quotaMode}
           className={cn(
-            'usage-badge gap-1.5 font-medium tabular-nums',
+            'usage-badge group gap-1.5 font-medium tabular-nums',
             isCreditsMode
               ? cn(
                   'rounded-full px-2 ring-1 ring-inset transition-colors',
@@ -984,14 +1004,75 @@ export function UsageBadge() {
               )}
               <CreditEnergyGauge percent={creditRemainingPercent} level={level} className="max-md:hidden" />
             </>
-          ) : (
-            <>
-              <DualUsageRing
-                {...(outerPercent !== undefined ? { outerPercent } : {})}
-                {...(innerPercent !== undefined ? { innerPercent } : {})}
+          ) : hasBothRings ? (
+            <span
+              className="inline-flex items-center gap-2.5 text-caption leading-4 tabular-nums"
+              data-testid="usage-dual-ring"
+            >
+              <span className="inline-flex items-center gap-1.5" data-testid="usage-badge-5h">
+                <QuotaRing
+                  percent={sessionRemaining}
+                  severity={severityOf(sessionRemaining)}
+                  label="5h"
+                  ringTestId="usage-ring-inner"
+                />
+                <AnimatedNumber
+                  value={sessionRemaining}
+                  className={cn('font-medium', ringToneClass(sessionRemaining, 'text-ink-2 group-hover:text-ink'))}
+                />
+              </span>
+              <span aria-hidden="true" className="h-3 w-px bg-line-strong/55" />
+              <span className="inline-flex items-center gap-1.5" data-testid="usage-badge-7d">
+                <QuotaRing
+                  percent={weeklyRemaining}
+                  severity={severityOf(weeklyRemaining)}
+                  label="7d"
+                  ringTestId="usage-ring-outer"
+                />
+                <AnimatedNumber
+                  value={weeklyRemaining}
+                  className={cn('font-medium', ringToneClass(weeklyRemaining, 'text-ink-2 group-hover:text-ink'))}
+                />
+              </span>
+            </span>
+          ) : sessionRemaining !== undefined ? (
+            <span className="inline-flex items-center gap-1.5 text-caption leading-4 tabular-nums" data-testid="usage-dual-ring">
+              <QuotaRing
+                percent={sessionRemaining}
+                severity={severityOf(sessionRemaining)}
+                label="5h"
+                ringTestId="usage-ring-inner"
               />
-              <AnimatedNumber value={percentPrimary} />
-            </>
+              <AnimatedNumber
+                value={sessionRemaining}
+                className={cn('font-medium', ringToneClass(sessionRemaining, 'text-ink-2 group-hover:text-ink'))}
+              />
+            </span>
+          ) : weeklyRemaining !== undefined ? (
+            <span className="inline-flex items-center gap-1.5 text-caption leading-4 tabular-nums" data-testid="usage-dual-ring">
+              <QuotaRing
+                percent={weeklyRemaining}
+                severity={severityOf(weeklyRemaining)}
+                label="7d"
+                ringTestId="usage-ring-outer"
+              />
+              <AnimatedNumber
+                value={weeklyRemaining}
+                className={cn('font-medium', ringToneClass(weeklyRemaining, 'text-ink-2 group-hover:text-ink'))}
+              />
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-caption leading-4 tabular-nums" data-testid="usage-dual-ring">
+              <QuotaRing
+                percent={outerPercent ?? percentPrimary}
+                severity={severityOf(outerPercent ?? percentPrimary)}
+                ringTestId="usage-ring-outer"
+              />
+              <AnimatedNumber
+                value={percentPrimary}
+                className={cn('font-medium', ringToneClass(percentPrimary, 'text-ink-2 group-hover:text-ink'))}
+              />
+            </span>
           )}
         </Button>
       </PopoverTrigger>
@@ -1008,10 +1089,15 @@ export function UsageBadge() {
         onPointerLeave={leave}
       >
         <ScrollArea className="max-h-[calc(var(--radix-popover-content-available-height)-8px)]">
-          <div className="flex flex-col gap-2 px-3 py-2.5">
+          <div className={cn('flex flex-col px-3.5 py-3', isCreditsMode ? 'gap-2.5' : 'gap-3.5')}>
           {isCreditsMode && creditPrimary ? (
             <>
-              <div className="text-body-sm font-semibold leading-4 text-ink">{t('usage.credits.title')}</div>
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="text-caption font-medium leading-4 text-ink-3">{t('usage.credits.title')}</div>
+                <div className="text-micro leading-4 text-ink-3/70 tabular-nums">
+                  {t('usage.updated', new Date(quota.queriedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}
+                </div>
+              </div>
               <CreditsHeroCard window={creditPrimary} t={t} />
               {creditSummary && creditSummary.packs.length > 0 ? (
                 <section className="flex flex-col gap-1.5 border-t border-line pt-2">
@@ -1024,61 +1110,67 @@ export function UsageBadge() {
             </>
           ) : (
             <>
-              <div className="flex flex-col gap-1">
-                <div className="text-body-sm font-semibold leading-4 text-ink">{t('usage.title')}</div>
-                {hasBothRings ? (
-                  <div className="flex items-center gap-3 text-micro leading-3.5 text-ink-3" data-testid="usage-ring-legend">
-                    <span className="inline-flex items-center gap-1">
-                      <span aria-hidden className="size-1.5 rounded-full bg-accent-ink" />
-                      <span>{t('usage.ringLegendOuter')}</span>
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span aria-hidden className="size-1.5 rounded-full bg-green" />
-                      <span>{t('usage.ringLegendInner')}</span>
-                    </span>
-                  </div>
-                ) : null}
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="text-caption font-medium leading-4 text-ink-3">{t('usage.title')}</div>
+                <div className="text-micro leading-4 text-ink-3/70 tabular-nums">
+                  {t('usage.updated', new Date(quota.queriedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}
+                </div>
               </div>
-              {sections.map((section, index) => {
+              {sections.map((section) => {
                 if (section.type === 'single') {
                   return (
                     <section key={section.key}>
-                      <WindowBar title={windowTitle(section.window, t)} window={section.window} t={t} />
+                      <WindowRow title={windowTitle(section.window, t)} window={section.window} t={t} />
                     </section>
                   );
                 }
                 return (
-                  <section
-                    key={section.key}
-                    className={cn('flex flex-col gap-1', index > 0 && 'border-t border-line pt-1.5')}
-                  >
-                    <div className="text-caption font-medium leading-4 text-ink">{poolName(section.label, t)}</div>
-                    {section.windows.map((w) => (
-                      <WindowBar
-                        key={`${w.kind}:${w.label}`}
-                        title={w.kind === 'session' ? t('usage.session') : t('usage.weekly')}
-                        window={w}
-                        t={t}
-                      />
-                    ))}
+                  <section key={section.key} className="flex flex-col gap-2">
+                    <div className="text-body font-medium leading-5 text-ink">{poolName(section.label, t)}</div>
+                    <div className="flex flex-col gap-2.5">
+                      {section.windows.map((w) => (
+                        <WindowRow
+                          key={`${w.kind}:${w.label}`}
+                          title={w.kind === 'session' ? t('usage.session') : t('usage.weekly')}
+                          window={w}
+                          t={t}
+                        />
+                      ))}
+                    </div>
                   </section>
                 );
               })}
             </>
           )}
           {quota.extraUsage ? (
-            <div className="flex items-center justify-between border-t border-line pt-2 text-caption leading-4">
-              <span className="text-ink-3">{t('usage.extra')}</span>
-              <AnimatedNumber
-                value={quota.extraUsage.remainingPercent}
-                format={(n) => t('usage.remaining', n)}
-                className="font-mono text-ink"
-              />
+            <div className="flex items-center justify-between gap-3 border-t border-line/60 pt-2.5">
+              <span className="text-body-sm leading-4 text-ink-2">{t('usage.extra')}</span>
+              <div className="inline-flex shrink-0 items-center gap-2">
+                <AnimatedNumber
+                  value={clampPercent(quota.extraUsage.remainingPercent)}
+                  format={(n) => t('usage.remaining', n)}
+                  className={cn(
+                    'text-body-sm leading-4 transition-colors duration-300',
+                    quota.extraUsage.remainingPercent <= 10
+                      ? 'text-red'
+                      : quota.extraUsage.remainingPercent <= 30
+                        ? 'text-orange'
+                        : 'text-ink-2',
+                  )}
+                />
+                <QuotaRing
+                  percent={clampPercent(quota.extraUsage.remainingPercent)}
+                  severity={
+                    quota.extraUsage.remainingPercent <= 10
+                      ? 'critical'
+                      : quota.extraUsage.remainingPercent <= 30
+                        ? 'warning'
+                        : 'normal'
+                  }
+                />
+              </div>
             </div>
           ) : null}
-          <div className="text-caption leading-4 text-ink-3">
-            {t('usage.updated', new Date(quota.queriedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}
-          </div>
           </div>
         </ScrollArea>
       </PopoverContent>

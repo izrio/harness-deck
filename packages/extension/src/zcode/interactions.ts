@@ -70,6 +70,14 @@ interface PendingQuestionEntry {
   readonly dedupeKey?: string;
   readonly sessionId: string;
   readonly questions: readonly QuestionView[];
+  /** ZCode 原始问题文本列表（与 questions 按下标对应），用于回传 `answers[questionText]` 与 `answer_${i}`。 */
+  readonly rawQuestionKeys: readonly string[];
+  /** 是否为 `ExitPlanMode` 计划审批请求；批准时必须回传 ZCode 约定的选项值（默认 `"approve"`）。 */
+  readonly planApproval?: {
+    readonly approveLabel: string;
+    readonly approveValue: string;
+    readonly questionKey: string;
+  };
   readonly resolvers: ((result: unknown) => void)[];
 }
 
@@ -156,6 +164,8 @@ export class ZcodeInteractionManager {
             ? params.message
             : '';
 
+    const permissionUpdates = extractPermissionUpdates(params);
+
     return new Promise((resolvePermission) => {
       const id = `zc-perm-${++this.counter}`;
       this.entries.set(id, {
@@ -166,11 +176,7 @@ export class ZcodeInteractionManager {
         toolName,
         input,
         reason,
-        ...(params.permissionUpdates !== undefined
-          ? { permissionUpdates: params.permissionUpdates }
-          : params.suggestedPermissionUpdates !== undefined
-            ? { permissionUpdates: params.suggestedPermissionUpdates }
-            : {}),
+        ...(permissionUpdates ? { permissionUpdates } : {}),
         resolvers: [resolvePermission],
       });
       this.onChange();
@@ -193,8 +199,10 @@ export class ZcodeInteractionManager {
       }
     }
 
-    const questions = parseQuestions(params);
-    if (questions.length === 0) {
+    const callId = typeof params.toolCallId === 'string' ? params.toolCallId : typeof params.callId === 'string' ? params.callId : undefined;
+    const known = callId ? this.getKnownTool(sessionId, callId) : undefined;
+    const parsed = parseUserInputRequest(params, known);
+    if (parsed.questions.length === 0) {
       return Promise.resolve({ action: 'cancel' });
     }
 
@@ -205,7 +213,9 @@ export class ZcodeInteractionManager {
         id,
         ...(dedupeKey ? { dedupeKey } : {}),
         sessionId,
-        questions,
+        questions: parsed.questions,
+        rawQuestionKeys: parsed.rawQuestionKeys,
+        ...(parsed.planApproval ? { planApproval: parsed.planApproval } : {}),
         resolvers: [resolveQuestion],
       });
       this.onChange();
@@ -242,17 +252,62 @@ export class ZcodeInteractionManager {
     this.entries.delete(payload.id);
     if ('cancelled' in payload) {
       for (const resolveFn of entry.resolvers) resolveFn({ action: 'cancel' });
+    } else if (entry.planApproval) {
+      // ZCode ExitPlanMode 协议约定：content 中提取的答案必须严格等于 approveValue（默认 "approve"）才放行；
+      // 任意其它非空字符串会被当作 plan_approval_feedback 驳回并退回计划模式。
+      const { approveLabel, approveValue, questionKey } = entry.planApproval;
+      const first = payload.answers[0];
+      const customNote = first?.custom?.trim();
+      const approved = Boolean(first?.selected.includes(approveLabel)) && !customNote;
+      const response = approved
+        ? {
+            action: 'accept',
+            content: {
+              answer: approveValue,
+              answer_0: approveValue,
+              answers: { [questionKey]: approveValue },
+            },
+          }
+        : customNote
+          ? {
+              action: 'accept',
+              content: {
+                answer: customNote,
+                answer_0: customNote,
+                answers: { [questionKey]: customNote },
+              },
+            }
+          : { action: 'decline' };
+      for (const resolveFn of entry.resolvers) resolveFn(response);
     } else {
+      // ZCode AskUserQuestion / MCP Elicitation 按 answers[questionText]、answer_${idx}、answer 依次读取答案
       const answerMap: Record<string, string> = {};
-      for (const a of payload.answers) {
-        const parts = [...a.selected, ...(a.custom?.trim() ? [a.custom.trim()] : [])];
-        answerMap[a.id] = parts.join(', ');
+      const indexed: Record<string, string> = {};
+      let firstAnswer = '';
+      for (let idx = 0; idx < entry.questions.length; idx++) {
+        const q = entry.questions[idx]!;
+        const matched = payload.answers.find((a) => a.id === q.id);
+        if (!matched) continue;
+        const parts = [...matched.selected, ...(matched.custom?.trim() ? [matched.custom.trim()] : [])];
+        const text = parts.join(', ');
+        if (!firstAnswer && text) firstAnswer = text;
+        const rawQuestionKey = entry.rawQuestionKeys[idx] || q.question;
+        if (rawQuestionKey) answerMap[rawQuestionKey] = text;
+        if (q.id && q.id !== rawQuestionKey) answerMap[q.id] = text;
+        indexed[`answer_${idx}`] = text;
       }
-      const firstAnswer = Object.values(answerMap)[0] ?? '';
+      for (const a of payload.answers) {
+        if (a.id in answerMap) continue;
+        const parts = [...a.selected, ...(a.custom?.trim() ? [a.custom.trim()] : [])];
+        const text = parts.join(', ');
+        if (!firstAnswer && text) firstAnswer = text;
+        answerMap[a.id] = text;
+      }
       const response = {
         action: 'accept',
         content: {
           answer: firstAnswer,
+          ...indexed,
           answers: answerMap,
         },
       };
@@ -291,28 +346,93 @@ export class ZcodeInteractionManager {
   }
 }
 
-function parseQuestions(params: Record<string, unknown>): QuestionView[] {
-  const toolName = typeof params.toolName === 'string' ? canonicalTool(params.toolName) : '';
-  if (toolName === 'exit_plan_mode' || typeof params.plan === 'string') {
+const DEFAULT_PLAN_QUESTION_KEY = 'Review this implementation plan.';
+const DEFAULT_PLAN_APPROVE_VALUE = 'approve';
+
+function extractPermissionUpdates(params: Record<string, unknown>): unknown[] | undefined {
+  if (Array.isArray(params.permissionUpdates) && params.permissionUpdates.length > 0) {
+    return params.permissionUpdates;
+  }
+  if (Array.isArray(params.suggestedPermissionUpdates) && params.suggestedPermissionUpdates.length > 0) {
+    return params.suggestedPermissionUpdates;
+  }
+  if (Array.isArray(params.options)) {
+    for (const rawOpt of params.options) {
+      if (!rawOpt || typeof rawOpt !== 'object') continue;
+      const opt = rawOpt as { kind?: unknown; optionId?: unknown; response?: unknown };
+      if (opt.kind !== 'allow_always' && opt.optionId !== 'allow_project' && opt.optionId !== 'allowAlways') continue;
+      const resp = opt.response && typeof opt.response === 'object' ? (opt.response as { permissionUpdates?: unknown }) : undefined;
+      if (Array.isArray(resp?.permissionUpdates) && resp.permissionUpdates.length > 0) {
+        return resp.permissionUpdates;
+      }
+    }
+  }
+  return undefined;
+}
+
+interface ParsedUserInputRequest {
+  readonly questions: readonly QuestionView[];
+  readonly rawQuestionKeys: readonly string[];
+  readonly planApproval?: PendingQuestionEntry['planApproval'];
+}
+
+function parseUserInputRequest(params: Record<string, unknown>, known?: ZcodeToolState): ParsedUserInputRequest {
+  const schema = params.schema && typeof params.schema === 'object' ? (params.schema as Record<string, unknown>) : undefined;
+  const rawToolName =
+    typeof params.toolName === 'string'
+      ? params.toolName
+      : typeof schema?.toolName === 'string'
+        ? schema.toolName
+        : (known?.toolName ?? '');
+  const toolName = rawToolName ? canonicalTool(rawToolName) : '';
+  const isPlanApproval =
+    toolName === 'exit_plan_mode' ||
+    schema?.interaction === 'plan_approval' ||
+    typeof params.plan === 'string';
+
+  if (isPlanApproval) {
+    const parsedInput = parseArguments(params.input);
     const planText =
-      typeof params.plan === 'string'
+      typeof params.plan === 'string' && params.plan.trim()
         ? params.plan
-        : typeof (params.input as { plan?: unknown } | undefined)?.plan === 'string'
-          ? (params.input as { plan: string }).plan
-          : '';
+        : typeof parsedInput.plan === 'string' && parsedInput.plan.trim()
+          ? parsedInput.plan
+          : typeof known?.input?.plan === 'string'
+            ? known.input.plan
+            : '';
+    const firstRawQuestion =
+      Array.isArray(params.questions) && params.questions[0] && typeof params.questions[0] === 'object'
+        ? (params.questions[0] as Record<string, unknown>)
+        : undefined;
+    const questionKey =
+      typeof firstRawQuestion?.question === 'string' && firstRawQuestion.question.trim()
+        ? firstRawQuestion.question
+        : DEFAULT_PLAN_QUESTION_KEY;
+    const firstRawOption =
+      Array.isArray(firstRawQuestion?.options) && firstRawQuestion.options[0] && typeof firstRawQuestion.options[0] === 'object'
+        ? (firstRawQuestion.options[0] as { value?: unknown })
+        : undefined;
+    const approveValue =
+      typeof firstRawOption?.value === 'string' && firstRawOption.value.trim()
+        ? firstRawOption.value.trim()
+        : DEFAULT_PLAN_APPROVE_VALUE;
     const approveLabel = t('plan.approved');
     const keepLabel = t('plan.keepPlanning');
-    return [
-      {
-        id: 'plan',
-        header: t('plan.label'),
-        question: t('plan.untitled'),
-        detail: planText,
-        options: [{ label: approveLabel }, { label: keepLabel }],
-        multiSelect: false,
-        intent: { kind: 'plan-review', approve: approveLabel, keepPlanning: keepLabel },
-      },
-    ];
+    return {
+      questions: [
+        {
+          id: 'plan',
+          header: t('plan.label'),
+          question: t('plan.untitled'),
+          detail: planText,
+          options: [{ label: approveLabel }, { label: keepLabel }],
+          multiSelect: false,
+          intent: { kind: 'plan-review', approve: approveLabel, keepPlanning: keepLabel },
+        },
+      ],
+      rawQuestionKeys: [questionKey],
+      planApproval: { approveLabel, approveValue, questionKey },
+    };
   }
 
   const rawInput = params.input && typeof params.input === 'object' ? (params.input as Record<string, unknown>) : params;
@@ -324,7 +444,10 @@ function parseQuestions(params: Record<string, unknown>): QuestionView[] {
         ? [params]
         : [];
 
-  return (rawList as Record<string, unknown>[]).flatMap((q, idx): QuestionView[] => {
+  const questions: QuestionView[] = [];
+  const rawQuestionKeys: string[] = [];
+  for (let idx = 0; idx < (rawList as Record<string, unknown>[]).length; idx++) {
+    const q = (rawList as Record<string, unknown>[])[idx];
     const question =
       typeof q?.question === 'string'
         ? q.question
@@ -333,23 +456,23 @@ function parseQuestions(params: Record<string, unknown>): QuestionView[] {
           : typeof q?.title === 'string'
             ? q.title
             : '';
-    if (!question.trim()) return [];
-    const optionsRaw = Array.isArray(q.options) ? (q.options as Record<string, unknown>[]) : [];
+    if (!question.trim()) continue;
+    const optionsRaw = Array.isArray(q?.options) ? (q.options as Record<string, unknown>[]) : [];
     const options = optionsRaw.flatMap((opt) => {
       if (typeof opt === 'string') return [{ label: opt }];
       const label = typeof opt?.label === 'string' ? opt.label : typeof opt?.value === 'string' ? opt.value : '';
       if (!label) return [];
       return [{ label, ...(typeof opt?.description === 'string' ? { description: opt.description } : {}) }];
     });
-    return [
-      {
-        id: typeof q.id === 'string' && q.id ? q.id : `q${idx + 1}`,
-        ...(typeof q.header === 'string' && q.header ? { header: q.header } : {}),
-        question,
-        ...(typeof q.detail === 'string' && q.detail ? { detail: q.detail } : {}),
-        options,
-        multiSelect: q.multiSelect === true || q.multi_select === true,
-      },
-    ];
-  });
+    questions.push({
+      id: typeof q?.id === 'string' && q.id ? q.id : `q${idx + 1}`,
+      ...(typeof q?.header === 'string' && q.header ? { header: q.header } : {}),
+      question,
+      ...(typeof q?.detail === 'string' && q.detail ? { detail: q.detail } : {}),
+      options,
+      multiSelect: q?.multiSelect === true || q?.multi_select === true,
+    });
+    rawQuestionKeys.push(question);
+  }
+  return { questions, rawQuestionKeys };
 }

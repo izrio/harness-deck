@@ -1,5 +1,19 @@
 # 更新记录 / Changelog
 
+## 0.24.2
+
+### 中文
+
+- **修复 ZCode 计划审批（`ExitPlanMode`）批准不生效及其他交互协议对齐**：ZCode 审批回包按协议要求回传选项值 `"approve"`（不再误将本地化按钮文案当作拒绝反馈回灌模型），同时支持自定义修改反馈（`plan_approval_feedback`）与无反馈拒绝（`decline`）；修复多题 `AskUserQuestion` 答案键映射（同步填充 `answers[questionText]` 与 `answer_${index}`）、从 `interaction/requestPermission` 的 `options` 中提取「始终允许」规则（`permissionUpdates`），并在会话投影与控制器中同步 `planEnabled` 状态。
+- **输入框底栏用量展示与浮层升级**：订阅用量底栏标识重设计为「内嵌 `5h` / `7d` 标签的独立迷你圆环 + 剩余百分比 + 极细竖线分隔」横向舒展布局；悬浮用量面板升级为清爽分组单圆环样式，支持「每周限额 / 5 小时限额」「`{n}% 剩余`」以及精确复合重置倒计时（如 `4 天 18 小时后重置`）。
+- **底栏项目与分支筛选框自适应宽度**：移除输入框底部项目切换与分支切换按钮及下拉菜单的固定宽度与 `...` 省略截断，改为按内容自适应展宽并在窄面板下自动换行。
+
+### English
+
+- **Fix ZCode Plan Approval (`ExitPlanMode`) & Interaction Protocol Alignment**: Return the protocol-required `"approve"` value (instead of localized button labels that ZCode treated as rejection feedback) when approving a plan, while cleanly handling revision feedback (`plan_approval_feedback`) and empty declines (`decline`); fixed multi-question `AskUserQuestion` answer mapping (`answers[questionText]` and `answer_${index}`), extracted `permissionUpdates` from `interaction/requestPermission` `options` for "Always allow", and synced `planEnabled` across ZCode session projection and controller state.
+- **Redesigned Composer Usage Badge & Quota Popover**: Replaced the cramped dual-ring readout with paired labeled circular rings (`5h` / `7d` centered inside each ring) alongside remaining percentages and a subtle vertical hairline divider; redesigned the usage popover into a clean grouped layout with per-window mini rings, `Weekly limit` / `5-hour limit` labels, and compound reset countdowns (e.g., `Resets in 4 days 18 hours`).
+- **Adaptive Width for Project & Branch Pickers**: Removed fixed `max-w-*` / `w-*` limits and `...` truncation from the composer footer project/branch triggers and popovers so names, paths, and branches expand cleanly to fit content and wrap gracefully on narrow viewports.
+
 ## 0.24.1
 
 ### 中文

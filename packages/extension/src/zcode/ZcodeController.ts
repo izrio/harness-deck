@@ -1163,7 +1163,8 @@ export class ZcodeController implements ChatBackendController {
   }
 
   private async setMode(mode: string, preConfirmed?: boolean): Promise<void> {
-    if (mode === this.currentMode()) return;
+    const activeProjection = this.activeId ? this.projections.get(this.activeId) : undefined;
+    if (mode === this.currentMode() && !(activeProjection?.planEnabled && mode !== 'plan')) return;
     const labelInfo = DEFAULT_MODES.find((m) => m.id === mode);
     const displayName = labelInfo ? (getLocale() === 'zh' ? labelInfo.zh : labelInfo.en) : mode;
     if (preConfirmed !== true && isUnrestrictedMode(mode, displayName)) {
@@ -1190,12 +1191,18 @@ export class ZcodeController implements ChatBackendController {
   private async applyMode(sessionId: string, mode: string, silent: boolean): Promise<void> {
     const projection = this.projectionFor(sessionId);
     projection.mode = mode;
+    if (mode === 'plan') projection.planEnabled = true;
     if (!this.link) return;
     try {
-      await this.link.request('session/setMode', { sessionId, mode });
+      const updated = await this.link.request<Record<string, unknown> | null>('session/setMode', { sessionId, mode });
+      if (updated && typeof updated === 'object') projection.applyMetadata(updated);
     } catch {
       try {
-        await this.link.request('session/updateSettings', { sessionId, settings: { mode } });
+        const updated = await this.link.request<Record<string, unknown> | null>('session/updateSettings', {
+          sessionId,
+          settings: { mode },
+        });
+        if (updated && typeof updated === 'object') projection.applyMetadata(updated);
       } catch (error) {
         if (!silent) this.options.log(`切换 ZCode 模式提示：${describe(error)}`);
       }
@@ -1352,7 +1359,7 @@ export class ZcodeController implements ChatBackendController {
       sync: !sessionId ? 'idle' : this.loading.has(sessionId) || !this.link ? 'opening' : 'live',
       ...(usage ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } } : {}),
       ...(contextDetail ? { contextDetail } : {}),
-      ...(mode === 'plan' ? { planMode: true } : {}),
+      ...(mode === 'plan' || projection?.planEnabled ? { planMode: true } : {}),
       ...(projection?.todos?.length ? { todos: projection.todos } : {}),
       ...(projection?.goal ? { goal: projection.goal } : {}),
       ...(running && projection?.runningSince !== undefined ? { runningSince: projection.runningSince } : {}),

@@ -223,7 +223,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
       )}
       data-testid="composer-footer"
     >
-      <div className="flex min-w-0 flex-1 items-center gap-1">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
         {showProject ? (
           <Popover open={projectOpen} onOpenChange={setProjectOpen}>
             <PopoverTrigger asChild>
@@ -235,7 +235,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                 data-testid="composer-project-trigger"
                 title={triggerTitle}
                 className={cn(
-                  'min-w-0 max-w-[200px] gap-1.5 px-2 leading-4 text-ink-2 hover:bg-hover hover:text-ink max-md:max-w-[144px]',
+                  'w-auto gap-1.5 px-2 leading-4 text-ink-2 hover:bg-hover hover:text-ink',
                   activeCloud && 'text-ink',
                 )}
               >
@@ -253,7 +253,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                 ) : (
                   <FolderIcon className="size-3.5 shrink-0 text-ink-3" />
                 )}
-                <span className="min-w-0 truncate leading-4">{triggerLabel ?? t('composer.switchProject')}</span>
+                <span className="leading-4 whitespace-nowrap">{triggerLabel ?? t('composer.switchProject')}</span>
                 {!remoteReadOnly ? <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" /> : null}
               </Button>
             </PopoverTrigger>
@@ -261,7 +261,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
               side="top"
               align="start"
               sideOffset={6}
-              className="w-72 max-w-[calc(100vw-24px)] p-1.5"
+              className="w-max min-w-60 max-w-[calc(100vw-24px)] p-1.5"
               data-testid="composer-project-popover"
             >
               <ScrollArea className="max-h-72">
@@ -288,8 +288,8 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             <span className="flex min-w-0 flex-1 items-center gap-2">
                               <FolderIcon className="size-3.5 shrink-0 text-ink-3" />
                               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                <span className="block truncate leading-4">{name}</span>
-                                <span className="block truncate font-mono text-micro leading-3.5 text-ink-3">
+                                <span className="block leading-4 break-words">{name}</span>
+                                <span className="block font-mono text-micro leading-3.5 break-all text-ink-3">
                                   {path}
                                 </span>
                               </span>
@@ -352,12 +352,12 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                                       />
                                     </span>
                                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                      <span className="block truncate leading-4">
+                                      <span className="block leading-4 break-words">
                                         {env.remoteProjectName ? `${env.name} · ${env.remoteProjectName}` : env.name}
                                       </span>
                                       <span
                                         className={cn(
-                                          'block truncate font-mono text-micro leading-3.5',
+                                          'block font-mono text-micro leading-3.5 break-all',
                                           env.error ? 'text-err' : 'text-ink-3',
                                         )}
                                       >
@@ -402,7 +402,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                                         >
                                           <span className="flex min-w-0 flex-1 items-center gap-1.5">
                                             <FolderIcon className="size-3 shrink-0 text-ink-3" />
-                                            <span className="truncate">{remoteProj.name}</span>
+                                            <span className="break-words">{remoteProj.name}</span>
                                           </span>
                                           {isRemoteCurrent ? (
                                             <CheckIcon className="size-3 shrink-0 text-accent-ink" />
@@ -510,10 +510,10 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                   size="xs"
                   data-testid="composer-branch-trigger"
                   title={`${t('wb.changes.branch')}: ${currentBranch}`}
-                  className="min-w-0 max-w-[160px] gap-1.5 px-2 font-mono leading-4 text-ink-2 hover:bg-hover hover:text-ink max-md:max-w-[124px]"
+                  className="w-auto gap-1.5 px-2 font-mono leading-4 text-ink-2 hover:bg-hover hover:text-ink"
                 >
                   <GitBranchIcon className="size-3.5 shrink-0 text-ink-3" />
-                  <span className="min-w-0 truncate leading-4">{currentBranch}</span>
+                  <span className="leading-4 whitespace-nowrap">{currentBranch}</span>
                   <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" />
                 </Button>
               </PopoverTrigger>
@@ -521,11 +521,11 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                 side="top"
                 align="start"
                 sideOffset={6}
-                className="w-64 max-w-[calc(100vw-24px)] overflow-hidden p-1.5"
+                className="w-max min-w-56 max-w-[calc(100vw-24px)] overflow-hidden p-1.5"
                 data-testid="composer-branch-popover"
               >
                 <div className="mb-1 flex items-center justify-between gap-2 px-2 pt-0.5">
-                  <span className="truncate text-caption font-medium text-ink-3">
+                  <span className="whitespace-nowrap text-caption font-medium text-ink-3">
                     {t('wb.changes.switchBranch')}
                   </span>
                   {sourceControl?.remote ? (
@@ -561,7 +561,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             onClick={() => checkoutBranch(branch)}
                             className="flex w-full items-center justify-between gap-2 rounded-control bg-field px-2 py-1.5 text-left text-body-sm leading-4 font-medium text-ink transition-colors hover:bg-hover"
                           >
-                            <span className="truncate font-mono text-caption leading-4">{branch}</span>
+                            <span className="font-mono text-caption leading-4 break-all">{branch}</span>
                             <CheckIcon className="size-3.5 shrink-0 text-accent-ink" />
                           </button>
                         );
@@ -578,7 +578,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             onClick={() => checkoutBranch(branch)}
                             className="flex min-w-0 flex-1 items-center rounded-control px-2 py-1.5 text-left text-body-sm leading-4 text-ink-2 transition-colors hover:text-ink"
                           >
-                            <span className="truncate font-mono text-caption leading-4">{branch}</span>
+                            <span className="font-mono text-caption leading-4 break-all">{branch}</span>
                           </button>
                           <Button
                             type="button"
@@ -629,7 +629,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                     size="xs"
                     data-testid="new-worktree-session"
                     disabled={branchBusy || remoteReadOnly}
-                    className="w-full min-w-0 shrink justify-start gap-2 px-2 text-ink-2 hover:text-ink"
+                    className="w-full justify-start gap-2 px-2 text-ink-2 hover:text-ink"
                     onClick={() => {
                       setBranchOpen(false);
                       if (onNewWorktree) {
@@ -640,7 +640,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                     }}
                   >
                     <GitForkIcon className="size-3.5 shrink-0" />
-                    <span className="truncate">{t('wb.sessions.worktreeSession')}</span>
+                    <span>{t('wb.sessions.worktreeSession')}</span>
                   </Button>
                 </div>
               </PopoverContent>
@@ -649,10 +649,10 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
             <span
               data-testid="composer-branch-readonly"
               title={`${t('wb.changes.branch')}: ${currentBranch}`}
-              className="inline-flex h-6 min-w-0 max-w-[160px] items-center gap-1.5 rounded-md px-2 font-mono text-xs leading-4 text-ink-3"
+              className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 font-mono text-xs leading-4 whitespace-nowrap text-ink-3"
             >
               <GitBranchIcon className="size-3.5 shrink-0" />
-              <span className="min-w-0 truncate leading-4">{currentBranch}</span>
+              <span className="leading-4">{currentBranch}</span>
             </span>
           )
         ) : null}

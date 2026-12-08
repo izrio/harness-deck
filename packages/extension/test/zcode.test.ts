@@ -488,13 +488,210 @@ describe('ZCode 会话投影与控制器', () => {
     });
     await expect(questionPromise).resolves.toEqual({
       action: 'accept',
-      content: { answer: 'SQLite', answers: { db: 'SQLite' } },
+      content: {
+        answer: 'SQLite',
+        answer_0: 'SQLite',
+        answers: { '使用哪种数据库？': 'SQLite', db: 'SQLite' },
+      },
     });
 
     // 5. 反向请求 session/requestRuntimePreferences 返回合法 modelContextBudgetStrategy
     await expect(controller.onAgentRequest('session/requestRuntimePreferences', {})).resolves.toMatchObject({
       modelContextBudgetStrategy: 'preflight-v1',
     });
+
+    controller.dispose();
+  });
+
+  it('ExitPlanMode 批准回传 ZCode 协议约定的 "approve"（而非本地化按钮文案），并正确处理修改反馈、拒绝、多题提问、options.permissionUpdates 与 planEnabled', async () => {
+    setLocale('zh');
+    const link: ZcodeLink = {
+      request: async <T,>(method: string): Promise<T> => {
+        if (method === 'session/create') {
+          return {
+            session: { sessionId: 'sess_plan', mode: 'yolo', planEnabled: true },
+            projection: { contextUsed: 0, contextWindow: 200_000, mode: 'yolo', planEnabled: true, status: 'idle' },
+          } as T;
+        }
+        if (method === 'session/subscribe') return { subscribed: true } as T;
+        if (method === 'session/send') return { ok: true } as T;
+        return {} as T;
+      },
+      notify: () => undefined,
+    };
+
+    const controller = new ZcodeController({
+      workspacePath: '/repo',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      renderDelayMs: 0,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+    controller.setLink(link);
+    await controller.handle({ type: 'sendMessage', payload: { text: '规划一下', includeActive: false } });
+
+    // 模拟 ZCode 在 yolo 模式下通过 EnterPlanMode 或 session.updated 开启 planEnabled=true
+    controller.onNotification('session/event', {
+      sessionId: 'sess_plan',
+      event: {
+        type: 'session.updated',
+        payload: { mode: 'yolo', planEnabled: true },
+      },
+    });
+    expect(controller.snapshot().session.planMode).toBe(true);
+
+    // 1. ExitPlanMode：点击批准必须回传 value "approve"
+    const exitPlanParams = {
+      sessionId: 'sess_plan',
+      requestId: 'req_plan_1',
+      toolCallId: 'tc_plan_1',
+      toolName: 'ExitPlanMode',
+      input: { plan: '## 实施计划\n1. 修复协议\n2. 补单测' },
+      prompt: 'ExitPlanMode changes session mode after user plan approval',
+      schema: { interaction: 'plan_approval', toolName: 'ExitPlanMode' },
+      questions: [
+        {
+          header: 'Plan',
+          question: 'Review this implementation plan.',
+          options: [{ description: 'Exit plan mode and start implementation.', label: 'Approve', value: 'approve' }],
+        },
+      ],
+    };
+    const approvePromise = controller.onAgentRequest('interaction/requestUserInput', exitPlanParams);
+    const planCard = controller.snapshot().interactions[0];
+    expect(planCard).toMatchObject({
+      kind: 'question',
+      questions: [
+        {
+          id: 'plan',
+          detail: '## 实施计划\n1. 修复协议\n2. 补单测',
+          intent: { kind: 'plan-review' },
+        },
+      ],
+    });
+    const approveLabel = (planCard as Extract<typeof planCard, { kind: 'question' }>).questions[0]!.intent!.approve;
+    const keepLabel = (planCard as Extract<typeof planCard, { kind: 'question' }>).questions[0]!.intent!.keepPlanning!;
+    await controller.handle({
+      type: 'answerQuestion',
+      payload: { id: planCard!.id, answers: [{ id: 'plan', selected: [approveLabel] }] },
+    });
+    await expect(approvePromise).resolves.toEqual({
+      action: 'accept',
+      content: {
+        answer: 'approve',
+        answer_0: 'approve',
+        answers: { 'Review this implementation plan.': 'approve' },
+      },
+    });
+
+    // ExitPlanMode 工具执行完成后 planEnabled 归位 false
+    controller.onNotification('session/event', {
+      sessionId: 'sess_plan',
+      event: {
+        type: 'tool.updated',
+        payload: { kind: 'result', toolCallId: 'tc_plan_1', toolName: 'ExitPlanMode', result: { mode: 'yolo', planEnabled: false } },
+      },
+    });
+    expect(controller.snapshot().session.planMode).toBeUndefined();
+
+    // 2. ExitPlanMode：带自定义修改反馈时以非 approve 文本作为 plan_approval_feedback 回传
+    const feedbackPromise = controller.onAgentRequest('interaction/requestUserInput', {
+      ...exitPlanParams,
+      requestId: 'req_plan_2',
+      toolCallId: 'tc_plan_2',
+    });
+    const planCard2 = controller.snapshot().interactions[0]!;
+    await controller.handle({
+      type: 'answerQuestion',
+      payload: { id: planCard2.id, answers: [{ id: 'plan', selected: [keepLabel], custom: '第 2 步加上集成测试' }] },
+    });
+    await expect(feedbackPromise).resolves.toEqual({
+      action: 'accept',
+      content: {
+        answer: '第 2 步加上集成测试',
+        answer_0: '第 2 步加上集成测试',
+        answers: { 'Review this implementation plan.': '第 2 步加上集成测试' },
+      },
+    });
+
+    // 3. ExitPlanMode：选继续规划但无反馈时返回 decline，不把按钮文案误当反馈
+    const declinePromise = controller.onAgentRequest('interaction/requestUserInput', {
+      ...exitPlanParams,
+      requestId: 'req_plan_3',
+      toolCallId: 'tc_plan_3',
+    });
+    const planCard3 = controller.snapshot().interactions[0]!;
+    await controller.handle({
+      type: 'answerQuestion',
+      payload: { id: planCard3.id, answers: [{ id: 'plan', selected: [keepLabel] }] },
+    });
+    await expect(declinePromise).resolves.toEqual({ action: 'decline' });
+
+    // 4. 多题 AskUserQuestion：同时回传 answers[questionText] 与 answer_0 / answer_1
+    const multiQPromise = controller.onAgentRequest('interaction/requestUserInput', {
+      sessionId: 'sess_plan',
+      requestId: 'req_multi_q',
+      toolName: 'AskUserQuestion',
+      questions: [
+        { header: 'DB', question: '选择数据库', options: [{ label: 'PostgreSQL', value: 'PostgreSQL' }] },
+        { header: 'ORM', question: '选择 ORM', options: [{ label: 'Drizzle', value: 'Drizzle' }] },
+      ],
+    });
+    const multiCard = controller.snapshot().interactions[0]!;
+    await controller.handle({
+      type: 'answerQuestion',
+      payload: {
+        id: multiCard.id,
+        answers: [
+          { id: 'q1', selected: ['PostgreSQL'] },
+          { id: 'q2', selected: ['Drizzle'] },
+        ],
+      },
+    });
+    await expect(multiQPromise).resolves.toEqual({
+      action: 'accept',
+      content: {
+        answer: 'PostgreSQL',
+        answer_0: 'PostgreSQL',
+        answer_1: 'Drizzle',
+        answers: {
+          选择数据库: 'PostgreSQL',
+          q1: 'PostgreSQL',
+          '选择 ORM': 'Drizzle',
+          q2: 'Drizzle',
+        },
+      },
+    });
+
+    // 5. interaction/requestPermission 从 ZCode Protocol v1 的 options[].response.permissionUpdates 提取始终允许规则
+    const optionRules = [{ type: 'addRules', behavior: 'allow', rules: [{ toolName: 'Bash', ruleContent: 'pnpm test' }] }];
+    const permPromise = controller.onAgentRequest('interaction/requestPermission', {
+      sessionId: 'sess_plan',
+      requestId: 'req_perm_opt',
+      toolCallId: 'tc_bash_opt',
+      toolName: 'Bash',
+      input: { command: 'pnpm test' },
+      options: [
+        { kind: 'allow_once', optionId: 'allow_once', name: 'Allow once', response: { decision: 'allow', reason: 'Approved once' } },
+        {
+          kind: 'allow_always',
+          optionId: 'allow_project',
+          name: 'Always allow in this project',
+          response: { decision: 'allow', permissionUpdates: optionRules, reason: 'Approved for this project' },
+        },
+        { kind: 'deny', optionId: 'deny', name: 'Deny', response: { decision: 'deny' } },
+      ],
+    });
+    const permCard = controller.snapshot().interactions[0]!;
+    await controller.handle({ type: 'respondApproval', payload: { id: permCard.id, decision: 'allowAlways' } });
+    await expect(permPromise).resolves.toEqual({ decision: 'allow', permissionUpdates: optionRules });
 
     controller.dispose();
   });
