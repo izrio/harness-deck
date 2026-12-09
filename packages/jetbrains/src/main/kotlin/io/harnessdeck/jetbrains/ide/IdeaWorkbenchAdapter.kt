@@ -216,10 +216,10 @@ class IdeaWorkbenchAdapter(private val project: Project) {
             try {
                 val vf = LocalFileSystem.getInstance().refreshAndFindFileByPath(path)
                 if (vf != null) {
-                    if (vf.isDirectory) {
+                    if (vf.isDirectory || range == null) {
                         FileEditorManager.getInstance(project).openFile(vf, true)
                     } else {
-                        val line = ((range?.startLine ?: 1) - 1).coerceAtLeast(0)
+                        val line = (range.startLine - 1).coerceAtLeast(0)
                         OpenFileDescriptor(project, vf, line, 0).navigate(true)
                     }
                 }

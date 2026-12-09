@@ -62,7 +62,7 @@ import { attachPickedPaths } from '../vm/pickedFiles.ts';
 import { TabsModel } from '../vm/TabsModel.ts';
 import { ViewPublisher, type ControllerView } from '../vm/ViewPublisher.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
-import { ZcodeError, type ZcodeLink } from './connection.ts';
+import { ZcodeClosedError, ZcodeError, ZcodeTimeoutError, type ZcodeLink } from './connection.ts';
 import { defaultRuntimePreferences, extractZcodeSessionId, ZCODE_DELIVERY_KIND, ZcodeInteractionManager } from './interactions.ts';
 import { ZcodeSessionProjection } from './projection.ts';
 
@@ -104,6 +104,8 @@ interface ListedSession {
 }
 
 const MAX_TITLE = 60;
+const OPEN_SESSION_TIMEOUT_MS = 25_000;
+const RESUME_RETRY_DELAY_MS = 400;
 
 const DEFAULT_MODES: readonly { readonly id: string; readonly zh: string; readonly en: string }[] = [
   { id: 'auto', zh: '自动审批（Auto）', en: 'Auto' },
@@ -637,11 +639,49 @@ export class ZcodeController implements ChatBackendController {
 
   private setActive(sessionId: string | undefined): void {
     this.tabs.setCurrentSession(sessionId);
-    if (sessionId === this.activeId) return;
+    if (sessionId === this.activeId) {
+      if (sessionId && this.link && !this.subscribed.has(sessionId) && !this.loading.has(sessionId)) {
+        void this.openExisting(sessionId);
+      }
+      return;
+    }
     this.activeId = sessionId;
     this.options.saveActiveSessionId(sessionId);
     if (sessionId) void this.openExisting(sessionId);
     this.scheduleRender();
+  }
+
+  private async resumeSessionWithRetry(
+    link: ZcodeLink,
+    sessionId: string,
+  ): Promise<{ readonly resumed: Record<string, unknown> | null; readonly error?: unknown }> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this.link !== link) return { resumed: null };
+      try {
+        const resumed = await link.request<Record<string, unknown> | null>(
+          'session/resume',
+          { sessionId },
+          OPEN_SESSION_TIMEOUT_MS,
+        );
+        return { resumed };
+      } catch (error) {
+        if (this.link !== link || error instanceof ZcodeClosedError) {
+          return { resumed: null, error };
+        }
+        if (isMethodNotFoundError(error)) {
+          return { resumed: null };
+        }
+        lastError = error;
+        if (attempt === 0 && isTransientResumeError(error)) {
+          this.options.log(`恢复 ZCode 会话 ${sessionId} 遇到临时错误，稍后重试：${describe(error)}`);
+          await new Promise((r) => setTimeout(r, RESUME_RETRY_DELAY_MS));
+          continue;
+        }
+        return { resumed: null, error: lastError };
+      }
+    }
+    return { resumed: null, error: lastError };
   }
 
   private async openExisting(sessionId: string): Promise<void> {
@@ -651,24 +691,41 @@ export class ZcodeController implements ChatBackendController {
     const projection = this.projectionFor(sessionId);
     this.scheduleRender();
     try {
-      const resumed = await link.request<Record<string, unknown> | null>('session/resume', { sessionId }).catch(() => null);
+      const { resumed, error: resumeError } = await this.resumeSessionWithRetry(link, sessionId);
+      if (this.link !== link || resumeError instanceof ZcodeClosedError) return;
+      if (resumeError) throw resumeError;
       this.applySessionModelCatalog(resumed);
-      await link.request('session/subscribe', { sessionId, deliveryKind: ZCODE_DELIVERY_KIND });
-      this.subscribed.add(sessionId);
+      await link.request(
+        'session/subscribe',
+        { sessionId, deliveryKind: ZCODE_DELIVERY_KIND },
+        OPEN_SESSION_TIMEOUT_MS,
+      );
+      if (this.link !== link) return;
       const [readState, messagesRes] = await Promise.all([
-        link.request<Record<string, unknown> | null>('session/read', { sessionId }).catch(() => null),
-        link.request<unknown>('session/messages', { sessionId }).catch(() => undefined),
+        link.request<Record<string, unknown> | null>('session/read', { sessionId }, OPEN_SESSION_TIMEOUT_MS).catch(() => null),
+        link.request<unknown>('session/messages', { sessionId }, OPEN_SESSION_TIMEOUT_MS).catch(() => undefined),
       ]);
-      this.applySessionModelCatalog(readState);
-      projection.applySnapshot(readState, messagesRes);
+      if (this.link !== link) return;
+      const effectiveState = readState ?? resumed;
+      const effectiveMessages = hasMessagesPayload(messagesRes)
+        ? messagesRes
+        : (readState?.messages ?? resumed?.messages ?? messagesRes);
+      this.applySessionModelCatalog(effectiveState);
+      projection.applySnapshot(effectiveState, effectiveMessages);
       if (projection.title) this.remember(sessionId, projection.title);
+      this.subscribed.add(sessionId);
     } catch (error) {
+      if (this.link !== link || error instanceof ZcodeClosedError) return;
       this.options.log(`打开 ZCode 会话 ${sessionId} 失败：${describe(error)}`);
       this.toast('error', t('acp.loadFailed', describe(error)));
-      if (this.activeId === sessionId) this.setActive(undefined);
+      if (this.activeId === sessionId && isSessionNotFoundError(error)) {
+        this.setActive(undefined);
+      }
     } finally {
-      this.loading.delete(sessionId);
-      this.scheduleRender();
+      if (this.link === link) {
+        this.loading.delete(sessionId);
+        this.scheduleRender();
+      }
     }
   }
 
@@ -723,10 +780,16 @@ export class ZcodeController implements ChatBackendController {
 
   private async ensureSessionActive(link: ZcodeLink, sessionId: string): Promise<void> {
     if (this.subscribed.has(sessionId)) return;
-    const resumed = await link.request<Record<string, unknown> | null>('session/resume', { sessionId }).catch(() => null);
+    const { resumed, error: resumeError } = await this.resumeSessionWithRetry(link, sessionId);
+    if (this.link !== link) throw new ZcodeClosedError('连接已关闭');
+    if (resumeError) throw resumeError;
     this.applySessionModelCatalog(resumed);
-    await link.request('session/subscribe', { sessionId, deliveryKind: ZCODE_DELIVERY_KIND });
-    this.subscribed.add(sessionId);
+    await link.request(
+      'session/subscribe',
+      { sessionId, deliveryKind: ZCODE_DELIVERY_KIND },
+      OPEN_SESSION_TIMEOUT_MS,
+    );
+    if (this.link === link) this.subscribed.add(sessionId);
   }
 
   private async refreshList(): Promise<void> {
@@ -1504,6 +1567,38 @@ function isSessionEvictedError(error: unknown): boolean {
   if (error instanceof ZcodeError && error.code === -32004) return true;
   const msg = describe(error);
   return /session is not active|session not active|not found in active/iu.test(msg);
+}
+
+function isMethodNotFoundError(error: unknown): boolean {
+  return error instanceof ZcodeError && error.code === -32601;
+}
+
+function isSessionNotFoundError(error: unknown): boolean {
+  const msg = describe(error);
+  if (error instanceof ZcodeError && error.code === -32004) {
+    return /session not found|session is not available/iu.test(msg);
+  }
+  return /session not found|session-data\.deleting/iu.test(msg);
+}
+
+function isTransientResumeError(error: unknown): boolean {
+  if (error instanceof ZcodeTimeoutError) return true;
+  if (error instanceof ZcodeError) {
+    const dataCode =
+      error.data && typeof error.data === 'object' ? (error.data as { code?: unknown }).code : undefined;
+    if (dataCode === 'runtimeNotReady') return true;
+  }
+  const msg = describe(error);
+  return /runtime is not ready|runtimeNotReady|SQLITE_BUSY|SQLITE_LOCKED|database is locked|temporarily unavailable/iu.test(msg);
+}
+
+function hasMessagesPayload(raw: unknown): boolean {
+  if (Array.isArray(raw)) return true;
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.messages) || Array.isArray(obj.items)) return true;
+  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
+  return Array.isArray(data?.messages);
 }
 
 function parseZcodeModelEntry(m: Record<string, unknown> | undefined): ModelOption | undefined {

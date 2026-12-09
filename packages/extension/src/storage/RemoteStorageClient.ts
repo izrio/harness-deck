@@ -272,55 +272,71 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
     const headers = await this.authHeaders();
     const normDir = normalizeRelDir(dirPath);
     const prefix = this.fullPrefix(normDir);
-    const params = new URLSearchParams({
-      delimiter: '/',
-      maxResults: '200',
-    });
-    if (prefix) params.set('prefix', prefix);
 
-    const url = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o?${params.toString()}`;
-    const res = await this.fetchImpl(url, { method: 'GET', headers });
-    if (!res.ok) {
-      throw new Error(`GCS list failed (${res.status}): ${await readErrorSnippet(res)}`);
-    }
-    const json = (await res.json()) as {
-      prefixes?: string[];
-      items?: { name: string; size?: string; updated?: string; contentType?: string }[];
-    };
-
+    const seenPrefixIds = new Set<string>();
+    const seenFileIds = new Set<string>();
     const entries: RemoteFileEntry[] = [];
-    for (const rawPref of json.prefixes ?? []) {
-      const withoutRoot = this.rootPrefix && rawPref.startsWith(this.rootPrefix)
-        ? rawPref.slice(this.rootPrefix.length)
-        : rawPref;
-      const cleanPath = withoutRoot.replace(/\/+$/u, '');
-      const name = cleanPath.split('/').pop() ?? cleanPath;
-      if (!name) continue;
-      entries.push({
-        id: rawPref,
-        name,
-        path: cleanPath,
-        kind: 'directory',
-      });
-    }
+    let pageToken: string | undefined;
 
-    for (const item of json.items ?? []) {
-      if (!item.name || item.name === prefix || item.name.endsWith('/')) continue;
-      const withoutRoot = this.rootPrefix && item.name.startsWith(this.rootPrefix)
-        ? item.name.slice(this.rootPrefix.length)
-        : item.name;
-      const name = withoutRoot.split('/').pop() ?? withoutRoot;
-      const size = item.size !== undefined ? Number(item.size) : undefined;
-      const modifiedAt = item.updated ? Date.parse(item.updated) : undefined;
-      entries.push({
-        id: item.name,
-        name,
-        path: withoutRoot,
-        kind: 'file',
-        ...(size !== undefined && Number.isFinite(size) ? { size } : {}),
-        ...(modifiedAt !== undefined && Number.isFinite(modifiedAt) ? { modifiedAt } : {}),
-        ...(item.contentType ? { mimeType: item.contentType } : {}),
+    for (let page = 0; page < 20; page += 1) {
+      const params = new URLSearchParams({
+        delimiter: '/',
+        maxResults: '1000',
       });
+      if (prefix) params.set('prefix', prefix);
+      if (pageToken) params.set('pageToken', pageToken);
+
+      const url = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o?${params.toString()}`;
+      const res = await this.fetchImpl(url, { method: 'GET', headers });
+      if (!res.ok) {
+        throw new Error(`GCS list failed (${res.status}): ${await readErrorSnippet(res)}`);
+      }
+      const json = (await res.json()) as {
+        prefixes?: string[];
+        items?: { name: string; size?: string; updated?: string; contentType?: string }[];
+        nextPageToken?: string;
+      };
+
+      for (const rawPref of json.prefixes ?? []) {
+        if (seenPrefixIds.has(rawPref)) continue;
+        seenPrefixIds.add(rawPref);
+        const withoutRoot = this.rootPrefix && rawPref.startsWith(this.rootPrefix)
+          ? rawPref.slice(this.rootPrefix.length)
+          : rawPref;
+        const cleanPath = withoutRoot.replace(/\/+$/u, '');
+        const name = cleanPath.split('/').pop() ?? cleanPath;
+        if (!name) continue;
+        entries.push({
+          id: rawPref,
+          name,
+          path: cleanPath,
+          kind: 'directory',
+        });
+      }
+
+      for (const item of json.items ?? []) {
+        if (!item.name || item.name === prefix || item.name.endsWith('/')) continue;
+        if (seenFileIds.has(item.name)) continue;
+        seenFileIds.add(item.name);
+        const withoutRoot = this.rootPrefix && item.name.startsWith(this.rootPrefix)
+          ? item.name.slice(this.rootPrefix.length)
+          : item.name;
+        const name = withoutRoot.split('/').pop() ?? withoutRoot;
+        const size = item.size !== undefined ? Number(item.size) : undefined;
+        const modifiedAt = item.updated ? Date.parse(item.updated) : undefined;
+        entries.push({
+          id: item.name,
+          name,
+          path: withoutRoot,
+          kind: 'file',
+          ...(size !== undefined && Number.isFinite(size) ? { size } : {}),
+          ...(modifiedAt !== undefined && Number.isFinite(modifiedAt) ? { modifiedAt } : {}),
+          ...(item.contentType ? { mimeType: item.contentType } : {}),
+        });
+      }
+
+      if (!json.nextPageToken) break;
+      pageToken = json.nextPageToken;
     }
 
     const needle = query?.trim().toLowerCase() ?? '';
@@ -484,41 +500,54 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
       qParts.push(`name contains '${safeNeedle}'`);
     }
 
-    const params = new URLSearchParams({
-      q: qParts.join(' and '),
-      fields: 'files(id,name,mimeType,size,modifiedTime)',
-      pageSize: '200',
-      orderBy: 'folder,name',
-      supportsAllDrives: 'true',
-      includeItemsFromAllDrives: 'true',
-    });
+    const seenIds = new Set<string>();
+    const entries: RemoteFileEntry[] = [];
+    let pageToken: string | undefined;
 
-    const url = `${this.apiBase}/drive/v3/files?${params.toString()}`;
-    const res = await this.fetchImpl(url, { method: 'GET', headers });
-    if (!res.ok) {
-      throw new Error(`Google Drive list failed (${res.status}): ${await readErrorSnippet(res)}`);
-    }
-    const json = (await res.json()) as {
-      files?: { id: string; name: string; mimeType?: string; size?: string; modifiedTime?: string }[];
-    };
+    for (let page = 0; page < 20; page += 1) {
+      const params = new URLSearchParams({
+        q: qParts.join(' and '),
+        fields: 'nextPageToken,files(id,name,mimeType,size,modifiedTime)',
+        pageSize: '1000',
+        orderBy: 'folder,name',
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+      });
+      if (pageToken) params.set('pageToken', pageToken);
 
-    const entries: RemoteFileEntry[] = (json.files ?? []).map((file) => {
-      const isDir = file.mimeType === GDRIVE_FOLDER_MIME;
-      if (isDir) {
-        this.folderNameCache.set(file.id, file.name);
+      const url = `${this.apiBase}/drive/v3/files?${params.toString()}`;
+      const res = await this.fetchImpl(url, { method: 'GET', headers });
+      if (!res.ok) {
+        throw new Error(`Google Drive list failed (${res.status}): ${await readErrorSnippet(res)}`);
       }
-      const size = file.size !== undefined ? Number(file.size) : undefined;
-      const modifiedAt = file.modifiedTime ? Date.parse(file.modifiedTime) : undefined;
-      return {
-        id: file.id,
-        name: file.name,
-        path: isDir ? (normDir ? `${normDir}/${file.id}` : file.id) : (normDir ? `${normDir}/${file.name}` : file.name),
-        kind: isDir ? 'directory' : 'file',
-        ...(size !== undefined && Number.isFinite(size) ? { size } : {}),
-        ...(modifiedAt !== undefined && Number.isFinite(modifiedAt) ? { modifiedAt } : {}),
-        ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+      const json = (await res.json()) as {
+        files?: { id: string; name: string; mimeType?: string; size?: string; modifiedTime?: string }[];
+        nextPageToken?: string;
       };
-    });
+
+      for (const file of json.files ?? []) {
+        if (seenIds.has(file.id)) continue;
+        seenIds.add(file.id);
+        const isDir = file.mimeType === GDRIVE_FOLDER_MIME;
+        if (isDir) {
+          this.folderNameCache.set(file.id, file.name);
+        }
+        const size = file.size !== undefined ? Number(file.size) : undefined;
+        const modifiedAt = file.modifiedTime ? Date.parse(file.modifiedTime) : undefined;
+        entries.push({
+          id: file.id,
+          name: file.name,
+          path: isDir ? (normDir ? `${normDir}/${file.id}` : file.id) : (normDir ? `${normDir}/${file.name}` : file.name),
+          kind: isDir ? 'directory' : 'file',
+          ...(size !== undefined && Number.isFinite(size) ? { size } : {}),
+          ...(modifiedAt !== undefined && Number.isFinite(modifiedAt) ? { modifiedAt } : {}),
+          ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+        });
+      }
+
+      if (!json.nextPageToken) break;
+      pageToken = json.nextPageToken;
+    }
 
     return {
       dirPath: normDir,

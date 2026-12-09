@@ -399,7 +399,9 @@ export async function readGitStatus(
       git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], root),
       git(['diff', '--cached', '--numstat', '-z'], root).catch(() => ''),
       git(['diff', '--numstat', '-z'], root).catch(() => ''),
-      git(['rev-parse', '--abbrev-ref', 'HEAD'], root).catch(() => ''),
+      git(['rev-parse', '--abbrev-ref', 'HEAD'], root)
+        .catch(() => git(['symbolic-ref', '--short', 'HEAD'], root))
+        .catch(() => ''),
       git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], root).catch(() => ''),
       git(['rev-list', '--left-right', '--count', 'HEAD...@{u}'], root).catch(() => ''),
       listBranchDetails(root),

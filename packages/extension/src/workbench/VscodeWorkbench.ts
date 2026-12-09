@@ -16,6 +16,9 @@ import { t } from '../i18n.ts';
 export const DIFF_SCHEME = 'dsh-diff';
 /** 只保留最近打开过的虚拟文档内容。 */
 const MAX_DOCUMENTS = 64;
+/** 图片、音视频与常见二进制文件：直接走 `vscode.open` 使用内置查看器，不走 `showTextDocument`。 */
+const NON_TEXT_FILE_RE =
+  /\.(?:png|jpe?g|gif|webp|bmp|ico|avif|tiff?|pdf|mp4|webm|mov|mp3|wav|ogg|zip|tar|gz|7z|wasm|vsix|dmg|exe)$/iu;
 
 export class VscodeWorkbench implements Workbench, vscode.TextDocumentContentProvider {
   private readonly contents = new Map<string, string>();
@@ -129,8 +132,18 @@ export class VscodeWorkbench implements Workbench, vscode.TextDocumentContentPro
         await vscode.commands.executeCommand('revealInExplorer', uri);
         return;
       }
+      if (!range && NON_TEXT_FILE_RE.test(path)) {
+        await vscode.commands.executeCommand('vscode.open', uri, { preview: true });
+        return;
+      }
       const selection = range ? new vscode.Range(range.startLine - 1, 0, (range.endLine ?? range.startLine) - 1, Number.MAX_SAFE_INTEGER) : undefined;
-      await vscode.window.showTextDocument(uri, { preview: true, ...(selection ? { selection } : {}) });
+      try {
+        await vscode.window.showTextDocument(uri, { preview: true, ...(selection ? { selection } : {}) });
+      } catch (openError) {
+        if (range) throw openError;
+        // 未知扩展名的二进制/自定义编辑器文件回退到 vscode.open（避免 showTextDocument 报二进制无法打开）
+        await vscode.commands.executeCommand('vscode.open', uri, { preview: true });
+      }
     } catch (error) {
       void vscode.window.showWarningMessage(t('open.failed', basename(path), describe(error)));
     }

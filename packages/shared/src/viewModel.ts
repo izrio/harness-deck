@@ -125,10 +125,23 @@ export interface ChatCommand {
   readonly description?: string;
 }
 
-/** `@` 补全的候选。 */
+/** `@` 补全与工作区文件条目的候选。 */
 export interface FileCandidate {
   readonly path: string;
   readonly kind: 'file' | 'directory';
+}
+
+/** 列出工作区本地目录内容或搜索工作区文件的单播结果。 */
+export interface WorkspaceFilesResult {
+  readonly requestId: number;
+  /** 浏览模式下的相对目录路径（空字符串表示工作区根目录）；搜索模式下为 `''`。 */
+  readonly dirPath: string;
+  /** 搜索关键词（空字符串表示目录浏览模式）。 */
+  readonly query: string;
+  readonly items: readonly FileCandidate[];
+  /** 因目录或搜索命中条目过多而截断时为 true。 */
+  readonly truncated?: boolean;
+  readonly error?: string;
 }
 
 /** 对话流中的一个条目。`id` 在同一个会话内稳定，Webview 按 id 增量更新。 */

@@ -17,7 +17,7 @@ import type { BackendHost } from './host.ts';
 import type { BackendProfile, RunningBackend } from './types.ts';
 
 const TRACE_LIMIT = 4_000;
-const STARTUP_PROBE_TIMEOUT_MS = 15_000;
+const STARTUP_PROBE_TIMEOUT_MS = 30_000;
 
 export function createZcodeBackend(
   profile: Extract<BackendProfile, { kind: 'zcode' }>,

@@ -635,6 +635,48 @@ function installMockHost(): void {
         return;
       }
 
+      case 'listWorkspaceFiles': {
+        const { requestId, dirPath = '', query = '' } = message.payload;
+        const trimmed = query.trim().toLowerCase();
+        if (trimmed) {
+          const matched = PREVIEW_FILES.filter((f) => f.path.toLowerCase().includes(trimmed));
+          postToWebview({
+            type: 'workspaceFilesListed',
+            payload: { requestId, dirPath: '', query: query.trim(), items: matched },
+          });
+          return;
+        }
+        const normDir = dirPath.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
+        const prefix = normDir ? `${normDir}/` : '';
+        const dirs = new Map<string, { path: string; kind: 'directory' }>();
+        const files = new Map<string, { path: string; kind: 'file' }>();
+        for (const entry of PREVIEW_FILES) {
+          const norm = entry.path.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
+          if (prefix && !norm.startsWith(prefix)) continue;
+          const rest = prefix ? norm.slice(prefix.length) : norm;
+          if (!rest) continue;
+          const slash = rest.indexOf('/');
+          if (slash >= 0) {
+            const name = rest.slice(0, slash);
+            const full = prefix ? `${prefix}${name}` : name;
+            dirs.set(name, { path: full, kind: 'directory' });
+          } else if (entry.kind === 'directory') {
+            dirs.set(rest, { path: norm, kind: 'directory' });
+          } else {
+            files.set(rest, { path: norm, kind: 'file' });
+          }
+        }
+        const items = [
+          ...[...dirs.values()].sort((a, b) => a.path.localeCompare(b.path)),
+          ...[...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
+        ];
+        postToWebview({
+          type: 'workspaceFilesListed',
+          payload: { requestId, dirPath: normDir, query: '', items },
+        });
+        return;
+      }
+
       case 'fetchQuota': {
         // 预览模式按当前后端返回模拟额度形态，方便直接查看双圆环用量标识与悬浮明细。
         const { requestId } = message.payload;
@@ -852,6 +894,19 @@ function installMockHost(): void {
             after: `// ${rawPath}\nexport const version = '0.4.0';\nexport const builtinViewer = true;\n`,
             additions: 2,
             deletions: 2,
+          },
+        });
+        return;
+      }
+
+      case 'loadMarkdownImage': {
+        const previewSvg =
+          '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" rx="12" fill="#1e293b"/><text x="160" y="96" text-anchor="middle" fill="#94a3b8" font-family="sans-serif" font-size="14">Preview Image</text></svg>';
+        postToWebview({
+          type: 'markdownImageData',
+          payload: {
+            src: message.payload.src,
+            dataUrl: `data:image/svg+xml;base64,${btoa(previewSvg)}`,
           },
         });
         return;

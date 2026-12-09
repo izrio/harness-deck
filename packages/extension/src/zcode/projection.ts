@@ -4,7 +4,7 @@
  * `tool.updated`、`turn.completed`、`turn.failed`、`session.titleUpdated`、`session.updated` 等）
  * 以及历史快照（`session/read`、`session/messages`）统一投影为 Halo 视图模型。
  */
-import { joinLabel, type Item, type LineStats, type SessionHeader } from '@harness-deck/shared';
+import { joinLabel, type ImageView, type Item, type LineStats, type SessionHeader } from '@harness-deck/shared';
 import { t } from '../i18n.ts';
 import { splitContext } from '../vm/context.ts';
 import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
@@ -316,7 +316,7 @@ export class ZcodeSessionProjection {
       }
     }
 
-    const rawMessages = extractMessagesArray(messagesResult ?? readState?.messages);
+    const rawMessages = extractMessagesArray(messagesResult) ?? extractMessagesArray(readState?.messages);
     if (!rawMessages) {
       this.changed();
       return;
@@ -327,10 +327,13 @@ export class ZcodeSessionProjection {
     this.tools.clear();
 
     for (const msg of rawMessages) {
-      const role = typeof msg.role === 'string' ? msg.role : '';
+      const info = msg.info && typeof msg.info === 'object' ? (msg.info as Record<string, unknown>) : undefined;
+      if (isHiddenSnapshotMessage(msg, info)) continue;
+      const role = typeof info?.role === 'string' ? info.role : typeof msg.role === 'string' ? msg.role : '';
       if (role === 'user') {
         const text = extractMessageText(msg);
-        if (text) this.addUserMessage(text);
+        const images = extractMessageImages(msg);
+        if (text || images.length > 0) this.addUserMessage(text, images);
         continue;
       }
       if (role === 'assistant') {
@@ -346,6 +349,7 @@ export class ZcodeSessionProjection {
               const rText = typeof part.text === 'string' ? part.text : typeof part.reasoning === 'string' ? part.reasoning : '';
               if (rText) this.appendAssistant(rText, 'reasoning', false);
             } else if (pType === 'text') {
+              if (part.ignored === true || part.synthetic === true) continue;
               const mText = typeof part.text === 'string' ? part.text : '';
               if (mText) this.appendAssistant(mText, 'markdown', false);
             } else if (pType === 'tool' || pType === 'toolCall' || pType === 'tool_call' || pType === 'tool-invocation') {
@@ -353,6 +357,8 @@ export class ZcodeSessionProjection {
               if (call) {
                 const todos = extractTodosFromTool(call);
                 if (todos) this.todos = todos;
+                const goal = extractGoalFromTool(call);
+                if (goal) this.goal = goal;
                 this.upsertTool(call);
               }
             } else if (pType === 'todo' || pType === 'plan') {
@@ -368,6 +374,10 @@ export class ZcodeSessionProjection {
           if (text) this.appendAssistant(text, 'markdown', false);
         }
         this.settleText();
+        const errText = extractSnapshotError(info?.error ?? msg.error);
+        if (errText) {
+          this.items.push({ kind: 'notice', id: `n:${++this.counter}`, level: 'error', text: t('notice.error', errText) });
+        }
       }
     }
     this.changed();
@@ -452,7 +462,7 @@ export class ZcodeSessionProjection {
 
     const todos = extractTodoArray(meta.todos);
     if (todos) this.todos = todos;
-    const goal = parseGoalObject(meta.goal);
+    const goal = parseGoalObject(meta.goal ?? sess?.target ?? proj?.target);
     if (goal) this.goal = goal;
   }
 
@@ -624,7 +634,18 @@ function normalizeToolEvent(
         : typeof raw.tool === 'string'
           ? raw.tool
           : (prev?.toolName ?? 'tool');
-  const rawStatus = typeof raw.status === 'string' ? raw.status.toLowerCase() : typeof raw.state === 'string' ? raw.state.toLowerCase() : '';
+  const stateObj =
+    raw.state && typeof raw.state === 'object' && !Array.isArray(raw.state)
+      ? (raw.state as Record<string, unknown>)
+      : undefined;
+  const rawStatus =
+    typeof raw.status === 'string'
+      ? raw.status.toLowerCase()
+      : typeof raw.state === 'string'
+        ? raw.state.toLowerCase()
+        : typeof stateObj?.status === 'string'
+          ? stateObj.status.toLowerCase()
+          : '';
   const rawKind = typeof raw.kind === 'string' ? raw.kind.toLowerCase() : '';
   const status: 'running' | 'ok' | 'error' =
     raw.isError === true || rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'denied' || rawStatus === 'rejected' || rawKind === 'error'
@@ -634,9 +655,14 @@ function normalizeToolEvent(
         : rawStatus === 'pending' || rawStatus === 'scheduled' || rawStatus === 'running' || rawStatus === 'in_progress' || rawKind === 'scheduled' || rawKind === 'started' || rawKind === 'progress'
           ? 'running'
           : defaultStatus;
-  const input = parseArguments(raw.input ?? raw.arguments ?? raw.args ?? raw.rawInput);
-  const output = raw.output ?? raw.result ?? raw.rawOutput ?? (rawKind === 'error' ? raw.error : undefined);
-  const diffs = extractDiffs(raw, input, output, toolName);
+  const input = parseArguments(raw.input ?? stateObj?.input ?? raw.arguments ?? raw.args ?? raw.rawInput);
+  const output =
+    raw.output ??
+    stateObj?.output ??
+    raw.result ??
+    raw.rawOutput ??
+    (rawKind === 'error' || status === 'error' ? (raw.error ?? stateObj?.error) : undefined);
+  const diffs = extractDiffs(raw, stateObj, input, output, toolName);
   return {
     toolCallId,
     toolName,
@@ -649,13 +675,23 @@ function normalizeToolEvent(
 
 function extractDiffs(
   raw: Record<string, unknown>,
+  stateObj: Record<string, unknown> | undefined,
   input: Record<string, unknown>,
   output: unknown,
   toolName: string,
 ): ZcodeDiff[] {
   const outObj = output && typeof output === 'object' && !Array.isArray(output) ? (output as Record<string, unknown>) : undefined;
-  const metaObj = raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? (raw.meta as Record<string, unknown>) : undefined;
-  const candidates = [raw.diffs, outObj?.diffs, metaObj?.diffs];
+  const metaObj =
+    raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta)
+      ? (raw.meta as Record<string, unknown>)
+      : raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+        ? (raw.metadata as Record<string, unknown>)
+        : undefined;
+  const stateMetaObj =
+    stateObj?.metadata && typeof stateObj.metadata === 'object' && !Array.isArray(stateObj.metadata)
+      ? (stateObj.metadata as Record<string, unknown>)
+      : undefined;
+  const candidates = [raw.diffs, outObj?.diffs, metaObj?.diffs, stateMetaObj?.diffs];
   for (const list of candidates) {
     if (!Array.isArray(list)) continue;
     const parsed = list.flatMap((d): ZcodeDiff[] => {
@@ -743,6 +779,34 @@ function extractMessagesArray(raw: unknown): Record<string, unknown>[] | undefin
     const obj = raw as Record<string, unknown>;
     if (Array.isArray(obj.messages)) return obj.messages as Record<string, unknown>[];
     if (Array.isArray(obj.items)) return obj.items as Record<string, unknown>[];
+    const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
+    if (Array.isArray(data?.messages)) return data.messages as Record<string, unknown>[];
+  }
+  return undefined;
+}
+
+function isHiddenSnapshotMessage(msg: Record<string, unknown>, info: Record<string, unknown> | undefined): boolean {
+  const meta = info ?? msg;
+  const semantics =
+    meta.semantics && typeof meta.semantics === 'object' ? (meta.semantics as Record<string, unknown>) : undefined;
+  if (semantics?.kind === 'compact_summary' || meta.summary !== undefined) return true;
+  if (semantics?.uiVisibility === 'hidden' || semantics?.transcriptVisibility === 'hidden') return true;
+  if (semantics?.uiVisibility === 'visible') return false;
+  if (semantics?.origin === 'agent_runtime') return true;
+  if (meta.synthetic === true) return true;
+  if (meta.visibility === 'hidden' || meta.visibility === 'provider_only') return true;
+  return false;
+}
+
+function extractSnapshotError(raw: unknown): string | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === 'string') return raw.trim() || undefined;
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
+    if (typeof data?.message === 'string' && data.message.trim()) return data.message.trim();
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.name === 'string' && obj.name.trim()) return obj.name.trim();
   }
   return undefined;
 }
@@ -753,9 +817,32 @@ function extractMessageText(msg: Record<string, unknown>): string {
   const parts = Array.isArray(msg.parts) ? msg.parts : Array.isArray(msg.content) ? msg.content : undefined;
   if (!parts) return '';
   return (parts as Record<string, unknown>[])
-    .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+    .filter((p) => {
+      if (!p || typeof p !== 'object') return false;
+      if (p.ignored === true || p.synthetic === true) return false;
+      return p.type === undefined || p.type === 'text';
+    })
+    .map((p) => (typeof p.text === 'string' ? p.text : ''))
     .filter(Boolean)
     .join('\n');
+}
+
+function extractMessageImages(msg: Record<string, unknown>): ImageView[] {
+  const parts = Array.isArray(msg.parts) ? msg.parts : Array.isArray(msg.content) ? msg.content : undefined;
+  if (!parts) return [];
+  const images: ImageView[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || typeof p !== 'object') continue;
+    const rec = p as Record<string, unknown>;
+    if (rec.type !== 'file') continue;
+    const mime = typeof rec.mime === 'string' ? rec.mime : '';
+    if (!mime.startsWith('image/')) continue;
+    const localId = typeof rec.partId === 'string' && rec.partId ? rec.partId : `zcode-img-${i}`;
+    const name = typeof rec.filename === 'string' && rec.filename ? rec.filename : undefined;
+    images.push({ localId, mediaType: mime, ...(name ? { name } : {}) });
+  }
+  return images;
 }
 
 function formatToolOutput(output: unknown): string | undefined {

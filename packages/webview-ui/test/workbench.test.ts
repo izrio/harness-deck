@@ -311,20 +311,23 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
     expect(screen.getByTestId('workbench-right-panel')).toBeTruthy();
 
-    // 默认进入「文件」标签页并请求工作区文件列表
+    // 默认进入「文件」标签页并按目录懒加载请求工作区根目录
     expect(screen.getByTestId('right-panel-files')).toBeTruthy();
-    const searchMsg = posted.find((m) => (m as { type?: string }).type === 'searchFiles') as
-      | { type: 'searchFiles'; payload: { requestId: number; query: string } }
+    const rootListMsg = posted.find((m) => (m as { type?: string }).type === 'listWorkspaceFiles') as
+      | { type: 'listWorkspaceFiles'; payload: { requestId: number; dirPath?: string; query?: string } }
       | undefined;
-    expect(searchMsg).toBeTruthy();
+    expect(rootListMsg).toBeTruthy();
+    expect(rootListMsg!.payload.dirPath).toBeUndefined();
     host({
-      type: 'fileCandidates',
+      type: 'workspaceFilesListed',
       payload: {
-        requestId: searchMsg!.payload.requestId,
+        requestId: rootListMsg!.payload.requestId,
+        dirPath: '',
+        query: '',
         items: [
-          { path: 'src/a.ts', kind: 'file' },
-          { path: 'README.md', kind: 'file' },
+          { path: 'src', kind: 'directory' },
           { path: 'package.json', kind: 'file' },
+          { path: 'README.md', kind: 'file' },
         ],
       },
     });
@@ -338,9 +341,26 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(screen.getByTestId('right-panel-file-README.md').querySelector('[data-file-icon-kind="markdown"]')).toBeTruthy();
     expect(screen.getByTestId('right-panel-file-package.json').querySelector('[data-file-icon-kind="npm"]')).toBeTruthy();
 
-    // 手动展开目录后点击文件：发送内置 previewFile（不联动 VS Code openFile）
+    // 手动展开目录时按需请求子目录，随后点击文件发送内置 previewFile（不联动 VS Code openFile）
     fireEvent.click(srcDir);
     expect(srcDir.getAttribute('aria-expanded')).toBe('true');
+    const srcListMsg = [...posted]
+      .reverse()
+      .find(
+        (m) =>
+          (m as { type?: string; payload?: { dirPath?: string } }).type === 'listWorkspaceFiles' &&
+          (m as { payload?: { dirPath?: string } }).payload?.dirPath === 'src',
+      ) as { type: 'listWorkspaceFiles'; payload: { requestId: number; dirPath: string } } | undefined;
+    expect(srcListMsg).toBeTruthy();
+    host({
+      type: 'workspaceFilesListed',
+      payload: {
+        requestId: srcListMsg!.payload.requestId,
+        dirPath: 'src',
+        query: '',
+        items: [{ path: 'src/a.ts', kind: 'file' }],
+      },
+    });
     const tsFileBtn = screen.getByTestId('right-panel-file-src/a.ts');
     expect(tsFileBtn.querySelector('[data-file-icon-kind="typescript"]')).toBeTruthy();
     fireEvent.click(tsFileBtn);

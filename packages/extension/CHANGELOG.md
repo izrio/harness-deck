@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.25.0
+
+### 中文
+
+- **工作台「文件」面板目录懒加载、递归搜索与云盘分页拉取**：新增工作区目录浏览与搜索接口（`listWorkspaceFiles`），支持按目录懒加载真实磁盘子目录（含空目录）与文件（不再受 `@` 补全 50 条截断限制），以及工作区内递归搜索（自动跳过 `.git`、`node_modules` 等缓存目录并校验防止符号链接逃逸）；Google Drive 与 Google Cloud Storage 远端存储适配器同步补齐 `nextPageToken` 分页拉取与去重。
+- **会话 Markdown 图片渲染与链接行号跳转**：支持安全加载并渲染 Markdown 中的本地图片（`file://`、`~/`、绝对及相对工作区路径，校验扩展名与文件魔数）及代理感知的外部 `http(s)` 图片，支持点击放大预览与打开原文件；新增 Markdown 链接安全解析与过滤，支持 `http(s)` / `mailto:` 外部打开以及本地文件路径与 `#L10-L20` / `:10` 行号跳转；ACP 与 ZCode 投影同步支持内联图片与图片附件还原。
+- **Git 分支与工作区状态实时监听同步**：新增纯 Node.js `GitWorkspaceWatcher`（监听 `.git` 目录与 `refs/heads`，兼容 worktree / submodule 及 WSL2 挂载下的可见窗口轻量 `HEAD` 兜底读取），并联动 VS Code 内置 `vscode.git` HEAD 变化与窗口聚焦事件，外部切分支后毫秒级刷新底栏与工作台；`readGitStatus` 补充 `symbolic-ref` 回退以兼容空仓库初始分支。
+- **ZCode / ACP / Codex 会话加载与恢复稳定性增强**：`ZcodeController` 为 `session/resume` 增加瞬态错误重试与 25s 超时保护，补充 `readState` / `messages` 快照回退合并并在非致命加载失败时保留当前标签；`ZcodeSessionProjection` 过滤隐藏与合成消息并提取 `goal`、错误提示及工具 `state`；ACP / Codex / ZCode 异步加载增加连接实例校验，防止重连或切号后旧请求覆盖新状态。
+
+### English
+
+- **Lazy Workspace File Browser, Recursive Search & Paginated Cloud Storage**: Added `listWorkspaceFiles` for on-demand directory browsing (listing all real subdirectories, including empty folders, without the 50-item `@`-completion cap) and recursive workspace search (skipping `.git`, `node_modules`, and build caches while guarding against symlink escapes); added `nextPageToken` pagination and deduplication to Google Drive and Google Cloud Storage adapters.
+- **Markdown Image Rendering & Safe Line-Number Link Navigation**: Added validated local (`file://`, `~/`, absolute, and workspace-relative paths with extension and magic-byte checks) and proxy-aware remote `http(s)` image loading in chat Markdown with click-to-zoom preview and open-file actions; added safe Markdown URL transformation and link parsing supporting `http(s)` / `mailto:` external links and local file paths with `#L10-L20` / `:10` line-range navigation; added inline image and attachment extraction for ACP and ZCode projections.
+- **Real-Time Git Branch & Status Watcher**: Added pure-Node `GitWorkspaceWatcher` (watching `.git` directories and `refs/heads` across normal repos, worktrees, and submodules, with visibility-gated `HEAD` polling for WSL2 mounts) alongside VS Code `vscode.git` HEAD and window-focus subscriptions for instant branch/status synchronization; added `symbolic-ref` fallback in `readGitStatus` for unborn branches.
+- **Hardened ZCode, ACP & Codex Session Loading & Resume**: Added transient-error retries and 25s request timeouts for ZCode `session/resume`, `readState`/`messages` snapshot fallbacks, and non-destructive error handling that keeps the active tab on transient failures; updated `ZcodeSessionProjection` to skip hidden/synthetic messages and extract `goal`, errors, and `state`-object tool statuses; added connection identity guards (`this.link === link`) across ACP, Codex, and ZCode async session loading.
+
 ## 0.24.2
 
 ### 中文

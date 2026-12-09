@@ -82,4 +82,14 @@ describe('readGitStatus', () => {
     expect(state.available).toBe(false);
     expect(state.files).toEqual([]);
   });
+
+  it('刚初始化尚未有提交的仓库（unborn HEAD）仍能解析当前分支名', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hd-unborn-git-'));
+    tempDirs.push(dir);
+    await git(dir, ['init', '-q']);
+    await git(dir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    const state = await readGitStatus(dir, { checkGh: false });
+    expect(state.available).toBe(true);
+    expect(state.branch).toBe('main');
+  });
 });

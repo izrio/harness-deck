@@ -8,7 +8,7 @@
  * - 宽屏桌面（>=768px）：停靠在主内容区右侧；窄屏 / 移动端（<768px）：通过 shadcn/ui Sheet 右侧抽屉展开
  */
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent as ReactMouseEvent } from 'react';
-import type { FileCandidate, RemoteFileEntry, RemoteStorageView, SourceControlFileView } from '@harness-deck/shared';
+import type { RemoteFileEntry, RemoteStorageView, SourceControlFileView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -29,12 +29,15 @@ import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import {
   closeDiffContent,
-  requestPanelFiles,
+  requestPanelDir,
+  requestPanelFilesSearch,
   requestRemoteFiles,
+  resetPanelFiles,
   setRightPanelOpen,
   setRightPanelTab,
   setRightPanelWidth,
   useView,
+  type PanelDirState,
   type RightPanelTab,
 } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
@@ -78,59 +81,13 @@ function clampRightPanelWidth(raw: number): number {
   return Math.max(MIN_RIGHT_PANEL_WIDTH, Math.min(viewportMax, Math.round(raw)));
 }
 
-interface FileTreeNode {
-  readonly name: string;
-  readonly path: string;
-  readonly kind: 'directory' | 'file';
-  readonly children: FileTreeNode[];
+function normalizeRelPath(raw: string): string {
+  return raw.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
 }
 
-function buildFileTree(items: readonly FileCandidate[]): readonly FileTreeNode[] {
-  interface MutableDir {
-    name: string;
-    path: string;
-    dirs: Map<string, MutableDir>;
-    files: Map<string, FileTreeNode>;
-  }
-
-  const root: MutableDir = { name: '', path: '', dirs: new Map(), files: new Map() };
-
-  for (const item of items) {
-    const normalized = item.path.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
-    if (!normalized) continue;
-    const parts = normalized.split('/');
-    let cursor = root;
-    for (let i = 0; i < parts.length; i += 1) {
-      const part = parts[i]!;
-      const isLast = i === parts.length - 1;
-      const nodePath = parts.slice(0, i + 1).join('/');
-      if (isLast && item.kind === 'file') {
-        cursor.files.set(part, { name: part, path: normalized, kind: 'file', children: [] });
-      } else {
-        let next = cursor.dirs.get(part);
-        if (!next) {
-          next = { name: part, path: nodePath, dirs: new Map(), files: new Map() };
-          cursor.dirs.set(part, next);
-        }
-        cursor = next;
-      }
-    }
-  }
-
-  const toNodes = (dir: MutableDir): FileTreeNode[] => {
-    const dirNodes: FileTreeNode[] = [...dir.dirs.values()]
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((sub) => ({
-        name: sub.name,
-        path: sub.path,
-        kind: 'directory',
-        children: toNodes(sub),
-      }));
-    const fileNodes: FileTreeNode[] = [...dir.files.values()].sort((a, b) => a.name.localeCompare(b.name));
-    return [...dirNodes, ...fileNodes];
-  };
-
-  return toNodes(root);
+function entryBaseName(normalizedPath: string): string {
+  const slash = normalizedPath.lastIndexOf('/');
+  return slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
 }
 
 const STATUS_BADGE_MAP: Record<SourceControlFileView['status'], { readonly letter: string; readonly cls: string }> = {
@@ -357,7 +314,7 @@ export function WorkbenchRightPanel() {
       <div
         style={{ width: `${effectiveWidth}px` }}
         className={cn(
-          'flex h-full flex-col will-change-transform',
+          'flex h-full min-h-0 flex-col overflow-hidden will-change-transform',
           isResizing ? 'transition-none' : 'transition-[transform,opacity] duration-[260ms] ease-[var(--ease-drawer)]',
           panelPresence.shown ? 'translate-x-0 opacity-100' : 'translate-x-full opacity-0',
         )}
@@ -397,6 +354,8 @@ function WorkspaceFilesPane() {
   const ready = useView((s) => s.ready);
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
+  const projects = useView((s) => s.projects);
+  const sessionFolder = useView((s) => s.session.folder);
   const panelFiles = useView((s) => s.panelFiles);
   const remoteStorages = useView((s) => s.remoteStorages.items);
   const remoteFiles = useView((s) => s.remoteFiles);
@@ -413,6 +372,8 @@ function WorkspaceFilesPane() {
   const [query, setQuery] = useState('');
   /** 目录默认全部收起，仅记录用户手动展开的目录路径。 */
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const expandedDirsRef = useRef<Record<string, boolean>>({});
+  expandedDirsRef.current = expandedDirs;
   const [storageDialogOpen, setStorageDialogOpen] = useState(false);
   const [editingStorage, setEditingStorage] = useState<RemoteStorageView | null>(null);
   const [mkdirOpen, setMkdirOpen] = useState(false);
@@ -420,12 +381,21 @@ function WorkspaceFilesPane() {
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteTarget | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastActionSeqRef = useRef<number>(0);
+  const lastWorkspaceScopeRef = useRef<string | undefined>(undefined);
 
   const activeStorage = useMemo(
     () => (selectedSource === 'local' ? undefined : remoteStorages.find((s) => s.id === selectedSource)),
     [selectedSource, remoteStorages],
   );
   const effectiveSource = activeStorage ? activeStorage.id : 'local';
+
+  const workspaceScopeKey = useMemo(() => {
+    const env = projects.activeEnvironment;
+    if (env?.kind === 'cloud') {
+      return `cloud:${env.envId}:${env.status}:${env.remoteProjectPath ?? ''}:${sessionFolder ?? ''}`;
+    }
+    return `local:${projects.currentPath ?? ''}:${sessionFolder ?? ''}`;
+  }, [projects.activeEnvironment, projects.currentPath, sessionFolder]);
 
   useEffect(() => {
     if (selectedSource !== 'local' && !activeStorage) {
@@ -438,15 +408,39 @@ function WorkspaceFilesPane() {
     ? `${activeStorage.kind}:${activeStorage.endpoint ?? ''}:${activeStorage.bucket ?? ''}:${activeStorage.rootPath ?? ''}:${activeStorage.username ?? ''}:${String(activeStorage.hasSecret)}`
     : '';
 
+  const refreshLocalTree = () => {
+    requestPanelDir('');
+    for (const [dirPath, isExpanded] of Object.entries(expandedDirsRef.current)) {
+      if (isExpanded && dirPath) {
+        requestPanelDir(dirPath);
+      }
+    }
+  };
+
   useEffect(() => {
     if (!ready) return;
     const trimmed = query.trim();
     if (effectiveSource === 'local') {
+      const scopeChanged =
+        lastWorkspaceScopeRef.current !== undefined && lastWorkspaceScopeRef.current !== workspaceScopeKey;
+      lastWorkspaceScopeRef.current = workspaceScopeKey;
+      if (scopeChanged) {
+        setExpandedDirs({});
+        expandedDirsRef.current = {};
+        resetPanelFiles();
+      }
       if (!trimmed) {
-        requestPanelFiles('');
+        requestPanelDir('');
+        if (!scopeChanged) {
+          for (const [dirPath, isExpanded] of Object.entries(expandedDirsRef.current)) {
+            if (isExpanded && dirPath) {
+              requestPanelDir(dirPath);
+            }
+          }
+        }
         return;
       }
-      const timer = setTimeout(() => requestPanelFiles(trimmed), 150);
+      const timer = setTimeout(() => requestPanelFilesSearch(trimmed), 150);
       return () => clearTimeout(timer);
     }
     if (!trimmed) {
@@ -455,17 +449,22 @@ function WorkspaceFilesPane() {
     }
     const timer = setTimeout(() => requestRemoteFiles(effectiveSource, remoteDirPath, trimmed), 200);
     return () => clearTimeout(timer);
-  }, [ready, effectiveSource, activeStorageConfigKey, remoteDirPath, query]);
+  }, [ready, effectiveSource, activeStorageConfigKey, remoteDirPath, query, workspaceScopeKey]);
 
   // 写操作完成后自动刷新当前视图
   useEffect(() => {
     if (!lastFileAction || lastFileAction.n === lastActionSeqRef.current) return;
     lastActionSeqRef.current = lastFileAction.n;
     if (!lastFileAction.ok || lastFileAction.action === 'download' || lastFileAction.action === 'test') return;
+    const trimmed = query.trim();
     if (lastFileAction.storageId === 'local' && effectiveSource === 'local') {
-      requestPanelFiles(query.trim());
+      if (trimmed) {
+        requestPanelFilesSearch(trimmed);
+      } else {
+        refreshLocalTree();
+      }
     } else if (lastFileAction.storageId === effectiveSource) {
-      requestRemoteFiles(effectiveSource, remoteDirPath, query.trim());
+      requestRemoteFiles(effectiveSource, remoteDirPath, trimmed);
     }
   }, [lastFileAction, effectiveSource, remoteDirPath, query]);
 
@@ -477,10 +476,30 @@ function WorkspaceFilesPane() {
     return map;
   }, [sourceControl?.files]);
 
-  const tree = useMemo(() => buildFileTree(panelFiles.items), [panelFiles.items]);
-
   const toggleDir = (dirPath: string) => {
-    setExpandedDirs((prev) => ({ ...prev, [dirPath]: !prev[dirPath] }));
+    const normalized = normalizeRelPath(dirPath);
+    const willExpand = !expandedDirs[normalized];
+    setExpandedDirs((prev) => ({ ...prev, [normalized]: willExpand }));
+    if (willExpand) {
+      const cached = panelFiles.dirs[normalized];
+      if (!cached || (!cached.loaded && !cached.loading)) {
+        requestPanelDir(normalized);
+      }
+    }
+  };
+
+  const revealDirInTree = (dirPath: string) => {
+    const normalized = normalizeRelPath(dirPath);
+    if (!normalized) return;
+    const parts = normalized.split('/');
+    const nextExpanded: Record<string, boolean> = { ...expandedDirsRef.current };
+    for (let i = 0; i < parts.length; i += 1) {
+      const ancestor = parts.slice(0, i + 1).join('/');
+      nextExpanded[ancestor] = true;
+    }
+    setExpandedDirs(nextExpanded);
+    expandedDirsRef.current = nextExpanded;
+    setQuery('');
   };
 
   const previewLocalFile = (path: string) => {
@@ -566,6 +585,18 @@ function WorkspaceFilesPane() {
       if (activePreviewPath && (activePreviewPath === pendingDelete.path || activePreviewPath.startsWith(`${pendingDelete.path}/`))) {
         closeDiffContent();
       }
+      if (pendingDelete.kind === 'directory') {
+        setExpandedDirs((prev) => {
+          const next: Record<string, boolean> = {};
+          for (const [key, val] of Object.entries(prev)) {
+            if (key !== pendingDelete.path && !key.startsWith(`${pendingDelete.path}/`)) {
+              next[key] = val;
+            }
+          }
+          expandedDirsRef.current = next;
+          return next;
+        });
+      }
       postToHost({
         type: 'deleteLocalFile',
         payload: { path: pendingDelete.path, kind: pendingDelete.kind },
@@ -591,13 +622,19 @@ function WorkspaceFilesPane() {
   const refreshCurrent = () => {
     const trimmed = query.trim();
     if (effectiveSource === 'local') {
-      requestPanelFiles(trimmed);
+      if (trimmed) {
+        requestPanelFilesSearch(trimmed);
+      } else {
+        refreshLocalTree();
+      }
     } else {
       requestRemoteFiles(effectiveSource, remoteDirPath, trimmed);
     }
   };
 
   const trimmedQuery = query.trim();
+  const rootDirState = panelFiles.dirs[''];
+  const searchState = panelFiles.search;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="right-panel-files">
@@ -780,89 +817,113 @@ function WorkspaceFilesPane() {
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col px-2 py-2">
           {effectiveSource === 'local' ? (
-            panelFiles.loading && panelFiles.items.length === 0 ? (
-              <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
-            ) : panelFiles.items.length === 0 ? (
-              <div className="px-2 py-6 text-center text-body-sm text-ink-3">
-                {trimmedQuery ? t('wb.rightPanel.filesNoMatch') : t('wb.rightPanel.filesEmpty')}
-              </div>
-            ) : trimmedQuery ? (
-              <div className="flex flex-col gap-0.5" data-testid="right-panel-files-flat">
-                {panelFiles.items.map((item) => {
-                  const normalized = item.path.replace(/\\/gu, '/');
-                  const slash = normalized.lastIndexOf('/');
-                  const name = slash >= 0 ? normalized.slice(slash + 1) : normalized;
-                  const dir = slash >= 0 ? normalized.slice(0, slash) : '';
-                  const status = statusByPath.get(normalized);
-                  const badge = status ? STATUS_BADGE_MAP[status] : undefined;
-                  const isSelected = item.kind === 'file' && activePreviewPath === normalized;
-                  return (
-                    <div
-                      key={`${item.kind}:${normalized}`}
-                      className={cn(
-                        'group flex w-full items-center gap-1 rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
-                        isSelected && 'bg-hover font-medium',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        title={normalized}
-                        data-testid={`right-panel-file-${normalized}`}
-                        className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left"
-                        onClick={() => {
-                          if (item.kind === 'file') previewLocalFile(normalized);
-                        }}
-                      >
-                        {item.kind === 'directory' ? (
-                          <VscodeFolderIcon className="size-4 shrink-0" />
-                        ) : (
-                          <FileTypeIcon path={normalized} className="size-4 shrink-0" />
+            trimmedQuery ? (
+              searchState.loading && searchState.items.length === 0 ? (
+                <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
+              ) : searchState.error && searchState.items.length === 0 ? (
+                <div className="px-3 py-6 text-center text-body-sm text-err">{searchState.error}</div>
+              ) : searchState.items.length === 0 ? (
+                <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesNoMatch')}</div>
+              ) : (
+                <div className="flex flex-col gap-0.5" data-testid="right-panel-files-flat">
+                  {searchState.items.map((item) => {
+                    const normalized = normalizeRelPath(item.path);
+                    const slash = normalized.lastIndexOf('/');
+                    const name = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+                    const dir = slash >= 0 ? normalized.slice(0, slash) : '';
+                    const status = statusByPath.get(normalized);
+                    const badge = status ? STATUS_BADGE_MAP[status] : undefined;
+                    const isSelected = item.kind === 'file' && activePreviewPath === normalized;
+                    return (
+                      <div
+                        key={`${item.kind}:${normalized}`}
+                        className={cn(
+                          'group flex w-full items-center gap-1 rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
+                          isSelected && 'bg-hover font-medium',
                         )}
-                        <span className="min-w-0 flex-1 truncate text-body-sm text-ink">{name}</span>
-                        {dir ? (
-                          <span className="max-w-28 shrink-0 truncate font-mono text-caption text-ink-3">{dir}</span>
-                        ) : null}
-                        {badge ? (
-                          <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>
-                            {badge.letter}
-                          </span>
-                        ) : null}
-                      </button>
-                      {!readOnly ? (
-                        <Button
+                      >
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={t('wb.rightPanel.filesDelete')}
-                          title={t('wb.rightPanel.filesDelete')}
-                          data-testid={`right-panel-delete-${normalized}`}
-                          onClick={() =>
-                            setPendingDelete({ source: 'local', path: normalized, name, kind: item.kind })
-                          }
-                          className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
+                          title={normalized}
+                          data-testid={`right-panel-file-${normalized}`}
+                          className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left"
+                          onClick={() => {
+                            if (item.kind === 'file') {
+                              previewLocalFile(normalized);
+                            } else {
+                              revealDirInTree(normalized);
+                            }
+                          }}
                         >
-                          <TrashIcon className="size-3" />
-                        </Button>
-                      ) : null}
+                          {item.kind === 'directory' ? (
+                            <VscodeFolderIcon className="size-4 shrink-0" />
+                          ) : (
+                            <FileTypeIcon path={normalized} className="size-4 shrink-0" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate text-body-sm text-ink">{name}</span>
+                          {dir ? (
+                            <span className="max-w-28 shrink-0 truncate font-mono text-caption text-ink-3">{dir}</span>
+                          ) : null}
+                          {badge ? (
+                            <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>
+                              {badge.letter}
+                            </span>
+                          ) : null}
+                        </button>
+                        {!readOnly ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={t('wb.rightPanel.filesDelete')}
+                            title={t('wb.rightPanel.filesDelete')}
+                            data-testid={`right-panel-delete-${normalized}`}
+                            onClick={() =>
+                              setPendingDelete({ source: 'local', path: normalized, name, kind: item.kind })
+                            }
+                            className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
+                          >
+                            <TrashIcon className="size-3" />
+                          </Button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                  {searchState.truncated ? (
+                    <div
+                      data-testid="right-panel-files-truncated"
+                      className="px-2 py-1.5 text-center text-caption text-ink-3"
+                    >
+                      {t('wb.rightPanel.filesSearchTruncated', searchState.items.length)}
                     </div>
-                  );
-                })}
+                  ) : null}
+                </div>
+              )
+            ) : !rootDirState || (rootDirState.loading && !rootDirState.loaded && rootDirState.items.length === 0) ? (
+              <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
+            ) : rootDirState.error && rootDirState.items.length === 0 ? (
+              <div className="px-3 py-6 text-center text-body-sm text-err" data-testid="right-panel-files-error">
+                {rootDirState.error}
               </div>
+            ) : rootDirState.items.length === 0 ? (
+              <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesEmpty')}</div>
             ) : (
               <div className="flex flex-col gap-0.5" data-testid="right-panel-files-tree">
-                <FileTreeNodes
-                  nodes={tree}
+                <WorkspaceDirEntries
+                  dirPath=""
                   depth={0}
+                  dirs={panelFiles.dirs}
                   expandedDirs={expandedDirs}
                   activePreviewPath={activePreviewPath}
                   statusByPath={statusByPath}
                   readOnly={readOnly}
                   deleteLabel={t('wb.rightPanel.filesDelete')}
+                  loadingLabel={t('wb.rightPanel.filesLoading')}
+                  emptyDirLabel={t('wb.rightPanel.filesEmptyDir')}
+                  truncatedLabel={(count) => t('wb.rightPanel.filesTruncated', count)}
                   onToggleDir={toggleDir}
                   onPreviewFile={previewLocalFile}
-                  onRequestDelete={(node) =>
-                    setPendingDelete({ source: 'local', path: node.path, name: node.name, kind: node.kind })
-                  }
+                  onRequestDelete={(target) => setPendingDelete({ source: 'local', ...target })}
                 />
               </div>
             )
@@ -1031,45 +1092,60 @@ function WorkspaceFilesPane() {
   );
 }
 
-function FileTreeNodes({
-  nodes,
+function WorkspaceDirEntries({
+  dirPath,
   depth,
+  dirs,
   expandedDirs,
   activePreviewPath,
   statusByPath,
   readOnly,
   deleteLabel,
+  loadingLabel,
+  emptyDirLabel,
+  truncatedLabel,
   onToggleDir,
   onPreviewFile,
   onRequestDelete,
 }: {
-  readonly nodes: readonly FileTreeNode[];
+  readonly dirPath: string;
   readonly depth: number;
+  readonly dirs: Readonly<Record<string, PanelDirState>>;
   readonly expandedDirs: Readonly<Record<string, boolean>>;
   readonly activePreviewPath?: string;
   readonly statusByPath: ReadonlyMap<string, SourceControlFileView['status']>;
   readonly readOnly: boolean;
   readonly deleteLabel: string;
+  readonly loadingLabel: string;
+  readonly emptyDirLabel: string;
+  readonly truncatedLabel: (count: number) => string;
   readonly onToggleDir: (path: string) => void;
   readonly onPreviewFile: (path: string) => void;
-  readonly onRequestDelete: (node: FileTreeNode) => void;
+  readonly onRequestDelete: (target: { readonly path: string; readonly name: string; readonly kind: 'file' | 'directory' }) => void;
 }) {
+  const dirState = dirs[dirPath];
+  const entries = dirState?.items ?? [];
+
   return (
     <>
-      {nodes.map((node) => {
-        if (node.kind === 'directory') {
-          const expanded = Boolean(expandedDirs[node.path]);
+      {entries.map((entry) => {
+        const normalized = normalizeRelPath(entry.path);
+        const name = entryBaseName(normalized);
+        if (entry.kind === 'directory') {
+          const expanded = Boolean(expandedDirs[normalized]);
+          const childState = dirs[normalized];
+          const childLoading = !childState || (childState.loading && !childState.loaded && childState.items.length === 0);
           return (
-            <div key={`dir:${node.path}`} className="flex flex-col">
+            <div key={`dir:${normalized}`} className="flex flex-col">
               <div className="group flex w-full items-center rounded-control pr-1 transition-colors duration-100 hover:bg-hover">
                 <button
                   type="button"
-                  title={node.path}
-                  data-testid={`right-panel-dir-${node.path}`}
+                  title={normalized}
+                  data-testid={`right-panel-dir-${normalized}`}
                   aria-expanded={expanded}
                   style={{ paddingLeft: `${8 + depth * 14}px` }}
                   className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-body-sm text-ink-2 hover:text-ink"
-                  onClick={() => onToggleDir(node.path)}
+                  onClick={() => onToggleDir(normalized)}
                 >
                   {expanded ? (
                     <ChevronDownIcon className="size-3 shrink-0 text-ink-3" />
@@ -1081,7 +1157,7 @@ function FileTreeNodes({
                   ) : (
                     <VscodeFolderIcon className="size-4 shrink-0" />
                   )}
-                  <span className="min-w-0 flex-1 truncate">{node.name}</span>
+                  <span className="min-w-0 flex-1 truncate">{name}</span>
                 </button>
                 {!readOnly ? (
                   <Button
@@ -1090,38 +1166,66 @@ function FileTreeNodes({
                     size="icon-xs"
                     aria-label={deleteLabel}
                     title={deleteLabel}
-                    data-testid={`right-panel-delete-${node.path}`}
-                    onClick={() => onRequestDelete(node)}
+                    data-testid={`right-panel-delete-${normalized}`}
+                    onClick={() => onRequestDelete({ path: normalized, name, kind: 'directory' })}
                     className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
                   >
                     <TrashIcon className="size-3" />
                   </Button>
                 ) : null}
               </div>
-              {expanded && node.children.length > 0 ? (
-                <FileTreeNodes
-                  nodes={node.children}
-                  depth={depth + 1}
-                  expandedDirs={expandedDirs}
-                  activePreviewPath={activePreviewPath}
-                  statusByPath={statusByPath}
-                  readOnly={readOnly}
-                  deleteLabel={deleteLabel}
-                  onToggleDir={onToggleDir}
-                  onPreviewFile={onPreviewFile}
-                  onRequestDelete={onRequestDelete}
-                />
+              {expanded ? (
+                childLoading ? (
+                  <div
+                    style={{ paddingLeft: `${24 + (depth + 1) * 14}px` }}
+                    className="py-1 pr-2 text-caption text-ink-3"
+                  >
+                    {loadingLabel}
+                  </div>
+                ) : childState.error && childState.items.length === 0 ? (
+                  <div
+                    style={{ paddingLeft: `${24 + (depth + 1) * 14}px` }}
+                    className="py-1 pr-2 text-caption text-err"
+                  >
+                    {childState.error}
+                  </div>
+                ) : childState.items.length === 0 ? (
+                  <div
+                    data-testid={`right-panel-dir-empty-${normalized}`}
+                    style={{ paddingLeft: `${24 + (depth + 1) * 14}px` }}
+                    className="py-1 pr-2 text-caption text-ink-3"
+                  >
+                    {emptyDirLabel}
+                  </div>
+                ) : (
+                  <WorkspaceDirEntries
+                    dirPath={normalized}
+                    depth={depth + 1}
+                    dirs={dirs}
+                    expandedDirs={expandedDirs}
+                    activePreviewPath={activePreviewPath}
+                    statusByPath={statusByPath}
+                    readOnly={readOnly}
+                    deleteLabel={deleteLabel}
+                    loadingLabel={loadingLabel}
+                    emptyDirLabel={emptyDirLabel}
+                    truncatedLabel={truncatedLabel}
+                    onToggleDir={onToggleDir}
+                    onPreviewFile={onPreviewFile}
+                    onRequestDelete={onRequestDelete}
+                  />
+                )
               ) : null}
             </div>
           );
         }
 
-        const status = statusByPath.get(node.path);
+        const status = statusByPath.get(normalized);
         const badge = status ? STATUS_BADGE_MAP[status] : undefined;
-        const isSelected = activePreviewPath === node.path;
+        const isSelected = activePreviewPath === normalized;
         return (
           <div
-            key={`file:${node.path}`}
+            key={`file:${normalized}`}
             className={cn(
               'group flex w-full items-center rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
               isSelected && 'bg-hover font-medium',
@@ -1129,14 +1233,14 @@ function FileTreeNodes({
           >
             <button
               type="button"
-              title={node.path}
-              data-testid={`right-panel-file-${node.path}`}
+              title={normalized}
+              data-testid={`right-panel-file-${normalized}`}
               style={{ paddingLeft: `${24 + depth * 14}px` }}
               className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-body-sm text-ink"
-              onClick={() => onPreviewFile(node.path)}
+              onClick={() => onPreviewFile(normalized)}
             >
-              <FileTypeIcon path={node.path} className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{node.name}</span>
+              <FileTypeIcon path={normalized} className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{name}</span>
               {badge ? (
                 <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>{badge.letter}</span>
               ) : null}
@@ -1148,8 +1252,8 @@ function FileTreeNodes({
                 size="icon-xs"
                 aria-label={deleteLabel}
                 title={deleteLabel}
-                data-testid={`right-panel-delete-${node.path}`}
-                onClick={() => onRequestDelete(node)}
+                data-testid={`right-panel-delete-${normalized}`}
+                onClick={() => onRequestDelete({ path: normalized, name, kind: 'file' })}
                 className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
               >
                 <TrashIcon className="size-3" />
@@ -1158,6 +1262,15 @@ function FileTreeNodes({
           </div>
         );
       })}
+      {dirState?.truncated ? (
+        <div
+          data-testid="right-panel-files-truncated"
+          style={{ paddingLeft: `${24 + depth * 14}px` }}
+          className="py-1 pr-2 text-caption text-ink-3"
+        >
+          {truncatedLabel(entries.length)}
+        </div>
+      ) : null}
     </>
   );
 }

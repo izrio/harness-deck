@@ -1,3 +1,8 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import type { HostSnapshot, HostToWebview, ProjectsState } from '@harness-deck/shared';
 import type { BackendProfile, ProgrammaticSessionRequest } from '../src/backend/types.ts';
@@ -1322,5 +1327,110 @@ describe('编辑已有任务与定时计划（updateTask）', () => {
     expect(runningTask.schedule).toBeUndefined();
 
     hub.dispose();
+  });
+});
+
+describe('WorkbenchHub Git 分支实时同步', () => {
+  const execFileAsync = promisify(execFile);
+
+  it('外部切分支时自动推送最新分支与分支列表，且内部切分支的 lastAction 不会被尾随监听抹掉', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'hd-hub-git-'));
+    try {
+      const runGit = async (args: readonly string[]) => {
+        await execFileAsync('git', ['-C', repoDir, ...args], { windowsHide: true });
+      };
+      await runGit(['init', '-q', '-b', 'main']).catch(async () => {
+        await runGit(['init', '-q']);
+        await runGit(['checkout', '-q', '-b', 'main']);
+      });
+      await runGit(['config', 'user.email', 'test@example.com']);
+      await runGit(['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'index.txt'), 'hello\n', 'utf8');
+      await runGit(['add', 'index.txt']);
+      await runGit(['commit', '-qm', 'init']);
+
+      const store = new MemoryStore();
+      const posted: HostToWebview[] = [];
+      const observedBranches: string[] = [];
+      const projects: ProjectsState = {
+        currentPath: repoDir,
+        recent: [{ path: repoDir, name: 'repo', lastOpenedAt: 1000, isCurrent: true }],
+        configs: {},
+      };
+      let nowMs = 1_700_000_000_000;
+
+      const hub = new WorkbenchHub({
+        globalState: store,
+        runner: { run: async () => ({ status: 'succeeded', output: '' }) } as unknown as UnattendedRunner,
+        locale: () => 'zh',
+        isWorkspaceTrusted: () => true,
+        isWebviewVisible: () => true,
+        workspacePath: () => repoDir,
+        projects: () => projects,
+        profiles: () => [{ id: 'dsh', kind: 'dsh', name: 'DeepSeek' }],
+        schedulePermission: () => 'workspace-write',
+        activeContext: () => ({
+          backendId: 'dsh',
+          backendName: 'DeepSeek',
+          workspacePath: repoDir,
+          snapshot: makeBaseSnapshot(),
+          crossProjectSessions: [],
+          latestAssistantText: () => undefined,
+        }),
+        switchProjectAndBackend: async () => undefined,
+        startProgrammaticSession: async () => undefined,
+        switchSessionInActive: async () => undefined,
+        openNewSessionInActive: async () => undefined,
+        post: (msg) => posted.push(msg),
+        focusView: async () => undefined,
+        openPanel: () => undefined,
+        log: () => undefined,
+        now: () => (nowMs += 10),
+        enableTimer: false,
+        enableGitWatch: true,
+        gitWatchDebounceMs: 40,
+        gitWatchPollIntervalMs: 120,
+        onSourceControlChanged: (sc) => {
+          if (sc.branch) observedBranches.push(sc.branch);
+        },
+      });
+
+      try {
+        await hub.refreshSourceControl(undefined, { checkGh: false });
+        expect(hub.state().sourceControl?.branch).toBe('main');
+
+        // 1. 模拟用户在外部终端 / IDE 状态栏切换分支
+        posted.length = 0;
+        await runGit(['checkout', '-q', '-b', 'feat/external-sync']);
+
+        await vi.waitFor(
+          () => {
+            expect(hub.state().sourceControl?.branch).toBe('feat/external-sync');
+            expect(hub.state().sourceControl?.branches).toContain('feat/external-sync');
+          },
+          { timeout: 4_000 },
+        );
+        expect(observedBranches).toContain('feat/external-sync');
+        expect(
+          posted.some(
+            (m) => m.type === 'workbench' && m.payload.sourceControl?.branch === 'feat/external-sync',
+          ),
+        ).toBe(true);
+
+        // 2. 通过插件内消息切回 main：即使紧接着发生后台轻量刷新，lastAction 仍完整保留
+        await hub.handleMessage({
+          type: 'sourceControlCheckoutBranch',
+          payload: { branch: 'main' },
+        });
+        await hub.refreshSourceControl(undefined, { checkGh: false });
+        expect(hub.state().sourceControl?.branch).toBe('main');
+        expect(hub.state().sourceControl?.lastAction?.kind).toBe('checkout');
+        expect(hub.state().sourceControl?.lastAction?.ok).toBe(true);
+      } finally {
+        hub.dispose();
+      }
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
   });
 });

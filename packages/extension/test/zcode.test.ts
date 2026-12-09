@@ -6,7 +6,7 @@ import type { HostToWebview, Item, ProviderConfig } from '@harness-deck/shared';
 import { UnattendedRunner } from '../src/hub/UnattendedRunner.ts';
 import { setLocale } from '../src/i18n.ts';
 import { prepareZcodeProviderRuntime } from '../src/providers/ProviderRuntime.ts';
-import { ZcodeConnection, ZcodeError, type ZcodeLink } from '../src/zcode/connection.ts';
+import { ZcodeClosedError, ZcodeConnection, ZcodeError, ZcodeTimeoutError, type ZcodeLink } from '../src/zcode/connection.ts';
 import { defaultRuntimePreferences, extractZcodeSessionId } from '../src/zcode/interactions.ts';
 import { isZcodeDesktopAppPath, locateZcode } from '../src/zcode/locate.ts';
 import { ZcodeSessionProjection } from '../src/zcode/projection.ts';
@@ -998,6 +998,230 @@ rl.on('line', (line) => {
         method: 'skills/referenceCatalog',
         params: { workspace: { workspacePath: dirB, workspaceKey: dirB } },
       });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('applySnapshot 正确解析真实 ZCode Protocol v1（info.role + parts[].state）历史消息并过滤隐藏/合成消息', () => {
+    setLocale('zh');
+    const p = new ZcodeSessionProjection('/repo');
+    p.applySnapshot(
+      {
+        session: { title: '排查重启恢复', mode: 'auto', status: 'idle' },
+        projection: { contextUsed: 2_000, contextWindow: 200_000, mode: 'auto', status: 'idle' },
+      },
+      {
+        messages: [
+          {
+            info: {
+              messageId: 'm_u1',
+              role: 'user',
+              semantics: { origin: 'real_user', kind: 'user_prompt', uiVisibility: 'visible', transcriptVisibility: 'visible' },
+            },
+            parts: [
+              { type: 'text', text: '修复会话恢复问题' },
+              { type: 'text', text: '内部上下文', synthetic: true },
+              { type: 'file', partId: 'img_1', mime: 'image/png', filename: 'shot.png', url: 'data:image/png;base64,AA==' },
+            ],
+          },
+          {
+            info: {
+              messageId: 'm_hidden',
+              role: 'user',
+              synthetic: true,
+              semantics: { kind: 'compact_summary', uiVisibility: 'hidden' },
+            },
+            parts: [{ type: 'text', text: '压缩摘要不应展示' }],
+          },
+          {
+            info: {
+              messageId: 'm_a1',
+              role: 'assistant',
+              semantics: { kind: 'assistant_response', uiVisibility: 'visible', transcriptVisibility: 'visible' },
+            },
+            parts: [
+              { type: 'reasoning', text: '先检查投影逻辑。' },
+              { type: 'text', text: '正在定位问题。' },
+              {
+                type: 'tool',
+                callId: 'tc_read_1',
+                tool: 'Read',
+                state: { status: 'completed', input: { file_path: '/repo/src/zcode/projection.ts' }, output: 'ok' },
+              },
+              {
+                type: 'tool',
+                callId: 'tc_edit_1',
+                tool: 'Edit',
+                state: {
+                  status: 'completed',
+                  input: {
+                    file_path: '/repo/src/zcode/projection.ts',
+                    old_string: 'const role = msg.role;\n',
+                    new_string: 'const role = info?.role ?? msg.role;\n',
+                  },
+                  output: 'updated',
+                },
+              },
+              {
+                type: 'tool',
+                callId: 'tc_bash_err',
+                tool: 'Bash',
+                state: { status: 'error', input: { command: 'pnpm test' }, error: 'exit code 1' },
+              },
+              { type: 'text', text: '已修复并补充测试。' },
+            ],
+          },
+        ],
+      },
+    );
+
+    const items = p.snapshotItems();
+    expect(items).toMatchObject([
+      { kind: 'user', text: '修复会话恢复问题', images: [{ localId: 'img_1', mediaType: 'image/png', name: 'shot.png' }] },
+      { kind: 'assistant', reasoning: '先检查投影逻辑。', markdown: '正在定位问题。', streaming: false },
+      { kind: 'explore', summary: '读取 1 个文件' },
+      { kind: 'activity', variant: 'edit', tool: 'Edit', status: 'ok', stats: { additions: 1, deletions: 1 } },
+      { kind: 'activity', variant: 'command', tool: 'Bash', status: 'error', output: 'exit code 1' },
+      { kind: 'assistant', markdown: '已修复并补充测试。', streaming: false },
+    ]);
+    expect(items.some((item) => item.kind === 'user' && item.text.includes('压缩摘要'))).toBe(false);
+    expect(p.fileChanges()).toMatchObject([{ path: '/repo/src/zcode/projection.ts', additions: 1, deletions: 1 }]);
+  });
+
+  it('连接中断/重载时 openExisting 不清空 activeSessionId，重连后恢复历史；支持临时错误重试、非 NotFound 错误保留并重试、NotFound 清理', async () => {
+    setLocale('zh');
+    const savedActive: Array<string | undefined> = [];
+    const posted: HostToWebview[] = [];
+
+    let rejectFirstResume!: (err: Error) => void;
+    const staleLink: ZcodeLink = {
+      request: <T,>(method: string): Promise<T> => {
+        if (method === 'session/resume') {
+          return new Promise<T>((_res, rej) => {
+            rejectFirstResume = rej;
+          });
+        }
+        return Promise.resolve({} as T);
+      },
+      notify: () => undefined,
+    };
+
+    const controller = new ZcodeController({
+      workspacePath: '/repo',
+      post: (msg) => posted.push(msg),
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => 'sess_restore_1',
+      saveActiveSessionId: (sid) => savedActive.push(sid),
+      loadSessions: () => [{ id: 'sess_restore_1', title: '上次的 ZCode 会话', updatedAt: 100 }],
+      saveSessions: () => undefined,
+      renderDelayMs: 0,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+
+    try {
+      // 1. 首次连接正在执行 session/resume 时，宿主关闭连接（如启动重载）-> 绝不清空 activeSessionId，也不弹错误提示
+      controller.setLink(staleLink);
+      controller.setLink(undefined);
+      rejectFirstResume(new ZcodeClosedError('连接已关闭'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(savedActive).toEqual([]);
+      expect(controller.snapshot().session.id).toBe('sess_restore_1');
+      expect(posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(false);
+
+      // 2. 新连接恢复：首次遇到临时 runtimeNotReady 自动重试成功，且 session/read & session/messages 失败时回退使用 session/resume 快照消息
+      let resumeAttempts = 0;
+      const recoveredLink: ZcodeLink = {
+        request: async <T,>(method: string): Promise<T> => {
+          if (method === 'session/resume') {
+            resumeAttempts += 1;
+            if (resumeAttempts === 1) {
+              throw new ZcodeError('session/resume', -32004, 'Session runtime is not ready', { code: 'runtimeNotReady' });
+            }
+            return {
+              session: { sessionId: 'sess_restore_1', title: '恢复成功标题', mode: 'auto' },
+              messages: [
+                {
+                  info: { role: 'user', semantics: { origin: 'real_user', uiVisibility: 'visible' } },
+                  parts: [{ type: 'text', text: '重启前的问题' }],
+                },
+                {
+                  info: { role: 'assistant', semantics: { kind: 'assistant_response', uiVisibility: 'visible', transcriptVisibility: 'visible' } },
+                  parts: [{ type: 'text', text: '重启前的回答' }],
+                },
+              ],
+            } as T;
+          }
+          if (method === 'session/subscribe') return { eventSeq: 2, events: [] } as T;
+          if (method === 'session/read' || method === 'session/messages') {
+            throw new Error('temporary read error');
+          }
+          return {} as T;
+        },
+        notify: () => undefined,
+      };
+
+      controller.setLink(recoveredLink);
+      await vi.waitFor(
+        () => {
+          expect(controller.snapshot().items).toMatchObject([
+            { kind: 'user', text: '重启前的问题' },
+            { kind: 'assistant', markdown: '重启前的回答' },
+          ]);
+        },
+        { timeout: 2_000 },
+      );
+      expect(resumeAttempts).toBe(2);
+      expect(controller.snapshot().session).toMatchObject({ id: 'sess_restore_1', title: '上次的 ZCode 会话', sync: 'live' });
+
+      // 3. 切换到另一个会话时遭遇超时（非 NotFound）：保留 activeId 不清空，再次点击可重试恢复
+      let timeoutCalls = 0;
+      const flakyLink: ZcodeLink = {
+        request: async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+          if (method === 'session/resume' && params?.sessionId === 'sess_flaky') {
+            timeoutCalls += 1;
+            if (timeoutCalls <= 2) throw new ZcodeTimeoutError('session/resume', 25_000);
+            return {
+              session: { sessionId: 'sess_flaky', title: '重试后恢复' },
+              messages: [{ info: { role: 'user' }, parts: [{ type: 'text', text: '终于打开了' }] }],
+            } as T;
+          }
+          if (method === 'session/resume' && params?.sessionId === 'sess_missing') {
+            throw new ZcodeError('session/resume', -32004, 'Session not found: sess_missing');
+          }
+          if (method === 'session/subscribe') return { eventSeq: 1, events: [] } as T;
+          if (method === 'session/list') return { sessions: [] } as T;
+          return {} as T;
+        },
+        notify: () => undefined,
+      };
+      controller.setLink(flakyLink);
+      await controller.handle({ type: 'switchSession', payload: { sessionId: 'sess_flaky' } });
+      await vi.waitFor(() => {
+        expect(timeoutCalls).toBe(2);
+        expect(controller.snapshot().session.sync).toBe('live');
+      }, { timeout: 2_000 });
+      // 未清空 sess_flaky
+      expect(controller.snapshot().session.id).toBe('sess_flaky');
+      expect(savedActive.at(-1)).toBe('sess_flaky');
+
+      // 再次点击 sess_flaky 可重新触发加载并成功恢复
+      await controller.handle({ type: 'switchSession', payload: { sessionId: 'sess_flaky' } });
+      await vi.waitFor(() => {
+        expect(controller.snapshot().items).toMatchObject([{ kind: 'user', text: '终于打开了' }]);
+      }, { timeout: 2_000 });
+
+      // 4. 明确返回 -32004 Session not found 时才清理 activeSessionId
+      await controller.handle({ type: 'switchSession', payload: { sessionId: 'sess_missing' } });
+      await vi.waitFor(() => {
+        expect(controller.snapshot().session.id).toBeUndefined();
+      });
+      expect(savedActive.at(-1)).toBeUndefined();
     } finally {
       controller.dispose();
     }

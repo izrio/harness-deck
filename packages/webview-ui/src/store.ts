@@ -73,6 +73,28 @@ export type SettingsTab =
 
 export type RightPanelTab = 'files' | 'git' | 'terminal' | 'browser';
 
+export interface PanelDirState {
+  readonly items: readonly FileCandidate[];
+  readonly loading: boolean;
+  readonly loaded: boolean;
+  readonly truncated?: boolean;
+  readonly error?: string;
+}
+
+export interface PanelFilesState {
+  /** 按规范化相对目录路径索引（`''` 代表根目录）的目录内容缓存。 */
+  readonly dirs: Readonly<Record<string, PanelDirState>>;
+  /** 搜索模式（query 非空）的结果状态。 */
+  readonly search: {
+    readonly requestId: number;
+    readonly query: string;
+    readonly items: readonly FileCandidate[];
+    readonly loading: boolean;
+    readonly truncated?: boolean;
+    readonly error?: string;
+  };
+}
+
 export interface BrowserFrameEvent {
   readonly data: string;
   readonly format?: 'png' | 'jpeg';
@@ -173,8 +195,8 @@ export interface ViewState {
   readonly commands: readonly CommandView[];
   /** 最近一次 `@` 补全的结果。 */
   readonly fileCandidates: { readonly requestId: number; readonly items: readonly FileCandidate[] };
-  /** 右侧面板「文件」标签页的工作区文件列表与加载态。 */
-  readonly panelFiles: { readonly requestId: number; readonly items: readonly FileCandidate[]; readonly loading: boolean };
+  /** 右侧面板「文件」标签页的工作区目录懒加载缓存与搜索结果。 */
+  readonly panelFiles: PanelFilesState;
   /** 已配置的远端存储源列表（Google Cloud Storage / Google Drive / WebDAV）。 */
   readonly remoteStorages: RemoteStoragesState;
   /** 右侧面板当前正在浏览的远端文件目录内容。 */
@@ -267,8 +289,17 @@ export interface ViewState {
   };
   /** 图片内容缓存：`local:<localId>` 或 attachmentId → data URL；'loading' 读取中，'error' 读不到。 */
   readonly images: Readonly<Record<string, string>>;
+  /** 会话 Markdown 中引用的本地/外部图片缓存：`src` → 加载状态与 data URL。 */
+  readonly markdownImages: Readonly<Record<string, MarkdownImageEntry>>;
   /** 正在打开的 Diff：`key` 是 DiffRef 的 JSON，对应的行显示加载中。 */
   readonly openingDiff?: { readonly token: number; readonly key: string };
+}
+
+export interface MarkdownImageEntry {
+  readonly status: 'loading' | 'loaded' | 'error';
+  readonly dataUrl?: string;
+  readonly resolvedPath?: string;
+  readonly error?: string;
 }
 
 const emptyWorkbench: WorkbenchState = {
@@ -357,7 +388,10 @@ const initialState: ViewState = {
   locale: 'zh',
   commands: [],
   fileCandidates: { requestId: -1, items: [] },
-  panelFiles: { requestId: -1, items: [], loading: false },
+  panelFiles: {
+    dirs: {},
+    search: { requestId: -1, query: '', items: [], loading: false },
+  },
   remoteStorages: { items: [] },
   remoteFiles: { requestId: -1, dirPath: '', breadcrumbs: [], items: [], loading: false },
   toasts: [],
@@ -402,6 +436,7 @@ const initialState: ViewState = {
   terminal: { sessions: [] },
   browser: emptyBrowser,
   images: {},
+  markdownImages: {},
 };
 
 let state: ViewState = initialState;
@@ -472,7 +507,12 @@ export function subscribeBrowserConsoleCompletions(
 }
 let toastId = 0;
 let nextPanelSearchId = 1_000_000;
-const pendingPanelSearchIds = new Set<number>();
+let minValidPanelRequestId = 0;
+const latestPanelDirRequestIds = new Map<string, number>();
+
+function normalizePanelDirKey(dirPath: string): string {
+  return dirPath.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
+}
 
 function set(next: Partial<ViewState>): void {
   // 读屏按 <html lang> 选发音：界面语言变了要跟着改
@@ -606,11 +646,70 @@ export function setRightPanelWidth(width: number | undefined): void {
   }
 }
 
-export function requestPanelFiles(query: string): void {
+export function resetPanelFiles(): void {
+  minValidPanelRequestId = nextPanelSearchId;
+  latestPanelDirRequestIds.clear();
+  set({
+    panelFiles: {
+      dirs: {},
+      search: { requestId: -1, query: '', items: [], loading: false },
+    },
+  });
+}
+
+export function requestPanelDir(dirPath = ''): void {
+  const key = normalizePanelDirKey(dirPath);
   const requestId = ++nextPanelSearchId;
-  pendingPanelSearchIds.add(requestId);
-  set({ panelFiles: { ...state.panelFiles, loading: true } });
-  postToHost({ type: 'searchFiles', payload: { requestId, query } });
+  latestPanelDirRequestIds.set(key, requestId);
+  const prev = state.panelFiles.dirs[key];
+  set({
+    panelFiles: {
+      ...state.panelFiles,
+      dirs: {
+        ...state.panelFiles.dirs,
+        [key]: {
+          items: prev?.items ?? [],
+          loading: true,
+          loaded: prev?.loaded ?? false,
+          ...(prev?.truncated ? { truncated: true } : {}),
+        },
+      },
+    },
+  });
+  postToHost({
+    type: 'listWorkspaceFiles',
+    payload: { requestId, ...(key ? { dirPath: key } : {}) },
+  });
+}
+
+export function requestPanelFilesSearch(query: string): void {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    set({
+      panelFiles: {
+        ...state.panelFiles,
+        search: { requestId: -1, query: '', items: [], loading: false },
+      },
+    });
+    return;
+  }
+  const requestId = ++nextPanelSearchId;
+  const sameQuery = state.panelFiles.search.query === trimmed;
+  set({
+    panelFiles: {
+      ...state.panelFiles,
+      search: {
+        requestId,
+        query: trimmed,
+        items: sameQuery ? state.panelFiles.search.items : [],
+        loading: true,
+      },
+    },
+  });
+  postToHost({
+    type: 'listWorkspaceFiles',
+    payload: { requestId, query: trimmed },
+  });
 }
 
 export function requestRemoteFiles(storageId: string, dirPath = '', query = ''): void {
@@ -791,6 +890,34 @@ export function requestImage(attachmentId: string): void {
   if (state.images[attachmentId] !== undefined) return;
   set({ images: { ...state.images, [attachmentId]: 'loading' } });
   postToHost({ type: 'loadImage', payload: { attachmentId } });
+}
+
+const MAX_MARKDOWN_IMAGE_CACHE = 48;
+
+function trimMarkdownImageCache(
+  cache: Readonly<Record<string, MarkdownImageEntry>>,
+): Readonly<Record<string, MarkdownImageEntry>> {
+  const keys = Object.keys(cache);
+  if (keys.length <= MAX_MARKDOWN_IMAGE_CACHE) return cache;
+  const next: Record<string, MarkdownImageEntry> = {};
+  for (const key of keys.slice(keys.length - MAX_MARKDOWN_IMAGE_CACHE)) {
+    next[key] = cache[key]!;
+  }
+  return next;
+}
+
+/** 向 Host 读取会话 Markdown 引用的图片；已在加载或已缓存时不重复请求，`force` 用于失败后手动重试。 */
+export function requestMarkdownImage(src: string, force = false): void {
+  const key = src.trim();
+  if (!key) return;
+  if (!force && state.markdownImages[key] !== undefined) return;
+  set({
+    markdownImages: trimMarkdownImageCache({
+      ...state.markdownImages,
+      [key]: { status: 'loading' },
+    }),
+  });
+  postToHost({ type: 'loadMarkdownImage', payload: { src: key } });
 }
 
 /** Webview 自己发出的提示（例如粘贴的图片不能用）。 */
@@ -1032,6 +1159,19 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'imageData':
       set({ images: { ...state.images, [message.payload.attachmentId]: message.payload.dataUrl ?? 'error' } });
       return;
+    case 'markdownImageData': {
+      const { src, dataUrl, resolvedPath, error } = message.payload;
+      const entry: MarkdownImageEntry = dataUrl
+        ? { status: 'loaded', dataUrl, ...(resolvedPath ? { resolvedPath } : {}) }
+        : { status: 'error', ...(resolvedPath ? { resolvedPath } : {}), ...(error ? { error } : {}) };
+      set({
+        markdownImages: trimMarkdownImageCache({
+          ...state.markdownImages,
+          [src]: entry,
+        }),
+      });
+      return;
+    }
     case 'diffOpened':
       if (state.openingDiff?.token === message.payload.token) set({ openingDiff: undefined });
       return;
@@ -1039,17 +1179,52 @@ export function applyHostMessage(message: HostToWebview): void {
       set({ commands: message.payload });
       return;
     case 'fileCandidates':
-      if (pendingPanelSearchIds.has(message.payload.requestId)) {
-        pendingPanelSearchIds.delete(message.payload.requestId);
-        if (message.payload.requestId >= state.panelFiles.requestId) {
-          set({ panelFiles: { requestId: message.payload.requestId, items: message.payload.items, loading: false } });
-        }
-        return;
-      }
       if (message.payload.requestId >= state.fileCandidates.requestId) {
         set({ fileCandidates: message.payload });
       }
       return;
+    case 'workspaceFilesListed': {
+      const { requestId, dirPath, query, items, truncated, error } = message.payload;
+      if (requestId <= minValidPanelRequestId) return;
+      if (query) {
+        if (requestId >= state.panelFiles.search.requestId) {
+          set({
+            panelFiles: {
+              ...state.panelFiles,
+              search: {
+                requestId,
+                query,
+                items,
+                loading: false,
+                ...(truncated ? { truncated: true } : {}),
+                ...(error ? { error } : {}),
+              },
+            },
+          });
+        }
+        return;
+      }
+      const key = normalizePanelDirKey(dirPath);
+      const expectedId = latestPanelDirRequestIds.get(key);
+      if (expectedId !== undefined && requestId < expectedId) return;
+      latestPanelDirRequestIds.set(key, requestId);
+      set({
+        panelFiles: {
+          ...state.panelFiles,
+          dirs: {
+            ...state.panelFiles.dirs,
+            [key]: {
+              items,
+              loading: false,
+              loaded: true,
+              ...(truncated ? { truncated: true } : {}),
+              ...(error ? { error } : {}),
+            },
+          },
+        },
+      });
+      return;
+    }
     case 'remoteStorages':
       set({ remoteStorages: message.payload });
       return;
@@ -1237,7 +1412,8 @@ export function applyHostMessage(message: HostToWebview): void {
 /** 仅供测试：恢复初始状态。 */
 export function resetStoreForTests(): void {
   state = initialState;
-  pendingPanelSearchIds.clear();
+  minValidPanelRequestId = 0;
+  latestPanelDirRequestIds.clear();
   terminalBuffers.clear();
   lastBrowserFrame = undefined;
 }

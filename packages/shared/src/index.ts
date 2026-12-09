@@ -176,6 +176,7 @@ export type {
   WorkbenchModule,
   WorkbenchOverview,
   WorkbenchState,
+  WorkspaceFilesResult,
   WorktreeProjectConfig,
   WorkspaceState,
 } from './viewModel.ts';

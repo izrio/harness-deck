@@ -572,10 +572,21 @@ function statusOf(status: string | undefined): 'running' | 'ok' | 'error' {
   return status === 'completed' ? 'ok' : status === 'failed' ? 'error' : 'running';
 }
 
+const SAFE_ACP_IMAGE_MIME_RE = /^image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|avif|svg\+xml)$/iu;
+
 function blockText(content: unknown): string {
   const block = content as AcpContentBlock | undefined;
   if (!block) return '';
   if (block.type === 'text') return block.text ?? '';
+  if (block.type === 'image') {
+    if (block.data && block.mimeType && SAFE_ACP_IMAGE_MIME_RE.test(block.mimeType.trim())) {
+      return `\n\n![image](data:${block.mimeType.trim()};base64,${block.data})\n\n`;
+    }
+    if (block.uri) {
+      return `\n\n![image](${block.uri})\n\n`;
+    }
+    return '';
+  }
   if (block.type === 'resource_link') return block.uri ? `@${block.uri}` : '';
   return '';
 }

@@ -900,6 +900,7 @@ export class AcpController implements ChatBackendController {
           throw err;
         }
       }
+      if (this.link !== link) return;
       projection.setSessionMeta(result);
       const savedMode = this.sessionModes.get(sessionId);
       if (savedMode) {
@@ -912,19 +913,23 @@ export class AcpController implements ChatBackendController {
           await this.setOption(sessionId, modeOpt.id, savedMode, true).catch(() => undefined);
         }
       }
+      if (this.link !== link) return;
       this.cacheProjectionDefaults(projection);
       // 新进程里第一个加载的会话收到实时更新
       if (this.options.singleSession && this.link === link && this.bound === undefined) this.bound = sessionId;
       if (this.rebinding?.sessionId === sessionId) this.finishRebind(this.bound === sessionId);
     } catch (error) {
+      if (this.link !== link) return;
       if (this.rebinding?.sessionId === sessionId) this.finishRebind(false);
       this.options.log(`打开会话 ${sessionId} 失败：${describe(error)}`);
       this.toast('error', t('acp.loadFailed', describe(error)));
       this.projections.delete(sessionId);
       if (this.activeId === sessionId) this.setActive(undefined);
     } finally {
-      this.loading.delete(sessionId);
-      this.scheduleRender();
+      if (this.link === link) {
+        this.loading.delete(sessionId);
+        this.scheduleRender();
+      }
     }
   }
 

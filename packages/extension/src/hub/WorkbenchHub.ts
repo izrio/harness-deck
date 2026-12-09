@@ -39,7 +39,8 @@ import {
 } from '@harness-deck/shared';
 import type { BackendProfile, CrossProjectSession, ProgrammaticSessionRequest, SessionObservation } from '../backend/types.ts';
 import type { DiffRequest } from '../vm/workbench.ts';
-import { readGitFileAtRef, readGitStatus } from '../sourceControl/gitStatus.ts';
+import { readCurrentPrStatus, readGitFileAtRef, readGitStatus } from '../sourceControl/gitStatus.ts';
+import { GitWorkspaceWatcher, type GitChangeEvent } from '../sourceControl/gitWatcher.ts';
 import { readGitCommitDetail, readGitLog } from '../sourceControl/gitLog.ts';
 import {
   applyStash,
@@ -224,6 +225,12 @@ export interface WorkbenchHubHost {
   readonly log: (line: string) => void;
   readonly now?: () => number;
   readonly enableTimer?: boolean;
+  /** 是否启用工作区 Git 分支实时监听（默认随 `enableTimer !== false` 开启）。 */
+  readonly enableGitWatch?: boolean;
+  readonly gitWatchDebounceMs?: number;
+  readonly gitWatchPollIntervalMs?: number;
+  /** 源码控制状态更新后回调（用于同步 worktree 标签分支名等宿主状态）。 */
+  readonly onSourceControlChanged?: (state: SourceControlState) => void;
 }
 
 interface ActiveTaskTracker {
@@ -250,6 +257,10 @@ export class WorkbenchHub {
   private readonly sessionPrevRunning = new Map<string, boolean>();
   private activeTaskTracker: ActiveTaskTracker | undefined;
   private sourceControl: SourceControlState | undefined;
+  private sourceControlSeq = 0;
+  private gitWatcher: GitWorkspaceWatcher | undefined;
+  private bgRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingBgRefreshPr = false;
   private taskDispatching = false;
   private tickTimer: ReturnType<typeof setInterval> | undefined;
   private pushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -283,6 +294,18 @@ export class WorkbenchHub {
       }, 3_000);
       bootTimer.unref?.();
     }
+
+    const gitWatchEnabled = host.enableGitWatch ?? host.enableTimer !== false;
+    if (gitWatchEnabled) {
+      this.gitWatcher = new GitWorkspaceWatcher({
+        onChange: (event) => this.handleGitWatchEvent(event),
+        isActive: () => this.host.isWebviewVisible(),
+        ...(host.gitWatchDebounceMs !== undefined ? { debounceMs: host.gitWatchDebounceMs } : {}),
+        ...(host.gitWatchPollIntervalMs !== undefined ? { pollIntervalMs: host.gitWatchPollIntervalMs } : {}),
+        log: host.log,
+      });
+      this.syncGitWatcher();
+    }
   }
 
   /** 外部进程（如后台无头调度或 IDE 另一端）更新了 global-state.json 时重新同步定时规则与历史。 */
@@ -307,6 +330,12 @@ export class WorkbenchHub {
     this.abort.abort(new Error('Extension deactivated'));
     this.unsubscribeExternalState?.();
     this.unsubscribeExternalState = undefined;
+    this.gitWatcher?.dispose();
+    this.gitWatcher = undefined;
+    if (this.bgRefreshTimer) {
+      clearTimeout(this.bgRefreshTimer);
+      this.bgRefreshTimer = undefined;
+    }
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.pushTimer) clearTimeout(this.pushTimer);
   }
@@ -400,10 +429,129 @@ export class WorkbenchHub {
     };
   }
 
-  /** 重新读取工作区的 Git 状态（只读），供「改动」模块打开、手动刷新或写操作后同步。 */
-  async refreshSourceControl(lastAction?: SourceControlActionResult): Promise<void> {
-    this.sourceControl = await readGitStatus(this.host.workspacePath(), lastAction ? { lastAction } : undefined);
+  /** 将 Git 监听器对齐到当前活动工作区路径（切换项目、标签或 worktree 时调用）。 */
+  syncGitWatcher(): void {
+    if (this.abort.signal.aborted) return;
+    this.gitWatcher?.setWorkspace(this.host.workspacePath());
+  }
+
+  /** 立即检查当前工作区 Git 分支是否变化（窗口聚焦、面板重新可见、外部 Git 事件或回合完成时调用）。 */
+  checkGitStateNow(options?: { readonly forceRefresh?: boolean }): void {
+    if (this.abort.signal.aborted) return;
+    this.syncGitWatcher();
+    if (this.gitWatcher) {
+      void this.gitWatcher.checkNow({ recheckRepo: true }).then((changed) => {
+        if (!changed && options?.forceRefresh) {
+          this.scheduleBackgroundSourceControlRefresh(false);
+        }
+      });
+      return;
+    }
+    if (options?.forceRefresh || this.sourceControl) {
+      this.scheduleBackgroundSourceControlRefresh(false);
+    }
+  }
+
+  private scheduleBackgroundSourceControlRefresh(refreshPrIfAuthed: boolean): void {
+    if (this.abort.signal.aborted) return;
+    if (refreshPrIfAuthed) this.pendingBgRefreshPr = true;
+    if (this.bgRefreshTimer) clearTimeout(this.bgRefreshTimer);
+    this.bgRefreshTimer = setTimeout(() => {
+      this.bgRefreshTimer = undefined;
+      const refreshPr = this.pendingBgRefreshPr;
+      this.pendingBgRefreshPr = false;
+      if (this.abort.signal.aborted) return;
+      void this.refreshSourceControl(undefined, {
+        checkGh: false,
+        ...(refreshPr ? { refreshPrIfAuthed: true } : {}),
+      });
+    }, 80);
+    this.bgRefreshTimer.unref?.();
+  }
+
+  private handleGitWatchEvent(event: GitChangeEvent): void {
+    if (this.abort.signal.aborted) return;
+    const prev = this.sourceControl;
+    const sameRepo = Boolean(
+      prev?.available &&
+        (!event.root || !prev.root || normalizeProjectPath(event.root) === normalizeProjectPath(prev.root)),
+    );
+    const branchChanged = Boolean(
+      event.reason === 'head' && event.branch && sameRepo && prev?.branch !== event.branch,
+    );
+    if (branchChanged && prev && event.branch) {
+      const { pr: _dropPr, upstream: _dropUpstream, ahead: _dropAhead, behind: _dropBehind, ...rest } = prev;
+      this.sourceControl = {
+        ...rest,
+        branch: event.branch,
+        updatedAt: this.now(),
+      };
+      this.host.onSourceControlChanged?.(this.sourceControl);
+      this.pushNow();
+    }
+    this.scheduleBackgroundSourceControlRefresh(branchChanged);
+  }
+
+  /** 重新读取工作区的 Git 状态（只读），供「改动」模块打开、手动刷新、写操作或外部切分支后同步。 */
+  async refreshSourceControl(
+    lastAction?: SourceControlActionResult,
+    options?: { readonly checkGh?: boolean; readonly refreshPrIfAuthed?: boolean },
+  ): Promise<void> {
+    if (this.bgRefreshTimer) {
+      clearTimeout(this.bgRefreshTimer);
+      this.bgRefreshTimer = undefined;
+      this.pendingBgRefreshPr = false;
+    }
+    const seq = ++this.sourceControlSeq;
+    const targetPath = this.host.workspacePath();
+    this.syncGitWatcher();
+    const prev = this.sourceControl;
+    const prevRootNorm = prev?.root ? normalizeProjectPath(prev.root) : undefined;
+    const next = await readGitStatus(targetPath, {
+      ...(lastAction ? { lastAction } : {}),
+      ...(options?.checkGh !== undefined ? { checkGh: options.checkGh } : {}),
+    });
+    if (seq !== this.sourceControlSeq || this.abort.signal.aborted) return;
+
+    const nextRootNorm = next.root ? normalizeProjectPath(next.root) : undefined;
+    const sameRepo = Boolean(prev?.available && next.available && prevRootNorm && prevRootNorm === nextRootNorm);
+    const sameBranch = sameRepo && prev?.branch === next.branch;
+    const skipGh = options?.checkGh === false;
+
+    const resolvedLastAction = lastAction ?? (sameRepo ? prev?.lastAction : undefined);
+    const resolvedGh = next.gh ?? (skipGh && sameRepo ? prev?.gh : undefined);
+    const resolvedPr = next.pr ?? (skipGh && sameBranch && !options?.refreshPrIfAuthed ? prev?.pr : undefined);
+
+    this.sourceControl = {
+      ...next,
+      ...(resolvedLastAction ? { lastAction: resolvedLastAction } : {}),
+      ...(resolvedGh ? { gh: resolvedGh } : {}),
+      ...(resolvedPr ? { pr: resolvedPr } : {}),
+    };
+    if (lastAction) {
+      void this.gitWatcher?.syncKnownHead();
+    }
+    this.host.onSourceControlChanged?.(this.sourceControl);
     this.schedulePush();
+
+    if (
+      skipGh &&
+      resolvedGh?.authenticated &&
+      next.available &&
+      next.root &&
+      (!sameBranch || options?.refreshPrIfAuthed)
+    ) {
+      const prRoot = next.root;
+      const prBranch = next.branch;
+      void readCurrentPrStatus(prRoot).then((pr) => {
+        if (seq !== this.sourceControlSeq || this.abort.signal.aborted || !this.sourceControl?.available) return;
+        if (this.sourceControl.root !== prRoot || this.sourceControl.branch !== prBranch) return;
+        if (pr) {
+          this.sourceControl = { ...this.sourceControl, pr };
+          this.schedulePush();
+        }
+      });
+    }
   }
 
   /** 主动合并推送最新 WorkbenchState 给 Webview。 */

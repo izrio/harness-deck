@@ -212,6 +212,7 @@ import {
 } from '../projects/ProjectService.ts';
 import { fetchRemoteProviderModels, ProviderProxy } from '../providers/ProviderProxy.ts';
 import { createProxyAwareFetch, createProxyAwareWebSocket, describeFetchError } from '../providers/proxyFetch.ts';
+import { loadMarkdownImage, normalizeLocalPathInput } from './markdownImage.ts';
 import {
   clearQuotaCacheFor,
   queryAntigravityQuota,
@@ -235,6 +236,7 @@ import { redactSecrets } from '../util/redact.ts';
 import { locateZcode, verifyZcodeTarget } from '../zcode/locate.ts';
 import { UnifiedTabsModel } from '../vm/UnifiedTabs.ts';
 import type { Workbench } from '../vm/workbench.ts';
+import { listWorkspaceDirectory, searchWorkspaceFiles } from '../workbench/workspaceFiles.ts';
 import { ClientHub, UNICAST_HOST_MESSAGE_TYPES } from './ClientHub.ts';
 import type { HostCommandId, HostPlatform } from './HostPlatform.ts';
 import { CommandReceipts } from './receipts.ts';
@@ -353,6 +355,8 @@ export interface HarnessHostRuntime {
   registerIdeClient?(clientId: string, send: (message: HostToWebview) => void): () => void;
   onViewVisible(): void;
   onWorkspaceChanged(): void;
+  /** 宿主（如 VS Code 内置 Git 扩展）检测到外部仓库 HEAD / 分支变化时通知立即同步。 */
+  onExternalGitChanged?(): void;
   executeCommand(cmd: HostCommandId): Promise<void>;
   getRemoteState?(): RemoteState;
   generateRemotePairing?(options?: { readonly scope?: RemoteScope; readonly routeKind?: RemoteRouteKind }): Promise<RemoteState>;
@@ -388,6 +392,7 @@ export function createHarnessHostRuntime(
   runtimeOptions: HarnessHostRuntimeOptions = {},
 ): HarnessHostRuntime {
   const disposers: (() => void)[] = [];
+  let runtimeDisposed = false;
 
   const applyLocale = (): void =>
     setLocale(resolveLocale(platform.envLanguage(), platform.settings.get<string>('ui.language', 'auto')));
@@ -408,6 +413,7 @@ export function createHarnessHostRuntime(
   const remoteBridgeBox: { current?: RemoteBridgeServer } = {};
   const imBotManagerBox: { current?: ImBotManager } = {};
   let startIfNeededRef: () => void = () => undefined;
+  let checkGitStateNowRef: () => void = () => undefined;
   const cloudProxyBox: {
     activeEnvId?: string;
     connection?: CloudHostConnection;
@@ -434,11 +440,15 @@ export function createHarnessHostRuntime(
       updateStatusBarRef();
       if (clientHub.remoteClientCount() > 0) {
         startIfNeededRef();
+        checkGitStateNowRef();
       }
       const remoteState = currentRemoteState();
       if (remoteState) {
         clientHub.broadcastIde({ type: 'remote', payload: remoteState });
       }
+    },
+    onClientVisible: () => {
+      checkGitStateNowRef();
     },
   });
 
@@ -2558,6 +2568,8 @@ export function createHarnessHostRuntime(
               if (ok) void refreshSessionCheckpoints(targetCwd, obs.sessionId);
             });
           }
+          // 回合结束后智能体可能切换了分支、提交了代码或改动了文件，同步刷新源码控制状态
+          hub?.checkGitStateNow({ forceRefresh: true });
         }
         pushUnifiedTabs();
         hub?.observeSession(obs, profile.id);
@@ -2864,6 +2876,7 @@ export function createHarnessHostRuntime(
                 entry.backend.controller.setWorkspace(workspacePath, { skipAutoOpen: true });
               }
               pushProjects();
+              void hub?.refreshSourceControl();
             }
             const currentControllerSession = entry.backend.controller.peekSnapshot?.().session.id;
             if (curTab.sessionId && curTab.sessionId !== currentControllerSession) {
@@ -2871,6 +2884,21 @@ export function createHarnessHostRuntime(
             } else if (!curTab.sessionId && currentControllerSession) {
               desiredBlank = true;
             }
+          }
+        }
+      } else if (forceReload && !options) {
+        const curTab = unifiedTabs.current;
+        if (curTab?.backendId === entry.backend.profile.id) {
+          const curTabProject = curTab.worktreePath ?? curTab.projectPath;
+          if (curTabProject && curTabProject !== entry.workspacePath) {
+            entry.workspacePath = curTabProject;
+            entry.backend.controller.setWorkspace(curTabProject, { skipAutoOpen: true });
+          }
+          const currentControllerSession = entry.backend.controller.peekSnapshot?.().session.id;
+          if (curTab.sessionId && curTab.sessionId !== currentControllerSession) {
+            desiredSessionId = curTab.sessionId;
+          } else if (!curTab.sessionId && currentControllerSession) {
+            desiredBlank = true;
           }
         }
       }
@@ -3321,11 +3349,16 @@ export function createHarnessHostRuntime(
     }
   };
 
-  void loadInstalledSkills(storageRoot).then((loaded) => {
-    installedSkills = loaded;
-    reloadActiveIfExtensionsChanged();
-    pushExtensions();
-  });
+  const initialSkillsLoaded = loadInstalledSkills(storageRoot)
+    .then((loaded) => {
+      if (runtimeDisposed) return;
+      installedSkills = loaded;
+      reloadActiveIfExtensionsChanged();
+      pushExtensions();
+    })
+    .catch((error: unknown) => {
+      log(`读取已安装技能失败：${error instanceof Error ? error.message : String(error)}`);
+    });
 
   const fetchVersions = async (id: string): Promise<void> => {
     const pkg = npmPackageFor(id);
@@ -3525,7 +3558,11 @@ export function createHarnessHostRuntime(
     }
   };
 
-  void activateBackend(defaultBackendId);
+  void enqueueBackendTransition(async () => {
+    await initialSkillsLoaded;
+    if (runtimeDisposed) return;
+    await activateBackend(defaultBackendId);
+  });
   const current = (): RunningBackend | undefined => active?.backend;
 
   const unattendedRunner = new UnattendedRunner({
@@ -3689,8 +3726,16 @@ export function createHarnessHostRuntime(
         });
       }
     },
+    onSourceControlChanged: (sc) => {
+      if (sc.available && sc.branch && unifiedTabsRestored) {
+        if (unifiedTabs.updateWorktreeBranch(workspacePath, sc.branch)) {
+          pushUnifiedTabs();
+        }
+      }
+    },
     log,
   });
+  checkGitStateNowRef = () => hub?.checkGitStateNow();
 
   const pushRemote = (): void => {
     const state = currentRemoteState();
@@ -3790,6 +3835,13 @@ export function createHarnessHostRuntime(
     platform.onDidGrantWorkspaceTrust(() => {
       if (isAnyClientVisible()) startIfNeeded();
     }),
+    ...(platform.onDidChangeWindowFocus
+      ? [
+          platform.onDidChangeWindowFocus((focused) => {
+            if (focused) hub?.checkGitStateNow();
+          }),
+        ]
+      : []),
     platform.settings.onDidChange((changedKeys) => {
       const affects = (prefix: string): boolean => {
         if (changedKeys.has('*') || changedKeys.has(prefix)) return true;
@@ -4024,7 +4076,9 @@ export function createHarnessHostRuntime(
     'refreshSourceControl',
     'fetchQuota',
     'searchFiles',
+    'listWorkspaceFiles',
     'loadImage',
+    'loadMarkdownImage',
     'fetchSkillMarket',
     'fetchSkillMarketDetail',
     'fetchMcpMarket',
@@ -4103,6 +4157,7 @@ export function createHarnessHostRuntime(
     cloudProxyBox.lastSnapshot = undefined;
     if (restoreLocalSnapshot) {
       pushLocalSnapshotNow();
+      hub?.checkGitStateNow();
     } else {
       pushProjects();
     }
@@ -6877,6 +6932,40 @@ export function createHarnessHostRuntime(
       void sendInlineFile(message.payload.path);
       return;
     }
+    if (message.type === 'listWorkspaceFiles') {
+      void (async () => {
+        const { requestId, dirPath, query } = message.payload;
+        const trimmedQuery = query?.trim() ?? '';
+        const rawDir = dirPath?.trim() ?? '';
+        try {
+          const result = trimmedQuery
+            ? await searchWorkspaceFiles(workspacePath, trimmedQuery)
+            : await listWorkspaceDirectory(workspacePath, rawDir);
+          post({
+            type: 'workspaceFilesListed',
+            payload: {
+              requestId,
+              dirPath: result.dirPath,
+              query: trimmedQuery,
+              items: result.items,
+              ...(result.truncated ? { truncated: true } : {}),
+            },
+          });
+        } catch (error) {
+          post({
+            type: 'workspaceFilesListed',
+            payload: {
+              requestId,
+              dirPath: trimmedQuery ? '' : rawDir,
+              query: trimmedQuery,
+              items: [],
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+      })();
+      return;
+    }
     if (message.type === 'deleteLocalFile') {
       void (async () => {
         const rawPath = message.payload.path;
@@ -7458,10 +7547,55 @@ export function createHarnessHostRuntime(
       browserManager.ackFrame(message.payload.timestamp);
       return;
     }
+    if (message.type === 'loadMarkdownImage') {
+      void (async () => {
+        const fetchImpl = runtimeOptions.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
+        const result = await loadMarkdownImage(message.payload.src, {
+          workspacePath: active?.workspacePath ?? workspacePath,
+          fetchImpl,
+        });
+        post({
+          type: 'markdownImageData',
+          payload: {
+            src: message.payload.src,
+            ...(result.dataUrl ? { dataUrl: result.dataUrl } : {}),
+            ...(result.resolvedPath ? { resolvedPath: result.resolvedPath } : {}),
+            ...(result.error ? { error: result.error } : {}),
+          },
+        });
+      })();
+      return;
+    }
+    if (message.type === 'openFile') {
+      const normalized = normalizeLocalPathInput(message.payload.path);
+      const { startLine, endLine } = message.payload;
+      const normalizedMessage: WebviewToHost = {
+        type: 'openFile',
+        payload: {
+          path: normalized || message.payload.path,
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(endLine !== undefined ? { endLine } : {}),
+        },
+      };
+      if (active) {
+        void active.backend.controller.handle(normalizedMessage);
+      } else {
+        const targetPath =
+          isAbsolute(normalizedMessage.payload.path) || /^[A-Za-z]:[\\/]/u.test(normalizedMessage.payload.path)
+            ? normalizedMessage.payload.path
+            : resolve(workspacePath, normalizedMessage.payload.path);
+        void mobileAwareWorkbench.openFile(
+          targetPath,
+          startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined,
+        );
+      }
+      return;
+    }
     if (message.type === 'previewMarkdown') {
       void (async () => {
         const rawPath = message.payload.path;
-        const fullPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(workspacePath, rawPath);
+        const normalized = normalizeLocalPathInput(rawPath) || rawPath;
+        const fullPath = isAbsolute(normalized) ? resolve(normalized) : resolve(workspacePath, normalized);
         const content = await platform.workbench.readFile(fullPath);
         if (content === undefined) {
           post({
@@ -7702,8 +7836,12 @@ export function createHarnessHostRuntime(
       }
       clientRequestContext.exit(() => {
         startIfNeeded();
-        if (hub && !hub.state().sourceControl) {
-          void hub.refreshSourceControl();
+        if (hub) {
+          if (!hub.state().sourceControl) {
+            void hub.refreshSourceControl();
+          } else {
+            hub.checkGitStateNow();
+          }
         }
       });
       if (!active) {
@@ -7953,8 +8091,12 @@ export function createHarnessHostRuntime(
         visible: true,
         send,
       }),
-    onViewVisible: startIfNeeded,
+    onViewVisible: () => {
+      startIfNeeded();
+      hub?.checkGitStateNow();
+    },
     onWorkspaceChanged: () => active?.backend.controller.workspaceChanged(),
+    onExternalGitChanged: () => hub?.checkGitStateNow({ forceRefresh: true }),
     executeCommand,
     getRemoteState: () => currentRemoteState() ?? remoteBridge.getState(),
     generateRemotePairing: (opts) => remoteBridge.generatePairing(opts),
@@ -7964,6 +8106,7 @@ export function createHarnessHostRuntime(
     setRemoteRelayEnabled: (enabled) => remoteBridge.setRelayEnabled(enabled),
     configureTailscaleServe: (enabled) => remoteBridge.configureTailscaleServe(enabled),
     dispose: async () => {
+      runtimeDisposed = true;
       googleAuthSeq += 1;
       activeGoogleAuthHandle?.cancel();
       activeGoogleAuthHandle = undefined;

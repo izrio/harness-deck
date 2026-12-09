@@ -7,7 +7,7 @@ import type { ImageView } from '@harness-deck/shared';
 import { imageKey, requestImage, useView } from '../store.ts';
 import { cn } from '../lib/utils.ts';
 import { Button } from '@/components/ui/button';
-import { CloseIcon, ErrorIcon, ImageIcon } from './icons.tsx';
+import { CloseIcon, ErrorIcon, ExternalLinkIcon, ImageIcon } from './icons.tsx';
 import { useT } from '../i18n.ts';
 
 function useImageSrc(image: ImageView): string | undefined {
@@ -60,13 +60,23 @@ export function ImageThumb({ image, onRemove, size = 'normal' }: { image: ImageV
         </button>
       ) : null}
       {open && src && src !== 'error' && typeof document !== 'undefined'
-        ? createPortal(<Lightbox src={src} label={label} onClose={() => setOpen(false)} />, document.body)
+        ? createPortal(<ImageLightbox src={src} label={label} onClose={() => setOpen(false)} />, document.body)
         : null}
     </span>
   );
 }
 
-function Lightbox({ src, label, onClose }: { src: string; label: string; onClose: () => void }) {
+export function ImageLightbox({
+  src,
+  label,
+  onClose,
+  onOpenFile,
+}: {
+  src: string;
+  label: string;
+  onClose: () => void;
+  onOpenFile?: () => void;
+}) {
   const t = useT();
   const closeRef = useRef<HTMLButtonElement>(null);
 
@@ -93,16 +103,33 @@ function Lightbox({ src, label, onClose }: { src: string; label: string; onClose
         onClick={onClose}
         className="sr-only"
       />
-      <Button
-        type="button"
-        variant="secondary"
-        size="icon-sm"
-        className="absolute top-3 right-3"
-        aria-label={t('common.close')}
-        onClick={onClose}
-      >
-        <CloseIcon className="size-4" />
-      </Button>
+      <div className="absolute top-3 right-3 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+        {onOpenFile ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            aria-label={t('file.open', label)}
+            title={t('file.open', label)}
+            onClick={() => {
+              onOpenFile();
+              onClose();
+            }}
+          >
+            <ExternalLinkIcon className="size-3.5" />
+            <span>{t('markdown.imageOpenFile')}</span>
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          variant="secondary"
+          size="icon-sm"
+          aria-label={t('common.close')}
+          onClick={onClose}
+        >
+          <CloseIcon className="size-4" />
+        </Button>
+      </div>
     </div>
   );
 }

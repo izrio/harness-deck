@@ -511,6 +511,22 @@ export class UnifiedTabsModel {
     this.persist();
   }
 
+  /** 当某个 worktree 目录在外部切换分支后，同步更新绑定该 worktree 的标签分支名。 */
+  updateWorktreeBranch(worktreePath: string, branch: string): boolean {
+    const normPath = worktreePath.trim();
+    const normBranch = branch.trim();
+    if (!normPath || !normBranch) return false;
+    let changed = false;
+    for (const tab of this.tabs) {
+      if (tab.worktreePath === normPath && tab.worktreeBranch !== normBranch) {
+        tab.worktreeBranch = normBranch;
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+    return changed;
+  }
+
   /** 某个自定义智能体从设置中被删除时，清理归属它的标签。 */
   removeBackend(backendId: string, fallbackBackendId: string): { readonly activeChanged: boolean; readonly nextActive: UnifiedTab } {
     const prevActiveKey = this.activeKey;

@@ -193,6 +193,47 @@ describe('Google Service Account JWT 签发与 GCS 适配器', () => {
     await adapter.delete('root/notes.md', 'notes.md', 'file');
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('root%2Fnotes.md'))).toBe(true);
   });
+
+  it('GCS 列表自动跟随 nextPageToken 翻页合并全部文件与目录并去重', async () => {
+    const requestedTokens: (string | null)[] = [];
+    const mockFetch: FetchLike = async (input) => {
+      const parsed = new URL(String(input));
+      const token = parsed.searchParams.get('pageToken');
+      requestedTokens.push(token);
+      if (!token) {
+        return new Response(
+          JSON.stringify({
+            prefixes: ['root/dir-a/'],
+            items: [{ name: 'root/a.txt', size: '10' }],
+            nextPageToken: 'page-2',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          prefixes: ['root/dir-a/', 'root/dir-b/'],
+          items: [{ name: 'root/z.txt', size: '20' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const adapter = new GoogleCloudStorageAdapter(
+      { id: 's2', name: 'Paged GCS', kind: 'google-cloud-storage', bucket: 'demo-bucket', rootPath: 'root', createdAt: 1 },
+      'ya29.test-token',
+      mockFetch,
+    );
+
+    const listed = await adapter.list('');
+    expect(requestedTokens).toEqual([null, 'page-2']);
+    expect(listed.items.map((i) => `${i.kind}:${i.name}`)).toEqual([
+      'directory:dir-a',
+      'directory:dir-b',
+      'file:a.txt',
+      'file:z.txt',
+    ]);
+  });
 });
 
 describe('Google Drive 适配器', () => {
@@ -240,6 +281,41 @@ describe('Google Drive 适配器', () => {
 
     await adapter.delete('file1');
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/drive/v3/files/file1'))).toBe(true);
+  });
+
+  it('Google Drive 列表自动跟随 nextPageToken 翻页合并全部条目', async () => {
+    const requestedTokens: (string | null)[] = [];
+    const mockFetch: FetchLike = async (input) => {
+      const parsed = new URL(String(input));
+      const token = parsed.searchParams.get('pageToken');
+      requestedTokens.push(token);
+      expect(parsed.searchParams.get('fields')).toContain('nextPageToken');
+      if (!token) {
+        return new Response(
+          JSON.stringify({
+            files: [{ id: 'f1', name: 'alpha.md', mimeType: 'text/markdown' }],
+            nextPageToken: 'drive-p2',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          files: [{ id: 'f2', name: 'zeta.md', mimeType: 'text/markdown' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const adapter = new GoogleDriveAdapter(
+      { id: 'd2', name: 'Paged Drive', kind: 'google-drive', createdAt: 1 },
+      'ya29.drive-token',
+      mockFetch,
+    );
+
+    const listed = await adapter.list('');
+    expect(requestedTokens).toEqual([null, 'drive-p2']);
+    expect(listed.items.map((i) => i.name)).toEqual(['alpha.md', 'zeta.md']);
   });
 });
 

@@ -151,6 +151,7 @@ function createFakePlatform(opts: {
   initialSettings?: Readonly<Record<string, unknown>>;
   initialGlobalState?: Readonly<Record<string, unknown>>;
   initialWorkspaceState?: Readonly<Record<string, unknown>>;
+  storageRoot?: string;
   windowFocused?: boolean;
   webviewVisible?: boolean;
 } = {}) {
@@ -175,7 +176,7 @@ function createFakePlatform(opts: {
   const platform: HostPlatform = {
     hostKind: 'vscode',
     extensionVersion: '0.3.1',
-    storageRoot: '/tmp/harness-deck-test',
+    storageRoot: opts.storageRoot ?? '/tmp/harness-deck-test',
     globalState,
     workspaceState,
     settings,
@@ -1903,5 +1904,71 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
       'harnessDeck.sessionChannels',
     );
     expect(persistedSessions?.['claude::claude-sess-1']?.binding?.accountId).toBe('claude-a');
+  });
+
+  it('启动时等待已安装技能加载完成后再激活默认底层，避免 ZCode 刚启动即被热重载打断会话恢复；后续热重载也保留当前标签会话', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'hd-host-zcode-skills-'));
+    try {
+      const skillDir = join(storageDir, 'skills', 'installed', 'demo-skill');
+      await mkdir(skillDir, { recursive: true });
+      await writeFile(join(skillDir, 'SKILL.md'), '---\nname: demo-skill\ndescription: Demo\n---\nBody\n', 'utf8');
+      await writeFile(
+        join(storageDir, 'skills', 'registry.json'),
+        JSON.stringify([
+          {
+            id: 'demo-skill',
+            name: 'demo-skill',
+            description: 'Demo',
+            repoUrl: 'https://example.com/demo.git',
+            enabled: true,
+            agents: ['zcode'],
+            installedAt: 1,
+            updatedAt: 1,
+          },
+        ]),
+        'utf8',
+      );
+
+      const env = createFakePlatform({
+        storageRoot: storageDir,
+        initialSettings: { defaultBackend: 'zcode' },
+        initialWorkspaceState: {
+          'harnessDeck.unifiedTabs': {
+            items: [{ backendId: 'zcode', sessionId: 'sess_zcode_keep', title: '重启前 ZCode 会话' }],
+            active: { backendId: 'zcode', sessionId: 'sess_zcode_keep' },
+          },
+        },
+      });
+      const factory = createFakeBackendFactory();
+      const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+      runtimes.push(runtime);
+      await flushAsync(60);
+
+      // 只创建并启动一次 ZCode，不会在 loadInstalledSkills 完成后立刻被杀掉重建
+      const zcodeInstances = factory.byId.get('zcode') ?? [];
+      expect(zcodeInstances).toHaveLength(1);
+      expect(zcodeInstances[0]?.stopCount).toBe(0);
+      expect(zcodeInstances[0]?.switchedSessions).toContain('sess_zcode_keep');
+
+      // 后续运行时 MCP 配置变化触发热重载：新 ZCode 实例仍自动恢复当前统一标签的会话 sess_zcode_keep
+      await env.settings.update('mcpServers', [
+        {
+          id: 'srv-1',
+          name: 'srv-1',
+          transport: 'stdio',
+          command: 'node',
+          args: ['mcp.js'],
+          enabled: true,
+          agents: ['zcode'],
+        },
+      ]);
+      await flushAsync(60);
+
+      const reloadedInstances = factory.byId.get('zcode') ?? [];
+      expect(reloadedInstances).toHaveLength(2);
+      expect(reloadedInstances[1]?.switchedSessions).toContain('sess_zcode_keep');
+    } finally {
+      await rm(storageDir, { recursive: true, force: true });
+    }
   });
 });

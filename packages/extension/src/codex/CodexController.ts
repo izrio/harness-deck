@@ -751,23 +751,28 @@ export class CodexController implements ChatBackendController {
         threadId,
         persistExtendedHistory: true,
       });
-      this.resumed.add(threadId);
+      if (this.link !== link) return;
       let thread = res?.thread;
       if (!thread || !Array.isArray(thread.turns)) {
         const readRes = await link
           .request<{ thread?: Record<string, unknown> }>('thread/read', { threadId, includeTurns: true })
           .catch(() => undefined);
+        if (this.link !== link) return;
         if (readRes?.thread) thread = readRes.thread;
       }
       projection.applyThreadSnapshot(thread);
       if (projection.title) this.remember(threadId, projection.title);
+      this.resumed.add(threadId);
     } catch (error) {
+      if (this.link !== link) return;
       this.options.log(`打开 Codex 会话 ${threadId} 失败：${describe(error)}`);
       this.toast('error', t('acp.loadFailed', describe(error)));
       if (this.activeId === threadId) this.setActive(undefined);
     } finally {
-      this.loading.delete(threadId);
-      this.scheduleRender();
+      if (this.link === link) {
+        this.loading.delete(threadId);
+        this.scheduleRender();
+      }
     }
   }
 

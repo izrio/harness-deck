@@ -188,6 +188,10 @@ export function activate(context: vscode.ExtensionContext): void {
       return () => sub.dispose();
     },
     isWindowFocused: () => vscode.window.state.focused,
+    onDidChangeWindowFocus: (listener) => {
+      const sub = vscode.window.onDidChangeWindowState((state) => listener(state.focused));
+      return () => sub.dispose();
+    },
     workspaceFolders: () =>
       (vscode.workspace.workspaceFolders ?? [])
         .filter((f) => f.uri.scheme === 'file')
@@ -207,7 +211,7 @@ export function activate(context: vscode.ExtensionContext): void {
     onStatusUpdate: (snap) => renderStatusBar(status, snap),
     openExternal: async (url: string) => {
       const uri = vscode.Uri.parse(url);
-      if (uri.scheme !== 'http' && uri.scheme !== 'https') return false;
+      if (uri.scheme !== 'http' && uri.scheme !== 'https' && uri.scheme !== 'mailto') return false;
       // 传原字符串：Uri.toString() 会把查询里的 = 等字符编码掉，链接带参数时打开的地址就不对了
       return await vscode.env.openExternal(url as unknown as vscode.Uri);
     },
@@ -296,7 +300,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const runtime = createHarnessHostRuntime(platform);
   runtimeInstance = runtime;
 
-  context.subscriptions.push(workbench.register(() => runtime.onWorkspaceChanged()));
+  context.subscriptions.push(
+    workbench.register(() => runtime.onWorkspaceChanged()),
+    subscribeVscodeGitHeadChanges(() => runtime.onExternalGitChanged?.()),
+  );
 
   const provider = new ChatViewProvider(context.extensionUri, {
     onMessage: (message, clientId) => runtime.handleWebviewMessage(message, clientId),
@@ -366,4 +373,107 @@ async function offerUninstallOldExtension(log: (line: string) => void): Promise<
     log(`卸载旧版扩展失败：${error instanceof Error ? error.message : String(error)}`);
     void vscode.commands.executeCommand('workbench.extensions.search', OLD_EXTENSION_ID);
   }
+}
+
+interface VscodeGitRepositoryState {
+  readonly HEAD?: { readonly name?: string; readonly commit?: string };
+  readonly onDidChange: vscode.Event<void>;
+}
+
+interface VscodeGitRepository {
+  readonly rootUri: vscode.Uri;
+  readonly state: VscodeGitRepositoryState;
+}
+
+interface VscodeGitApi {
+  readonly repositories: readonly VscodeGitRepository[];
+  readonly onDidOpenRepository: vscode.Event<VscodeGitRepository>;
+  readonly onDidCloseRepository?: vscode.Event<VscodeGitRepository>;
+}
+
+interface VscodeGitExtension {
+  getAPI(version: 1): VscodeGitApi;
+}
+
+/** 订阅 VS Code 内置 Git 扩展的仓库 HEAD 变化，确保通过状态栏/SCM 面板切分支时立即同步。 */
+function subscribeVscodeGitHeadChanges(onChange: () => void): vscode.Disposable {
+  let disposed = false;
+  const subs: vscode.Disposable[] = [];
+  const repoSubs = new Map<string, vscode.Disposable>();
+  const lastHeadByRepo = new Map<string, string>();
+
+  const headSignature = (repo: VscodeGitRepository): string =>
+    `${repo.state.HEAD?.name ?? ''}\0${repo.state.HEAD?.commit ?? ''}`;
+
+  const watchRepo = (repo: VscodeGitRepository): void => {
+    const key = repo.rootUri.toString();
+    if (repoSubs.has(key)) return;
+    lastHeadByRepo.set(key, headSignature(repo));
+    const sub = repo.state.onDidChange(() => {
+      if (disposed) return;
+      const nextSig = headSignature(repo);
+      if (nextSig !== lastHeadByRepo.get(key)) {
+        lastHeadByRepo.set(key, nextSig);
+        onChange();
+      }
+    });
+    repoSubs.set(key, sub);
+  };
+
+  const attach = (api: VscodeGitApi): void => {
+    if (disposed) return;
+    for (const repo of api.repositories) {
+      watchRepo(repo);
+    }
+    subs.push(
+      api.onDidOpenRepository((repo) => {
+        if (disposed) return;
+        watchRepo(repo);
+        onChange();
+      }),
+    );
+    if (api.onDidCloseRepository) {
+      subs.push(
+        api.onDidCloseRepository((repo) => {
+          const key = repo.rootUri.toString();
+          repoSubs.get(key)?.dispose();
+          repoSubs.delete(key);
+          lastHeadByRepo.delete(key);
+        }),
+      );
+    }
+  };
+
+  const gitExt = vscode.extensions.getExtension<VscodeGitExtension>('vscode.git');
+  if (gitExt) {
+    if (gitExt.isActive) {
+      try {
+        attach(gitExt.exports.getAPI(1));
+      } catch {
+        // ignore if vscode.git API unavailable
+      }
+    } else {
+      void Promise.resolve(gitExt.activate()).then(
+        (exports) => {
+          if (disposed) return;
+          try {
+            attach(exports.getAPI(1));
+          } catch {
+            // ignore
+          }
+        },
+        () => undefined,
+      );
+    }
+  }
+
+  return {
+    dispose: () => {
+      disposed = true;
+      for (const s of subs.splice(0)) s.dispose();
+      for (const s of repoSubs.values()) s.dispose();
+      repoSubs.clear();
+      lastHeadByRepo.clear();
+    },
+  };
 }

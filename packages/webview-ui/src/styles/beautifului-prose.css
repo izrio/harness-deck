@@ -47,6 +47,7 @@
 }
 
 .markdown p,
+.markdown .md-p,
 .markdown ul,
 .markdown ol,
 .markdown blockquote {
@@ -173,6 +174,10 @@ button.inline-code--link:hover {
   color: var(--ink-3);
 }
 
+.md-linked-images .md-image-card {
+  margin-block: 0;
+}
+
 /* ---------- Terminal & Command Output Surface ---------- */
 
 .terminal-surface {
@@ -192,7 +197,7 @@ button.inline-code--link:hover {
 
 /* Streaming caret at end of active assistant paragraph */
 .cursor,
-.assistant--streaming .markdown > :is(p, h1, h2, h3, h4, h5, h6, blockquote):last-child::after,
+.assistant--streaming .markdown > :is(p, .md-p, h1, h2, h3, h4, h5, h6, blockquote):last-child::after,
 .assistant--streaming .markdown > :is(ul, ol):last-child > li:last-child::after {
   content: '';
   display: inline-block;
@@ -205,7 +210,7 @@ button.inline-code--link:hover {
   animation: caret-blink 1s step-end infinite;
 }
 
-.assistant--streaming .markdown:has(> :is(p, h1, h2, h3, h4, h5, h6, blockquote, ul, ol):last-child) + .cursor {
+.assistant--streaming .markdown:has(> :is(p, .md-p, h1, h2, h3, h4, h5, h6, blockquote, ul, ol):last-child) + .cursor {
   display: none;
 }
 

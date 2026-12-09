@@ -106,6 +106,8 @@ export interface HostPlatform {
   isWorkspaceTrusted(): boolean;
   onDidGrantWorkspaceTrust(listener: () => void): () => void;
   isWindowFocused(): boolean;
+  /** 宿主窗口获得/失去焦点时回调（用于切回窗口时立即同步外部 Git 分支等工作区变化）。 */
+  onDidChangeWindowFocus?(listener: (focused: boolean) => void): () => void;
   workspaceFolders(): readonly WorkspaceFolderItem[];
 
   postToWebview(message: HostToWebview): void;

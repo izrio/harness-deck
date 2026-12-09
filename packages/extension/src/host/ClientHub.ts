@@ -18,11 +18,13 @@ export interface ClientHubOptions {
   readonly postToIde: (message: HostToWebview) => void;
   readonly isIdeVisible: () => boolean;
   readonly onRemoteClientsChanged?: () => void;
+  readonly onClientVisible?: () => void;
 }
 
 /** `ready` 之外仅向发起请求的那一个客户端单播的响应消息类型。 */
 export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = new Set([
   'fileCandidates',
+  'workspaceFilesListed',
   'markdownPreview',
   'diffContent',
   'diffOpened',
@@ -82,7 +84,12 @@ export class ClientHub {
 
   setClientVisible(id: string, visible: boolean): void {
     const client = this.clients.get(id);
-    if (client) client.visible = visible;
+    if (!client) return;
+    const becameVisible = !client.visible && visible;
+    client.visible = visible;
+    if (becameVisible) {
+      this.options.onClientVisible?.();
+    }
   }
 
   /** 实时更新某已授权设备所有活跃远程连接的权限作用域，返回受影响的 clientId 列表。 */

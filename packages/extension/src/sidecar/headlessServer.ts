@@ -9,7 +9,8 @@ import { dirname, join } from 'node:path';
 import type { RemoteRouteKind, RemoteScope, RemoteState } from '@harness-deck/shared';
 import { createHarnessHostRuntime, type HarnessHostRuntime } from '../host/HarnessHostRuntime.ts';
 import type { HostPlatform } from '../host/HostPlatform.ts';
-import { noWorkbench } from '../vm/workbench.ts';
+import { noWorkbench, type Workbench } from '../vm/workbench.ts';
+import { searchWorkspaceFiles } from '../workbench/workspaceFiles.ts';
 import { FileKeyValueStore, FileSettingsStore, workspaceStateFilePath } from './fileStores.ts';
 import { acquireSchedulerLock } from './schedulerLock.ts';
 
@@ -124,6 +125,32 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     return process.env[`HARNESS_DECK_SECRET_${digest}`] ?? secrets.get(key);
   };
 
+  const headlessWorkbench: Workbench = {
+    ...noWorkbench,
+    readFile: async (path) => {
+      try {
+        return await readFile(path, 'utf8');
+      } catch {
+        return undefined;
+      }
+    },
+    writeFile: async (path, content) => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, content, 'utf8');
+    },
+    deleteFile: async (path) => {
+      await rm(path, { force: true });
+    },
+    findFiles: async (query) => {
+      try {
+        const res = await searchWorkspaceFiles(projectPath, query, { maxResults: 50 });
+        return [...res.items];
+      } catch {
+        return [];
+      }
+    },
+  };
+
   const webviewDistRoot = options.webviewDistRoot ?? resolveDefaultWebviewRoot();
   const platform: HostPlatform = {
     hostKind: 'jetbrains',
@@ -140,7 +167,7 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
       delete: async (key) => void secrets.delete(key),
       onDidChange: () => () => undefined,
     },
-    workbench: noWorkbench,
+    workbench: headlessWorkbench,
     envLanguage: () => 'en',
     isWorkspaceTrusted: () => true,
     onDidGrantWorkspaceTrust: () => () => undefined,

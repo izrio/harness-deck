@@ -44,6 +44,7 @@ import type {
   TerminalState,
   WorkbenchModule,
   WorkbenchState,
+  WorkspaceFilesResult,
   WorkspaceState,
 } from './viewModel.ts';
 
@@ -549,6 +550,8 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   }),
   /** 读取历史消息里的图片（dsh 的 session/attachment），结果用 imageData 回传。 */
   z.object({ type: z.literal('loadImage'), payload: z.object({ attachmentId: z.string().min(1).max(512) }) }),
+  /** 读取会话 Markdown 中引用的本地或外部图片，Host 校验后用 markdownImageData 回传 data URL。 */
+  z.object({ type: z.literal('loadMarkdownImage'), payload: z.object({ src: z.string().min(1).max(4_096) }) }),
   z.object({ type: z.literal('searchFiles'), payload: z.object({ requestId: z.number().int(), query: z.string().max(1_000) }) }),
   z.object({ type: z.literal('removeAttachment'), payload: z.object({ id: z.string().min(1) }) }),
   z.object({
@@ -671,6 +674,15 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('previewMarkdown'), payload: z.object({ path: z.string().min(1).max(4_096) }) }),
   /** 在插件内置查看器中只读查看工作区文件（不联动宿主 IDE 编辑器，便于独立客户端复用）。 */
   z.object({ type: z.literal('previewFile'), payload: z.object({ path: z.string().min(1).max(4_096) }) }),
+  /** 右侧「文件」面板：按目录懒加载列出工作区子项，或在工作区内递归搜索文件/目录。 */
+  z.object({
+    type: z.literal('listWorkspaceFiles'),
+    payload: z.object({
+      requestId: z.number().int(),
+      dirPath: z.string().max(4_096).optional(),
+      query: z.string().max(1_000).optional(),
+    }),
+  }),
   /** 设置页里的通用偏好、定时权限、系统通知与诊断高级设置：写入 VS Code 设置。 */
   z.object({
     type: z.literal('setPreferences'),
@@ -1603,8 +1615,18 @@ export type HostToWebview =
   | { readonly type: 'navigateToSession'; readonly payload: { readonly sessionId?: string } }
   | { readonly type: 'diffOpened'; readonly payload: { readonly token: number } }
   | { readonly type: 'imageData'; readonly payload: { readonly attachmentId: string; readonly dataUrl?: string } }
+  | {
+      readonly type: 'markdownImageData';
+      readonly payload: {
+        readonly src: string;
+        readonly dataUrl?: string;
+        readonly resolvedPath?: string;
+        readonly error?: string;
+      };
+    }
   | { readonly type: 'commands'; readonly payload: readonly CommandView[] }
   | { readonly type: 'fileCandidates'; readonly payload: { readonly requestId: number; readonly items: readonly FileCandidate[] } }
+  | { readonly type: 'workspaceFilesListed'; readonly payload: WorkspaceFilesResult }
   | { readonly type: 'toast'; readonly payload: { readonly level: 'info' | 'error'; readonly text: string } }
   | { readonly type: 'attachImages'; readonly payload: { readonly images: readonly PromptImage[] } }
   | { readonly type: 'taskFilesPicked'; readonly payload: { readonly paths: readonly string[] } }
