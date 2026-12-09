@@ -2,7 +2,16 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { HostToWebview, Item, ProviderConfig } from '@harness-deck/shared';
+import type { HostToWebview, Item, McpServerConfig, ProviderConfig, RuntimeStatus } from '@harness-deck/shared';
+import { createZcodeBackend } from '../src/backend/zcode.ts';
+import type { BackendHost } from '../src/backend/host.ts';
+import { buildBuiltinBrowserMcpConfig, BUILTIN_BROWSER_MCP_NAME } from '../src/browser/BrowserMcpServer.ts';
+import {
+  buildZcodeRuntimeSettings,
+  prepareBackendLaunch,
+  toZcodeMcpServers,
+  ZCODE_BUILTIN_BROWSER_PLUGIN_ID,
+} from '../src/extensions/mcpService.ts';
 import { UnattendedRunner } from '../src/hub/UnattendedRunner.ts';
 import { setLocale } from '../src/i18n.ts';
 import { prepareZcodeProviderRuntime } from '../src/providers/ProviderRuntime.ts';
@@ -1224,6 +1233,388 @@ rl.on('line', (line) => {
       expect(savedActive.at(-1)).toBeUndefined();
     } finally {
       controller.dispose();
+    }
+  });
+
+  it('内置浏览器 MCP 注入 ZCode 隔离 setting.json（alwaysLoad + 抑制内置 browser-use 插件），且不修改用户原文件', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hd-zcode-browser-mcp-'));
+    tempDirs.push(dir);
+    const fakeHome = join(dir, 'home');
+    const storageRoot = join(dir, 'storage');
+    const userSettingsPath = join(fakeHome, '.zcode', 'cli', 'setting.json');
+    await mkdir(join(fakeHome, '.zcode', 'cli'), { recursive: true });
+    const originalUserSettings = {
+      ui: { theme: 'dark' },
+      mcp: {
+        servers: {
+          'user-custom-mcp': { type: 'http', url: 'http://127.0.0.1:9999/mcp' },
+        },
+      },
+      plugins: {
+        enabled: true,
+        enabledPlugins: { 'documents@zcode-plugins-official': true, [ZCODE_BUILTIN_BROWSER_PLUGIN_ID]: true },
+        suppressedBuiltins: ['other-plugin@zcode-plugins-official'],
+      },
+    };
+    await writeFile(userSettingsPath, `${JSON.stringify(originalUserSettings, null, 2)}\n`, 'utf8');
+
+    const browserMcp = buildBuiltinBrowserMcpConfig({
+      mcpUrl: 'http://127.0.0.1:43210/mcp',
+      token: 'ephemeral-browser-token',
+      bridgeScriptPath: join(storageRoot, 'runtime', 'browser-mcp-bridge.cjs'),
+      nodeCommand: process.execPath,
+      agents: ['zcode'],
+    });
+    const extraMcp: McpServerConfig = {
+      id: 'docs',
+      name: 'docs',
+      transport: 'http',
+      url: 'http://127.0.0.1:8787/mcp',
+      headers: { 'X-Api': '1' },
+      enabled: true,
+      agents: ['zcode'],
+    };
+
+    // 1. toZcodeMcpServers 只为 halo-browser 附加 alwaysLoad: true
+    expect(toZcodeMcpServers([browserMcp, extraMcp])).toEqual([
+      {
+        name: BUILTIN_BROWSER_MCP_NAME,
+        command: process.execPath,
+        args: [join(storageRoot, 'runtime', 'browser-mcp-bridge.cjs')],
+        env: expect.arrayContaining([
+          { name: 'HALO_BROWSER_MCP_URL', value: 'http://127.0.0.1:43210/mcp' },
+          { name: 'HALO_BROWSER_MCP_TOKEN', value: 'ephemeral-browser-token' },
+        ]),
+        alwaysLoad: true,
+      },
+      {
+        type: 'http',
+        name: 'docs',
+        url: 'http://127.0.0.1:8787/mcp',
+        headers: [{ name: 'X-Api', value: '1' }],
+      },
+    ]);
+
+    // 2. prepareBackendLaunch 生成隔离 ZCODE_CLI_SETTINGS_FILE，合并用户 MCP 并抑制 browser-use
+    const prepared = await prepareBackendLaunch({
+      storageRoot,
+      profile: ZCODE_PROFILE,
+      skills: [],
+      mcpServers: [browserMcp, extraMcp],
+      env: { HOME: fakeHome, USERPROFILE: fakeHome },
+    });
+    expect(prepared.zcodeSettingsPath).toBe(join(storageRoot, 'runtime', 'zcode-cli', 'setting.json'));
+    const generated = JSON.parse(await readFile(prepared.zcodeSettingsPath!, 'utf8')) as {
+      ui?: { theme?: string };
+      features?: { mcp?: boolean };
+      mcp?: { servers?: Record<string, Record<string, unknown>> };
+      plugins?: { enabledPlugins?: Record<string, boolean>; suppressedBuiltins?: string[] };
+    };
+    expect(generated.ui?.theme).toBe('dark');
+    expect(generated.features?.mcp).toBe(true);
+    expect(generated.mcp?.servers?.['user-custom-mcp']).toEqual({ type: 'http', url: 'http://127.0.0.1:9999/mcp' });
+    expect(generated.mcp?.servers?.docs).toEqual({
+      type: 'http',
+      url: 'http://127.0.0.1:8787/mcp',
+      headers: { 'X-Api': '1' },
+    });
+    expect(generated.mcp?.servers?.[BUILTIN_BROWSER_MCP_NAME]).toMatchObject({
+      type: 'stdio',
+      command: process.execPath,
+      args: [join(storageRoot, 'runtime', 'browser-mcp-bridge.cjs')],
+      alwaysLoad: true,
+    });
+    expect(generated.plugins?.enabledPlugins).toEqual({
+      'documents@zcode-plugins-official': true,
+      [ZCODE_BUILTIN_BROWSER_PLUGIN_ID]: false,
+    });
+    expect(generated.plugins?.suppressedBuiltins).toEqual([
+      'other-plugin@zcode-plugins-official',
+      ZCODE_BUILTIN_BROWSER_PLUGIN_ID,
+    ]);
+    // 用户原始 ~/.zcode/cli/setting.json 保持原样未被修改
+    expect(JSON.parse(await readFile(userSettingsPath, 'utf8'))).toEqual(originalUserSettings);
+
+    // 3. 未启用内置浏览器 MCP 时不抑制 browser-use 插件
+    const withoutBrowser = buildZcodeRuntimeSettings(originalUserSettings, [extraMcp]) as {
+      plugins?: { enabledPlugins?: Record<string, boolean>; suppressedBuiltins?: string[] };
+    };
+    expect(withoutBrowser.plugins?.enabledPlugins?.[ZCODE_BUILTIN_BROWSER_PLUGIN_ID]).toBe(true);
+    expect(withoutBrowser.plugins?.suppressedBuiltins).toEqual(['other-plugin@zcode-plugins-official']);
+
+    // 4. 无任何 MCP 时清理隔离配置文件
+    const preparedEmpty = await prepareBackendLaunch({
+      storageRoot,
+      profile: ZCODE_PROFILE,
+      skills: [],
+      mcpServers: [],
+      env: { HOME: fakeHome, USERPROFILE: fakeHome },
+    });
+    expect(preparedEmpty.zcodeSettingsPath).toBeUndefined();
+  });
+
+  it('ZcodeController 在新建与恢复会话时均正确透传 halo-browser MCP，并在隔离设置已生效时保留用户/项目 MCP', async () => {
+    const browserMcp = buildBuiltinBrowserMcpConfig({
+      mcpUrl: 'http://127.0.0.1:43211/mcp',
+      token: 'tok-1',
+      bridgeScriptPath: '/tmp/browser-mcp-bridge.cjs',
+      nodeCommand: process.execPath,
+      agents: ['zcode'],
+    });
+
+    // 场景 A：未启用隔离设置文件时，session/create 与 session/resume 均携带带 alwaysLoad 的 mcpServers
+    const callsA: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const linkA: ZcodeLink = {
+      request: async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        callsA.push({ method, params });
+        if (method === 'session/create') return { session: { sessionId: 'sess_new_mcp' } } as T;
+        if (method === 'session/resume') return { session: { sessionId: 'sess_old_mcp', title: '旧会话' }, messages: [] } as T;
+        return { ok: true } as T;
+      },
+      notify: () => undefined,
+    };
+    const ctrlA = new ZcodeController({
+      workspacePath: '/repo',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => 'sess_old_mcp',
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [{ id: 'sess_old_mcp', title: '旧会话', updatedAt: 1 }],
+      saveSessions: () => undefined,
+      runtimeMcpServers: () => [browserMcp],
+      renderDelayMs: 0,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+    try {
+      ctrlA.setLink(linkA);
+      await vi.waitFor(() => {
+        expect(callsA.some((c) => c.method === 'session/resume')).toBe(true);
+      });
+      const resumeCall = callsA.find((c) => c.method === 'session/resume');
+      expect(resumeCall?.params.mcpServers).toEqual([
+        expect.objectContaining({ name: BUILTIN_BROWSER_MCP_NAME, alwaysLoad: true }),
+      ]);
+
+      await ctrlA.handle({ type: 'newSession', payload: {} });
+      await ctrlA.send('看看页面');
+      const createCall = callsA.find((c) => c.method === 'session/create');
+      expect(createCall?.params.mcpServers).toEqual([
+        expect.objectContaining({ name: BUILTIN_BROWSER_MCP_NAME, alwaysLoad: true }),
+      ]);
+    } finally {
+      ctrlA.dispose();
+    }
+
+    // 场景 B：启用隔离 ZCODE_CLI_SETTINGS_FILE 且 mcp/list(status) 确认已加载 halo-browser 时，
+    // session/create 与 session/resume 省略 session 级 mcpServers，避免覆盖用户/项目自定义 MCP
+    const callsB: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const linkB: ZcodeLink = {
+      request: async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        callsB.push({ method, params });
+        if (method === 'mcp/list') {
+          return { statuses: { [BUILTIN_BROWSER_MCP_NAME]: { status: 'disconnected', transport: 'stdio' } } } as T;
+        }
+        if (method === 'session/create') return { session: { sessionId: 'sess_managed_new' } } as T;
+        if (method === 'session/resume') return { session: { sessionId: 'sess_managed_old' }, messages: [] } as T;
+        return { ok: true } as T;
+      },
+      notify: () => undefined,
+    };
+    const ctrlB = new ZcodeController({
+      workspacePath: '/repo',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => 'sess_managed_old',
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [{ id: 'sess_managed_old', title: '托管会话', updatedAt: 1 }],
+      saveSessions: () => undefined,
+      runtimeMcpServers: () => [browserMcp],
+      isZcodeSettingsManaged: () => true,
+      renderDelayMs: 0,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+    try {
+      ctrlB.setLink(linkB);
+      await vi.waitFor(() => {
+        expect(callsB.some((c) => c.method === 'session/resume')).toBe(true);
+      });
+      const resumeB = callsB.find((c) => c.method === 'session/resume');
+      expect(resumeB?.params).toEqual({ sessionId: 'sess_managed_old' });
+
+      await ctrlB.handle({ type: 'newSession', payload: {} });
+      await ctrlB.send('检查画布');
+      const createB = callsB.find((c) => c.method === 'session/create');
+      expect(createB?.params).not.toHaveProperty('mcpServers');
+    } finally {
+      ctrlB.dispose();
+    }
+
+    // 场景 C：旧版 ZCode 忽略 ZCODE_CLI_SETTINGS_FILE（mcp/list 未含 halo-browser）且 session/resume 拒绝 mcpServers 时自动回退
+    const callsC: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let resumeCountC = 0;
+    const linkC: ZcodeLink = {
+      request: async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        callsC.push({ method, params });
+        if (method === 'mcp/list') return { statuses: {} } as T;
+        if (method === 'session/resume') {
+          resumeCountC += 1;
+          if ('mcpServers' in params) {
+            throw new ZcodeError('session/resume', -32602, 'Unrecognized key(s) in object: "mcpServers"');
+          }
+          return { session: { sessionId: 'sess_legacy' }, messages: [] } as T;
+        }
+        return { ok: true } as T;
+      },
+      notify: () => undefined,
+    };
+    const ctrlC = new ZcodeController({
+      workspacePath: '/repo',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => 'sess_legacy',
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [{ id: 'sess_legacy', title: '旧版会话', updatedAt: 1 }],
+      saveSessions: () => undefined,
+      runtimeMcpServers: () => [browserMcp],
+      isZcodeSettingsManaged: () => true,
+      renderDelayMs: 0,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+    try {
+      ctrlC.setLink(linkC);
+      await vi.waitFor(() => {
+        expect(resumeCountC).toBe(2);
+        expect(ctrlC.snapshot().session.sync).toBe('live');
+      });
+      const resumeCallsC = callsC.filter((c) => c.method === 'session/resume');
+      expect(resumeCallsC[0]?.params.mcpServers).toEqual([
+        expect.objectContaining({ name: BUILTIN_BROWSER_MCP_NAME, alwaysLoad: true }),
+      ]);
+      expect(resumeCallsC[1]?.params).toEqual({ sessionId: 'sess_legacy' });
+    } finally {
+      ctrlC.dispose();
+    }
+  });
+
+  it('createZcodeBackend 启动时调用 prepareBackendLaunch 并将隔离 ZCODE_CLI_SETTINGS_FILE 注入 ZCode 子进程', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hd-zcode-backend-mcp-'));
+    tempDirs.push(dir);
+    const storageRoot = join(dir, 'storage');
+    const envCaptureFile = join(dir, 'captured-env.json');
+    const fakeZcode = join(dir, 'fake-zcode.cjs');
+    await writeFile(
+      fakeZcode,
+      `
+const fs = require('node:fs');
+const readline = require('node:readline');
+fs.writeFileSync(${JSON.stringify(envCaptureFile)}, JSON.stringify({
+  ZCODE_CLI_SETTINGS_FILE: process.env.ZCODE_CLI_SETTINGS_FILE || null,
+}));
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'session/list') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { sessions: [] } }) + '\\n');
+  } else {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  }
+});
+`,
+      'utf8',
+    );
+
+    const browserMcp = buildBuiltinBrowserMcpConfig({
+      mcpUrl: 'http://127.0.0.1:43212/mcp',
+      token: 'tok-backend',
+      bridgeScriptPath: join(storageRoot, 'runtime', 'browser-mcp-bridge.cjs'),
+      nodeCommand: process.execPath,
+      agents: ['zcode'],
+    });
+    let prepareCalled = 0;
+    let lastStatus: RuntimeStatus = { kind: 'idle' };
+    const kv = new Map<string, unknown>();
+    const store = {
+      get: <T,>(k: string, fallback?: T): T | undefined => (kv.has(k) ? (kv.get(k) as T) : fallback),
+      update: async (k: string, v: unknown) => {
+        kv.set(k, v);
+      },
+    };
+    const host: BackendHost = {
+      globalState: store,
+      workspaceState: store,
+      storageRoot,
+      extensionVersion: '0.14.0',
+      settings: {
+        get: <T,>(k: string, fallback: T): T => (k === 'zcode.path' ? (fakeZcode as T) : fallback),
+        update: async () => undefined,
+        getHttpProxy: () => undefined,
+        onDidChange: () => () => undefined,
+      },
+      isWorkspaceTrusted: () => true,
+      processEnv: () => ({ ...process.env, HOME: dir, USERPROFILE: dir }),
+      openExternal: async () => true,
+      resolveExternalOrigin: async (o) => o,
+      writeClipboard: async () => undefined,
+      showMessage: async () => undefined,
+      pickQuickItem: async () => undefined,
+      withCancellableProgress: async (_t, task) => task(() => undefined),
+      log: () => undefined,
+      runtimeLog: () => undefined,
+      workspacePath: () => dir,
+      stateKey: (n) => n,
+      controllerOptions: () => ({
+        post: () => undefined,
+        log: () => undefined,
+        openExternal: () => undefined,
+        showLogs: () => undefined,
+        runtimeMcpServers: () => [browserMcp],
+        renderDelayMs: 0,
+      }),
+      onStatus: (st) => {
+        lastStatus = st;
+      },
+      prepareBackendLaunch: async (targetProfile) => {
+        prepareCalled += 1;
+        return prepareBackendLaunch({
+          storageRoot,
+          profile: targetProfile,
+          skills: [],
+          mcpServers: [browserMcp],
+          env: { HOME: dir, USERPROFILE: dir },
+        });
+      },
+    };
+
+    const backend = createZcodeBackend(ZCODE_PROFILE, host);
+    try {
+      backend.start();
+      await vi.waitFor(
+        () => {
+          expect(lastStatus.kind).toBe('connected');
+        },
+        { timeout: 5_000 },
+      );
+      expect(prepareCalled).toBe(1);
+      const captured = JSON.parse(await readFile(envCaptureFile, 'utf8')) as { ZCODE_CLI_SETTINGS_FILE: string | null };
+      expect(captured.ZCODE_CLI_SETTINGS_FILE).toBe(join(storageRoot, 'runtime', 'zcode-cli', 'setting.json'));
+      const settingsDoc = JSON.parse(await readFile(captured.ZCODE_CLI_SETTINGS_FILE!, 'utf8')) as {
+        mcp?: { servers?: Record<string, { alwaysLoad?: boolean }> };
+        plugins?: { enabledPlugins?: Record<string, boolean>; suppressedBuiltins?: string[] };
+      };
+      expect(settingsDoc.mcp?.servers?.[BUILTIN_BROWSER_MCP_NAME]?.alwaysLoad).toBe(true);
+      expect(settingsDoc.plugins?.enabledPlugins?.[ZCODE_BUILTIN_BROWSER_PLUGIN_ID]).toBe(false);
+      expect(settingsDoc.plugins?.suppressedBuiltins).toContain(ZCODE_BUILTIN_BROWSER_PLUGIN_ID);
+    } finally {
+      await backend.stop();
     }
   });
 });

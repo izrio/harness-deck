@@ -10,7 +10,7 @@ import { postToHost } from '../vscode.ts';
 import { useT, type MessageKey } from '../i18n.ts';
 import { Button } from '@/components/ui/button';
 import { BackendLogo } from './BackendLogo.tsx';
-import { HarnessDeckLogo } from './HarnessDeckLogo.tsx';
+import setupAgentsIllustration from '../assets/illustrations/setup-agents.jpg?inline';
 import { DESCRIPTIONS } from './settings/agents/BackendCard.tsx';
 import {
   CheckIcon,
@@ -71,10 +71,16 @@ export function RuntimeSetupView() {
 
       <div className="relative z-10 mx-auto flex w-full max-w-[520px] flex-col items-center gap-6">
         <div className="flex flex-col items-center text-center">
-          <div className="relative mb-3.5 flex items-center justify-center" aria-hidden="true">
-            <div className="home-emblem-glow pointer-events-none absolute -inset-4 rounded-full blur-md" />
-            <div className="relative flex size-13 items-center justify-center rounded-2xl bg-surface/90 p-1 shadow-raised backdrop-blur-sm">
-              <HarnessDeckLogo className="size-10 rounded-card" />
+          <div className="relative mb-4 flex items-center justify-center" aria-hidden="true">
+            <div className="home-emblem-glow pointer-events-none absolute -inset-4 rounded-3xl blur-xl" />
+            <div className="relative w-56 max-w-full overflow-hidden rounded-2xl border border-line/70 shadow-raised">
+              <img
+                src={setupAgentsIllustration}
+                alt=""
+                draggable={false}
+                className="block aspect-video w-full select-none object-cover"
+              />
+              <div className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/12" />
             </div>
           </div>
           <h1 className="m-0 text-title leading-tight font-semibold tracking-[-0.025em] text-balance text-ink">

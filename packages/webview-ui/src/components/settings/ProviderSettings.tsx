@@ -7,17 +7,21 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { PROVIDER_PRESETS, isProviderReadyForBackend, parseEffortsInput, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { SettingsSection } from './SettingsSection.tsx';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../../i18n.ts';
+import { cn } from '../../lib/utils.ts';
 import { setProtocolGatewayLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { ValuePill } from '../beautifului/index.ts';
-import { LogIcon, PlusIcon } from '../icons.tsx';
+import { CheckIcon, CopyIcon, LogIcon, PlusIcon, RouteIcon } from '../icons.tsx';
 import { editorFromPreset, editorFromProvider, emptyModelRow, nextRowKey, toEditableRow } from './providers/providerEditor.ts';
 import type { EditableModelRow, ProviderEditorState } from './providers/providerEditor.ts';
 import { GatewayLogsDialog } from './providers/GatewayLogsDialog.tsx';
-import { SavedProviderCard } from './providers/SavedProviderCard.tsx';
+import { SavedProviderCard, isProviderUsingGateway } from './providers/SavedProviderCard.tsx';
 import { ProviderEditorForm } from './providers/ProviderEditorForm.tsx';
+import { ProviderVendorIcon } from './providers/ProviderVendorIcon.tsx';
+
+type ProviderFilter = 'all' | 'bound' | 'converted';
 
 let fetchSeq = 1;
 
@@ -44,7 +48,13 @@ export function ProviderSettings() {
   const [formError, setFormError] = useState<string | undefined>();
   const [pendingFetchId, setPendingFetchId] = useState<number | undefined>();
   const [fetchError, setFetchError] = useState<string | undefined>();
+  const [filter, setFilter] = useState<ProviderFilter>('all');
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const handledFetchRef = useRef<number>(-1);
+  const quickPresets = useMemo(
+    () => PROVIDER_PRESETS.filter((preset) => preset.id !== 'custom'),
+    [],
+  );
 
   useEffect(() => {
     if (!fetchResult || fetchResult.requestId !== pendingFetchId) return;
@@ -339,32 +349,48 @@ export function ProviderSettings() {
     editor && (editor.anthropicUrl.trim() || editor.openaiChatUrl.trim() || editor.openaiResponsesUrl.trim()),
   );
 
+  const boundCount = useMemo(
+    () => providers.filter((p) => p.boundBackendIds.length > 0 || (p.boundAgentIds?.length ?? 0) > 0).length,
+    [providers],
+  );
+  const convertedCount = useMemo(
+    () => providers.filter((p) => isProviderUsingGateway(p, protocolGatewayEnabled)).length,
+    [providers, protocolGatewayEnabled],
+  );
+  const filteredProviders = useMemo(
+    () =>
+      providers.filter((p) => {
+        if (filter === 'bound') return p.boundBackendIds.length > 0 || (p.boundAgentIds?.length ?? 0) > 0;
+        if (filter === 'converted') return isProviderUsingGateway(p, protocolGatewayEnabled);
+        return true;
+      }),
+    [providers, filter, protocolGatewayEnabled],
+  );
+
+  const copyGatewayOrigin = () => {
+    if (!protocolGatewayOrigin) return;
+    void navigator.clipboard?.writeText(protocolGatewayOrigin);
+    setCopiedOrigin(true);
+    setTimeout(() => setCopiedOrigin(false), 1_500);
+  };
+
   return (
-    <div className="flex flex-col gap-8" data-testid="settings-providers">
-      {/* 本地协议转换网关（OpenAI 兼容 -> Claude Anthropic，默认关闭） */}
-      <section
-        className="flex items-center justify-between gap-6 rounded-2xl bg-field/55 px-4 py-3.5 dark:bg-surface/65"
-        data-testid="provider-protocol-gateway-card"
-      >
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
-          <h3 className="m-0 text-body leading-5 font-medium text-ink">{t('settings.providers.gatewayTitle')}</h3>
-          {protocolGatewayEnabled && protocolGatewayOrigin ? (
-            <span className="inline-flex items-center gap-1.5 font-mono text-caption leading-none text-green tabular-nums">
-              <span className="size-1.5 shrink-0 rounded-full bg-green" />
-              <span>{protocolGatewayOrigin}</span>
-            </span>
-          ) : null}
-        </div>
-        <div className="flex shrink-0 items-center gap-2.5">
+    <div className="flex flex-col gap-5" data-testid="settings-providers">
+      {/* 统一顶栏：标题 + 网关日志 + 主添加按钮 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
+        <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
+          {t('settings.providers.title')}
+        </h2>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             type="button"
-            variant="ghost"
-            size="xs"
+            variant="outline"
+            size="sm"
             className="text-ink-2 hover:text-ink"
             data-testid="provider-gateway-logs-btn"
             onClick={() => setLogsOpen(true)}
           >
-            <LogIcon className="size-3" />
+            <LogIcon className="size-3.5" />
             <span>{t('settings.providers.gatewayLogsBtn')}</span>
             {gatewayLogs.length > 0 ? (
               <ValuePill
@@ -375,49 +401,175 @@ export function ProviderSettings() {
               </ValuePill>
             ) : null}
           </Button>
-          <Switch
-            data-testid="provider-protocol-gateway-switch"
-            aria-label={t('settings.providers.gatewayTitle')}
-            checked={protocolGatewayEnabled}
-            onCheckedChange={toggleProtocolGateway}
-          />
-        </div>
-      </section>
-
-      {/* 已保存的服务商列表 */}
-      <SettingsSection
-        title={t('settings.providers.title')}
-        actions={
-          <Button type="button" variant="secondary" size="sm" data-testid="provider-add-btn" onClick={() => openAdd()}>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            data-testid="provider-add-btn"
+            onClick={() => openAdd()}
+          >
             <PlusIcon className="size-3.5" />
             <span>{t('settings.providers.add')}</span>
           </Button>
-        }
-      >
-        {providers.length === 0 ? (
-          <div
-            className="px-4 py-8 text-center text-body-sm text-ink-3"
-            data-testid="providers-empty"
-          >
-            {t('settings.providers.empty')}
-          </div>
-        ) : (
-          <div className="flex flex-col divide-y divide-line/55">
-            {providers.map((item) => (
-              <SavedProviderCard
-                key={item.id}
-                provider={item}
-                backends={backends}
-                workbenchAgents={workbenchAgents}
-                protocolGatewayEnabled={protocolGatewayEnabled}
-                editing={editor?.editingId === item.id}
-                onEdit={() => openEdit(item)}
-                onDelete={() => deleteProvider(item.id)}
-              />
-            ))}
-          </div>
+        </div>
+      </div>
+
+      {/* 本地协议转换网关细条（开启时带柔和绿色微光与可复制地址胶囊） */}
+      <section
+        className={cn(
+          'relative flex flex-wrap items-center justify-between gap-4 overflow-hidden rounded-2xl border px-4 py-3 transition-colors',
+          protocolGatewayEnabled
+            ? 'border-green/30 bg-field/60 dark:bg-surface/70'
+            : 'border-line/70 bg-field/55 dark:bg-surface/65',
         )}
-      </SettingsSection>
+        style={
+          protocolGatewayEnabled
+            ? {
+                backgroundImage:
+                  'radial-gradient(ellipse 46% 140% at 0% 50%, color-mix(in srgb, var(--green) 11%, transparent) 0%, transparent 100%)',
+              }
+            : undefined
+        }
+        data-testid="provider-protocol-gateway-card"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <span
+            aria-hidden="true"
+            className={cn(
+              'flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
+              protocolGatewayEnabled
+                ? 'bg-green-tint/55 text-green ring-green/25'
+                : 'bg-canvas/85 text-ink-3 ring-line/60 dark:bg-page/60',
+            )}
+          >
+            <RouteIcon className="size-4" />
+          </span>
+
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <h3 className="m-0 text-body-sm leading-5 font-semibold text-ink">
+              {t('settings.providers.gatewayName')}
+            </h3>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="text-caption leading-4 text-ink-3">
+                {t('settings.providers.gatewayProtoTag')}
+              </span>
+              {protocolGatewayEnabled && protocolGatewayOrigin ? (
+                <button
+                  type="button"
+                  data-testid="provider-gateway-copy-btn"
+                  title={t('settings.providers.copyOrigin')}
+                  aria-label={t('settings.providers.copyOrigin')}
+                  onClick={copyGatewayOrigin}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-green-tint/55 px-2 py-0.5 font-mono text-micro leading-4 text-green ring-1 ring-inset ring-green/25 transition-colors hover:bg-green-tint/80 tabular-nums"
+                >
+                  <span className="size-1.5 shrink-0 rounded-full bg-green" />
+                  <span>{protocolGatewayOrigin}</span>
+                  {copiedOrigin ? (
+                    <CheckIcon className="size-2.5 shrink-0" />
+                  ) : (
+                    <CopyIcon className="size-2.5 shrink-0 opacity-75" />
+                  )}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        <Switch
+          data-testid="provider-protocol-gateway-switch"
+          aria-label={t('settings.providers.gatewayTitle')}
+          checked={protocolGatewayEnabled}
+          onCheckedChange={toggleProtocolGateway}
+        />
+      </section>
+
+      {/* 筛选 Tabs（与「运行时」「账号」保持同源分段栏） */}
+      {providers.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Tabs value={filter} onValueChange={(v) => setFilter(v as ProviderFilter)}>
+            <TabsList
+              className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80"
+              data-testid="provider-filter-tabs"
+            >
+              <TabsTrigger value="all" className="gap-1.5 px-2.5 text-caption" data-testid="provider-filter-all">
+                <span>{t('settings.providers.filterAll')}</span>
+                <span className="font-mono text-micro opacity-70 tabular-nums">{providers.length}</span>
+              </TabsTrigger>
+              <TabsTrigger value="bound" className="gap-1.5 px-2.5 text-caption" data-testid="provider-filter-bound">
+                <span>{t('settings.providers.filterBound')}</span>
+                <span className="font-mono text-micro opacity-70 tabular-nums">{boundCount}</span>
+              </TabsTrigger>
+              <TabsTrigger
+                value="converted"
+                className="gap-1.5 px-2.5 text-caption"
+                data-testid="provider-filter-converted"
+              >
+                <span>{t('settings.providers.filterConverted')}</span>
+                <span className="font-mono text-micro opacity-70 tabular-nums">{convertedCount}</span>
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+        </div>
+      ) : null}
+
+      {/* 双列 Bento 服务商卡片网格 */}
+      {providers.length === 0 ? (
+        <div
+          className="rounded-2xl border border-dashed border-line/75 bg-field/40 px-4 py-8 text-center text-body-sm text-ink-3 dark:bg-surface/45"
+          data-testid="providers-empty"
+        >
+          {t('settings.providers.empty')}
+        </div>
+      ) : filteredProviders.length === 0 ? (
+        <div
+          className="rounded-2xl border border-line/65 bg-field/40 px-4 py-8 text-center text-body-sm text-ink-3 dark:bg-surface/45"
+          data-testid="providers-filter-empty"
+        >
+          {t('settings.providers.filterEmpty')}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" data-testid="providers-bento-grid">
+          {filteredProviders.map((item) => (
+            <SavedProviderCard
+              key={item.id}
+              provider={item}
+              backends={backends}
+              workbenchAgents={workbenchAgents}
+              protocolGatewayEnabled={protocolGatewayEnabled}
+              editing={editor?.editingId === item.id}
+              onEdit={() => openEdit(item)}
+              onDelete={() => deleteProvider(item.id)}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* 底部：带各厂商真实品牌图标的单行常用套餐快捷接入胶囊 */}
+      <section className="flex flex-col gap-2.5 pt-1" data-testid="provider-quick-presets">
+        <span className="text-caption font-medium text-ink-3">
+          {t('settings.providers.quickPresetsTitle')}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {quickPresets.map((preset) => {
+            const label = locale === 'en' ? preset.nameEn : preset.nameZh;
+            return (
+              <Button
+                key={preset.id}
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid={`provider-quick-preset-${preset.id}`}
+                className="gap-2 rounded-full border-line/70 bg-field/55 px-3 text-body-sm font-normal text-ink-2 hover:border-line-strong hover:bg-field/85 hover:text-ink dark:bg-surface/65 dark:hover:bg-surface/90"
+                onClick={() => openAdd(preset)}
+              >
+                <ProviderVendorIcon presetId={preset.id} name={label} size="xs" />
+                <span>{label}</span>
+                <PlusIcon className="size-3 text-ink-3" />
+              </Button>
+            );
+          })}
+        </div>
+      </section>
 
       {/* 服务商新增 / 编辑弹窗 */}
       {editor ? (

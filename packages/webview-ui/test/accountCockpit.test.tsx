@@ -93,8 +93,11 @@ describe('AccountSettings cockpit-tools enhancements', () => {
     render(<AccountSettings />);
     vscodeMock.reset();
 
-    // 渲染配额进度条与重置倒计时，同时继续隐藏 3p 窗口
+    // 渲染环形配额仪表与重置倒计时，同时继续隐藏 3p 窗口
     const quotaBars = screen.getByTestId('account-quota-bars-system:antigravity');
+    const quotaRing = screen.getByTestId('account-quota-ring-system:antigravity-0');
+    expect(quotaRing.querySelectorAll('[data-slot="quota-ring"] circle').length).toBe(2);
+    expect(quotaRing.textContent).toContain('8%');
     expect(quotaBars.textContent).toContain('剩余 8%');
     expect(quotaBars.textContent).toContain('后重置');
     expect(quotaBars.textContent).not.toContain('3p');

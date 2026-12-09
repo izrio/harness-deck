@@ -1,5 +1,19 @@
 # 更新记录 / Changelog
 
+## 0.26.0
+
+### 中文
+
+- **全底层内置浏览器与 MCP 挂载打通**：`halo-browser` 内置浏览器 MCP 新增工具调用指引（`instructions`），引导代理在查看、调试、截图本地页面时优先使用内置浏览器；**ZCode** 自动生成隔离运行时配置（`ZCODE_CLI_SETTINGS_FILE`，无损合并用户 `~/.zcode/cli/setting.json`、为内置浏览器开启 `alwaysLoad: true` 并抑制自带 `browser-use` 插件），在新建/恢复会话与后台无人值守任务中结合 `mcp/list` 探测与参数兼容回退安全注入 MCP；**Pi** 通过 `--extension` 注入会话级直连 MCP 扩展脚本（不修改 `~/.pi/agent/mcp.json`）；**Claude Code / CodeBuddy** 每次启动自动刷新最新 Skills/MCP 挂载（CodeBuddy 为内置浏览器关闭延迟加载），**Codex** 显式声明 `mcp_servers.<name>.enabled=true`；切换内置浏览器 AI 开关时自动同步扩展签名并热刷新空闲底层与 ACP 草稿会话。
+- **双环星轨品牌视觉与离线插画焕新**：全面统一 VS Code 插件、JetBrains 插件（含 `pluginIcon.svg` 及浅/深色侧边栏图标）、Electron 桌面端、Webview `HarnessDeckLogo` 与移动端 PWA（`icon-192.png` / `icon-512.png`、`manifest.webmanifest`、`sw.js` 缓存升级 `v2`）为新版双环星轨光环图标；为首次运行引导（`RuntimeSetupView`）、手机扫码配对（`MobilePairingGate`）、内置浏览器与终端空状态配备离线内联插画，全面兼容严格 Webview CSP。
+- **设置页五大管理模块 Bento 网格与筛选体验重构**：账号、智能体、服务商、技能与 MCP 五大设置页扩展至宽幅布局，统一顶部页头、工具胶囊与主操作按钮，并新增 `bento-card-default` 选中高亮态、账号活跃配额驾驶舱与渠道路由分区、服务商本地协议网关快捷卡片与编码套餐预设、智能体安装状态筛选，以及已安装技能与 MCP 实时搜索过滤。
+
+### English
+
+- **Unified Built-in Browser & MCP Injection Across All Backends**: Added MCP `instructions` to `halo-browser` so agents prefer the embedded sidebar browser when inspecting, testing, or screenshotting local pages; added isolated `ZCODE_CLI_SETTINGS_FILE` runtime config generation for **ZCode** (merging `~/.zcode/cli/setting.json`, setting `alwaysLoad: true` for `halo-browser`, and suppressing ZCode's built-in `browser-use` plugin) with `mcp/list` probing and `-32602` fallback across interactive and unattended runs; added session-scoped `--extension` MCP registration with `exposure: 'direct'` for **Pi** (without touching `~/.pi/agent/mcp.json`); refreshed Skills/MCP staging on every **Claude Code / CodeBuddy** launch (disabling deferred loading for `halo-browser` on CodeBuddy), enabled `mcp_servers.<name>.enabled=true` on **Codex**, and wired browser AI toggle changes to refresh idle backends and ACP draft sessions.
+- **Refreshed Halo Brand Identity & Offline Empty-State Illustrations**: Unified the new dual-ring Halo emblem across VS Code, JetBrains (`pluginIcon.svg` plus light/dark tool window icons), Electron desktop, Webview `HarnessDeckLogo`, and mobile PWA assets (`icon-192.png`, `icon-512.png`, `manifest.webmanifest`, and `sw.js` cache `v2`); added CSP-safe offline inline illustrations for runtime setup, mobile pairing, empty browser, and empty terminal views.
+- **Settings Management Bento Grid & Filter Redesign**: Expanded Accounts, Agents, Providers, Skills, and MCP settings pages to a wider layout with unified headers, compact tool capsules, `bento-card-default` highlight styling, dedicated active-account quota cockpit and channel routing sections, local protocol gateway & coding-plan quick presets, installed/missing agent filters, and live search for installed skills and MCP servers.
+
 ## 0.25.0
 
 ### 中文

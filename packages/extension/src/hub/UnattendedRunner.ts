@@ -25,7 +25,7 @@ import { CodexConnection, CodexError, CodexTimeoutError } from '../codex/connect
 import { buildCodexUserInput, codexPermissionConfig } from '../codex/CodexController.ts';
 import { locateCodex } from '../codex/locate.ts';
 import { CodexSessionProjection } from '../codex/projection.ts';
-import { toAcpMcpServers, type PreparedBackendLaunch } from '../extensions/mcpService.ts';
+import { toAcpMcpServers, toZcodeMcpServers, type PreparedBackendLaunch } from '../extensions/mcpService.ts';
 import { formatSkillsPromptCatalog } from '../extensions/skillService.ts';
 import { DshClient } from '../dsh/DshClient.ts';
 import type { WireEvent } from '../dsh/remote/follow.ts';
@@ -458,10 +458,14 @@ export class UnattendedRunner {
     const onExternalAbort = () => runAbort.abort(req.signal?.reason ?? new Error('Aborted'));
     req.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
+    const prepared = await this.host.prepareBackendLaunch?.(profile).catch(() => undefined);
     const zcodeEnv: Record<string, string | undefined> = { ...zcodeCfg.env, ...located.extraEnv };
     const zcodeSecretFile = await ensureZcodeManagedSecretFile({ env: zcodeEnv }).catch(() => undefined);
     if (zcodeSecretFile) {
       zcodeEnv.ZCODE_CREDENTIAL_SECRET_FILE = zcodeSecretFile;
+    }
+    if (prepared?.zcodeSettingsPath) {
+      zcodeEnv.ZCODE_CLI_SETTINGS_FILE = prepared.zcodeSettingsPath;
     }
 
     const conn = new ZcodeConnection({
@@ -519,9 +523,27 @@ export class UnattendedRunner {
 
     try {
       await conn.start();
+      const expectedMcp = prepared?.mcpServers.length ? toZcodeMcpServers(prepared.mcpServers) : [];
+      let sessionMcpServers = expectedMcp;
+      if (prepared?.zcodeSettingsPath && expectedMcp.length > 0) {
+        const listed = await conn
+          .request<{ statuses?: Record<string, unknown> }>(
+            'mcp/list',
+            { workspace: { workspacePath: req.projectPath, workspaceKey: req.projectPath }, mode: 'status' },
+            5_000,
+          )
+          .catch(() => undefined);
+        const loaded = listed?.statuses && typeof listed.statuses === 'object' ? Object.keys(listed.statuses) : undefined;
+        if (loaded && expectedMcp.every((srv) => loaded.includes(srv.name))) {
+          sessionMcpServers = [];
+        }
+      }
       const created = await conn.request<Record<string, unknown> | null>(
         'session/create',
-        { workspace: { workspacePath: req.projectPath, workspaceKey: req.projectPath } },
+        {
+          workspace: { workspacePath: req.projectPath, workspaceKey: req.projectPath },
+          ...(sessionMcpServers.length > 0 ? { mcpServers: sessionMcpServers } : {}),
+        },
         INITIALIZE_TIMEOUT_MS,
       );
       sessionId = extractZcodeSessionId(created);

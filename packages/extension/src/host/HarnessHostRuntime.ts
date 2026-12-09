@@ -2709,6 +2709,7 @@ export function createHarnessHostRuntime(
         profile: targetProfile,
         skills: installedSkills,
         mcpServers: readEffectiveMcpServers(),
+        env: processEnv(),
       });
     },
   });
@@ -2813,13 +2814,19 @@ export function createHarnessHostRuntime(
     await existing.backend.stop().catch((error: unknown) => log(`停止底层失败：${String(error)}`));
   };
 
+  const extensionsSignatureFor = (backendId: string): string =>
+    JSON.stringify({
+      base: backendExtensionsSignature(backendId, installedSkills, readMcpServers()),
+      browserAiEnabled: browserManager.isAiEnabled(),
+    });
+
   const createManagedEntry = (profile: BackendProfile): ManagedBackend => {
     const backend = create(profile);
     const entry: ManagedBackend = {
       backend,
       profileSignature: JSON.stringify(profile),
       boundProviderSignature: boundProviderSignatureFor(profile.id),
-      extensionsSignature: backendExtensionsSignature(profile.id, installedSkills, readMcpServers()),
+      extensionsSignature: extensionsSignatureFor(profile.id),
       workspacePath,
     };
     managedBackends.set(profile.id, entry);
@@ -3326,7 +3333,7 @@ export function createHarnessHostRuntime(
 
   const reloadActiveIfExtensionsChanged = (): void => {
     for (const [id, entry] of [...managedBackends.entries()]) {
-      const nextSig = backendExtensionsSignature(id, installedSkills, readMcpServers());
+      const nextSig = extensionsSignatureFor(id);
       if (nextSig === entry.extensionsSignature) continue;
       if (isBackendRunningTurn(entry)) continue;
       const prevSig = entry.extensionsSignature;
@@ -3600,6 +3607,7 @@ export function createHarnessHostRuntime(
         profile: targetProfile,
         skills: installedSkills,
         mcpServers: readEffectiveMcpServers(),
+        env: processEnv(),
       });
     },
     extensionVersion: platform.extensionVersion,
@@ -7347,8 +7355,12 @@ export function createHarnessHostRuntime(
     if (message.type === 'browserSetAiEnabled') {
       browserManager.setAiEnabled(message.payload.enabled);
       if (message.payload.enabled) {
-        void ensureBrowserMcpReady().then(() => pushExtensions());
+        void ensureBrowserMcpReady().then(() => {
+          reloadActiveIfExtensionsChanged();
+          pushExtensions();
+        });
       } else {
+        reloadActiveIfExtensionsChanged();
         pushExtensions();
       }
       return;

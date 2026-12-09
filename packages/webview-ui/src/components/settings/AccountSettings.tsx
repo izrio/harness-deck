@@ -29,6 +29,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '../../lib/utils.ts';
 import { useT } from '../../i18n.ts';
 import { setSettingsTab, useView } from '../../store.ts';
@@ -56,7 +57,6 @@ import {
   ZapIcon,
 } from '../icons.tsx';
 import { AccountAutomationDialog, AccountPortabilityDialog } from './AccountDialogs.tsx';
-import { SettingsSection } from './SettingsSection.tsx';
 
 const REGION_DEFAULT_VALUE = '__default__';
 type AccountSortMode = 'default' | 'quota' | 'status';
@@ -199,6 +199,7 @@ export function AccountSettings() {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<AccountSortMode>('default');
   const [selectedTag, setSelectedTag] = useState<string>('');
+  const [selectedBackendFilter, setSelectedBackendFilter] = useState<string>('all');
   const [automationOpen, setAutomationOpen] = useState(false);
   const [portabilityOpen, setPortabilityOpen] = useState(false);
   const initialRefreshedRef = useRef(false);
@@ -380,49 +381,92 @@ export function AccountSettings() {
 
   const autoSwitchOn = accountsState.automation?.autoSwitchEnabled === true;
 
+  const backendById = useMemo(() => new Map(backends.map((b) => [b.id, b])), [backends]);
+
+  const backendsWithAccounts = useMemo(() => {
+    const ids = new Set(accountsState.items.map((a) => a.backendId));
+    return backends.filter((b) => ids.has(b.id));
+  }, [accountsState.items, backends]);
+
+  useEffect(() => {
+    if (selectedBackendFilter !== 'all' && !backendsWithAccounts.some((b) => b.id === selectedBackendFilter)) {
+      setSelectedBackendFilter('all');
+    }
+  }, [backendsWithAccounts, selectedBackendFilter]);
+
+  const totalAccountsByBackend = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const acc of accountsState.items) {
+      map.set(acc.backendId, (map.get(acc.backendId) ?? 0) + 1);
+    }
+    return map;
+  }, [accountsState.items]);
+
+  const visibleAccounts = useMemo(() => {
+    const list: AccountView[] = [];
+    for (const backend of backends) {
+      if (selectedBackendFilter !== 'all' && backend.id !== selectedBackendFilter) continue;
+      const group = accountsByBackend.get(backend.id);
+      if (group) list.push(...group);
+    }
+    if (sortMode !== 'default') {
+      list.sort((a, b) => {
+        if (sortMode === 'quota') return minVisibleQuotaPercent(b) - minVisibleQuotaPercent(a);
+        return statusSortRank(a) - statusSortRank(b);
+      });
+    }
+    return list;
+  }, [backends, accountsByBackend, selectedBackendFilter, sortMode]);
+
   return (
     <>
-      <SettingsSection
-        title={t('settings.accounts.title')}
-        testId="settings-accounts"
-        surface="plain"
-        actions={
-          <>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-ink-2 hover:text-ink"
-              data-testid="accounts-automation-btn"
-              onClick={() => setAutomationOpen(true)}
-            >
-              <ZapIcon className={cn('size-3.5', autoSwitchOn && 'text-green')} />
-              <span>{t('settings.accounts.automation.btn')}</span>
-              {autoSwitchOn ? <span aria-hidden="true" className="size-1.5 rounded-full bg-green" /> : null}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-ink-2 hover:text-ink"
-              data-testid="accounts-portability-btn"
-              onClick={() => setPortabilityOpen(true)}
-            >
-              <CodeIcon className="size-3.5" />
-              <span>{t('settings.accounts.portability.btn')}</span>
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-ink-2 hover:text-ink"
-              disabled={accountsState.checking === true}
-              data-testid="accounts-refresh"
-              onClick={() => postToHost({ type: 'refreshAccounts', payload: { includeQuota: fetchQuotaEnabled } })}
-            >
-              {accountsState.checking ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
-              <span>{accountsState.checking ? t('settings.accounts.refreshing') : t('settings.accounts.refresh')}</span>
-            </Button>
+      <div className="flex flex-col gap-6" data-testid="settings-accounts">
+        {/* 顶部统一页头：标题 + 工具胶囊 + 唯一主操作按钮 */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
+          <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
+            {t('settings.accounts.title')}
+          </h2>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="inline-flex h-8 items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 px-1 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="text-ink-2 hover:text-ink"
+                data-testid="accounts-automation-btn"
+                onClick={() => setAutomationOpen(true)}
+              >
+                <ZapIcon className={cn('size-3.5', autoSwitchOn && 'text-green')} />
+                <span>{t('settings.accounts.automation.btn')}</span>
+                {autoSwitchOn ? <span aria-hidden="true" className="size-1.5 rounded-full bg-green" /> : null}
+              </Button>
+              <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="text-ink-2 hover:text-ink"
+                data-testid="accounts-portability-btn"
+                onClick={() => setPortabilityOpen(true)}
+              >
+                <CodeIcon className="size-3.5" />
+                <span>{t('settings.accounts.portability.btn')}</span>
+              </Button>
+              <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="text-ink-2 hover:text-ink"
+                disabled={accountsState.checking === true}
+                data-testid="accounts-refresh"
+                title={t('settings.accounts.refresh')}
+                onClick={() => postToHost({ type: 'refreshAccounts', payload: { includeQuota: fetchQuotaEnabled } })}
+              >
+                {accountsState.checking ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
+                <span>{accountsState.checking ? t('settings.accounts.refreshing') : t('settings.accounts.refreshShort')}</span>
+              </Button>
+            </div>
             {multiAccountBackends.length > 0 ? (
               <Button
                 type="button"
@@ -435,80 +479,153 @@ export function AccountSettings() {
                 <span>{t('settings.accounts.add')}</span>
               </Button>
             ) : null}
-          </>
-        }
-      >
-        {/* 轻量搜索、配额排序与标签过滤条 */}
-        {accountsState.items.length > 1 ? (
-          <div className="mb-3 flex flex-col gap-2" data-testid="accounts-toolbar">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-44 flex-1">
-                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
-                <Input
-                  size="sm"
-                  data-testid="accounts-search-input"
-                  className="pl-8"
-                  value={searchQuery}
-                  placeholder={t('settings.accounts.searchPlaceholder')}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
+          </div>
+        </div>
+
+        {/* 上半区：活跃账号与环形配额驾驶舱 */}
+        {accountsState.items.length > 0 ? (
+          <section className="flex flex-col gap-3" data-testid="accounts-quota-cockpit">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="inline-flex items-center gap-2">
+                <h3 className="m-0 text-body font-semibold tracking-tight text-ink">
+                  {t('settings.accounts.activeSection')}
+                </h3>
+                <span className="font-mono text-caption text-ink-3 tabular-nums">
+                  {visibleAccounts.length}
+                </span>
               </div>
-              <Select value={sortMode} onValueChange={(v) => setSortMode(v as AccountSortMode)}>
-                <SelectTrigger size="sm" className="w-44" data-testid="accounts-sort-select">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="default">{t('settings.accounts.sortDefault')}</SelectItem>
-                  <SelectItem value="quota">{t('settings.accounts.sortQuota')}</SelectItem>
-                  <SelectItem value="status">{t('settings.accounts.sortStatus')}</SelectItem>
-                </SelectContent>
-              </Select>
+
+              {backendsWithAccounts.length > 1 ? (
+                <Tabs value={selectedBackendFilter} onValueChange={setSelectedBackendFilter}>
+                  <TabsList className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80" data-testid="accounts-backend-tabs">
+                    <TabsTrigger value="all" className="px-2.5 text-caption" data-testid="accounts-backend-tab-all">
+                      {t('settings.accounts.filterAllShort')}
+                    </TabsTrigger>
+                    {backendsWithAccounts.map((b) => (
+                      <TabsTrigger
+                        key={b.id}
+                        value={b.id}
+                        className="px-2.5 text-caption"
+                        data-testid={`accounts-backend-tab-${b.id}`}
+                      >
+                        {b.name}
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                </Tabs>
+              ) : null}
             </div>
-            {allTags.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5" data-testid="accounts-tag-filters">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant={selectedTag === '' ? 'default' : 'ghost'}
-                  onClick={() => setSelectedTag('')}
-                >
-                  {t('settings.accounts.tagAll')}
-                </Button>
-                {allTags.map((tag) => (
-                  <Button
-                    key={tag}
-                    type="button"
-                    size="xs"
-                    variant={selectedTag === tag ? 'default' : 'secondary'}
-                    data-testid={`accounts-tag-filter-${tag}`}
-                    onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
-                  >
-                    #{tag}
-                  </Button>
-                ))}
+
+            {/* 轻量搜索、配额排序与标签过滤条 */}
+            {accountsState.items.length > 1 ? (
+              <div className="flex flex-col gap-2" data-testid="accounts-toolbar">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-44 flex-1">
+                    <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+                    <Input
+                      size="sm"
+                      data-testid="accounts-search-input"
+                      className="pl-8"
+                      value={searchQuery}
+                      placeholder={t('settings.accounts.searchPlaceholder')}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </div>
+                  <Select value={sortMode} onValueChange={(v) => setSortMode(v as AccountSortMode)}>
+                    <SelectTrigger size="sm" className="w-44" data-testid="accounts-sort-select">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="default">{t('settings.accounts.sortDefault')}</SelectItem>
+                      <SelectItem value="quota">{t('settings.accounts.sortQuota')}</SelectItem>
+                      <SelectItem value="status">{t('settings.accounts.sortStatus')}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {allTags.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5" data-testid="accounts-tag-filters">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={selectedTag === '' ? 'secondary' : 'ghost'}
+                      onClick={() => setSelectedTag('')}
+                    >
+                      {t('settings.accounts.tagAll')}
+                    </Button>
+                    {allTags.map((tag) => (
+                      <Button
+                        key={tag}
+                        type="button"
+                        size="xs"
+                        variant={selectedTag === tag ? 'default' : 'secondary'}
+                        data-testid={`accounts-tag-filter-${tag}`}
+                        onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
+                      >
+                        #{tag}
+                      </Button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : null}
-          </div>
+
+            <div
+              className={cn(
+                'grid grid-cols-1 gap-3 sm:grid-cols-2',
+                visibleAccounts.length >= 3 && 'lg:grid-cols-3',
+              )}
+            >
+              {visibleAccounts.map((acc) => {
+                const backend = backendById.get(acc.backendId);
+                if (!backend) return null;
+                const channel = accountsState.channels[backend.id] ?? backend.activeChannel;
+                return (
+                  <AccountQuotaCard
+                    key={acc.id}
+                    backend={backend}
+                    account={acc}
+                    channel={channel}
+                    isRefreshing={refreshingSet.has(acc.id)}
+                    fetchQuotaEnabled={fetchQuotaEnabled}
+                    onEdit={() => openEdit(acc)}
+                    onDelete={() => setPendingDelete(acc)}
+                  />
+                );
+              })}
+            </div>
+          </section>
         ) : null}
 
-        <div className="flex flex-col gap-4">
-          {backends.map((backend) => (
-            <BackendAccountCard
-              key={backend.id}
-              backend={backend}
-              accounts={accountsByBackend.get(backend.id) ?? []}
-              providers={providers}
-              protocolGatewayEnabled={protocolGatewayEnabled}
-              channel={accountsState.channels[backend.id] ?? backend.activeChannel}
-              refreshingSet={refreshingSet}
-              fetchQuotaEnabled={fetchQuotaEnabled}
-              onAdd={() => openAdd(backend.id)}
-              onEdit={openEdit}
-              onDelete={(acc) => setPendingDelete(acc)}
-            />
-          ))}
-        </div>
-      </SettingsSection>
+        {/* 下半区：全部智能体极简双列渠道路由矩阵 */}
+        <section className="flex flex-col gap-3" data-testid="accounts-routing-matrix">
+          <div className="inline-flex items-center gap-2">
+            <h3 className="m-0 text-body font-semibold tracking-tight text-ink">
+              {t('settings.accounts.routingSection')}
+            </h3>
+            <span className="font-mono text-caption text-ink-3 tabular-nums">
+              {backends.length}
+            </span>
+          </div>
+
+          <div className="overflow-hidden rounded-2xl border border-line/70 bg-field/55 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
+            <div className="grid grid-cols-1 md:grid-cols-2">
+              {backends.map((backend, index) => (
+                <BackendRoutingCell
+                  key={backend.id}
+                  backend={backend}
+                  index={index}
+                  total={backends.length}
+                  accountCount={totalAccountsByBackend.get(backend.id) ?? 0}
+                  providers={providers}
+                  protocolGatewayEnabled={protocolGatewayEnabled}
+                  channel={accountsState.channels[backend.id] ?? backend.activeChannel}
+                  onAdd={() => openAdd(backend.id)}
+                />
+              ))}
+            </div>
+          </div>
+        </section>
+      </div>
 
       {/* 自动切号与定时刷新弹窗 */}
       <AccountAutomationDialog
@@ -966,28 +1083,445 @@ export function AccountSettings() {
   );
 }
 
-function BackendAccountCard({
+function QuotaRing({
+  window: win,
+  testId,
+  layout,
+}: {
+  readonly window: QuotaWindowView;
+  readonly testId: string;
+  readonly layout: 'horizontal' | 'compact';
+}) {
+  const t = useT();
+  const pct = Math.max(0, Math.min(100, Math.round(win.remainingPercent)));
+  const radius = 19;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference * (1 - pct / 100);
+  const toneClass =
+    pct <= 10 || win.severity === 'critical'
+      ? 'text-red'
+      : pct <= 30 || win.severity === 'warning'
+        ? 'text-orange'
+        : 'text-green';
+  const label = formatQuotaLabel(win, t);
+  const valueText = formatQuotaValue(win, t);
+  const resetLabel = formatResetCountdown(win.resetsAt, t);
+  const hasExplicitAmount = win.remainingAmount !== undefined;
+
+  const ringSvg = (
+    <div className="relative flex size-12 shrink-0 items-center justify-center">
+      <svg
+        viewBox="0 0 48 48"
+        className="size-12 -rotate-90"
+        data-slot="quota-ring"
+        aria-hidden="true"
+      >
+        <circle
+          cx="24"
+          cy="24"
+          r={radius}
+          fill="none"
+          stroke="var(--line)"
+          strokeOpacity="0.55"
+          strokeWidth="3.5"
+        />
+        <circle
+          cx="24"
+          cy="24"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="3.5"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className={cn('transition-[stroke-dashoffset] duration-300', toneClass)}
+          style={{
+            filter: 'drop-shadow(0 0 3px color-mix(in srgb, currentColor 30%, transparent))',
+          }}
+        />
+      </svg>
+      <span className="pointer-events-none absolute font-mono text-micro font-semibold text-ink tabular-nums">
+        {pct}%
+      </span>
+    </div>
+  );
+
+  if (layout === 'horizontal') {
+    return (
+      <div
+        data-testid={testId}
+        className="flex items-center gap-3 rounded-xl bg-canvas/70 px-3 py-2 dark:bg-page/45"
+      >
+        {ringSvg}
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="truncate text-caption font-medium text-ink" title={label}>
+            {label}
+          </span>
+          <span className="truncate text-micro text-ink-2 tabular-nums">
+            {valueText}
+          </span>
+          {resetLabel ? (
+            <span className="inline-flex items-center gap-1 text-micro leading-3.5 text-ink-3 tabular-nums">
+              <ClockIcon className="size-2.5 shrink-0" />
+              <span className="truncate">{resetLabel}</span>
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid={testId}
+      className="flex min-w-0 flex-col items-center gap-1 rounded-xl bg-canvas/70 px-2 py-2 text-center dark:bg-page/45"
+    >
+      {ringSvg}
+      <span className="w-full truncate text-micro font-medium text-ink-2" title={label}>
+        {label}
+      </span>
+      {hasExplicitAmount ? (
+        <span className="w-full truncate text-micro text-ink-3 tabular-nums">{valueText}</span>
+      ) : (
+        <span className="sr-only">{valueText}</span>
+      )}
+      {resetLabel ? (
+        <span className="inline-flex max-w-full items-center gap-1 text-micro leading-3.5 text-ink-3 tabular-nums">
+          <ClockIcon className="size-2.5 shrink-0" />
+          <span className="truncate">{resetLabel}</span>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function AccountQuotaCard({
   backend,
-  accounts,
-  providers,
-  protocolGatewayEnabled,
+  account,
   channel,
-  refreshingSet,
+  isRefreshing,
   fetchQuotaEnabled,
-  onAdd,
   onEdit,
   onDelete,
 }: {
   readonly backend: BackendView;
-  readonly accounts: readonly AccountView[];
+  readonly account: AccountView;
+  readonly channel: BackendView['activeChannel'];
+  readonly isRefreshing: boolean;
+  readonly fetchQuotaEnabled: boolean;
+  readonly onEdit: () => void;
+  readonly onDelete: () => void;
+}) {
+  const t = useT();
+  const caps = backend.capabilities ?? backendCapabilities(backend);
+  const accountCap = caps.account;
+  const activeMode = channel?.mode ?? 'official';
+  const activeAccountId =
+    channel?.mode === 'official' ? (channel.accountId ?? `system:${backend.id}`) : undefined;
+  const isCurrent = activeMode === 'official' && activeAccountId === account.id;
+
+  const statusKey = `settings.accounts.status.${account.status}` as const;
+  const showUse = !isCurrent;
+  const showLogin = accountCap?.loginKind !== 'api-key' || account.isSystemDefault;
+  const showLogout = account.status === 'authenticated' || account.status === 'expired';
+  const showDelete = !account.isSystemDefault;
+  const showDisable = !account.isSystemDefault;
+  const hasPrimary = showUse || showLogin || true;
+  const hasSecondary = showLogout || showDelete || showDisable;
+  const visibleQuotaWindows = (account.quota?.windows ?? []).filter(
+    (win) => win.label.trim().toLowerCase() !== '3p',
+  );
+  const showIdentity = Boolean(account.identity && account.identity !== account.label);
+
+  const switchToOfficial = () => {
+    postToHost({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: backend.id,
+        mode: 'official',
+        accountId: account.id,
+      },
+    });
+  };
+
+  return (
+    <Card
+      data-testid={`account-row-${account.id}`}
+      className={cn(
+        'flex flex-col justify-between gap-3 rounded-2xl border p-4 shadow-none transition-colors',
+        isCurrent
+          ? 'bento-card-default'
+          : 'border-line/75 bg-field/55 hover:border-line-strong hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]',
+        account.disabled && 'opacity-65',
+      )}
+    >
+      {/* 顶部：智能体标识 + 账号名 + 状态圆点 + 快捷菜单 */}
+      <div className="flex flex-col gap-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-canvas/85 ring-1 ring-inset ring-line/55 dark:bg-page/60">
+              <BackendLogo backend={backend} size="sm" />
+            </div>
+            <div className="flex min-w-0 flex-col">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    'size-2 shrink-0 rounded-full',
+                    isCurrent ? 'bg-green' : account.status === 'expired' ? 'bg-orange' : 'bg-ink-4',
+                  )}
+                  data-testid={isCurrent ? `account-active-${account.id}` : `account-dot-${account.id}`}
+                  aria-label={isCurrent ? t('settings.accounts.activeBadge') : undefined}
+                  title={isCurrent ? t('settings.accounts.activeBadge') : undefined}
+                />
+                <span
+                  className={cn(
+                    'truncate text-body-sm leading-5',
+                    isCurrent ? 'font-semibold text-ink' : 'font-medium text-ink-2',
+                  )}
+                  title={account.label}
+                >
+                  {account.label}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-micro text-ink-3">
+                <span className="truncate font-medium text-ink-2/85">{backend.name}</span>
+                {account.plan ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate">{account.plan}</span>
+                  </>
+                ) : null}
+                {account.status === 'logging-in' ? (
+                  <span className="inline-flex items-center gap-1 text-accent-ink">
+                    <SpinnerIcon className="size-2.5" />
+                    <span>{t(statusKey)}</span>
+                  </span>
+                ) : account.status === 'expired' ? (
+                  <span className="font-medium text-orange">{t(statusKey)}</span>
+                ) : account.status !== 'authenticated' ? (
+                  <span>{t(statusKey)}</span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="text-ink-3 hover:text-ink"
+              disabled={isRefreshing}
+              data-testid={`account-refresh-${account.id}`}
+              aria-label={t('settings.accounts.refreshOne')}
+              title={t('settings.accounts.refreshOne')}
+              onClick={() =>
+                postToHost({
+                  type: 'refreshAccount',
+                  payload: { id: account.id, backendId: account.backendId, includeQuota: fetchQuotaEnabled },
+                })
+              }
+            >
+              {isRefreshing ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
+            </Button>
+
+            {hasPrimary || hasSecondary ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="shrink-0 text-ink-3 hover:text-ink"
+                    data-testid={`account-actions-${account.id}`}
+                    aria-label={t('common.moreActions')}
+                    title={t('common.moreActions')}
+                  >
+                    <MoreIcon className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-44">
+                  {showUse ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-body-sm"
+                      data-testid={`account-use-${account.id}`}
+                      onSelect={switchToOfficial}
+                    >
+                      <CheckIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.accounts.use')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showLogin ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-body-sm"
+                      data-testid={`account-login-${account.id}`}
+                      onSelect={() =>
+                        postToHost({ type: 'loginAccount', payload: { id: account.id, backendId: account.backendId } })
+                      }
+                    >
+                      <LogInIcon className="size-3.5 text-ink-2" />
+                      <span>
+                        {account.status === 'authenticated'
+                          ? t('settings.accounts.relogin')
+                          : t('settings.accounts.login')}
+                      </span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  <DropdownMenuItem
+                    className="gap-2 text-body-sm"
+                    data-testid={`account-edit-${account.id}`}
+                    onSelect={onEdit}
+                  >
+                    <PencilIcon className="size-3.5 text-ink-2" />
+                    <span>{t('settings.accounts.edit')}</span>
+                  </DropdownMenuItem>
+                  {hasPrimary && hasSecondary ? <DropdownMenuSeparator /> : null}
+                  {showDisable ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-body-sm"
+                      data-testid={`account-toggle-disabled-${account.id}`}
+                      onSelect={() =>
+                        postToHost({
+                          type: 'toggleAccountDisabled',
+                          payload: { id: account.id, disabled: !account.disabled },
+                        })
+                      }
+                    >
+                      <BanIcon className="size-3.5 text-ink-2" />
+                      <span>
+                        {account.disabled ? t('settings.accounts.enable') : t('settings.accounts.disable')}
+                      </span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showLogout ? (
+                    <DropdownMenuItem
+                      className="gap-2 text-body-sm"
+                      data-testid={`account-logout-${account.id}`}
+                      onSelect={() => postToHost({ type: 'logoutAccount', payload: { id: account.id } })}
+                    >
+                      <LogOutIcon className="size-3.5 text-ink-2" />
+                      <span>{t('settings.accounts.logout')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                  {showDelete ? (
+                    <DropdownMenuItem
+                      variant="destructive"
+                      className="gap-2 text-body-sm"
+                      data-testid={`account-delete-${account.id}`}
+                      onSelect={onDelete}
+                    >
+                      <TrashIcon className="size-3.5" />
+                      <span>{t('settings.accounts.delete')}</span>
+                    </DropdownMenuItem>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
+          </div>
+        </div>
+
+        {/* 身份信息与备注 */}
+        {showIdentity || account.notes ? (
+          <div className="flex flex-col gap-0.5 text-caption text-ink-3">
+            {showIdentity ? (
+              <span className="truncate font-mono" title={account.identity}>
+                {account.identity}
+              </span>
+            ) : null}
+            {account.notes ? (
+              <span className="truncate" title={account.notes}>
+                {account.notes}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* 环形配额仪表区 */}
+        {visibleQuotaWindows.length > 0 ? (
+          <div
+            className={cn(
+              visibleQuotaWindows.length === 1
+                ? 'flex flex-col'
+                : 'grid grid-cols-2 gap-2',
+            )}
+            data-testid={`account-quota-bars-${account.id}`}
+          >
+            {visibleQuotaWindows.slice(0, 4).map((win, idx) => (
+              <QuotaRing
+                key={`${win.kind}:${win.label}:${idx}`}
+                window={win}
+                layout={visibleQuotaWindows.length === 1 ? 'horizontal' : 'compact'}
+                testId={`account-quota-ring-${account.id}-${idx}`}
+              />
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {/* 底部：标签/属性与一键切号 */}
+      {(account.tags && account.tags.length > 0) ||
+      account.isolateSessions ||
+      account.disabled ||
+      (showUse && !account.disabled) ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/50 pt-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {account.disabled ? (
+              <span className="rounded-md bg-orange-tint/65 px-1.5 py-0.5 text-micro font-medium text-orange">
+                {t('settings.accounts.disabledBadge')}
+              </span>
+            ) : null}
+            {account.isolateSessions ? (
+              <span className="rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro text-ink-3 dark:bg-page/55">
+                {t('settings.accounts.isolatedSessionBadge')}
+              </span>
+            ) : null}
+            {(account.tags ?? []).map((tag) => (
+              <span
+                key={tag}
+                className="rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro text-ink-2 dark:bg-page/55"
+              >
+                #{tag}
+              </span>
+            ))}
+          </div>
+
+          {showUse && !account.disabled ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              className="shrink-0"
+              data-testid={`account-quick-use-${account.id}`}
+              onClick={switchToOfficial}
+            >
+              <span>{t('settings.accounts.quickUse')}</span>
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
+function BackendRoutingCell({
+  backend,
+  index,
+  total,
+  accountCount,
+  providers,
+  protocolGatewayEnabled,
+  channel,
+  onAdd,
+}: {
+  readonly backend: BackendView;
+  readonly index: number;
+  readonly total: number;
+  readonly accountCount: number;
   readonly providers: readonly ProviderView[];
   readonly protocolGatewayEnabled: boolean;
   readonly channel: BackendView['activeChannel'];
-  readonly refreshingSet: ReadonlySet<string>;
-  readonly fetchQuotaEnabled: boolean;
   readonly onAdd: () => void;
-  readonly onEdit: (account: AccountView) => void;
-  readonly onDelete: (account: AccountView) => void;
 }) {
   const t = useT();
   const caps = backend.capabilities ?? backendCapabilities(backend);
@@ -1029,43 +1563,59 @@ function BackendAccountCard({
     });
   };
 
+  const isOddTrailingCell = total % 2 === 1 && index === total - 1;
+
   return (
     <Card
-      className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65"
+      className={cn(
+        'gap-0 rounded-none border-0 bg-transparent py-0 shadow-none transition-colors hover:bg-hover/30',
+        index > 0 && 'border-t border-line/55',
+        index < 2 && 'md:border-t-0',
+        index % 2 === 1 && 'md:border-l md:border-line/55',
+        isOddTrailingCell && 'md:col-span-2',
+      )}
       data-testid={`account-backend-card-${backend.id}`}
     >
-      {/* 顶部：智能体信息 + 渠道模式切换（官方 ↔ 服务商） */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5">
+      <div className="flex items-center justify-between gap-2 px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <BackendLogo backend={backend} />
-          <span className="truncate text-body font-semibold text-ink">{backend.name}</span>
+          <BackendLogo backend={backend} size="sm" />
+          <span className="truncate text-body-sm font-medium text-ink">{backend.name}</span>
+          {accountCount > 0 ? (
+            <span
+              className="shrink-0 rounded-full bg-canvas/85 px-1.5 py-0.5 font-mono text-micro text-ink-3 tabular-nums dark:bg-page/60"
+              title={t('settings.accounts.accountCount', accountCount)}
+              aria-label={t('settings.accounts.accountCount', accountCount)}
+            >
+              {accountCount}
+            </span>
+          ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <div
-            className="inline-flex items-center gap-0.5 rounded-lg bg-canvas/85 p-0.5 dark:bg-page/60"
+            className="inline-flex items-center gap-0.5 rounded-lg bg-canvas/85 p-0.5 ring-1 ring-inset ring-line/60 dark:bg-page/65"
             role="group"
             aria-label={t('model.channel.label')}
           >
             <Button
               type="button"
-              variant={activeMode === 'official' ? 'default' : 'ghost'}
+              variant="ghost"
               size="xs"
               aria-pressed={activeMode === 'official'}
               data-testid={`channel-official-${backend.id}`}
               className={cn(
                 'px-2.5',
                 activeMode === 'official'
-                  ? 'font-medium shadow-none'
+                  ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-brand/35 hover:bg-accent-tint hover:text-accent-ink'
                   : 'text-ink-3 hover:bg-hover/70 hover:text-ink',
               )}
               onClick={() => switchToOfficial()}
             >
-              <span>{t('settings.accounts.channelOfficial')}</span>
+              <span>{t('settings.accounts.channelOfficialShort')}</span>
             </Button>
             <Button
               type="button"
-              variant={activeMode === 'provider' ? 'default' : 'ghost'}
+              variant="ghost"
               size="xs"
               aria-pressed={activeMode === 'provider'}
               disabled={!supportsProvider || compatibleProviders.length === 0}
@@ -1073,7 +1623,7 @@ function BackendAccountCard({
               className={cn(
                 'px-2.5',
                 activeMode === 'provider'
-                  ? 'font-medium shadow-none'
+                  ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-brand/35 hover:bg-accent-tint hover:text-accent-ink'
                   : 'text-ink-3 hover:bg-hover/70 hover:text-ink',
               )}
               onClick={() => {
@@ -1081,7 +1631,7 @@ function BackendAccountCard({
                 if (target) switchToProvider(target);
               }}
             >
-              <span>{t('settings.accounts.channelProvider')}</span>
+              <span>{t('settings.accounts.channelProviderShort')}</span>
             </Button>
           </div>
 
@@ -1089,28 +1639,31 @@ function BackendAccountCard({
             <Button
               type="button"
               variant="ghost"
-              size="xs"
-              className="text-ink-2 hover:text-ink"
+              size="icon-xs"
+              className="text-ink-3 hover:text-ink"
               data-testid={`add-account-${backend.id}`}
+              aria-label={t('settings.accounts.add')}
+              title={t('settings.accounts.add')}
               onClick={onAdd}
             >
-              <PlusIcon className="size-3" />
-              <span>{t('settings.accounts.add')}</span>
+              <PlusIcon className="size-3.5" />
             </Button>
-          ) : null}
+          ) : (
+            <span className="size-6 shrink-0" aria-hidden="true" />
+          )}
         </div>
       </div>
 
       {/* 第三方服务商选择栏 */}
       {supportsProvider && activeMode === 'provider' ? (
-        <div className="px-4 pb-3.5">
-          <div className="flex flex-wrap items-center gap-2 rounded-xl bg-canvas/75 px-3 py-2 dark:bg-page/50">
+        <div className="px-4 pb-3">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl bg-canvas/75 px-2.5 py-2 dark:bg-page/50">
             <KeyIcon className="size-3.5 shrink-0 text-accent-ink" />
             {compatibleProviders.length > 0 ? (
               <Select value={activeProviderId ?? ''} onValueChange={switchToProvider}>
                 <SelectTrigger
                   size="sm"
-                  className="min-w-44 flex-1"
+                  className="min-w-36 flex-1"
                   data-testid={`channel-provider-select-${backend.id}`}
                   aria-label={t('settings.accounts.providerSelectPlaceholder')}
                 >
@@ -1130,269 +1683,6 @@ function BackendAccountCard({
             <Button type="button" variant="ghost" size="sm" onClick={() => setSettingsTab('providers')}>
               {t('settings.accounts.gotoProviders')}
             </Button>
-          </div>
-        </div>
-      ) : null}
-
-      {/* 官方账号列表 */}
-      {accounts.length > 0 ? (
-        <div className="px-4">
-          <div className="flex flex-col divide-y divide-line/55 border-t border-line/55">
-            {accounts.map((acc) => {
-              const isCurrent = activeMode === 'official' && activeAccountId === acc.id;
-              const isRefreshing = refreshingSet.has(acc.id);
-              const canEdit = true;
-              const statusKey = `settings.accounts.status.${acc.status}` as const;
-              const showUse = !isCurrent;
-              const showLogin = accountCap?.loginKind !== 'api-key' || acc.isSystemDefault;
-              const showLogout = acc.status === 'authenticated' || acc.status === 'expired';
-              const showDelete = !acc.isSystemDefault;
-              const showDisable = !acc.isSystemDefault;
-              const hasPrimary = showUse || showLogin || canEdit;
-              const hasSecondary = showLogout || showDelete || showDisable;
-              const visibleQuotaWindows = (acc.quota?.windows ?? []).filter(
-                (win) => win.label.trim().toLowerCase() !== '3p',
-              );
-              const showIdentity = Boolean(acc.identity && acc.identity !== acc.label);
-
-              return (
-                <div
-                  key={acc.id}
-                  data-testid={`account-row-${acc.id}`}
-                  className={cn(
-                    'flex items-start justify-between gap-3 py-3',
-                    acc.disabled && 'opacity-65',
-                  )}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span
-                        className={cn(
-                          'size-2 shrink-0 rounded-full',
-                          isCurrent ? 'bg-green' : acc.status === 'expired' ? 'bg-orange' : 'bg-ink-4',
-                        )}
-                        data-testid={isCurrent ? `account-active-${acc.id}` : `account-dot-${acc.id}`}
-                        aria-label={isCurrent ? t('settings.accounts.activeBadge') : undefined}
-                        title={isCurrent ? t('settings.accounts.activeBadge') : undefined}
-                      />
-                      <span className={cn('text-body-sm', isCurrent ? 'font-semibold text-ink' : 'font-medium text-ink-2')}>
-                        {acc.label}
-                      </span>
-
-                      {acc.status === 'logging-in' ? (
-                        <span className="inline-flex items-center gap-1 text-caption text-accent-ink">
-                          <SpinnerIcon className="size-2.5" />
-                          <span>{t(statusKey)}</span>
-                        </span>
-                      ) : acc.status === 'expired' ? (
-                        <span className="text-caption font-medium text-orange">{t(statusKey)}</span>
-                      ) : acc.status !== 'authenticated' ? (
-                        <span className="text-caption text-ink-3">{t(statusKey)}</span>
-                      ) : null}
-
-                      {acc.plan ? <span className="text-caption text-ink-3">{acc.plan}</span> : null}
-                      {acc.isolateSessions ? (
-                        <span className="text-caption text-ink-3">{t('settings.accounts.isolatedSessionBadge')}</span>
-                      ) : null}
-                      {acc.disabled ? (
-                        <span className="rounded-md bg-orange-tint/65 px-1.5 py-0.5 text-micro font-medium text-orange">
-                          {t('settings.accounts.disabledBadge')}
-                        </span>
-                      ) : null}
-                      {(acc.tags ?? []).map((tag) => (
-                        <span
-                          key={tag}
-                          className="rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro text-ink-2 dark:bg-page/55"
-                        >
-                          #{tag}
-                        </span>
-                      ))}
-                    </div>
-
-                    {showIdentity || acc.notes ? (
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-4 text-caption text-ink-3">
-                        {showIdentity ? <span className="truncate font-mono">{acc.identity}</span> : null}
-                        {acc.notes ? <span className="truncate">{acc.notes}</span> : null}
-                      </div>
-                    ) : null}
-
-                    {/* 可视化配额进度条 + 重置倒计时 */}
-                    {visibleQuotaWindows.length > 0 ? (
-                      <div
-                        className="mt-2 grid grid-cols-1 gap-1.5 pl-4 sm:grid-cols-2"
-                        data-testid={`account-quota-bars-${acc.id}`}
-                      >
-                        {visibleQuotaWindows.slice(0, 4).map((win, idx) => {
-                          const pct = Math.max(0, Math.min(100, Math.round(win.remainingPercent)));
-                          const barColor =
-                            pct <= 10 || win.severity === 'critical'
-                              ? 'bg-red'
-                              : pct <= 30 || win.severity === 'warning'
-                                ? 'bg-orange'
-                                : 'bg-green';
-                          const resetLabel = formatResetCountdown(win.resetsAt, t);
-                          return (
-                            <div
-                              key={`${win.kind}:${win.label}:${idx}`}
-                              className="flex flex-col gap-1 rounded-lg bg-canvas/75 px-2.5 py-1.5 dark:bg-page/45"
-                            >
-                              <div className="flex items-center justify-between gap-2 text-micro leading-4 tabular-nums">
-                                <span className="truncate font-medium text-ink-2">
-                                  {formatQuotaLabel(win, t)}
-                                </span>
-                                <span className="shrink-0 font-medium text-ink">
-                                  {formatQuotaValue(win, t)}
-                                </span>
-                              </div>
-                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-line/60">
-                                <div
-                                  className={cn('h-full rounded-full transition-[width] duration-300', barColor)}
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                              {resetLabel ? (
-                                <div className="flex items-center gap-1 text-micro leading-3.5 text-ink-3 tabular-nums">
-                                  <ClockIcon className="size-2.5 shrink-0" />
-                                  <span>{resetLabel}</span>
-                                </div>
-                              ) : null}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                  </div>
-
-                  {/* 右侧操作：外置一键切号 + 单号刷新 + 更多菜单 */}
-                  <div className="flex shrink-0 items-center gap-1">
-                    {showUse && !acc.disabled ? (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="xs"
-                        data-testid={`account-quick-use-${acc.id}`}
-                        onClick={() => switchToOfficial(acc.id)}
-                      >
-                        <span>{t('settings.accounts.quickUse')}</span>
-                      </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="text-ink-3 hover:text-ink"
-                      disabled={isRefreshing}
-                      data-testid={`account-refresh-${acc.id}`}
-                      aria-label={t('settings.accounts.refreshOne')}
-                      title={t('settings.accounts.refreshOne')}
-                      onClick={() =>
-                        postToHost({
-                          type: 'refreshAccount',
-                          payload: { id: acc.id, backendId: acc.backendId, includeQuota: fetchQuotaEnabled },
-                        })
-                      }
-                    >
-                      {isRefreshing ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
-                    </Button>
-
-                    {hasPrimary || hasSecondary ? (
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            className="shrink-0 text-ink-2 hover:text-ink"
-                            data-testid={`account-actions-${acc.id}`}
-                            aria-label={t('common.moreActions')}
-                            title={t('common.moreActions')}
-                          >
-                            <MoreIcon className="size-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="min-w-44">
-                          {showUse ? (
-                            <DropdownMenuItem
-                              className="gap-2 text-body-sm"
-                              data-testid={`account-use-${acc.id}`}
-                              onSelect={() => switchToOfficial(acc.id)}
-                            >
-                              <CheckIcon className="size-3.5 text-ink-2" />
-                              <span>{t('settings.accounts.use')}</span>
-                            </DropdownMenuItem>
-                          ) : null}
-                          {showLogin ? (
-                            <DropdownMenuItem
-                              className="gap-2 text-body-sm"
-                              data-testid={`account-login-${acc.id}`}
-                              onSelect={() =>
-                                postToHost({ type: 'loginAccount', payload: { id: acc.id, backendId: acc.backendId } })
-                              }
-                            >
-                              <LogInIcon className="size-3.5 text-ink-2" />
-                              <span>
-                                {acc.status === 'authenticated'
-                                  ? t('settings.accounts.relogin')
-                                  : t('settings.accounts.login')}
-                              </span>
-                            </DropdownMenuItem>
-                          ) : null}
-                          {canEdit ? (
-                            <DropdownMenuItem
-                              className="gap-2 text-body-sm"
-                              data-testid={`account-edit-${acc.id}`}
-                              onSelect={() => onEdit(acc)}
-                            >
-                              <PencilIcon className="size-3.5 text-ink-2" />
-                              <span>{t('settings.accounts.edit')}</span>
-                            </DropdownMenuItem>
-                          ) : null}
-                          {hasPrimary && hasSecondary ? <DropdownMenuSeparator /> : null}
-                          {showDisable ? (
-                            <DropdownMenuItem
-                              className="gap-2 text-body-sm"
-                              data-testid={`account-toggle-disabled-${acc.id}`}
-                              onSelect={() =>
-                                postToHost({
-                                  type: 'toggleAccountDisabled',
-                                  payload: { id: acc.id, disabled: !acc.disabled },
-                                })
-                              }
-                            >
-                              <BanIcon className="size-3.5 text-ink-2" />
-                              <span>
-                                {acc.disabled ? t('settings.accounts.enable') : t('settings.accounts.disable')}
-                              </span>
-                            </DropdownMenuItem>
-                          ) : null}
-                          {showLogout ? (
-                            <DropdownMenuItem
-                              className="gap-2 text-body-sm"
-                              data-testid={`account-logout-${acc.id}`}
-                              onSelect={() => postToHost({ type: 'logoutAccount', payload: { id: acc.id } })}
-                            >
-                              <LogOutIcon className="size-3.5 text-ink-2" />
-                              <span>{t('settings.accounts.logout')}</span>
-                            </DropdownMenuItem>
-                          ) : null}
-                          {showDelete ? (
-                            <DropdownMenuItem
-                              variant="destructive"
-                              className="gap-2 text-body-sm"
-                              data-testid={`account-delete-${acc.id}`}
-                              onSelect={() => onDelete(acc)}
-                            >
-                              <TrashIcon className="size-3.5" />
-                              <span>{t('settings.accounts.delete')}</span>
-                            </DropdownMenuItem>
-                          ) : null}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
           </div>
         </div>
       ) : null}

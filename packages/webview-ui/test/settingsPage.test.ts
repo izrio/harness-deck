@@ -444,14 +444,25 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.queryByTestId('backend-running-badge-antigravity')).toBeNull();
     expect(screen.queryByText('执行中')).toBeNull();
 
-    // 2. 版本号为绿色无背景 span（不使用带背景的 code 标签），默认启动位于版本后且无背景
+    // 2. 版本号为绿色无背景 span（不使用带背景的 code 标签），默认启动使用 accent ValuePill 置于标题旁，协议标签清晰展示
     const versionEl = screen.getByTestId('backend-version-antigravity');
     expect(versionEl.tagName).toBe('SPAN');
     expect(versionEl.textContent).toBe('v1.5.20');
     expect(versionEl.className).toContain('text-green');
     const defaultEl = screen.getByTestId('backend-default-badge-antigravity');
-    expect(defaultEl.className).not.toContain('bg-');
-    expect(versionEl.compareDocumentPosition(defaultEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(defaultEl.textContent).toBe('默认启动');
+    expect(screen.getByTestId('backend-protocol-antigravity').textContent).toBe('ACP');
+    expect(screen.getByTestId('agent-bento-grid').className).toContain('md:grid-cols-2');
+
+    // 2.5 支持按全部 / 已安装 / 未安装筛选，且未安装卡片支持底部一键安装
+    fireEvent.mouseDown(screen.getByTestId('agent-filter-missing'));
+    fireEvent.click(screen.getByTestId('agent-filter-missing'));
+    expect(screen.queryByTestId('settings-backend-antigravity')).toBeNull();
+    expect(screen.getByTestId('settings-backend-antigravity-missing')).toBeTruthy();
+    expect(screen.getByTestId('quick-install-antigravity-missing')).toBeTruthy();
+    fireEvent.mouseDown(screen.getByTestId('agent-filter-all'));
+    fireEvent.click(screen.getByTestId('agent-filter-all'));
+    expect(screen.getByTestId('settings-backend-antigravity')).toBeTruthy();
 
     // 3. 已安装的 Antigravity（即使没有 npm）支持一键点击「更新到最新版本」
     openActionsMenu('backend-actions-antigravity');
@@ -809,11 +820,40 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
       },
     });
     expect(screen.getByTestId('provider-protocol-gateway-card').textContent).toContain('http://127.0.0.1:43123');
-    expect(screen.getByTestId('provider-card-volcengine').textContent).toContain('ark-code-latest');
-    expect(screen.getByTestId('provider-card-volcengine').textContent).not.toContain('已存 Key');
-    expect(screen.getByTestId('provider-card-volcengine').textContent).toContain('Claude Code');
-    expect(screen.getByTestId('provider-card-volcengine').textContent).toContain('代码审查官');
-    expect(screen.getByTestId('provider-card-openai-gw').textContent).toContain('OpenAI → Claude');
+    expect(screen.getByTestId('providers-bento-grid')).toBeTruthy();
+    const volcCard = screen.getByTestId('provider-card-volcengine');
+    const openaiGwCard = screen.getByTestId('provider-card-openai-gw');
+    expect(volcCard.className).toContain('bento-card-default');
+    expect(openaiGwCard.className).not.toContain('bento-card-default');
+    expect(volcCard.textContent).toContain('ark-code-latest');
+    expect(volcCard.textContent).not.toContain('已存 Key');
+    expect(volcCard.textContent).toContain('Claude Code');
+    expect(volcCard.textContent).toContain('代码审查官');
+    expect(openaiGwCard.textContent).toContain('OpenAI → Claude');
+    expect(screen.getByTestId('provider-bind-cta-openai-gw')).toBeTruthy();
+
+    // 底部常用套餐快捷胶囊使用各厂商真实品牌图标而非纯色圆点，点击可直接带预设打开编辑器
+    expect(
+      screen.getByTestId('provider-quick-preset-volcengine-coding').querySelector('[data-provider-icon="volcengine"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('provider-quick-preset-zhipu-coding').querySelector('[data-provider-icon="zhipu"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('provider-quick-preset-bailian-coding').querySelector('[data-provider-icon="aliyun"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('provider-quick-preset-kimi-coding').querySelector('[data-provider-icon="kimi"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('provider-quick-preset-minimax-coding').querySelector('[data-provider-icon="minimax"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('provider-quick-preset-cliproxyapi').querySelector('[data-provider-icon="cliproxyapi"]'),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByTestId('provider-quick-preset-zhipu-coding'));
+    expect((screen.getByTestId('provider-form-name') as HTMLInputElement).value).toBe('智谱 GLM');
+    fireEvent.click(screen.getByTestId('provider-cancel-btn'));
 
     // 点击「网关日志」入口按钮打开日志弹窗，查看空状态、日志渲染、清空日志与打开输出面板
     fireEvent.click(screen.getByTestId('provider-gateway-logs-btn'));
@@ -860,10 +900,8 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.queryByTestId('provider-gateway-logs-dialog')).toBeNull();
 
     fireEvent.click(screen.getByTestId('settings-tab-agents'));
-    const boundBadge = screen.getByTestId('backend-bound-provider-claude');
-    expect(boundBadge.textContent).toContain('服务商：火山方舟');
-    fireEvent.click(boundBadge);
-    expect(screen.getByTestId('settings-providers')).toBeTruthy();
+    // 运行时卡片保持精简，不展示服务商 tag
+    expect(screen.queryByTestId('backend-bound-provider-claude')).toBeNull();
   });
 
   it('扩展 -> 技能：支持从 Git 仓库扫描与安装 SKILL.md、预览文档、同步更新、按 Agent 限定及卸载', () => {
@@ -968,7 +1006,15 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
       },
     });
     expect(screen.queryByTestId('skill-install-dialog')).toBeNull();
+    expect(screen.getByTestId('skills-installed-grid')).toBeTruthy();
     expect(screen.getByTestId('skill-item-frontend-design').textContent).toContain('/frontend-design');
+
+    // 支持已安装技能行内搜索与底部快捷「查看文档」入口
+    const installedSearch = screen.getByTestId('skill-installed-search');
+    fireEvent.change(installedSearch, { target: { value: 'nonexistent-skill-xyz' } });
+    expect(screen.getByTestId('skills-search-empty')).toBeTruthy();
+    fireEvent.change(installedSearch, { target: { value: '' } });
+    expect(screen.getByTestId('skill-doc-frontend-design')).toBeTruthy();
 
     // 在设置内点击「预览 SKILL.md」直接弹出 Markdown 预览，关闭后回到设置技能页
     openActionsMenu('skill-actions-frontend-design');
@@ -1198,7 +1244,14 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
         agents: ['dsh', 'claude', 'opencode'],
       },
     });
+    expect(screen.getByTestId('mcp-installed-grid')).toBeTruthy();
     expect(screen.getByTestId('mcp-server-filesystem')).toBeTruthy();
+
+    // 已安装 MCP 支持行内搜索过滤
+    const installedMcpSearch = screen.getByTestId('mcp-installed-search');
+    fireEvent.change(installedMcpSearch, { target: { value: 'nonexistent-mcp-xyz' } });
+    expect(screen.getByTestId('mcp-search-empty')).toBeTruthy();
+    fireEvent.change(installedMcpSearch, { target: { value: '' } });
 
     // 2. 在卡片上直接点击运行时图标切换启动时交给哪些 Agent
     const dshChip = screen.getByTestId('mcp-agent-filesystem-dsh');
@@ -1328,6 +1381,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     });
 
     fireEvent.click(screen.getByTestId('mcp-market-cat-web'));
+    expect(screen.getByTestId('mcp-market-grid')).toBeTruthy();
     expect(screen.getByTestId('mcp-market-item-playwright')).toBeTruthy();
 
     // 点击 MCP 市场卡片打开详情弹窗，按需拉取 mcpmarket.com 详情与 README

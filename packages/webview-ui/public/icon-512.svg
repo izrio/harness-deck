@@ -1,6 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" rx="112" fill="#18181b"/>
-  <rect x="128" y="144" width="256" height="48" rx="16" fill="#3b82f6"/>
-  <rect x="128" y="232" width="182" height="48" rx="16" fill="#60a5fa"/>
-  <rect x="128" y="320" width="256" height="48" rx="16" fill="#93c5fd"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="halo-bg" x1="16" y1="8" x2="112" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0B1226"/>
+      <stop offset=".52" stop-color="#142962"/>
+      <stop offset="1" stop-color="#224CE0"/>
+    </linearGradient>
+    <linearGradient id="halo-rim" x1="64" y1="0" x2="64" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".55"/>
+      <stop offset=".4" stop-color="#93B4FF" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#60A5FA" stop-opacity=".3"/>
+    </linearGradient>
+    <linearGradient id="halo-outer" x1="24" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF2D6"/>
+      <stop offset=".35" stop-color="#DCE8FF"/>
+      <stop offset=".7" stop-color="#8EB4F8"/>
+      <stop offset="1" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <linearGradient id="halo-inner" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE0A3"/>
+      <stop offset=".5" stop-color="#56C8FF"/>
+      <stop offset="1" stop-color="#FFD48A"/>
+    </linearGradient>
+    <radialGradient id="halo-glow" cx="64" cy="64" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".95"/>
+      <stop offset=".45" stop-color="#7DD3FC" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="29" fill="url(#halo-bg)" stroke="url(#halo-rim)" stroke-width="2"/>
+  <ellipse cx="64" cy="64" rx="45" ry="30" transform="rotate(-38 64 64)" stroke="url(#halo-outer)" stroke-width="10" stroke-opacity=".88"/>
+  <ellipse cx="64" cy="64" rx="45" ry="30" transform="rotate(-38 64 64)" stroke="#FFFFFF" stroke-width="1.5" stroke-opacity=".55"/>
+  <ellipse cx="64" cy="64" rx="27" ry="18" transform="rotate(-38 64 64)" stroke="url(#halo-inner)" stroke-width="2.6"/>
+  <circle cx="64" cy="64" r="22" fill="url(#halo-glow)"/>
+  <path d="M64 49L67.6 60.4L79 64L67.6 67.6L64 79L60.4 67.6L49 64L60.4 60.4Z" fill="#FFFFFF"/>
 </svg>

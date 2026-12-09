@@ -9,6 +9,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { Button } from '@/components/ui/button';
+import emptyTerminalIllustration from '../../assets/illustrations/empty-terminal.jpg?inline';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { getTerminalBuffer, subscribeTerminalOutput, useView } from '../../store.ts';
@@ -226,11 +227,20 @@ export default function TerminalView() {
   if (terminal.sessions.length === 0) {
     return (
       <div
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-5 py-8 text-center"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3.5 px-5 py-8 text-center"
         data-testid="terminal-empty"
       >
-        <div className="flex size-10 items-center justify-center rounded-xl bg-field text-ink-2 shadow-hairline">
-          <TerminalIcon className="size-5" />
+        <div
+          className="relative w-44 max-w-full overflow-hidden rounded-2xl border border-line/70 shadow-raised"
+          aria-hidden="true"
+        >
+          <img
+            src={emptyTerminalIllustration}
+            alt=""
+            draggable={false}
+            className="block aspect-video w-full select-none object-cover"
+          />
+          <div className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/12" />
         </div>
         <div className="space-y-1">
           <p className="text-body font-medium text-ink">{t('wb.terminal.emptyTitle')}</p>

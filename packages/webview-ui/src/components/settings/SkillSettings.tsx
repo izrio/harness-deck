@@ -80,6 +80,13 @@ const MARKET_CATEGORIES: readonly { readonly id: 'all' | SkillMarketCategory; re
   { id: 'design', labelKey: 'settings.skills.market.catDesign' },
 ];
 
+const MARKET_CATEGORY_LABEL_KEY: Readonly<Record<SkillMarketCategory, MessageKey>> = {
+  frontend: 'settings.skills.market.catFrontend',
+  dev: 'settings.skills.market.catDev',
+  docs: 'settings.skills.market.catDocs',
+  design: 'settings.skills.market.catDesign',
+};
+
 function shortRepoLabel(repoUrl: string): string {
   return repoUrl
     .replace(/^https?:\/\/github\.com\//iu, '')
@@ -97,6 +104,7 @@ export function SkillSettings() {
   const { skills } = extensions;
 
   const [activeTab, setActiveTab] = useState<'installed' | 'market'>('installed');
+  const [installedQuery, setInstalledQuery] = useState('');
   const [marketQuery, setMarketQuery] = useState('');
   const [marketSort, setMarketSort] = useState<SkillMarketSort>('all-time');
   const [marketCategory, setMarketCategory] = useState<'all' | SkillMarketCategory>('all');
@@ -309,6 +317,18 @@ export function SkillSettings() {
   const importCandidates: readonly SkillImportCandidate[] = skills.importCandidates ?? [];
   const selectedImportCandidates = importCandidates.filter((c) => selectedImportKeys.includes(c.key));
 
+  const filteredInstalled = useMemo(() => {
+    const q = installedQuery.trim().toLowerCase();
+    if (!q) return skills.items;
+    return skills.items.filter((item) => {
+      const hay = [item.name, item.description, item.repoUrl, item.subpath, item.importedFrom]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [skills.items, installedQuery]);
+
   const filteredMarket = useMemo(() => {
     const q = marketQuery.trim().toLowerCase();
     const serverMatched =
@@ -393,14 +413,20 @@ export function SkillSettings() {
 
   return (
     <div className="flex flex-col gap-5" data-testid="settings-skills">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-1">
-        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">
-          {t('settings.skills.title')}
-        </h3>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      {/* 统一顶栏：标题 + SKILL.md 标识 + 导入 / 从 Git 安装主操作 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <h2 className="m-0 truncate text-heading font-semibold tracking-tight text-ink">
+            {t('settings.skills.heading')}
+          </h2>
+          <span className="shrink-0 rounded-md bg-field/85 px-2 py-0.5 font-mono text-micro text-ink-3 ring-1 ring-inset ring-line/65 dark:bg-surface/80">
+            {t('settings.skills.badge')}
+          </span>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             type="button"
-            variant="ghost"
+            variant="outline"
             size="sm"
             className="text-ink-2 hover:text-ink"
             data-testid="skill-import-btn"
@@ -411,7 +437,7 @@ export function SkillSettings() {
           </Button>
           <Button
             type="button"
-            variant="secondary"
+            variant="default"
             size="sm"
             data-testid="skill-install-btn"
             onClick={openInstallDialog}
@@ -427,37 +453,113 @@ export function SkillSettings() {
         onValueChange={(v) => setActiveTab(v as 'installed' | 'market')}
         className="gap-4"
       >
-        <TabsList className="h-auto w-fit gap-1 rounded-xl bg-field/65 p-1 dark:bg-surface/65">
-          <TabsTrigger
-            value="installed"
-            data-testid="skills-tab-installed"
-            onClick={() => setActiveTab('installed')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
-          >
-            <PuzzleIcon className="size-3.5 shrink-0" />
-            <span>{t('settings.skills.tabInstalled')}</span>
-            <span className="text-caption font-normal text-ink-3 tabular-nums">
-              {skills.items.length}
-            </span>
-          </TabsTrigger>
-          <TabsTrigger
-            value="market"
-            data-testid="skills-tab-market"
-            onClick={() => setActiveTab('market')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
-          >
-            <SparklesIcon className="size-3.5 shrink-0" />
-            <span>{t('settings.skills.tabMarket')}</span>
-            <span className="text-caption font-normal text-ink-3 tabular-nums">
-              {marketItems.length}
-            </span>
-          </TabsTrigger>
-        </TabsList>
+        {/* 主次级栏：左侧「已安装 / 技能市场」分段 Tabs + 右侧情境工具（搜索 / 市场遥测胶囊） */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80">
+            <TabsTrigger
+              value="installed"
+              data-testid="skills-tab-installed"
+              onClick={() => setActiveTab('installed')}
+              className="gap-1.5 px-2.5 text-caption"
+            >
+              <PuzzleIcon className="size-3.5 shrink-0" />
+              <span>{t('settings.skills.tabInstalled')}</span>
+              <span className="font-mono text-micro opacity-70 tabular-nums">
+                {skills.items.length}
+              </span>
+            </TabsTrigger>
+            <TabsTrigger
+              value="market"
+              data-testid="skills-tab-market"
+              onClick={() => setActiveTab('market')}
+              className="gap-1.5 px-2.5 text-caption"
+            >
+              <SparklesIcon className="size-3.5 shrink-0" />
+              <span>{t('settings.skills.tabMarket')}</span>
+              <span className="font-mono text-micro opacity-70 tabular-nums">
+                {marketItems.length}
+              </span>
+            </TabsTrigger>
+          </TabsList>
 
+          {activeTab === 'installed' && skills.items.length > 0 ? (
+            <div className="relative w-full sm:w-56">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+              <Input
+                size="sm"
+                data-testid="skill-installed-search"
+                value={installedQuery}
+                onChange={(e) => setInstalledQuery(e.target.value)}
+                placeholder={t('settings.skills.searchInstalled')}
+                aria-label={t('settings.skills.searchInstalled')}
+                className="pl-8 text-body-sm"
+              />
+            </div>
+          ) : null}
+
+          {activeTab === 'market' ? (
+            <div className="inline-flex h-8 items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 px-1 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="skill-market-open-home"
+                className="font-mono text-ink-2 hover:text-ink"
+                onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://www.skills.sh/' } })}
+              >
+                <GlobeIcon className="size-3" />
+                <span>skills.sh</span>
+                <ExternalLinkIcon className="size-2.5 opacity-70" />
+              </Button>
+              {marketSource && !marketLoading ? (
+                <>
+                  <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-1.5 px-2 text-caption" title={skills.market?.error}>
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        'size-1.5 shrink-0 rounded-full',
+                        marketSource === 'online' ? 'bg-green' : 'bg-ink-4',
+                      )}
+                    />
+                    <span
+                      data-testid="skill-market-source"
+                      className={cn(marketSource === 'online' ? 'text-green' : 'text-ink-3')}
+                    >
+                      {marketSource === 'online'
+                        ? t('settings.market.sourceOnline')
+                        : t('settings.market.sourceFallback')}
+                    </span>
+                  </span>
+                </>
+              ) : null}
+              <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="text-ink-2 hover:text-ink"
+                disabled={marketLoading}
+                data-testid="skill-market-refresh"
+                onClick={() => {
+                  postToHost({
+                    type: 'fetchSkillMarket',
+                    payload: buildMarketFetchPayload({ query: marketQuery, force: true }),
+                  });
+                }}
+              >
+                {marketLoading ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
+                <span>{t('settings.market.refresh')}</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+
+        {/* 视图 1：已安装（V2 精修双列 Bento 卡片） */}
         <TabsContent value="installed" className="mt-0" data-testid="skills-panel-installed">
           {skills.items.length === 0 ? (
             <div
-              className="flex flex-col items-center gap-3 rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65"
+              className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line/75 bg-field/40 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45"
               data-testid="skills-empty"
             >
               <span>{t('settings.skills.empty')}</span>
@@ -471,55 +573,53 @@ export function SkillSettings() {
                 <span>{t('settings.skills.tabMarket')}</span>
               </Button>
             </div>
+          ) : filteredInstalled.length === 0 ? (
+            <div
+              className="rounded-2xl border border-line/65 bg-field/40 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45"
+              data-testid="skills-search-empty"
+            >
+              {t('settings.skills.searchEmpty')}
+            </div>
           ) : (
-            <div className="flex flex-col gap-4">
-              {skills.items.map((skill) => {
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" data-testid="skills-installed-grid">
+              {filteredInstalled.map((skill) => {
                 const selectedSkillAgents = !skill.agents || skill.agents.length === 0 ? allAgentIds : skill.agents;
                 const busy = skill.busy !== undefined;
+                const versionTag = skill.ref
+                  ? `${skill.ref}${skill.commit ? `@${skill.commit}` : ''}`
+                  : skill.commit;
+
                 return (
                   <Card
                     key={skill.id}
                     className={cn(
-                      'gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none transition-opacity dark:bg-surface/65',
-                      skill.enabled ? '' : 'opacity-60',
+                      'flex flex-col justify-between gap-3 rounded-2xl border p-4 shadow-none transition-colors duration-150',
+                      skill.enabled
+                        ? 'border-line/75 bg-field/55 hover:border-line-strong hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]'
+                        : 'border-dashed border-line/60 bg-field/30 opacity-65 dark:bg-surface/35',
                     )}
                     data-testid={`skill-item-${skill.id}`}
                   >
-                    <div className="flex flex-col gap-2 px-4 py-3.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span className="font-mono text-body font-semibold text-ink">
-                              /{skill.name}
-                            </span>
+                    <div className="flex flex-col gap-2">
+                      {/* 卡片顶部：杂志级主题蓝斜杠命令名 + 绿点 + 开关/菜单 */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="truncate font-mono text-body-sm font-semibold"
+                            title={`/${skill.name}`}
+                          >
+                            <span className={skill.enabled ? 'text-accent-ink' : 'text-ink-3'}>/</span>
+                            <span className={skill.enabled ? 'text-ink' : 'text-ink-2'}>{skill.name}</span>
+                          </span>
+                          {skill.enabled ? (
                             <span
-                              className="inline-flex items-center gap-1 truncate font-mono text-caption text-ink-3"
-                              title={skill.repoUrl}
-                            >
-                              {skill.sourceKind === 'local' ? (
-                                <>
-                                  <FolderIcon className="size-3 shrink-0" />
-                                  <span>{skill.importedFrom || skill.repoUrl}</span>
-                                </>
-                              ) : (
-                                <>
-                                  <GitBranchIcon className="size-3 shrink-0" />
-                                  <span>
-                                    {shortRepoLabel(skill.repoUrl)}
-                                    {skill.subpath ? `/${skill.subpath}` : ''}
-                                  </span>
-                                </>
-                              )}
-                            </span>
-                            {skill.ref || skill.commit ? (
-                              <span className="font-mono text-caption text-ink-3">
-                                {skill.ref ? `${skill.ref}${skill.commit ? `@${skill.commit}` : ''}` : skill.commit}
-                              </span>
-                            ) : null}
-                          </div>
+                              aria-hidden="true"
+                              className="size-1.5 shrink-0 rounded-full bg-green"
+                            />
+                          ) : null}
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-1.5">
+                        <div className="flex shrink-0 items-center gap-1">
                           <Switch
                             size="default"
                             checked={skill.enabled}
@@ -533,13 +633,13 @@ export function SkillSettings() {
                               <Button
                                 type="button"
                                 variant="ghost"
-                                size="icon-sm"
-                                className="shrink-0 text-ink-2 hover:text-ink"
+                                size="icon-xs"
+                                className="shrink-0 text-ink-3 hover:text-ink"
                                 data-testid={`skill-actions-${skill.id}`}
                                 aria-label={t('common.moreActions')}
                                 title={t('common.moreActions')}
                               >
-                                <MoreIcon className="size-4" />
+                                <MoreIcon className="size-3.5" />
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end" className="min-w-40">
@@ -583,20 +683,67 @@ export function SkillSettings() {
                       </div>
 
                       {skill.description ? (
-                        <p className="m-0 text-body-sm leading-relaxed text-ink-2">{skill.description}</p>
+                        <p className="m-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
+                          {skill.description}
+                        </p>
                       ) : null}
+
+                      {/* 轻量来源元数据行 */}
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-micro text-ink-3">
+                        <span
+                          className="inline-flex min-w-0 items-center gap-1 truncate"
+                          title={skill.repoUrl}
+                        >
+                          {skill.sourceKind === 'local' ? (
+                            <>
+                              <FolderIcon className="size-3 shrink-0" />
+                              <span className="truncate">
+                                {skill.importedFrom
+                                  ? `${t('settings.skills.localPrefix')} · ${skill.importedFrom}`
+                                  : skill.repoUrl}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <GitBranchIcon className="size-3 shrink-0" />
+                              <span className="truncate">
+                                {shortRepoLabel(skill.repoUrl)}
+                                {skill.subpath ? `/${skill.subpath}` : ''}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                        {versionTag ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="shrink-0">{versionTag}</span>
+                          </>
+                        ) : null}
+                      </div>
                     </div>
 
-                    <div className="mx-4 border-t border-line/55 py-3">
+                    {/* 底部极细分割脚栏：去噪浮动 Agent 图标行 + 一键查看文档 */}
+                    <div className="flex items-center justify-between gap-2 border-t border-line/50 pt-2.5">
                       <AgentMultiSelect
                         agents={agents}
                         value={selectedSkillAgents}
                         allowEmpty={false}
-                        variant="icon"
+                        variant="minimal"
                         ariaLabel={t('settings.skills.agentsLabel')}
                         testIdPrefix={`skill-agent-${skill.id}`}
                         onChange={(next) => updateSkillAgents(skill, next)}
                       />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="-mr-1.5 shrink-0 gap-1 text-ink-3 hover:text-ink"
+                        data-testid={`skill-doc-${skill.id}`}
+                        onClick={() => requestMarkdownPreview(skill.skillMdPath)}
+                      >
+                        <EyeIcon className="size-3" />
+                        <span>{t('settings.skills.viewDoc')}</span>
+                      </Button>
                     </div>
                   </Card>
                 );
@@ -605,8 +752,10 @@ export function SkillSettings() {
           )}
         </TabsContent>
 
+        {/* 视图 2：技能市场（V2 精修搜索/排序/分类 + 双列 Bento 卡片） */}
         <TabsContent value="market" className="mt-0" data-testid="skills-panel-market">
           <div className="flex flex-col gap-3.5">
+            {/* 行 1：搜索框 + 紧凑排序分段开关 */}
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-44 flex-1">
                 <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
@@ -628,107 +777,79 @@ export function SkillSettings() {
                   className="pl-8 text-body-sm"
                 />
               </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  data-testid="skill-market-open-home"
-                  className="font-mono text-ink-3 hover:text-ink"
-                  onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://www.skills.sh/' } })}
-                >
-                  <GlobeIcon className="size-3" />
-                  <span>skills.sh</span>
-                  <ExternalLinkIcon className="size-2.5" />
-                </Button>
-                {marketSource && !marketLoading ? (
-                  <span
-                    data-testid="skill-market-source"
-                    title={skills.market?.error}
-                    className={cn(
-                      'px-1.5 text-caption',
-                      marketSource === 'online' ? 'text-green' : 'text-ink-3',
-                    )}
-                  >
-                    {marketSource === 'online'
-                      ? t('settings.market.sourceOnline')
-                      : t('settings.market.sourceFallback')}
-                  </span>
-                ) : null}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-ink-2 hover:text-ink"
-                  disabled={marketLoading}
-                  data-testid="skill-market-refresh"
-                  onClick={() => {
-                    postToHost({
-                      type: 'fetchSkillMarket',
-                      payload: buildMarketFetchPayload({ query: marketQuery, force: true }),
-                    });
-                  }}
-                >
-                  {marketLoading ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
-                  <span>{t('settings.market.refresh')}</span>
-                </Button>
-              </div>
-            </div>
-            {marketSource === 'fallback' && !marketLoading && skills.market?.error ? (
-              <div className="truncate px-1 text-caption text-ink-3" data-testid="skill-market-error">
-                {skills.market.error}
-              </div>
-            ) : null}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1" data-testid="skill-market-sorts">
+
+              <div
+                className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-lg bg-field/70 p-0.5 ring-1 ring-inset ring-line/60 dark:bg-surface/80"
+                data-testid="skill-market-sorts"
+              >
                 {MARKET_SORTS.map((sortOpt) => {
                   const active = marketSort === sortOpt.id;
                   return (
                     <Button
                       key={sortOpt.id}
                       type="button"
-                      variant={active ? 'secondary' : 'ghost'}
+                      variant="ghost"
                       size="xs"
                       disabled={marketLoading || marketQuery.trim().length >= 2}
                       data-testid={`skill-market-sort-${sortOpt.id}`}
                       onClick={() => handleSortChange(sortOpt.id)}
-                      className={cn('rounded-full px-2.5', active ? 'font-medium text-ink' : 'text-ink-3 hover:text-ink')}
+                      className={cn(
+                        'px-2.5',
+                        active
+                          ? 'bg-canvas font-medium text-ink shadow-xs dark:bg-page/80'
+                          : 'text-ink-3 hover:bg-hover/65 hover:text-ink',
+                      )}
                     >
                       {t(sortOpt.labelKey)}
                     </Button>
                   );
                 })}
               </div>
-              <div className="flex flex-wrap items-center gap-1">
-                {MARKET_CATEGORIES.map((cat) => {
-                  const active = marketCategory === cat.id;
-                  return (
-                    <Button
-                      key={cat.id}
-                      type="button"
-                      variant={active ? 'secondary' : 'ghost'}
-                      size="xs"
-                      data-testid={`skill-market-cat-${cat.id}`}
-                      onClick={() => setMarketCategory(cat.id)}
-                      className={cn('rounded-full px-2.5', active ? 'font-medium text-ink' : 'text-ink-3 hover:text-ink')}
-                    >
-                      {t(cat.labelKey)}
-                    </Button>
-                  );
-                })}
+            </div>
+
+            {marketSource === 'fallback' && !marketLoading && skills.market?.error ? (
+              <div className="truncate px-1 text-caption text-ink-3" data-testid="skill-market-error">
+                {skills.market.error}
               </div>
+            ) : null}
+
+            {/* 行 2：分类胶囊筛选（当前分类采用 Halo 品牌浅底高亮） */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {MARKET_CATEGORIES.map((cat) => {
+                const active = marketCategory === cat.id;
+                return (
+                  <Button
+                    key={cat.id}
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    data-testid={`skill-market-cat-${cat.id}`}
+                    onClick={() => setMarketCategory(cat.id)}
+                    className={cn(
+                      'rounded-full px-3',
+                      active
+                        ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-brand/35 hover:bg-accent-tint hover:text-accent-ink'
+                        : 'bg-field/55 text-ink-3 ring-1 ring-inset ring-line/60 hover:bg-field/85 hover:text-ink dark:bg-surface/65',
+                    )}
+                  >
+                    {t(cat.labelKey)}
+                  </Button>
+                );
+              })}
             </div>
 
             {filteredMarket.length === 0 ? (
-              <div className="rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65">
+              <div className="rounded-2xl border border-line/65 bg-field/40 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
                 {t('settings.skills.market.empty')}
               </div>
             ) : (
               <>
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" data-testid="skills-market-grid">
                   {filteredMarket.map((entry) => {
                     const installed = installedNames.has(entry.name.toLowerCase());
                     const installingThis = Boolean(skills.installing && installingMarketId === entry.id);
+                    const catLabelKey = MARKET_CATEGORY_LABEL_KEY[entry.category];
+
                     return (
                       <div
                         key={entry.id}
@@ -742,13 +863,27 @@ export function SkillSettings() {
                             requestSkillMarketDetail(entry);
                           }
                         }}
-                        className="flex cursor-pointer flex-col justify-between gap-3 rounded-2xl bg-field/55 p-4 text-left transition-colors hover:bg-field/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 dark:bg-surface/65 dark:hover:bg-surface/90"
+                        className={cn(
+                          'flex cursor-pointer flex-col justify-between gap-3 rounded-2xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                          installed
+                            ? 'border-green/30 bg-field/60 hover:border-green/45 dark:bg-surface/70'
+                            : 'border-line/75 bg-field/55 hover:border-line-strong hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]',
+                        )}
+                        style={
+                          installed
+                            ? {
+                                backgroundImage:
+                                  'radial-gradient(ellipse 65% 85% at 100% 0%, color-mix(in srgb, var(--green) 10%, transparent) 0%, transparent 72%)',
+                              }
+                            : undefined
+                        }
                       >
                         <div className="min-w-0">
                           <div className="flex items-center justify-between gap-2">
                             <span className="inline-flex min-w-0 items-center gap-1.5">
-                              <span className="truncate font-mono text-body-sm font-semibold text-ink">
-                                /{entry.name}
+                              <span className="truncate font-mono text-body-sm font-semibold">
+                                <span className="text-accent-ink">/</span>
+                                <span className="text-ink">{entry.name}</span>
                               </span>
                               {entry.isOfficial ? (
                                 <ShieldCheckIcon
@@ -758,25 +893,32 @@ export function SkillSettings() {
                               ) : null}
                             </span>
                             {entry.installs !== undefined && entry.installs > 0 ? (
-                              <span className="shrink-0 font-mono text-micro text-ink-3 tabular-nums">
-                                {formatInstalls(entry.installs)}
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-canvas/80 px-2 py-0.5 font-mono text-micro text-ink-3 ring-1 ring-inset ring-line/55 tabular-nums dark:bg-page/60">
+                                <DownloadIcon className="size-2.5 opacity-75" />
+                                <span>{formatInstalls(entry.installs)}</span>
                               </span>
                             ) : null}
                           </div>
-                          <p className="mt-1 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
+                          <p className="mt-1.5 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
                             {locale === 'en'
                               ? (entry.descEn ?? entry.description)
                               : (entry.descZh ?? entry.description)}
                           </p>
                         </div>
 
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-micro text-ink-3">
+                        <div className="flex items-center justify-between gap-2 border-t border-line/50 pt-2.5">
+                          <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-micro text-ink-3">
                             <GitBranchIcon className="size-3 shrink-0" />
                             <span className="truncate">{entry.repo}</span>
+                            {catLabelKey ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="shrink-0 font-sans text-ink-3/90">{t(catLabelKey)}</span>
+                              </>
+                            ) : null}
                           </span>
                           {installed ? (
-                            <span className="inline-flex shrink-0 items-center gap-1 text-caption font-medium text-green">
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-green-tint/55 px-2 py-0.5 text-micro font-medium text-green ring-1 ring-inset ring-green/25">
                               <CheckIcon className="size-3" />
                               <span>{t('settings.skills.market.installed')}</span>
                             </span>

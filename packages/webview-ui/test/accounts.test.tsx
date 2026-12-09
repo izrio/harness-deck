@@ -121,20 +121,27 @@ describe('AccountSettings & ModelPicker channel switching', () => {
     expect(screen.getByTestId('account-row-system:claude')).toBeTruthy();
     expect(screen.getByTestId('account-row-claude-work')).toBeTruthy();
 
-    // 选中账号前面显示绿色圆点（不显示「当前使用」胶囊文字），未选中账号显示灰色圆点
+    // 选中账号卡片带系统默认高亮，前面显示绿色圆点（不显示「当前使用」胶囊文字），未选中账号显示灰色圆点
+    const activeCard = screen.getByTestId('account-row-system:claude');
+    const inactiveCard = screen.getByTestId('account-row-claude-work');
+    expect(activeCard.className).toContain('bento-card-default');
+    expect(inactiveCard.className).not.toContain('bento-card-default');
     const activeDot = screen.getByTestId('account-active-system:claude');
     expect(activeDot.className).toContain('bg-green');
-    expect(screen.getByTestId('account-row-system:claude').textContent).not.toContain('当前使用');
+    expect(activeCard.textContent).not.toContain('当前使用');
     const inactiveDot = screen.getByTestId('account-dot-claude-work');
     expect(inactiveDot.className).toContain('bg-ink-4');
 
-    // 官方/第三方分段切换具备明确的选中态（aria-pressed 与主品牌高亮）
+    // 官方/第三方分段切换具备与 Halo 系统一致的选中态（aria-pressed 与柔和品牌浅底高亮）
     const claudeOfficialBtn = screen.getByTestId('channel-official-claude');
     const claudeProviderBtn = screen.getByTestId('channel-provider-claude');
     expect(claudeOfficialBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(claudeOfficialBtn.getAttribute('data-variant')).toBe('default');
+    expect(claudeOfficialBtn.className).toContain('bg-accent-tint');
+    expect(claudeOfficialBtn.className).toContain('text-accent-ink');
     expect(claudeProviderBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(claudeProviderBtn.getAttribute('data-variant')).toBe('ghost');
+    expect(claudeProviderBtn.className).not.toContain('bg-accent-tint');
+    expect(screen.getByTestId('accounts-quota-cockpit')).toBeTruthy();
+    expect(screen.getByTestId('accounts-routing-matrix')).toBeTruthy();
 
     // Antigravity 为 account-only，服务商按钮置灰
     const agyProviderBtn = screen.getByTestId('channel-provider-antigravity') as HTMLButtonElement;

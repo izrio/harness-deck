@@ -1,6 +1,6 @@
 /* global self, caches, fetch, URL */
-const CACHE_NAME = 'harness-deck-shell-v1';
-const SHELL_ASSETS = ['/', '/index.js', '/index.css', '/manifest.webmanifest', '/icon-192.svg'];
+const CACHE_NAME = 'harness-deck-shell-v2';
+const SHELL_ASSETS = ['/', '/index.js', '/index.css', '/manifest.webmanifest', '/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -37,7 +37,7 @@ self.addEventListener('fetch', (event) => {
     caches.match(req).then((cached) => {
       if (cached) return cached;
       return fetch(req).then((res) => {
-        if (res.ok && (url.pathname.startsWith('/chunks/') || url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.endsWith('.svg'))) {
+        if (res.ok && (url.pathname.startsWith('/chunks/') || url.pathname.endsWith('.js') || url.pathname.endsWith('.css') || url.pathname.endsWith('.svg') || url.pathname.endsWith('.png'))) {
           const copy = res.clone();
           void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
         }
@@ -66,8 +66,8 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.registration.showNotification(data.title, {
       body: data.body,
-      icon: '/icon-192.svg',
-      badge: '/icon-192.svg',
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
       data: { url: data.url },
     }),
   );

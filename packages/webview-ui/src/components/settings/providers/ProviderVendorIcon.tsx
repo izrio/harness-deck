@@ -29,12 +29,21 @@ export function ProviderVendorIcon({
   readonly presetId?: string | undefined;
   readonly name?: string | undefined;
   readonly defaultModel?: string | undefined;
-  readonly size?: 'sm' | 'md';
+  readonly size?: 'xs' | 'sm' | 'md' | 'lg';
   readonly className?: string;
 }) {
-  const boxClass = size === 'sm' ? 'size-6 rounded-md' : 'size-7 rounded-lg';
-  const iconClass = size === 'sm' ? 'size-3.5' : 'size-4';
-  const brandIconClass = size === 'sm' ? 'size-[18px]' : 'size-5';
+  const boxClass =
+    size === 'xs'
+      ? 'size-4 rounded-[4px]'
+      : size === 'sm'
+        ? 'size-6 rounded-md'
+        : size === 'lg'
+          ? 'size-9 rounded-xl'
+          : 'size-7 rounded-lg';
+  const iconClass =
+    size === 'xs' ? 'size-3' : size === 'sm' ? 'size-3.5' : size === 'lg' ? 'size-4.5' : 'size-4';
+  const brandIconClass =
+    size === 'xs' ? 'size-3.5' : size === 'sm' ? 'size-[18px]' : size === 'lg' ? 'size-5.5' : 'size-5';
 
   if (presetId === 'cliproxyapi') {
     return (

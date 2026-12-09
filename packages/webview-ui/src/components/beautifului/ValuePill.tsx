@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ComponentPropsWithoutRef, ReactNode } from 'react';
 import { cn } from '../../lib/utils.ts';
 
 export type PillTone = 'neutral' | 'green' | 'orange' | 'red' | 'accent';
@@ -16,16 +16,18 @@ export function ValuePill({
   children,
   tone = 'neutral',
   className = '',
-}: {
+  style,
+  ...props
+}: ComponentPropsWithoutRef<'span'> & {
   children: ReactNode;
   tone?: PillTone;
-  className?: string;
 }) {
   const t = TONES[tone];
   return (
     <span
       className={cn('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-caption font-medium leading-tight', t.cls, className)}
-      style={{ boxShadow: t.ring }}
+      style={{ boxShadow: t.ring, ...style }}
+      {...props}
     >
       {children}
     </span>

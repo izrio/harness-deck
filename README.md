@@ -1,4 +1,4 @@
-<p align="center"><img src="packages/extension/media/logo.svg" width="96" alt="Halo"></p>
+<p align="center"><img src="packages/extension/media/icon.png" width="96" alt="Halo"></p>
 
 <h1 align="center">Halo</h1>
 

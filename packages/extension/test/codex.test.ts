@@ -571,11 +571,22 @@ describe('Codex 第三方服务商与 MCP 参数生成', () => {
         enabled: true,
         agents: ['codex'],
       },
+      {
+        id: '3',
+        name: 'disabled-srv',
+        transport: 'http',
+        url: 'https://disabled.example.com/mcp',
+        enabled: false,
+        agents: ['codex'],
+      },
     ]);
+    expect(args).toContain('mcp_servers.context7.enabled=true');
     expect(args).toContain('mcp_servers.context7.command="npx"');
     expect(args).toContain('mcp_servers.context7.args=["-y","@upstash/context7-mcp"]');
     expect(args).toContain('mcp_servers.context7.env.API_TOKEN="abc"');
+    expect(args).toContain('mcp_servers.remote-docs.enabled=true');
     expect(args).toContain('mcp_servers.remote-docs.url="https://docs.example.com/mcp"');
+    expect(args.some((a) => a.includes('disabled-srv'))).toBe(false);
   });
 
   it('非 ASCII 名称的 MCP 服务器自动回退到安全 id 避免名称碰撞', () => {

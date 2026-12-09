@@ -6,6 +6,7 @@
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
 import type { StoredSession } from '../acp/AcpController.ts';
+import type { PreparedBackendLaunch } from '../extensions/mcpService.ts';
 import { t } from '../i18n.ts';
 import { prepareZcodeProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { ZcodeConnection, ZcodeTimeoutError } from '../zcode/connection.ts';
@@ -29,11 +30,15 @@ export function createZcodeBackend(
   const sessionModelsKey = `harnessDeck.sessionModels.${profile.id}`;
   let status: RuntimeStatus = { kind: 'idle' };
   let connection: ZcodeConnection | undefined;
+  let latestPrepared: PreparedBackendLaunch | undefined;
   let generation = 0;
 
   const common = host.controllerOptions();
   const controller = new ZcodeController({
     ...common,
+    runtimeMcpServers: () =>
+      common.runtimeMcpServers?.() ?? latestPrepared?.mcpServers ?? common.extensions?.().mcp.servers ?? [],
+    isZcodeSettingsManaged: () => Boolean(latestPrepared?.zcodeSettingsPath),
     workspacePath: host.workspacePath(),
     restartRuntime: () => void restart(),
     loadActiveSessionId: () => state.get<string>(key('activeSessionId')),
@@ -138,6 +143,18 @@ export function createZcodeBackend(
         if (accountPatch) spawnEnv = accountPatch.env;
       } catch (error) {
         host.log(`准备 ZCode 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    latestPrepared = undefined;
+    if (host.prepareBackendLaunch) {
+      try {
+        latestPrepared = await host.prepareBackendLaunch(profile);
+        if (current !== generation) return;
+        if (latestPrepared.zcodeSettingsPath) {
+          spawnEnv = { ...spawnEnv, ZCODE_CLI_SETTINGS_FILE: latestPrepared.zcodeSettingsPath };
+        }
+      } catch (error) {
+        host.log(`准备 ZCode 扩展/MCP 配置失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
     const spawnArgs = [...located.scriptArgs, 'app-server', '--stdio'];

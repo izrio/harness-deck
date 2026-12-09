@@ -13,6 +13,11 @@ import type { EmbeddedBrowserManager } from './EmbeddedBrowserManager.ts';
 
 export const BUILTIN_BROWSER_MCP_ID = '__halo_browser__';
 export const BUILTIN_BROWSER_MCP_NAME = 'halo-browser';
+export const BUILTIN_BROWSER_MCP_INSTRUCTIONS =
+  'Controls the Halo built-in live browser visible in the IDE sidebar. ' +
+  'Whenever the user asks to view, inspect, test, screenshot, click, debug, or verify a web page or local dev server (such as localhost / 127.0.0.1), ' +
+  'prefer these halo-browser tools (browser_status, browser_navigate, browser_snapshot, browser_screenshot, browser_console, browser_evaluate, browser_click, browser_type) ' +
+  'over curl, headless browser scripts, or other browser tooling.';
 
 interface JsonRpcRequest {
   readonly jsonrpc?: string;
@@ -429,6 +434,7 @@ export class BrowserMcpServer {
               name: BUILTIN_BROWSER_MCP_NAME,
               version: this.options?.version ?? '1.0.0',
             },
+            instructions: BUILTIN_BROWSER_MCP_INSTRUCTIONS,
           },
         });
         return;

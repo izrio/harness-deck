@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { backendProtocolCapability } from '@harness-deck/shared';
 import { AcpController, type AcpLink } from '../src/acp/AcpController.ts';
 import { AcpSessionProjection } from '../src/acp/projection.ts';
@@ -617,6 +617,72 @@ describe('Antigravity 内置 ACP 底层', () => {
       );
     } finally {
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('AcpController 在 MCP 配置变更时自动重建空白草稿会话，MCP 未变时不重复新建', async () => {
+    let browserEnabled = false;
+    const newCalls: Array<{ mcpServers?: unknown[] }> = [];
+    const link: AcpLink = {
+      request: async <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
+        if (method === 'session/new') {
+          newCalls.push({ mcpServers: params?.mcpServers as unknown[] | undefined });
+          return { sessionId: `ses_draft_${newCalls.length}` } as T;
+        }
+        return {} as T;
+      },
+      notify: () => undefined,
+    };
+    const controller = new AcpController({
+      workspacePath: '/repo',
+      backendId: 'antigravity',
+      backendName: 'Antigravity',
+      post: () => undefined,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      renderDelayMs: 0,
+      mcpServers: () =>
+        browserEnabled
+          ? [
+              {
+                id: '__halo_browser__',
+                name: 'halo-browser',
+                transport: 'stdio',
+                command: process.execPath,
+                args: ['/tmp/browser-mcp-bridge.cjs'],
+                enabled: true,
+                agents: ['antigravity'],
+              },
+            ]
+          : [],
+    });
+    try {
+      controller.setLink(link, { protocolVersion: 1 });
+      await vi.waitFor(() => {
+        expect(newCalls).toHaveLength(1);
+      });
+      expect(newCalls[0]?.mcpServers).toEqual([]);
+
+      // MCP 未变化时调用 extensionsChanged 不重建草稿会话
+      controller.extensionsChanged();
+      await Promise.resolve();
+      expect(newCalls).toHaveLength(1);
+
+      // 开启 halo-browser 后，空白草稿会话自动重建并带上 halo-browser MCP
+      browserEnabled = true;
+      controller.extensionsChanged();
+      await vi.waitFor(() => {
+        expect(newCalls).toHaveLength(2);
+      });
+      expect(newCalls[1]?.mcpServers).toEqual([expect.objectContaining({ name: 'halo-browser' })]);
+    } finally {
+      controller.dispose();
     }
   });
 });

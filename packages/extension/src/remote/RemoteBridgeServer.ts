@@ -194,8 +194,8 @@ function renderMobileHtml(hostKind: HostIdeKind, locale: 'zh' | 'en'): string {
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" type="image/svg+xml" href="/icon-192.svg">
-<link rel="apple-touch-icon" href="/icon-192.svg">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="stylesheet" href="/index.css">
 <title>Halo</title>
 <script>
@@ -1149,7 +1149,7 @@ export class RemoteBridgeServer {
       return;
     }
     if (cleanRel === 'icon-192.svg') {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#18181b"/><path d="M18 20h28v6H18zm0 10h20v6H18zm0 10h28v6H18z" fill="#3b82f6"/></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none"><rect x="1" y="1" width="126" height="126" rx="29" fill="#0F1F4E"/><ellipse cx="64" cy="64" rx="45" ry="30" transform="rotate(-38 64 64)" stroke="#DCE8FF" stroke-width="10"/><ellipse cx="64" cy="64" rx="27" ry="18" transform="rotate(-38 64 64)" stroke="#60C8FF" stroke-width="2.6"/><path d="M64 49L67.6 60.4L79 64L67.6 67.6L64 79L60.4 67.6L49 64L60.4 60.4Z" fill="#FFFFFF"/></svg>`;
       res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=3600' });
       res.end(isHead ? undefined : svg);
       return;

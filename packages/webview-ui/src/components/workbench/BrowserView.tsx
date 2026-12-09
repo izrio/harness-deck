@@ -18,6 +18,7 @@ import {
 } from 'react';
 import type { BrowserDomElement, BrowserViewportPreset } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
+import emptyBrowserIllustration from '../../assets/illustrations/empty-browser.jpg?inline';
 import {
   ContextMenu,
   ContextMenuContent,
@@ -53,7 +54,6 @@ import {
   ColumnsIcon,
   CopyIcon,
   ExternalLinkIcon,
-  GlobeIcon,
   InspectIcon,
   MonitorIcon,
   PlayIcon,
@@ -1238,8 +1238,17 @@ export default function BrowserView() {
               )
             ) : (
               <div className="flex w-full max-w-xs flex-col items-center gap-3.5 px-5 py-8 text-center">
-                <div className="flex size-10 items-center justify-center rounded-xl border border-line/60 bg-surface text-ink-2 shadow-hairline">
-                  <GlobeIcon className="size-5" />
+                <div
+                  className="relative w-44 max-w-full overflow-hidden rounded-2xl border border-line/70 shadow-raised"
+                  aria-hidden="true"
+                >
+                  <img
+                    src={emptyBrowserIllustration}
+                    alt=""
+                    draggable={false}
+                    className="block aspect-video w-full select-none object-cover"
+                  />
+                  <div className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/12" />
                 </div>
 
                 <h3 className="m-0 text-body font-medium text-ink">{t('wb.browser.emptyTitle')}</h3>

@@ -216,6 +216,14 @@ export function createClaudeBackend(
         launchEnv = { ...launchEnv, CLAUDE_CODE_EFFORT_LEVEL: spawnParams.effort };
       }
 
+      if (host.prepareBackendLaunch) {
+        try {
+          prepared = await host.prepareBackendLaunch(profile);
+        } catch (error) {
+          host.log(`刷新 Claude Code 的 Skills/MCP 挂载失败（沿用上次配置）：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
       const extraArgs = [...(prepared?.extraArgs ?? []), ...providerExtraArgs];
       const conn = new ClaudeConnection({
         command: resolvedCmd,

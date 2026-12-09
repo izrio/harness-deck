@@ -12,10 +12,10 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { NodeEnvBanner } from './agents/NodeEnvBanner.tsx';
 import { BackendCard } from './agents/BackendCard.tsx';
-import { SettingsSection } from './SettingsSection.tsx';
 
 interface AgentFormState {
   readonly isNew: boolean;
@@ -81,8 +81,17 @@ export function AgentSettings() {
   const [registryOpen, setRegistryOpen] = useState(false);
   const [registryUrl, setRegistryUrl] = useState('');
   const [registryLoading, setRegistryLoading] = useState(false);
+  const [filter, setFilter] = useState<'all' | 'installed' | 'missing'>('all');
 
   const registry = backends.registry;
+  const installedCount = backends.items.filter((b) => b.available === true).length;
+  const missingCount = backends.items.filter((b) => b.available === false).length;
+  const filteredBackends = backends.items.filter((b) => {
+    if (filter === 'installed') return b.available === true;
+    if (filter === 'missing') return b.available === false;
+    return true;
+  });
+  const nodeEnvMissing = Boolean(nodeEnv?.checked && (!nodeEnv.hasNode || !nodeEnv.hasNpm));
 
   useEffect(() => {
     if (registryLoading && registry?.fetchedAt) setRegistryLoading(false);
@@ -168,40 +177,70 @@ export function AgentSettings() {
   };
 
   return (
-    <div className="flex flex-col gap-6">
-      <div data-testid="settings-runtime-env">
-        <NodeEnvBanner nodeEnv={nodeEnv} onRefresh={refreshAll} />
+    <div className="flex flex-col gap-5" data-testid="settings-backends">
+      {/* 统一页头：标题 + 外部操作 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
+        <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
+          {t('settings.backends')}
+        </h2>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="text-ink-2 hover:text-ink"
+            data-testid="agent-registry-btn"
+            onClick={() => {
+              setRegistryUrl(backends.registryUrl ?? '');
+              setRegistryOpen(true);
+            }}
+          >
+            <GlobeIcon className="size-3.5" />
+            <span>{t('settings.agents.registry')}</span>
+          </Button>
+          <Button type="button" variant="secondary" size="sm" data-testid="agent-add-btn" onClick={openAdd}>
+            <PlusIcon className="size-3.5" />
+            <span>{t('settings.agents.add')}</span>
+          </Button>
+        </div>
       </div>
 
-      <SettingsSection
-        title={t('settings.backends')}
-        testId="settings-backends"
-        surface="plain"
-        actions={
-          <>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-ink-2 hover:text-ink"
-              data-testid="agent-registry-btn"
-              onClick={() => {
-                setRegistryUrl(backends.registryUrl ?? '');
-                setRegistryOpen(true);
-              }}
-            >
-              <GlobeIcon className="size-3.5" />
-              <span>{t('settings.agents.registry')}</span>
-            </Button>
-            <Button type="button" variant="secondary" size="sm" data-testid="agent-add-btn" onClick={openAdd}>
-              <PlusIcon className="size-3.5" />
-              <span>{t('settings.agents.add')}</span>
-            </Button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          {backends.items.map((backend) => {
+      {/* 次级栏：分段筛选 + 右侧轻量 Node/npm 状态 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs value={filter} onValueChange={(v) => setFilter(v as 'all' | 'installed' | 'missing')}>
+          <TabsList className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80" data-testid="agent-filter-tabs">
+            <TabsTrigger value="all" className="gap-1.5 px-2.5 text-caption" data-testid="agent-filter-all">
+              <span>{t('settings.agents.filterAll')}</span>
+              <span className="font-mono text-[11px] opacity-70 tabular-nums">{backends.items.length}</span>
+            </TabsTrigger>
+            <TabsTrigger value="installed" className="gap-1.5 px-2.5 text-caption" data-testid="agent-filter-installed">
+              <span>{t('settings.agents.filterInstalled')}</span>
+              <span className="font-mono text-[11px] opacity-70 tabular-nums">{installedCount}</span>
+            </TabsTrigger>
+            <TabsTrigger value="missing" className="gap-1.5 px-2.5 text-caption" data-testid="agent-filter-missing">
+              <span>{t('settings.agents.filterMissing')}</span>
+              <span className="font-mono text-[11px] opacity-70 tabular-nums">{missingCount}</span>
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        {!nodeEnvMissing ? (
+          <div data-testid="settings-runtime-env" className="min-w-0">
+            <NodeEnvBanner nodeEnv={nodeEnv} onRefresh={refreshAll} variant="inline" />
+          </div>
+        ) : null}
+      </div>
+
+      {nodeEnvMissing ? (
+        <div data-testid="settings-runtime-env">
+          <NodeEnvBanner nodeEnv={nodeEnv} onRefresh={refreshAll} />
+        </div>
+      ) : null}
+
+      {/* 双列 Bento 网格（窄侧边栏自动回退单列） */}
+      {filteredBackends.length > 0 ? (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="agent-bento-grid">
+          {filteredBackends.map((backend) => {
             const channel = accounts.channels[backend.id] ?? backend.activeChannel;
             const boundProvider =
               channel?.mode === 'provider'
@@ -228,14 +267,17 @@ export function AgentSettings() {
                 active={backend.id === backends.active}
                 isDefault={backend.id === (backends.defaultBackend ?? backends.active)}
                 nodeEnv={nodeEnv}
-                {...(boundProvider ? { boundProvider } : {})}
                 {...(activeAccount ? { activeAccount } : {})}
                 onEdit={() => openEdit(backend)}
               />
             );
           })}
         </div>
-      </SettingsSection>
+      ) : (
+        <div className="rounded-2xl border border-dashed border-line/80 bg-field/35 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/35">
+          {t('settings.agents.filterEmpty')}
+        </div>
+      )}
 
       <Dialog open={Boolean(form)} onOpenChange={(open) => !open && closeForm()}>
         {form ? (

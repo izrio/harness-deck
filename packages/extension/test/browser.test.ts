@@ -240,7 +240,9 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
 
     const init = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
     expect(BUILTIN_BROWSER_MCP_NAME).toBe('halo-browser');
-    expect((init.result as { serverInfo: { name: string } }).serverInfo.name).toBe(BUILTIN_BROWSER_MCP_NAME);
+    const initResult = init.result as { serverInfo: { name: string }; instructions?: string };
+    expect(initResult.serverInfo.name).toBe(BUILTIN_BROWSER_MCP_NAME);
+    expect(initResult.instructions).toContain('halo-browser');
 
     const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const tools = (list.result as { tools: { name: string }[] }).tools.map((t) => t.name);

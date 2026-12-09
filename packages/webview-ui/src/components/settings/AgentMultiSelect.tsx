@@ -20,7 +20,7 @@ export interface AgentMultiSelectProps {
   readonly agents: readonly AgentMultiSelectOption[];
   readonly value: readonly string[];
   readonly onChange: (nextIds: string[]) => void;
-  readonly variant?: 'icon' | 'pill';
+  readonly variant?: 'icon' | 'minimal' | 'pill';
   readonly allowEmpty?: boolean;
   readonly ariaLabel?: string;
   readonly testId?: string;
@@ -108,10 +108,12 @@ export function AgentMultiSelect({
     );
   }
 
+  const isMinimal = variant === 'minimal';
+
   return (
     <TooltipProvider delayDuration={150}>
       <div
-        className={cn('flex flex-wrap items-center gap-1', className)}
+        className={cn('flex flex-wrap items-center', isMinimal ? 'gap-1.5' : 'gap-1', className)}
         role="group"
         aria-label={ariaLabel}
         data-testid={testId}
@@ -134,8 +136,12 @@ export function AgentMultiSelect({
                 disabled
                   ? 'cursor-not-allowed opacity-25 grayscale'
                   : selected
-                    ? 'cursor-pointer bg-accent-tint ring-1 ring-inset ring-brand/25'
-                    : 'cursor-pointer opacity-40 grayscale hover:bg-canvas/75 hover:opacity-90 hover:grayscale-0 dark:hover:bg-page/50',
+                    ? isMinimal
+                      ? 'cursor-pointer hover:bg-hover/70'
+                      : 'cursor-pointer bg-accent-tint ring-1 ring-inset ring-brand/25'
+                    : isMinimal
+                      ? 'cursor-pointer opacity-30 grayscale hover:bg-hover/55 hover:opacity-85 hover:grayscale-0'
+                      : 'cursor-pointer opacity-40 grayscale hover:bg-canvas/75 hover:opacity-90 hover:grayscale-0 dark:hover:bg-page/50',
               )}
             >
               <BackendLogo backend={agent} size="sm" />

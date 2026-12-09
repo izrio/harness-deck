@@ -187,7 +187,9 @@ export class AcpController implements ChatBackendController {
   private activeId: string | undefined;
   /** 新对话：已经建好但还没发过消息的会话。 */
   private draftId: string | undefined;
+  private draftMcpSignature: string | undefined;
   private creatingDraft: Promise<string | undefined> | undefined;
+  private pendingDraftRefresh = false;
   /** 新建会话草稿尚未就绪前用户手动选择的权限模式，避免被默认 auto 逻辑覆盖。 */
   private pendingDraftMode: string | undefined;
   /** 回复进行中用户切换的权限模式，延后到下一轮发送前生效。 */
@@ -287,7 +289,9 @@ export class AcpController implements ChatBackendController {
     this.projections.clear();
     this.loading.clear();
     this.draftId = undefined;
+    this.draftMcpSignature = undefined;
     this.creatingDraft = undefined;
+    this.pendingDraftRefresh = false;
     this.bound = undefined;
     this.cachedConfigOptions = [];
     this.cachedCommands = [];
@@ -463,6 +467,7 @@ export class AcpController implements ChatBackendController {
 
     this.activeId = sessionId;
     this.draftId = undefined;
+    this.draftMcpSignature = undefined;
     this.options.saveActiveSessionId(sessionId);
     this.tabs.setCurrentSession(sessionId);
     if (req.title?.trim()) {
@@ -562,6 +567,16 @@ export class AcpController implements ChatBackendController {
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
+    if (this.creatingDraft) {
+      this.pendingDraftRefresh = true;
+    } else if (this.draftId && this.draftMcpSignature !== undefined) {
+      const nextSig = this.currentMcpSignature();
+      if (nextSig !== this.draftMcpSignature) {
+        this.draftId = undefined;
+        this.draftMcpSignature = undefined;
+        if (this.link && this.activeId === undefined) void this.ensureDraft();
+      }
+    }
     void this.refreshWorkspaceSkills();
     this.scheduleRender();
   }
@@ -576,6 +591,7 @@ export class AcpController implements ChatBackendController {
     this.stored = [...(this.options.loadSessions() ?? [])];
     this.creatingDraft = undefined;
     this.draftId = undefined;
+    this.draftMcpSignature = undefined;
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
     void this.refreshWorkspaceSkills();
@@ -847,6 +863,11 @@ export class AcpController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  private currentMcpSignature(): string {
+    const rawServers = this.options.mcpServers?.() ?? [];
+    return JSON.stringify(toAcpMcpServers(rawServers, this.init?.agentCapabilities?.mcpCapabilities));
+  }
+
   /** 构造传给 ACP `session/new` 与 `session/load` 的公共参数（包含 MCP 服务器与技能挂载目录）。 */
   private sessionLaunchParams(stdioOnly = false): { readonly params: Record<string, unknown>; readonly hasRemoteMcp: boolean } {
     const rawServers = this.options.mcpServers?.() ?? [];
@@ -941,6 +962,8 @@ export class AcpController implements ChatBackendController {
     if (this.creatingDraft) return this.creatingDraft;
     const link = this.link;
     if (!link) return Promise.resolve(undefined);
+    const mcpSig = this.currentMcpSignature();
+    let needsRefresh = false;
     this.creatingDraft = this.newSession(link, { cacheDefaults: false })
       .then(
         async (id) => {
@@ -948,7 +971,12 @@ export class AcpController implements ChatBackendController {
           await this.applyPreferredModel(id, true);
           await this.applyDefaultMode(id, true);
           if (this.link === link) {
+            if (this.pendingDraftRefresh && this.currentMcpSignature() !== mcpSig) {
+              needsRefresh = true;
+              return undefined;
+            }
             this.draftId = id;
+            this.draftMcpSignature = mcpSig;
             const projection = this.projections.get(id);
             if (projection) this.cacheProjectionDefaults(projection);
           }
@@ -962,6 +990,10 @@ export class AcpController implements ChatBackendController {
       )
       .finally(() => {
         this.creatingDraft = undefined;
+        this.pendingDraftRefresh = false;
+        if (needsRefresh && this.link === link && this.activeId === undefined) {
+          void this.ensureDraft();
+        }
         this.scheduleRender();
       });
     return this.creatingDraft;
@@ -1137,6 +1169,7 @@ export class AcpController implements ChatBackendController {
       // 草稿会话收到第一条消息：成为正式会话，标签记住它
       this.activeId = sessionId;
       this.draftId = undefined;
+      this.draftMcpSignature = undefined;
       this.options.saveActiveSessionId(sessionId);
       this.tabs.setCurrentSession(sessionId);
       this.remember(sessionId, prompt || t('acp.image'));

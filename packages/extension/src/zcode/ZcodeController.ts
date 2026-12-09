@@ -37,7 +37,7 @@ import {
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
 import { getLocale, t } from '../i18n.ts';
-import { mcpServersForBackend, toAcpMcpServers } from '../extensions/mcpService.ts';
+import { mcpServersForBackend, toZcodeMcpServers, type ZcodeMcpServerWire } from '../extensions/mcpService.ts';
 import {
   discoverWorkspaceSkillsForBackend,
   formatSkillsPromptCatalog,
@@ -88,6 +88,8 @@ export interface ZcodeControllerOptions extends ControllerHostOptions {
   readonly signInHint?: string;
   readonly boundProvider?: () => ProviderConfig | undefined;
   readonly onProviderModelSelected?: (providerId: string, model: string, sessionId?: string) => void;
+  /** 是否已通过隔离 `ZCODE_CLI_SETTINGS_FILE` 注入 Halo MCP 与浏览器配置。 */
+  readonly isZcodeSettingsManaged?: () => boolean;
 }
 
 interface QueuedPrompt {
@@ -140,6 +142,9 @@ export class ZcodeController implements ChatBackendController {
   private catalogSeq = 0;
   private workspaceSkillsSeq = 0;
   private readonly skillCatalogInjected = new Set<string>();
+  private settingsMcpProbe:
+    | { readonly link: ZcodeLink; readonly workspacePath: string; readonly promise: Promise<ReadonlySet<string> | undefined> }
+    | undefined;
   private readonly editorContext: EditorContext;
   private readonly tabs: TabsModel;
   private readonly interactions: ZcodeInteractionManager;
@@ -189,6 +194,7 @@ export class ZcodeController implements ChatBackendController {
 
   setLink(link: ZcodeLink | undefined): void {
     this.link = link;
+    this.settingsMcpProbe = undefined;
     this.connection = link ? 'connected' : 'idle';
     this.options.post({ type: 'connection', payload: this.connection });
     this.projections.clear();
@@ -439,6 +445,7 @@ export class ZcodeController implements ChatBackendController {
   }
 
   extensionsChanged(): void {
+    this.settingsMcpProbe = undefined;
     if (this.options.extensions) {
       this.options.post({ type: 'extensions', payload: this.options.extensions() });
     }
@@ -450,6 +457,7 @@ export class ZcodeController implements ChatBackendController {
     if (path === this.workspacePath) return;
     // 切换项目不影响其他标签正在运行的会话：保留其投影、订阅与待审批交互
     this.workspacePath = path;
+    this.settingsMcpProbe = undefined;
     this.agentCommands = [];
     this.workspaceSkills = [];
     this.editorContext.clearPinned();
@@ -651,17 +659,66 @@ export class ZcodeController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  private probeLoadedSettingsMcpNames(link: ZcodeLink): Promise<ReadonlySet<string> | undefined> {
+    if (
+      this.settingsMcpProbe &&
+      this.settingsMcpProbe.link === link &&
+      this.settingsMcpProbe.workspacePath === this.workspacePath
+    ) {
+      return this.settingsMcpProbe.promise;
+    }
+    const workspacePath = this.workspacePath;
+    const promise = link
+      .request<{ statuses?: Record<string, unknown> }>(
+        'mcp/list',
+        { workspace: { workspacePath, workspaceKey: workspacePath }, mode: 'status' },
+        5_000,
+      )
+      .then((res) => {
+        if (res && typeof res === 'object' && res.statuses && typeof res.statuses === 'object') {
+          return new Set(Object.keys(res.statuses));
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+    this.settingsMcpProbe = { link, workspacePath, promise };
+    return promise;
+  }
+
+  private syncSessionMcpServers(): ZcodeMcpServerWire[] | undefined {
+    const activeMcp = mcpServersForBackend(
+      this.options.runtimeMcpServers?.() ?? this.options.extensions?.().mcp.servers ?? [],
+      'zcode',
+    );
+    if (activeMcp.length === 0) return undefined;
+    const wire = toZcodeMcpServers(activeMcp);
+    return wire.length > 0 ? wire : undefined;
+  }
+
   private async resumeSessionWithRetry(
     link: ZcodeLink,
     sessionId: string,
   ): Promise<{ readonly resumed: Record<string, unknown> | null; readonly error?: unknown }> {
+    let mcpServers = this.syncSessionMcpServers();
+    if (mcpServers && this.options.isZcodeSettingsManaged?.()) {
+      const loadedNames = await this.probeLoadedSettingsMcpNames(link);
+      if (this.link !== link) return { resumed: null };
+      if (loadedNames && mcpServers.every((srv) => loadedNames.has(srv.name))) {
+        // ZCode 已通过隔离 ZCODE_CLI_SETTINGS_FILE 加载全部 Halo MCP，避免用 session 级 mcpServers 覆盖用户或项目自定义 MCP
+        mcpServers = undefined;
+      }
+    }
+    let includeMcp = Boolean(mcpServers && mcpServers.length > 0);
     let lastError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (this.link !== link) return { resumed: null };
       try {
         const resumed = await link.request<Record<string, unknown> | null>(
           'session/resume',
-          { sessionId },
+          {
+            sessionId,
+            ...(includeMcp && mcpServers ? { mcpServers } : {}),
+          },
           OPEN_SESSION_TIMEOUT_MS,
         );
         return { resumed };
@@ -671,6 +728,11 @@ export class ZcodeController implements ChatBackendController {
         }
         if (isMethodNotFoundError(error)) {
           return { resumed: null };
+        }
+        if (includeMcp && isInvalidMcpParamsError(error)) {
+          includeMcp = false;
+          attempt -= 1;
+          continue;
         }
         lastError = error;
         if (attempt === 0 && isTransientResumeError(error)) {
@@ -731,12 +793,17 @@ export class ZcodeController implements ChatBackendController {
 
   private async createBackendSession(link: ZcodeLink): Promise<string | undefined> {
     try {
-      const mcpServers = toAcpMcpServers(
-        mcpServersForBackend(this.options.runtimeMcpServers?.() ?? this.options.extensions?.().mcp.servers ?? [], 'zcode'),
-      );
+      let mcpServers = this.syncSessionMcpServers();
+      if (mcpServers && this.options.isZcodeSettingsManaged?.()) {
+        const loadedNames = await this.probeLoadedSettingsMcpNames(link);
+        if (this.link !== link) return undefined;
+        if (loadedNames && mcpServers.every((srv) => loadedNames.has(srv.name))) {
+          mcpServers = undefined;
+        }
+      }
       const created = await link.request<Record<string, unknown> | null>('session/create', {
         workspace: { workspacePath: this.workspacePath, workspaceKey: this.workspacePath },
-        ...(mcpServers.length > 0 ? { mcpServers } : {}),
+        ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
       });
       const sessionId = extractZcodeSessionId(created);
       if (!sessionId) throw new Error('missing sessionId in session/create');
@@ -1571,6 +1638,10 @@ function isSessionEvictedError(error: unknown): boolean {
 
 function isMethodNotFoundError(error: unknown): boolean {
   return error instanceof ZcodeError && error.code === -32601;
+}
+
+function isInvalidMcpParamsError(error: unknown): boolean {
+  return error instanceof ZcodeError && error.code === -32602 && /mcpServers|unrecognized key/iu.test(error.message);
 }
 
 function isSessionNotFoundError(error: unknown): boolean {

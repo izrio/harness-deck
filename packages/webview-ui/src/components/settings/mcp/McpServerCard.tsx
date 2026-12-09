@@ -57,10 +57,10 @@ export function McpServerCard({
   const summary = serverSummary(server);
   const isRemote = server.transport !== 'stdio';
 
-  const metaParts: string[] = [server.transport.toUpperCase()];
-  if (server.importedFrom) metaParts.push(t('settings.mcp.importedFrom', server.importedFrom));
-  if (envCount > 0) metaParts.push(t('settings.mcp.envCount', envCount));
-  if (headerCount > 0) metaParts.push(t('settings.mcp.headerCount', headerCount));
+  const secondaryMeta: string[] = [];
+  if (server.importedFrom) secondaryMeta.push(t('settings.mcp.importedFrom', server.importedFrom));
+  if (envCount > 0) secondaryMeta.push(t('settings.mcp.envCount', envCount));
+  if (headerCount > 0) secondaryMeta.push(t('settings.mcp.headerCount', headerCount));
 
   const isConnecting = status?.status === 'connecting';
   const effectiveStatus =
@@ -86,6 +86,7 @@ export function McpServerCard({
         return {
           dotCls: 'bg-green',
           textCls: 'text-green',
+          pillCls: 'bg-green-tint/55 ring-green/25',
           label: t('settings.mcp.status.connected'),
           title:
             status?.latencyMs !== undefined
@@ -96,6 +97,7 @@ export function McpServerCard({
         return {
           dotCls: '',
           textCls: 'text-accent-ink',
+          pillCls: 'bg-accent-tint/70 ring-brand/25',
           label: t('settings.mcp.status.connecting'),
           title: t('settings.mcp.status.connecting'),
         };
@@ -103,6 +105,7 @@ export function McpServerCard({
         return {
           dotCls: 'bg-red',
           textCls: 'text-red',
+          pillCls: 'bg-red-tint/60 ring-red/25',
           label: t('settings.mcp.status.error'),
           title: status?.error || t('settings.mcp.status.error'),
         };
@@ -110,6 +113,7 @@ export function McpServerCard({
         return {
           dotCls: 'bg-ink-4',
           textCls: 'text-ink-3',
+          pillCls: 'bg-canvas/75 ring-line/55 dark:bg-page/55',
           label: t('settings.mcp.status.disabled'),
           title: t('settings.mcp.status.disabled'),
         };
@@ -117,6 +121,7 @@ export function McpServerCard({
         return {
           dotCls: 'bg-ink-4',
           textCls: 'text-ink-3',
+          pillCls: 'bg-canvas/75 ring-line/55 dark:bg-page/55',
           label: t('settings.mcp.status.idle'),
           title: t('settings.mcp.status.idle'),
         };
@@ -134,148 +139,184 @@ export function McpServerCard({
   return (
     <Card
       className={cn(
-        'gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none transition-opacity dark:bg-surface/65',
-        server.enabled ? '' : 'opacity-65',
+        'flex flex-col justify-between gap-3 rounded-2xl border p-4 shadow-none transition-colors duration-150',
+        !server.enabled
+          ? 'border-dashed border-line/60 bg-field/30 opacity-65 dark:bg-surface/35'
+          : effectiveStatus === 'error'
+            ? 'border-red/35 bg-field/60 dark:bg-surface/70'
+            : effectiveStatus === 'connected'
+              ? 'border-green/30 bg-field/60 hover:border-green/45 dark:bg-surface/70 dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]'
+              : 'border-line/75 bg-field/55 hover:border-line-strong hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]',
       )}
       data-testid={`mcp-server-${server.id}`}
     >
-      <div className="flex items-start justify-between gap-3 px-4 py-3.5">
-        <div className="flex min-w-0 flex-1 items-start gap-2.5">
-          <div
-            className={cn(
-              'mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl',
-              isRemote
-                ? 'bg-accent-tint/70 text-accent-ink'
-                : 'bg-canvas/85 text-ink-2 dark:bg-page/55',
-            )}
-            aria-hidden="true"
-          >
-            {isRemote ? <GlobeIcon className="size-3.5" /> : <TerminalIcon className="size-3.5" />}
-          </div>
-
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="truncate font-mono text-body font-semibold text-ink">
-                {server.name}
-              </span>
-              <span
-                data-testid={`mcp-status-${server.id}`}
-                data-status={effectiveStatus}
-                title={statusMeta.title}
-                className={cn(
-                  'inline-flex shrink-0 items-center gap-1.5 rounded-full bg-canvas/80 px-2 py-0.5 text-caption leading-none font-medium dark:bg-page/55',
-                  statusMeta.textCls,
-                )}
-              >
-                {isConnecting ? (
-                  <SpinnerIcon className="size-2.5 shrink-0" />
-                ) : (
-                  <span className={cn('size-1.5 shrink-0 rounded-full', statusMeta.dotCls)} aria-hidden="true" />
-                )}
-                <span>{statusMeta.label}</span>
-                {effectiveStatus === 'connected' && status?.latencyMs !== undefined ? (
-                  <span className="font-mono text-micro text-ink-3 tabular-nums">
-                    {status.latencyMs}ms
-                  </span>
-                ) : null}
-              </span>
-              <span className="truncate font-mono text-caption text-ink-3">
-                {metaParts.join(' · ')}
-              </span>
+      <div className="flex flex-col gap-2.5">
+        {/* 卡片顶部：协议图标 + 服务器名/连接状态 + 刷新/开关/菜单 */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <div
+              className={cn(
+                'flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
+                isRemote
+                  ? 'bg-accent-tint/70 text-accent-ink ring-brand/25'
+                  : 'bg-canvas/85 text-ink-2 ring-line/55 dark:bg-page/60',
+              )}
+              aria-hidden="true"
+            >
+              {isRemote ? <GlobeIcon className="size-3.5" /> : <TerminalIcon className="size-3.5" />}
             </div>
 
-            {summary ? (
-              <div
-                className="mt-0.5 truncate font-mono text-caption text-ink-3"
-                title={summary}
-              >
-                {summary}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                <span
+                  className={cn(
+                    'truncate font-mono text-body-sm leading-5 font-semibold',
+                    server.enabled ? 'text-ink' : 'text-ink-2',
+                  )}
+                  title={server.name}
+                >
+                  {server.name}
+                </span>
+                <span
+                  data-testid={`mcp-status-${server.id}`}
+                  data-status={effectiveStatus}
+                  title={statusMeta.title}
+                  className={cn(
+                    'inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-micro leading-none font-medium ring-1 ring-inset',
+                    statusMeta.pillCls,
+                    statusMeta.textCls,
+                  )}
+                >
+                  {isConnecting ? (
+                    <SpinnerIcon className="size-2.5 shrink-0" />
+                  ) : (
+                    <span className={cn('size-1.5 shrink-0 rounded-full', statusMeta.dotCls)} aria-hidden="true" />
+                  )}
+                  <span>{statusMeta.label}</span>
+                  {effectiveStatus === 'connected' && status?.latencyMs !== undefined ? (
+                    <span className="font-mono text-micro opacity-75 tabular-nums">
+                      {status.latencyMs}ms
+                    </span>
+                  ) : null}
+                </span>
               </div>
-            ) : null}
 
-            {effectiveStatus === 'error' && status?.error ? (
-              <div
-                data-testid={`mcp-error-${server.id}`}
-                className="mt-1.5 rounded-lg bg-red-tint/65 px-2.5 py-1.5 font-mono text-caption leading-relaxed break-all text-red"
-              >
-                {status.error}
-              </div>
-            ) : null}
+              {summary ? (
+                <div
+                  className="truncate font-mono text-caption leading-4 text-ink-3"
+                  title={summary}
+                >
+                  {summary}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              disabled={isConnecting}
+              data-testid={`probe-mcp-${server.id}`}
+              aria-label={t('settings.mcp.testConnection')}
+              title={t('settings.mcp.testConnection')}
+              onClick={() => onProbe(server.id)}
+              className="shrink-0 text-ink-3 hover:text-ink"
+            >
+              <RefreshIcon className={cn('size-3.5', isConnecting && 'spin')} />
+            </Button>
+            <Switch
+              size="default"
+              checked={server.enabled}
+              aria-label={server.name}
+              data-testid={`toggle-mcp-${server.id}`}
+              onCheckedChange={(checked) => toggleServerEnabled(server, checked)}
+            />
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="shrink-0 text-ink-3 hover:text-ink"
+                  data-testid={`mcp-actions-${server.id}`}
+                  aria-label={t('common.moreActions')}
+                  title={t('common.moreActions')}
+                >
+                  <MoreIcon className="size-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-40">
+                <DropdownMenuItem
+                  className="gap-2 text-body-sm"
+                  disabled={isConnecting}
+                  onSelect={() => onProbe(server.id)}
+                >
+                  <RefreshIcon className="size-3.5 text-ink-2" />
+                  <span>{t('settings.mcp.testConnection')}</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="gap-2 text-body-sm"
+                  data-testid={`edit-mcp-${server.id}`}
+                  onSelect={() => openEdit(server)}
+                >
+                  <PencilIcon className="size-3.5 text-ink-2" />
+                  <span>{t('common.edit')}</span>
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  variant="destructive"
+                  className="gap-2 text-body-sm"
+                  data-testid={`delete-mcp-${server.id}`}
+                  onSelect={() => deleteServer(server.id)}
+                >
+                  <TrashIcon className="size-3.5" />
+                  <span>{t('common.delete')}</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            disabled={isConnecting}
-            data-testid={`probe-mcp-${server.id}`}
-            aria-label={t('settings.mcp.testConnection')}
-            title={t('settings.mcp.testConnection')}
-            onClick={() => onProbe(server.id)}
-            className="shrink-0 text-ink-2 hover:text-ink"
+        {/* 轻量协议与来源元数据行 */}
+        <div className="flex flex-wrap items-center gap-1.5 text-micro">
+          <span
+            className={cn(
+              'inline-flex items-center rounded-md px-1.5 py-0.5 font-mono uppercase ring-1 ring-inset',
+              isRemote
+                ? 'bg-accent-tint font-medium text-accent-ink ring-brand/30'
+                : 'bg-canvas/80 text-ink-3 ring-line/55 dark:bg-page/60',
+            )}
           >
-            <RefreshIcon className={cn('size-3.5', isConnecting && 'spin')} />
-          </Button>
-          <Switch
-            size="default"
-            checked={server.enabled}
-            aria-label={server.name}
-            data-testid={`toggle-mcp-${server.id}`}
-            onCheckedChange={(checked) => toggleServerEnabled(server, checked)}
-          />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="shrink-0 text-ink-2 hover:text-ink"
-                data-testid={`mcp-actions-${server.id}`}
-                aria-label={t('common.moreActions')}
-                title={t('common.moreActions')}
-              >
-                <MoreIcon className="size-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-40">
-              <DropdownMenuItem
-                className="gap-2 text-body-sm"
-                disabled={isConnecting}
-                onSelect={() => onProbe(server.id)}
-              >
-                <RefreshIcon className="size-3.5 text-ink-2" />
-                <span>{t('settings.mcp.testConnection')}</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                className="gap-2 text-body-sm"
-                data-testid={`edit-mcp-${server.id}`}
-                onSelect={() => openEdit(server)}
-              >
-                <PencilIcon className="size-3.5 text-ink-2" />
-                <span>{t('common.edit')}</span>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                variant="destructive"
-                className="gap-2 text-body-sm"
-                data-testid={`delete-mcp-${server.id}`}
-                onSelect={() => deleteServer(server.id)}
-              >
-                <TrashIcon className="size-3.5" />
-                <span>{t('common.delete')}</span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+            {server.transport}
+          </span>
+          {secondaryMeta.map((item) => (
+            <span
+              key={item}
+              className="inline-flex items-center rounded-md bg-canvas/80 px-1.5 py-0.5 text-ink-3 ring-1 ring-inset ring-line/50 dark:bg-page/60"
+            >
+              {item}
+            </span>
+          ))}
         </div>
+
+        {effectiveStatus === 'error' && status?.error ? (
+          <div
+            data-testid={`mcp-error-${server.id}`}
+            className="rounded-xl bg-red-tint/60 px-2.5 py-1.5 font-mono text-caption leading-relaxed break-all text-red ring-1 ring-inset ring-red/20"
+          >
+            {status.error}
+          </div>
+        ) : null}
       </div>
 
-      <div className="mx-4 flex flex-wrap items-center justify-between gap-2 border-t border-line/55 py-3">
+      {/* 底部极细分割脚栏：去噪浮动 Agent 图标行 + 查看工具切换 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/50 pt-2.5">
         <AgentMultiSelect
           agents={agents}
           value={server.agents}
-          variant="icon"
+          variant="minimal"
           ariaLabel={t('settings.mcp.agentsLabel')}
           testIdPrefix={`mcp-agent-${server.id}`}
           emptyHint={t('settings.mcp.noAgentsSelected')}
@@ -289,7 +330,7 @@ export function McpServerCard({
           data-testid={`mcp-tools-toggle-${server.id}`}
           aria-expanded={toolsOpen}
           onClick={handleToggleTools}
-          className="shrink-0 gap-1 text-caption text-ink-2 hover:text-ink"
+          className="-mr-1.5 shrink-0 gap-1 text-caption text-ink-3 hover:text-ink"
         >
           <ToolIcon className="size-3 shrink-0" />
           <span className="tabular-nums">
@@ -308,7 +349,7 @@ export function McpServerCard({
       {toolsOpen ? (
         <div
           data-testid={`mcp-tools-panel-${server.id}`}
-          className="mx-4 mb-3.5 overflow-hidden rounded-xl bg-canvas/70 dark:bg-page/50"
+          className="overflow-hidden rounded-xl border border-line/55 bg-canvas/75 dark:bg-page/55"
         >
           {isConnecting && tools.length === 0 ? (
             <div className="flex items-center justify-center gap-2 px-3 py-4 text-body-sm text-ink-3">

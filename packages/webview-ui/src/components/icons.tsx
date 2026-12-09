@@ -164,6 +164,7 @@ import vscodeKotlinIcon from '@iconify-icons/vscode-icons/file-type-kotlin';
 import vscodeLessIcon from '@iconify-icons/vscode-icons/file-type-less';
 import vscodeLicenseIcon from '@iconify-icons/vscode-icons/file-type-license';
 import vscodeMarkdownIcon from '@iconify-icons/vscode-icons/file-type-markdown';
+import vscodeNodeIcon from '@iconify-icons/vscode-icons/file-type-node';
 import vscodeNpmIcon from '@iconify-icons/vscode-icons/file-type-npm';
 import vscodePdfIcon from '@iconify-icons/vscode-icons/file-type-pdf2';
 import vscodePhpIcon from '@iconify-icons/vscode-icons/file-type-php';
@@ -380,6 +381,8 @@ export const CornerDownLeftIcon = createIcon(cornerDownLeftIcon);
 export const RegexIcon = createIcon(regexIcon);
 export const VscodeFolderIcon = createIcon(vscodeDefaultFolderIcon);
 export const VscodeFolderOpenIcon = createIcon(vscodeDefaultFolderOpenedIcon);
+export const NodeJsIcon = createIcon(vscodeNodeIcon);
+export const NpmIcon = createIcon(vscodeNpmIcon);
 
 export type FileIconKind =
   | 'typescript'

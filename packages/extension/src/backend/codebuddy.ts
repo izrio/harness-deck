@@ -242,6 +242,14 @@ export function createCodebuddyBackend(
         }
       }
 
+      if (host.prepareBackendLaunch) {
+        try {
+          prepared = await host.prepareBackendLaunch(profile);
+        } catch (error) {
+          host.log(`刷新 CodeBuddy 的 Skills/MCP 挂载失败（沿用上次配置）：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
       const extraArgs = [...(prepared?.extraArgs ?? [])];
       const conn = new CodebuddyConnection({
         command: resolvedCmd,

@@ -1,10 +1,14 @@
+import { execFile } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HostToWebview, Item } from '@harness-deck/shared';
 import { npmPackageFor, PI_PROFILE } from '../src/backend/profiles.ts';
-import { prepareBackendLaunch } from '../src/extensions/mcpService.ts';
+import { buildBuiltinBrowserMcpConfig, BUILTIN_BROWSER_MCP_NAME } from '../src/browser/BrowserMcpServer.ts';
+import { buildPiMcpExtensionJs, prepareBackendLaunch } from '../src/extensions/mcpService.ts';
 import { UnattendedRunner } from '../src/hub/UnattendedRunner.ts';
 import { setLocale } from '../src/i18n.ts';
 import { type PiLink } from '../src/pi/connection.ts';
@@ -414,5 +418,86 @@ rl.on('line', (line) => {
     expect(restartCount).toBe(1);
 
     controller.dispose();
+  });
+
+  it('prepareBackendLaunch 为 Pi 生成会话级 --extension MCP 注册脚本（halo-browser 为 direct 模式，跳过 sse 并清理旧文件）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hd-pi-mcp-ext-'));
+    tempDirs.push(dir);
+    const browserMcp = buildBuiltinBrowserMcpConfig({
+      mcpUrl: 'http://127.0.0.1:43222/mcp',
+      token: 'pi-browser-token',
+      bridgeScriptPath: join(dir, 'runtime', 'browser-mcp-bridge.cjs'),
+      nodeCommand: process.execPath,
+      agents: ['pi'],
+    });
+    const prepared = await prepareBackendLaunch({
+      storageRoot: dir,
+      profile: PI_PROFILE,
+      skills: [],
+      mcpServers: [
+        browserMcp,
+        {
+          id: 'docs',
+          name: 'remote docs',
+          transport: 'http',
+          url: 'http://127.0.0.1:8788/mcp',
+          headers: { Authorization: 'Bearer x' },
+          enabled: true,
+          agents: ['pi'],
+        },
+        {
+          id: 'legacy-sse',
+          name: 'legacy-sse',
+          transport: 'sse',
+          url: 'http://127.0.0.1:8789/sse',
+          enabled: true,
+          agents: ['pi'],
+        },
+      ],
+    });
+    expect(prepared.extraArgs[0]).toBe('--extension');
+    const extPath = prepared.extraArgs[1]!;
+    expect(extPath).toBe(join(dir, 'runtime', 'pi.mcp.extension.mjs'));
+
+    // 用原生 Node ESM 加载生成的扩展脚本，验证其调用 pi.registerMcpServer 并正确处理 direct exposure 与名称清洗
+    const execFileAsync = promisify(execFile);
+    const { stdout } = await execFileAsync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `const mod = await import(${JSON.stringify(pathToFileURL(extPath).href)});
+       const registered = [];
+       mod.default({ registerMcpServer: (name, config) => registered.push({ name, config }) });
+       console.log(JSON.stringify(registered));`,
+    ]);
+    const registered = JSON.parse(stdout) as Array<{ name: string; config: Record<string, unknown> }>;
+    expect(registered).toEqual([
+      {
+        name: BUILTIN_BROWSER_MCP_NAME,
+        config: expect.objectContaining({
+          command: process.execPath,
+          args: [join(dir, 'runtime', 'browser-mcp-bridge.cjs')],
+          exposure: 'direct',
+          description: expect.stringContaining('halo-browser'),
+        }),
+      },
+      {
+        name: 'remote_docs',
+        config: {
+          url: 'http://127.0.0.1:8788/mcp',
+          headers: { Authorization: 'Bearer x' },
+          exposure: 'direct',
+        },
+      },
+    ]);
+
+    // 仅含不兼容 sse 或空列表时不生成扩展文件
+    expect(buildPiMcpExtensionJs([])).toBeUndefined();
+    const preparedEmpty = await prepareBackendLaunch({
+      storageRoot: dir,
+      profile: PI_PROFILE,
+      skills: [],
+      mcpServers: [],
+    });
+    expect(preparedEmpty.extraArgs).toEqual([]);
   });
 });

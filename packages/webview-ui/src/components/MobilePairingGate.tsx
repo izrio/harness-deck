@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useT } from '../i18n.ts';
 import { detectDefaultDeviceName, pairWithHost, useTransportState } from '../vscode.ts';
-import { HarnessDeckLogo } from './HarnessDeckLogo.tsx';
+import mobilePairingIllustration from '../assets/illustrations/mobile-pairing.jpg?inline';
 import { QrCodeIcon, SpinnerIcon } from './icons.tsx';
 
 export function MobilePairingGate() {
@@ -70,8 +70,17 @@ export function MobilePairingGate() {
     >
       <div className="flex w-full max-w-sm flex-col gap-6 rounded-2xl bg-field/55 p-6 dark:bg-surface/70">
         <div className="flex flex-col items-center gap-2 text-center">
-          <div className="mb-1">
-            <HarnessDeckLogo />
+          <div
+            className="relative mb-1.5 w-full overflow-hidden rounded-xl border border-line/70 shadow-raised"
+            aria-hidden="true"
+          >
+            <img
+              src={mobilePairingIllustration}
+              alt=""
+              draggable={false}
+              className="block aspect-video w-full select-none object-cover"
+            />
+            <div className="pointer-events-none absolute inset-0 rounded-xl ring-1 ring-inset ring-white/12" />
           </div>
           <h1 className="m-0 flex items-center gap-1.5 text-heading font-semibold text-ink">
             <QrCodeIcon className="size-4 text-accent-ink" />

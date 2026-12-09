@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +18,7 @@ import {
   scanCodebuddySessions,
 } from '../src/codebuddy/sessions.ts';
 import { prepareCodebuddyProviderRuntime } from '../src/providers/ProviderRuntime.ts';
+import { buildBuiltinBrowserMcpConfig, BUILTIN_BROWSER_MCP_NAME } from '../src/browser/BrowserMcpServer.ts';
 import { prepareBackendLaunch } from '../src/extensions/mcpService.ts';
 import { CODEBUDDY_PROFILE } from '../src/backend/profiles.ts';
 import { noWorkbench } from '../src/vm/workbench.ts';
@@ -733,14 +734,22 @@ describe('CodeBuddy 原生服务商与 MCP 挂载', () => {
     expect(patch?.env.CODEBUDDY_API_KEY).toBe('tok-1');
   });
 
-  it('prepareBackendLaunch 为原生 CodeBuddy 生成 --mcp-config', async () => {
+  it('prepareBackendLaunch 为原生 CodeBuddy 生成 --mcp-config，并为内置 halo-browser 禁用 defer_loading', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hd-cb-mcp-'));
     temps.push(root);
+    const browserMcp = buildBuiltinBrowserMcpConfig({
+      mcpUrl: 'http://127.0.0.1:43223/mcp',
+      token: 'cb-browser-token',
+      bridgeScriptPath: join(root, 'runtime', 'browser-mcp-bridge.cjs'),
+      nodeCommand: process.execPath,
+      agents: ['codebuddy'],
+    });
     const prepared = await prepareBackendLaunch({
       storageRoot: root,
       profile: CODEBUDDY_PROFILE,
       skills: [],
       mcpServers: [
+        browserMcp,
         {
           id: 'fs',
           name: 'fs',
@@ -754,5 +763,10 @@ describe('CodeBuddy 原生服务商与 MCP 挂载', () => {
     });
     expect(prepared.extraArgs[0]).toBe('--mcp-config');
     expect(prepared.extraArgs[1]).toContain('codebuddy.mcp.json');
+    const doc = JSON.parse(await readFile(prepared.extraArgs[1]!, 'utf8')) as {
+      mcpServers: Record<string, { defer_loading?: boolean }>;
+    };
+    expect(doc.mcpServers[BUILTIN_BROWSER_MCP_NAME]?.defer_loading).toBe(false);
+    expect(doc.mcpServers.fs?.defer_loading).toBeUndefined();
   });
 });

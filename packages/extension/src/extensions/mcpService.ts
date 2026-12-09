@@ -5,11 +5,20 @@
  *   - ACP 代理：转换为标准 ACP `session/new` / `session/load` 的 `mcpServers` 参数；
  *   - DeepSeek (dsh)：连同已启用 Skills 一起生成临时 Cordis `--patch` 文件挂载 `@deepseek-ai/dsh-mcp-client`。
  */
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { InstalledSkillView, McpServerConfig, McpTransport } from '@harness-deck/shared';
 import type { BackendProfile } from '../backend/types.ts';
+import {
+  BUILTIN_BROWSER_MCP_ID,
+  BUILTIN_BROWSER_MCP_INSTRUCTIONS,
+  BUILTIN_BROWSER_MCP_NAME,
+} from '../browser/BrowserMcpServer.ts';
 import { skillsForBackend, stageSkillsForBackend } from './skillService.ts';
+
+/** ZCode 内置浏览器插件 ID；启用 Halo 内置浏览器 MCP 时需抑制，避免其 `control-browser` 技能拦截模型转去调用不可用的 `mcp__node_repl__js`。 */
+export const ZCODE_BUILTIN_BROWSER_PLUGIN_ID = 'browser-use@zcode-plugins-official';
 
 export interface RawMcpServerSetting {
   readonly id?: unknown;
@@ -56,6 +65,22 @@ export type AcpMcpServerWire =
       readonly name: string;
       readonly url: string;
       readonly headers: readonly { readonly name: string; readonly value: string }[];
+    };
+
+export type ZcodeMcpServerWire =
+  | {
+      readonly name: string;
+      readonly command: string;
+      readonly args: readonly string[];
+      readonly env: readonly { readonly name: string; readonly value: string }[];
+      readonly alwaysLoad?: boolean;
+    }
+  | {
+      readonly type: 'http' | 'sse';
+      readonly name: string;
+      readonly url: string;
+      readonly headers: readonly { readonly name: string; readonly value: string }[];
+      readonly alwaysLoad?: boolean;
     };
 
 /** 规范化 MCP 服务器唯一 id。 */
@@ -295,11 +320,16 @@ export function mcpServersForBackend(servers: readonly McpServerConfig[], backen
   );
 }
 
-/** 为原生 Claude Code (`claude -p --mcp-config`) 生成标准 `.mcp.json` 内容。 */
-export function buildClaudeMcpConfigJson(servers: readonly McpServerConfig[]): string | undefined {
+/** 为原生 Claude Code / CodeBuddy (`--mcp-config`) 生成标准 `.mcp.json` 内容。 */
+export function buildClaudeMcpConfigJson(
+  servers: readonly McpServerConfig[],
+  options?: { readonly disableDeferForBuiltinBrowser?: boolean },
+): string | undefined {
   const mcpServers: Record<string, unknown> = {};
   for (const server of servers) {
     if (!server.enabled) continue;
+    const deferPatch =
+      options?.disableDeferForBuiltinBrowser && isBuiltinBrowserMcp(server) ? { defer_loading: false } : {};
     if (server.transport === 'stdio') {
       if (!server.command) continue;
       mcpServers[server.name] = {
@@ -307,17 +337,82 @@ export function buildClaudeMcpConfigJson(servers: readonly McpServerConfig[]): s
         command: server.command,
         ...(server.args && server.args.length > 0 ? { args: [...server.args] } : {}),
         ...(server.env && Object.keys(server.env).length > 0 ? { env: { ...server.env } } : {}),
+        ...deferPatch,
       };
     } else if (server.url) {
       mcpServers[server.name] = {
         type: server.transport,
         url: server.url,
         ...(server.headers && Object.keys(server.headers).length > 0 ? { headers: { ...server.headers } } : {}),
+        ...deferPatch,
       };
     }
   }
   if (Object.keys(mcpServers).length === 0) return undefined;
   return `${JSON.stringify({ mcpServers }, null, 2)}\n`;
+}
+
+/**
+ * 为原生 Pi (`pi --mode rpc --extension <file>`) 生成会话级 MCP 注册扩展脚本：
+ * - 通过 Pi 官方 `pi.registerMcpServer(name, config)` 挂载 Halo 分配给 Pi 的 MCP（含内置 `halo-browser`），
+ *   不修改用户的 `~/.pi/agent/mcp.json`；
+ * - 设置 `exposure: 'direct'`，让工具直接出现在模型工具列表（避免默认 `codemode` 隐藏工具）；
+ * - 跳过 Pi 明确拒绝的旧版 `sse` 传输，并对单台服务器注册加 `try/catch` 隔离。
+ */
+export function buildPiMcpExtensionJs(servers: readonly McpServerConfig[]): string | undefined {
+  const entries: { readonly name: string; readonly config: Record<string, unknown> }[] = [];
+  const usedNames = new Set<string>();
+  for (const server of servers) {
+    if (!server.enabled) continue;
+    const cleanedName = server.name.replace(/[^A-Za-z0-9_-]+/gu, '_').replace(/^_+|_+$/gu, '');
+    const fallbackId = server.id.replace(/[^A-Za-z0-9_-]+/gu, '_').replace(/^_+|_+$/gu, '');
+    let safeName = cleanedName || fallbackId || 'mcp';
+    while (usedNames.has(safeName)) safeName = `${safeName}_1`;
+
+    const builtinBrowser = isBuiltinBrowserMcp(server);
+    const descriptionPatch = builtinBrowser ? { description: BUILTIN_BROWSER_MCP_INSTRUCTIONS } : {};
+    if (server.transport === 'stdio') {
+      if (!server.command) continue;
+      usedNames.add(safeName);
+      entries.push({
+        name: safeName,
+        config: {
+          command: server.command,
+          ...(server.args && server.args.length > 0 ? { args: [...server.args] } : {}),
+          ...(server.env && Object.keys(server.env).length > 0 ? { env: { ...server.env } } : {}),
+          exposure: 'direct',
+          ...descriptionPatch,
+        },
+      });
+    } else if (server.transport === 'http' && server.url) {
+      usedNames.add(safeName);
+      entries.push({
+        name: safeName,
+        config: {
+          url: server.url,
+          ...(server.headers && Object.keys(server.headers).length > 0 ? { headers: { ...server.headers } } : {}),
+          exposure: 'direct',
+          ...descriptionPatch,
+        },
+      });
+    }
+  }
+  if (entries.length === 0) return undefined;
+  return [
+    '// Auto-generated by Halo for Pi MCP server injection (session-scoped, never touches ~/.pi/agent/mcp.json).',
+    'export default function registerHaloMcpServers(pi) {',
+    "  if (typeof pi?.registerMcpServer !== 'function') return;",
+    `  const servers = ${JSON.stringify(entries, null, 2)};`,
+    '  for (const entry of servers) {',
+    '    try {',
+    '      pi.registerMcpServer(entry.name, entry.config);',
+    '    } catch {',
+    '      // 忽略单台异常 MCP，确保内置 halo-browser 与其余有效 MCP 正常注册',
+    '    }',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
 }
 
 /**
@@ -371,6 +466,170 @@ export function toAcpMcpServers(
     });
   }
   return wire;
+}
+
+function isBuiltinBrowserMcp(server: McpServerConfig): boolean {
+  return server.id === BUILTIN_BROWSER_MCP_ID || server.name === BUILTIN_BROWSER_MCP_NAME;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 将统一 MCP 配置转换为 ZCode `session/create` / `session/resume` 所需的 `mcpServers` 结构：
+ * 为 Halo 内置浏览器 MCP 标记 `alwaysLoad: true`，防止 ZCode 的工具延迟加载将其隐藏在工具搜索之后。
+ */
+export function toZcodeMcpServers(servers: readonly McpServerConfig[]): ZcodeMcpServerWire[] {
+  const wire: ZcodeMcpServerWire[] = [];
+  for (const server of servers) {
+    if (!server.enabled) continue;
+    const alwaysLoad = isBuiltinBrowserMcp(server) ? { alwaysLoad: true } : {};
+    if (server.transport === 'stdio') {
+      if (!server.command) continue;
+      wire.push({
+        name: server.name,
+        command: server.command,
+        args: [...(server.args ?? [])],
+        env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })),
+        ...alwaysLoad,
+      });
+      continue;
+    }
+    if (!server.url) continue;
+    wire.push({
+      type: server.transport,
+      name: server.name,
+      url: server.url,
+      headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })),
+      ...alwaysLoad,
+    });
+  }
+  return wire;
+}
+
+/**
+ * 基于用户原有 ZCode `setting.json` 构造隔离运行时配置（不修改用户原文件）：
+ * - 将分配给 ZCode 的 Halo MCP 服务器合并到 `mcp.servers`（保留用户已配置的 MCP 服务器）；
+ * - 启用 Halo 内置浏览器 MCP 时为其开启 `alwaysLoad: true`，并抑制 ZCode 自带的 `browser-use@zcode-plugins-official`
+ *   内置插件（避免其 `control-browser` 技能引导模型走无头 app-server 下不可用的 `mcp__node_repl__js`）。
+ */
+export function buildZcodeRuntimeSettings(
+  baseSettings: Readonly<Record<string, unknown>>,
+  activeMcp: readonly McpServerConfig[],
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...baseSettings };
+  const validMcp = activeMcp.filter(
+    (s) => s.enabled && (s.transport === 'stdio' ? Boolean(s.command) : Boolean(s.url)),
+  );
+  if (validMcp.length === 0) return next;
+
+  const baseFeatures = isPlainRecord(baseSettings.features) ? baseSettings.features : {};
+  next.features = { ...baseFeatures, mcp: true };
+
+  const baseMcp = isPlainRecord(baseSettings.mcp) ? baseSettings.mcp : {};
+  const baseServers = isPlainRecord(baseMcp.servers) ? baseMcp.servers : {};
+  const mergedServers: Record<string, unknown> = { ...baseServers };
+
+  let hasBuiltinBrowser = false;
+  for (const server of validMcp) {
+    const builtinBrowser = isBuiltinBrowserMcp(server);
+    if (builtinBrowser) hasBuiltinBrowser = true;
+    const alwaysLoad = builtinBrowser ? { alwaysLoad: true } : {};
+    if (server.transport === 'stdio') {
+      mergedServers[server.name] = {
+        type: 'stdio',
+        command: server.command ?? '',
+        args: [...(server.args ?? [])],
+        ...(server.env && Object.keys(server.env).length > 0 ? { env: { ...server.env } } : {}),
+        ...alwaysLoad,
+      };
+    } else {
+      mergedServers[server.name] = {
+        type: server.transport,
+        url: server.url ?? '',
+        ...(server.headers && Object.keys(server.headers).length > 0 ? { headers: { ...server.headers } } : {}),
+        ...alwaysLoad,
+      };
+    }
+  }
+  next.mcp = { ...baseMcp, servers: mergedServers };
+
+  if (hasBuiltinBrowser) {
+    const basePlugins = isPlainRecord(baseSettings.plugins) ? baseSettings.plugins : {};
+    const baseEnabledPlugins = isPlainRecord(basePlugins.enabledPlugins) ? basePlugins.enabledPlugins : {};
+    const baseSuppressed = Array.isArray(basePlugins.suppressedBuiltins)
+      ? basePlugins.suppressedBuiltins.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+    next.plugins = {
+      ...basePlugins,
+      enabledPlugins: {
+        ...baseEnabledPlugins,
+        [ZCODE_BUILTIN_BROWSER_PLUGIN_ID]: false,
+      },
+      suppressedBuiltins: uniqueStrings([...baseSuppressed, ZCODE_BUILTIN_BROWSER_PLUGIN_ID]),
+    };
+  }
+
+  return next;
+}
+
+function resolveUserZcodeSettingsPath(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  platform: NodeJS.Platform,
+  targetSettingsPath: string,
+): string {
+  const explicit = env?.ZCODE_CLI_SETTINGS_FILE?.trim();
+  if (explicit) {
+    const resolvedExplicit = resolve(explicit);
+    if (resolvedExplicit !== resolve(targetSettingsPath)) {
+      return resolvedExplicit;
+    }
+  }
+  const home =
+    (platform === 'win32' ? (env?.USERPROFILE ?? env?.HOME) : env?.HOME)?.trim() || homedir();
+  return join(home, '.zcode', 'cli', 'setting.json');
+}
+
+/**
+ * 为 ZCode CLI (`zcode app-server --stdio`) 生成隔离的 `ZCODE_CLI_SETTINGS_FILE` 文件；
+ * 无需要注入的 Halo MCP 服务器时清理旧临时文件并返回 `undefined`。
+ */
+export async function writeZcodeRuntimeSettingsFile(params: {
+  readonly storageRoot: string;
+  readonly mcpServers: readonly McpServerConfig[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+}): Promise<string | undefined> {
+  const settingsPath = join(params.storageRoot, 'runtime', 'zcode-cli', 'setting.json');
+  const validMcp = params.mcpServers.filter(
+    (s) => s.enabled && (s.transport === 'stdio' ? Boolean(s.command) : Boolean(s.url)),
+  );
+  if (validMcp.length === 0) {
+    await rm(settingsPath, { force: true }).catch(() => undefined);
+    return undefined;
+  }
+
+  const userSettingsPath = resolveUserZcodeSettingsPath(
+    params.env,
+    params.platform ?? process.platform,
+    settingsPath,
+  );
+  let baseSettings: Record<string, unknown> = {};
+  try {
+    const raw = await readFile(userSettingsPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (isPlainRecord(parsed)) {
+      baseSettings = parsed;
+    }
+  } catch {
+    // 用户尚未生成 ~/.zcode/cli/setting.json 或内容无法解析时，从空对象起步让 ZCode 走默认配置
+  }
+
+  const merged = buildZcodeRuntimeSettings(baseSettings, validMcp);
+  await mkdir(dirname(settingsPath), { recursive: true });
+  await writeFile(settingsPath, `${JSON.stringify(merged, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return settingsPath;
 }
 
 /**
@@ -454,6 +713,8 @@ export interface PreparedBackendLaunch {
   readonly extraArgs: readonly string[];
   /** 已挂载技能的运行时目录（供 Claude / ACP `additionalDirectories` 使用）。 */
   readonly skillBundleDir?: string;
+  /** ZCode 隔离运行时设置文件路径（注入 `ZCODE_CLI_SETTINGS_FILE`）。 */
+  readonly zcodeSettingsPath?: string;
   /** ACP 代理加载技能的方式。 */
   readonly skillMode: AcpSkillInjectionMode;
   /** 当前对该 Agent 生效的技能列表。 */
@@ -488,6 +749,7 @@ export async function prepareBackendLaunch(params: {
   readonly profile: BackendProfile;
   readonly skills: readonly InstalledSkillView[];
   readonly mcpServers: readonly McpServerConfig[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }): Promise<PreparedBackendLaunch> {
   const staged = await stageSkillsForBackend(params.storageRoot, params.profile.id, params.skills);
   const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id);
@@ -522,7 +784,9 @@ export async function prepareBackendLaunch(params: {
   }
 
   if (params.profile.kind === 'claude' || params.profile.kind === 'codebuddy') {
-    const mcpJson = buildClaudeMcpConfigJson(activeMcp);
+    const mcpJson = buildClaudeMcpConfigJson(activeMcp, {
+      disableDeferForBuiltinBrowser: params.profile.kind === 'codebuddy',
+    });
     const mcpPath = join(params.storageRoot, 'runtime', `${params.profile.kind}.mcp.json`);
     const extraArgs: string[] = [];
     if (staged.skillDirs.length > 0) {
@@ -530,7 +794,7 @@ export async function prepareBackendLaunch(params: {
     }
     if (mcpJson) {
       await mkdir(dirname(mcpPath), { recursive: true });
-      await writeFile(mcpPath, mcpJson, 'utf8');
+      await writeFile(mcpPath, mcpJson, { encoding: 'utf8', mode: 0o600 });
       extraArgs.push('--mcp-config', mcpPath);
     } else {
       await rm(mcpPath, { force: true }).catch(() => undefined);
@@ -546,9 +810,19 @@ export async function prepareBackendLaunch(params: {
   }
 
   if (params.profile.kind === 'pi') {
+    const extraArgs: string[] = staged.skillDirs.flatMap((dir) => ['--skill', dir]);
+    const mcpExtensionJs = buildPiMcpExtensionJs(activeMcp);
+    const mcpExtPath = join(params.storageRoot, 'runtime', 'pi.mcp.extension.mjs');
+    if (mcpExtensionJs) {
+      await mkdir(dirname(mcpExtPath), { recursive: true });
+      await writeFile(mcpExtPath, mcpExtensionJs, { encoding: 'utf8', mode: 0o600 });
+      extraArgs.push('--extension', mcpExtPath);
+    } else {
+      await rm(mcpExtPath, { force: true }).catch(() => undefined);
+    }
     return {
       launcherArgs: [],
-      extraArgs: staged.skillDirs.flatMap((dir) => ['--skill', dir]),
+      extraArgs,
       ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
       skillMode: 'cli',
       skills: staged.skills,
@@ -557,10 +831,16 @@ export async function prepareBackendLaunch(params: {
   }
 
   if (params.profile.kind === 'zcode') {
+    const zcodeSettingsPath = await writeZcodeRuntimeSettingsFile({
+      storageRoot: params.storageRoot,
+      mcpServers: activeMcp,
+      ...(params.env ? { env: params.env } : {}),
+    });
     return {
       launcherArgs: [],
       extraArgs: [],
       ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
+      ...(zcodeSettingsPath ? { zcodeSettingsPath } : {}),
       skillMode: 'prompt',
       skills: staged.skills,
       mcpServers: activeMcp,
@@ -624,11 +904,13 @@ export async function prepareBackendLaunch(params: {
 export function buildCodexMcpCliArgs(servers: readonly McpServerConfig[]): string[] {
   const args: string[] = [];
   for (const srv of servers) {
+    if (!srv.enabled) continue;
     const cleanedName = srv.name.replace(/[^a-zA-Z0-9_-]+/gu, '_').replace(/^_+|_+$/gu, '');
     const fallbackId = srv.id.replace(/[^a-zA-Z0-9_-]+/gu, '_').replace(/^_+|_+$/gu, '');
     const safeName = cleanedName || fallbackId;
     if (!safeName) continue;
     if (srv.transport === 'stdio' && srv.command) {
+      args.push('-c', `mcp_servers.${safeName}.enabled=true`);
       args.push('-c', `mcp_servers.${safeName}.command=${JSON.stringify(srv.command)}`);
       if (srv.args && srv.args.length > 0) {
         args.push('-c', `mcp_servers.${safeName}.args=${JSON.stringify([...srv.args])}`);
@@ -642,6 +924,7 @@ export function buildCodexMcpCliArgs(servers: readonly McpServerConfig[]): strin
         }
       }
     } else if ((srv.transport === 'http' || srv.transport === 'sse') && srv.url) {
+      args.push('-c', `mcp_servers.${safeName}.enabled=true`);
       args.push('-c', `mcp_servers.${safeName}.url=${JSON.stringify(srv.url)}`);
       if (srv.headers && Object.keys(srv.headers).length > 0) {
         for (const [k, v] of Object.entries(srv.headers)) {

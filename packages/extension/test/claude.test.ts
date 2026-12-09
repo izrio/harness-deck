@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import { ClaudeController } from '../src/claude/ClaudeController.ts';
 import { locateClaude } from '../src/claude/locate.ts';
 import { ClaudeSessionProjection } from '../src/claude/projection.ts';
 import { encodeClaudeProjectDir, readClaudeSessionEvents, scanClaudeSessions } from '../src/claude/sessions.ts';
+import { buildBuiltinBrowserMcpConfig, BUILTIN_BROWSER_MCP_NAME } from '../src/browser/BrowserMcpServer.ts';
 import { prepareBackendLaunch } from '../src/extensions/mcpService.ts';
 import { UnattendedRunner } from '../src/hub/UnattendedRunner.ts';
 import { setLocale } from '../src/i18n.ts';
@@ -95,6 +96,13 @@ describe('Claude Code 原生接入（claude -p）', () => {
         },
       ],
       mcpServers: [
+        buildBuiltinBrowserMcpConfig({
+          mcpUrl: 'http://127.0.0.1:43224/mcp',
+          token: 'claude-browser-token',
+          bridgeScriptPath: join(storageRoot, 'runtime', 'browser-mcp-bridge.cjs'),
+          nodeCommand: process.execPath,
+          agents: ['claude'],
+        }),
         {
           id: 'fs',
           name: 'filesystem',
@@ -108,6 +116,16 @@ describe('Claude Code 原生接入（claude -p）', () => {
     });
     expect(prepared.extraArgs).toContain('--add-dir');
     expect(prepared.extraArgs).toContain('--mcp-config');
+    const mcpIdx = prepared.extraArgs.indexOf('--mcp-config');
+    const claudeMcpDoc = JSON.parse(await readFile(prepared.extraArgs[mcpIdx + 1]!, 'utf8')) as {
+      mcpServers: Record<string, Record<string, unknown>>;
+    };
+    expect(claudeMcpDoc.mcpServers[BUILTIN_BROWSER_MCP_NAME]).toMatchObject({
+      type: 'stdio',
+      command: process.execPath,
+    });
+    // Claude Code 严格校验 --mcp-config，不写入 CodeBuddy 专属字段 defer_loading
+    expect(claudeMcpDoc.mcpServers[BUILTIN_BROWSER_MCP_NAME]).not.toHaveProperty('defer_loading');
 
     const providerEnv = prepareClaudeProviderRuntime({
       provider: {

@@ -55,6 +55,13 @@ const MCP_MARKET_CATEGORIES: readonly { readonly id: 'all' | McpMarketCategory; 
   { id: 'collab', labelKey: 'settings.mcp.market.catCollab' },
 ];
 
+const MCP_MARKET_CATEGORY_LABEL_KEY: Readonly<Record<McpMarketCategory, MessageKey>> = {
+  dev: 'settings.mcp.market.catDev',
+  web: 'settings.mcp.market.catWeb',
+  data: 'settings.mcp.market.catData',
+  collab: 'settings.mcp.market.catCollab',
+};
+
 export function McpSettings() {
   const t = useT();
   const locale = useView((s) => s.locale);
@@ -65,6 +72,7 @@ export function McpSettings() {
   const { mcp } = extensions;
 
   const [activeTab, setActiveTab] = useState<'installed' | 'market'>('installed');
+  const [installedQuery, setInstalledQuery] = useState('');
   const [marketQuery, setMarketQuery] = useState('');
   const [marketCategory, setMarketCategory] = useState<'all' | McpMarketCategory>('all');
 
@@ -327,6 +335,24 @@ export function McpSettings() {
     return keys;
   }, [mcp.servers]);
 
+  const filteredInstalled = useMemo(() => {
+    const q = installedQuery.trim().toLowerCase();
+    if (!q) return mcp.servers;
+    return mcp.servers.filter((s) => {
+      const hay = [
+        s.name,
+        s.transport,
+        s.importedFrom,
+        s.transport === 'stdio' ? s.command : s.url,
+        ...(s.transport === 'stdio' ? (s.args ?? []) : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [mcp.servers, installedQuery]);
+
   const filteredMarket = useMemo(() => {
     const q = marketQuery.trim().toLowerCase();
     const serverMatched =
@@ -426,14 +452,20 @@ export function McpSettings() {
 
   return (
     <div className="flex flex-col gap-5" data-testid="settings-mcp">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-1">
-        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">
-          {t('settings.mcp.title')}
-        </h3>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      {/* 统一顶栏：标题 + 协议轻标签 + 导入 / 添加主操作 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <h2 className="m-0 truncate text-heading font-semibold tracking-tight text-ink">
+            {t('settings.mcp.title')}
+          </h2>
+          <span className="shrink-0 rounded-md bg-field/85 px-2 py-0.5 font-mono text-micro text-ink-3 ring-1 ring-inset ring-line/65 dark:bg-surface/80">
+            {t('settings.mcp.badge')}
+          </span>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             type="button"
-            variant="ghost"
+            variant="outline"
             size="sm"
             className="text-ink-2 hover:text-ink"
             data-testid="mcp-import-btn"
@@ -444,7 +476,7 @@ export function McpSettings() {
           </Button>
           <Button
             type="button"
-            variant="secondary"
+            variant="default"
             size="sm"
             data-testid="mcp-add-btn"
             onClick={openAdd}
@@ -460,37 +492,111 @@ export function McpSettings() {
         onValueChange={(v) => setActiveTab(v as 'installed' | 'market')}
         className="gap-4"
       >
-        <TabsList className="h-auto w-fit gap-1 rounded-xl bg-field/65 p-1 dark:bg-surface/65">
-          <TabsTrigger
-            value="installed"
-            data-testid="mcp-tab-installed"
-            onClick={() => setActiveTab('installed')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
-          >
-            <ServerIcon className="size-3.5 shrink-0" />
-            <span>{t('settings.mcp.tabInstalled')}</span>
-            <span className="text-caption font-normal text-ink-3 tabular-nums">
-              {mcp.servers.length}
-            </span>
-          </TabsTrigger>
-          <TabsTrigger
-            value="market"
-            data-testid="mcp-tab-market"
-            onClick={() => setActiveTab('market')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
-          >
-            <SparklesIcon className="size-3.5 shrink-0" />
-            <span>{t('settings.mcp.tabMarket')}</span>
-            <span className="text-caption font-normal text-ink-3 tabular-nums">
-              {marketItems.length}
-            </span>
-          </TabsTrigger>
-        </TabsList>
+        {/* 主次级栏：左侧「已安装 / MCP 市场」分段 Tabs + 右侧情境工具（搜索 / 市场遥测胶囊） */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80">
+            <TabsTrigger
+              value="installed"
+              data-testid="mcp-tab-installed"
+              onClick={() => setActiveTab('installed')}
+              className="gap-1.5 px-2.5 text-caption"
+            >
+              <ServerIcon className="size-3.5 shrink-0" />
+              <span>{t('settings.mcp.tabInstalled')}</span>
+              <span className="font-mono text-micro opacity-70 tabular-nums">
+                {mcp.servers.length}
+              </span>
+            </TabsTrigger>
+            <TabsTrigger
+              value="market"
+              data-testid="mcp-tab-market"
+              onClick={() => setActiveTab('market')}
+              className="gap-1.5 px-2.5 text-caption"
+            >
+              <SparklesIcon className="size-3.5 shrink-0" />
+              <span>{t('settings.mcp.tabMarket')}</span>
+              <span className="font-mono text-micro opacity-70 tabular-nums">
+                {marketItems.length}
+              </span>
+            </TabsTrigger>
+          </TabsList>
 
+          {activeTab === 'installed' && mcp.servers.length > 0 ? (
+            <div className="relative w-full sm:w-56">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+              <Input
+                size="sm"
+                data-testid="mcp-installed-search"
+                value={installedQuery}
+                onChange={(e) => setInstalledQuery(e.target.value)}
+                placeholder={t('settings.mcp.searchInstalled')}
+                aria-label={t('settings.mcp.searchInstalled')}
+                className="pl-8 text-body-sm"
+              />
+            </div>
+          ) : null}
+
+          {activeTab === 'market' ? (
+            <div className="inline-flex h-8 items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 px-1 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="mcp-market-open-home"
+                className="font-mono text-ink-2 hover:text-ink"
+                onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://mcpmarket.com/zh' } })}
+              >
+                <GlobeIcon className="size-3" />
+                <span>mcpmarket.com</span>
+                <ExternalLinkIcon className="size-2.5 opacity-70" />
+              </Button>
+              {marketSource && !marketLoading ? (
+                <>
+                  <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-1.5 px-2 text-caption" title={mcp.market?.error}>
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        'size-1.5 shrink-0 rounded-full',
+                        marketSource === 'online' ? 'bg-green' : 'bg-ink-4',
+                      )}
+                    />
+                    <span
+                      data-testid="mcp-market-source"
+                      className={cn(marketSource === 'online' ? 'text-green' : 'text-ink-3')}
+                    >
+                      {marketSource === 'online'
+                        ? t('settings.market.sourceOnline')
+                        : t('settings.market.sourceFallback')}
+                    </span>
+                  </span>
+                </>
+              ) : null}
+              <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="text-ink-2 hover:text-ink"
+                disabled={marketLoading}
+                data-testid="mcp-market-refresh"
+                onClick={() => {
+                  const q = marketQuery.trim();
+                  postToHost({ type: 'fetchMcpMarket', payload: { ...(q ? { query: q } : {}), force: true } });
+                }}
+              >
+                {marketLoading ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
+                <span>{t('settings.market.refresh')}</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+
+        {/* 视图 1：已安装（V2 精修双列 Bento 服务器卡片） */}
         <TabsContent value="installed" className="mt-0" data-testid="mcp-panel-installed">
           {mcp.servers.length === 0 ? (
             <div
-              className="flex flex-col items-center gap-3 rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65"
+              className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line/75 bg-field/40 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45"
               data-testid="mcp-empty"
             >
               <span>{t('settings.mcp.empty')}</span>
@@ -504,9 +610,16 @@ export function McpSettings() {
                 <span>{t('settings.mcp.tabMarket')}</span>
               </Button>
             </div>
+          ) : filteredInstalled.length === 0 ? (
+            <div
+              className="rounded-2xl border border-line/65 bg-field/40 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45"
+              data-testid="mcp-search-empty"
+            >
+              {t('settings.mcp.searchEmpty')}
+            </div>
           ) : (
-            <div className="flex flex-col gap-4">
-              {mcp.servers.map((server) => (
+            <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2" data-testid="mcp-installed-grid">
+              {filteredInstalled.map((server) => (
                 <McpServerCard
                   key={server.id}
                   agents={agents}
@@ -523,88 +636,50 @@ export function McpSettings() {
           )}
         </TabsContent>
 
+        {/* 视图 2：MCP 市场（V2 精修搜索/分类 + 双列 Bento 卡片） */}
         <TabsContent value="market" className="mt-0" data-testid="mcp-panel-market">
           <div className="flex flex-col gap-3.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-44 flex-1">
-                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
-                <Input
-                  size="sm"
-                  data-testid="mcp-market-search"
-                  value={marketQuery}
-                  onChange={(e) => setMarketQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      const q = marketQuery.trim();
-                      postToHost({ type: 'fetchMcpMarket', payload: { ...(q ? { query: q } : {}), force: true } });
-                    }
-                  }}
-                  placeholder={t('settings.mcp.market.searchPlaceholder')}
-                  aria-label={t('settings.mcp.market.searchPlaceholder')}
-                  className="pl-8 text-body-sm"
-                />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  data-testid="mcp-market-open-home"
-                  className="font-mono text-ink-3 hover:text-ink"
-                  onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://mcpmarket.com/zh' } })}
-                >
-                  <GlobeIcon className="size-3" />
-                  <span>mcpmarket.com</span>
-                  <ExternalLinkIcon className="size-2.5" />
-                </Button>
-                {marketSource && !marketLoading ? (
-                  <span
-                    data-testid="mcp-market-source"
-                    title={mcp.market?.error}
-                    className={cn(
-                      'px-1.5 text-caption',
-                      marketSource === 'online' ? 'text-green' : 'text-ink-3',
-                    )}
-                  >
-                    {marketSource === 'online'
-                      ? t('settings.market.sourceOnline')
-                      : t('settings.market.sourceFallback')}
-                  </span>
-                ) : null}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-ink-2 hover:text-ink"
-                  disabled={marketLoading}
-                  data-testid="mcp-market-refresh"
-                  onClick={() => {
+            <div className="relative">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+              <Input
+                size="sm"
+                data-testid="mcp-market-search"
+                value={marketQuery}
+                onChange={(e) => setMarketQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
                     const q = marketQuery.trim();
                     postToHost({ type: 'fetchMcpMarket', payload: { ...(q ? { query: q } : {}), force: true } });
-                  }}
-                >
-                  {marketLoading ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
-                  <span>{t('settings.market.refresh')}</span>
-                </Button>
-              </div>
+                  }
+                }}
+                placeholder={t('settings.mcp.market.searchPlaceholder')}
+                aria-label={t('settings.mcp.market.searchPlaceholder')}
+                className="pl-8 text-body-sm"
+              />
             </div>
             {marketSource === 'fallback' && !marketLoading && mcp.market?.error ? (
               <div className="truncate px-1 text-caption text-ink-3" data-testid="mcp-market-error">
                 {mcp.market.error}
               </div>
             ) : null}
-            <div className="flex flex-wrap items-center gap-1">
+
+            <div className="flex flex-wrap items-center gap-1.5">
               {MCP_MARKET_CATEGORIES.map((cat) => {
                 const active = marketCategory === cat.id;
                 return (
                   <Button
                     key={cat.id}
                     type="button"
-                    variant={active ? 'secondary' : 'ghost'}
+                    variant="ghost"
                     size="xs"
                     data-testid={`mcp-market-cat-${cat.id}`}
                     onClick={() => setMarketCategory(cat.id)}
-                    className={cn('rounded-full px-2.5', active ? 'font-medium text-ink' : 'text-ink-3 hover:text-ink')}
+                    className={cn(
+                      'rounded-full px-3',
+                      active
+                        ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-brand/35 hover:bg-accent-tint hover:text-accent-ink'
+                        : 'bg-field/55 text-ink-3 ring-1 ring-inset ring-line/60 hover:bg-field/85 hover:text-ink dark:bg-surface/65',
+                    )}
                   >
                     {t(cat.labelKey)}
                   </Button>
@@ -613,15 +688,18 @@ export function McpSettings() {
             </div>
 
             {filteredMarket.length === 0 ? (
-              <div className="rounded-2xl bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/65">
+              <div className="rounded-2xl border border-line/65 bg-field/40 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
                 {t('settings.mcp.market.empty')}
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" data-testid="mcp-market-grid">
                 {filteredMarket.map((entry) => {
                   const installed =
                     installedServerKeys.has(entry.id.toLowerCase()) ||
                     installedServerKeys.has(entry.name.toLowerCase());
+                  const catLabelKey = MCP_MARKET_CATEGORY_LABEL_KEY[entry.category];
+                  const sourceMeta = entry.author ? `@${entry.author}` : entry.npmPackage ?? '';
+
                   return (
                     <div
                       key={entry.id}
@@ -635,36 +713,69 @@ export function McpSettings() {
                           requestMcpMarketDetail(entry);
                         }
                       }}
-                      className="flex cursor-pointer flex-col justify-between gap-3 rounded-2xl bg-field/55 p-4 text-left transition-colors hover:bg-field/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 dark:bg-surface/65 dark:hover:bg-surface/90"
+                      className={cn(
+                        'flex cursor-pointer flex-col justify-between gap-3 rounded-2xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                        installed
+                          ? 'border-green/30 bg-field/60 hover:border-green/45 dark:bg-surface/70'
+                          : 'border-line/75 bg-field/55 hover:border-line-strong hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]',
+                      )}
+                      style={
+                        installed
+                          ? {
+                              backgroundImage:
+                                'radial-gradient(ellipse 65% 85% at 100% 0%, color-mix(in srgb, var(--green) 10%, transparent) 0%, transparent 72%)',
+                            }
+                          : undefined
+                      }
                     >
                       <div className="min-w-0">
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate font-mono text-body-sm font-semibold text-ink">
                             {entry.name}
                           </span>
-                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-micro text-ink-3 tabular-nums">
+                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-micro tabular-nums">
                             {entry.stars !== undefined && entry.stars > 0 ? (
-                              <span>★ {formatStars(entry.stars)}</span>
+                              <span className="inline-flex items-center rounded-full bg-canvas/80 px-2 py-0.5 text-ink-3 ring-1 ring-inset ring-line/55 dark:bg-page/60">
+                                ★ {formatStars(entry.stars)}
+                              </span>
                             ) : null}
-                            {entry.version ? <span>v{entry.version}</span> : null}
-                            <span className={cn('uppercase', entry.transport !== 'stdio' && 'text-accent-ink')}>
+                            <span
+                              className={cn(
+                                'inline-flex items-center rounded-md px-1.5 py-0.5 uppercase ring-1 ring-inset',
+                                entry.transport !== 'stdio'
+                                  ? 'bg-accent-tint font-medium text-accent-ink ring-brand/30'
+                                  : 'bg-canvas/80 text-ink-3 ring-line/55 dark:bg-page/60',
+                              )}
+                            >
                               {entry.transport}
                             </span>
                           </div>
                         </div>
-                        <p className="mt-1 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
+                        <p className="mt-1.5 mb-0 line-clamp-2 text-caption leading-relaxed text-ink-2">
                           {locale === 'en'
                             ? (entry.descEn ?? entry.description)
                             : (entry.descZh ?? entry.description)}
                         </p>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-mono text-micro text-ink-3">
-                          {entry.author ? `@${entry.author}` : entry.npmPackage ?? ''}
+                      <div className="flex items-center justify-between gap-2 border-t border-line/50 pt-2.5">
+                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-micro text-ink-3">
+                          {sourceMeta ? <span className="truncate">{sourceMeta}</span> : null}
+                          {entry.version ? (
+                            <>
+                              {sourceMeta ? <span aria-hidden="true">·</span> : null}
+                              <span className="shrink-0">v{entry.version}</span>
+                            </>
+                          ) : null}
+                          {catLabelKey ? (
+                            <>
+                              {sourceMeta || entry.version ? <span aria-hidden="true">·</span> : null}
+                              <span className="shrink-0 font-sans text-ink-3/90">{t(catLabelKey)}</span>
+                            </>
+                          ) : null}
                         </span>
                         {installed ? (
-                          <span className="inline-flex shrink-0 items-center gap-1 text-caption font-medium text-green">
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-green-tint/55 px-2 py-0.5 text-micro font-medium text-green ring-1 ring-inset ring-green/25">
                             <CheckIcon className="size-3" />
                             <span>{t('settings.mcp.market.installed')}</span>
                           </span>
