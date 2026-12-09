@@ -1426,6 +1426,14 @@ describe('WorkbenchHub Git 分支实时同步', () => {
         expect(hub.state().sourceControl?.branch).toBe('main');
         expect(hub.state().sourceControl?.lastAction?.kind).toBe('checkout');
         expect(hub.state().sourceControl?.lastAction?.ok).toBe(true);
+
+        // 3. 并发刷新竞态保护：显式带 action 的刷新尚未落盘时被无 action 的轻量刷新抢占 seq，lastAction 仍不能丢失
+        await Promise.all([
+          hub.refreshSourceControl({ kind: 'fetch', ok: true, at: 1_700_000_009_999 }),
+          hub.refreshSourceControl(undefined, { checkGh: false }),
+        ]);
+        expect(hub.state().sourceControl?.lastAction?.kind).toBe('fetch');
+        expect(hub.state().sourceControl?.lastAction?.ok).toBe(true);
       } finally {
         hub.dispose();
       }

@@ -258,9 +258,14 @@ export class WorkbenchHub {
   private activeTaskTracker: ActiveTaskTracker | undefined;
   private sourceControl: SourceControlState | undefined;
   private sourceControlSeq = 0;
+  private sourceControlRefreshInFlight = 0;
+  private pendingSourceControlAction:
+    | { readonly workspacePath: string; readonly action: SourceControlActionResult }
+    | undefined;
   private gitWatcher: GitWorkspaceWatcher | undefined;
   private bgRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingBgRefreshPr = false;
+  private deferredBgRefreshPr: boolean | undefined;
   private taskDispatching = false;
   private tickTimer: ReturnType<typeof setInterval> | undefined;
   private pushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -461,6 +466,11 @@ export class WorkbenchHub {
       const refreshPr = this.pendingBgRefreshPr;
       this.pendingBgRefreshPr = false;
       if (this.abort.signal.aborted) return;
+      // 已有进行中的刷新时不抢占 seq（避免打断并丢弃刚发起的显式写操作 lastAction 或 gh 检测），结束后再补刷
+      if (this.sourceControlRefreshInFlight > 0) {
+        this.deferredBgRefreshPr = Boolean(this.deferredBgRefreshPr || refreshPr);
+        return;
+      }
       void this.refreshSourceControl(undefined, {
         checkGh: false,
         ...(refreshPr ? { refreshPrIfAuthed: true } : {}),
@@ -502,55 +512,84 @@ export class WorkbenchHub {
       this.bgRefreshTimer = undefined;
       this.pendingBgRefreshPr = false;
     }
+    this.deferredBgRefreshPr = undefined;
     const seq = ++this.sourceControlSeq;
     const targetPath = this.host.workspacePath();
-    this.syncGitWatcher();
-    const prev = this.sourceControl;
-    const prevRootNorm = prev?.root ? normalizeProjectPath(prev.root) : undefined;
-    const next = await readGitStatus(targetPath, {
-      ...(lastAction ? { lastAction } : {}),
-      ...(options?.checkGh !== undefined ? { checkGh: options.checkGh } : {}),
-    });
-    if (seq !== this.sourceControlSeq || this.abort.signal.aborted) return;
-
-    const nextRootNorm = next.root ? normalizeProjectPath(next.root) : undefined;
-    const sameRepo = Boolean(prev?.available && next.available && prevRootNorm && prevRootNorm === nextRootNorm);
-    const sameBranch = sameRepo && prev?.branch === next.branch;
-    const skipGh = options?.checkGh === false;
-
-    const resolvedLastAction = lastAction ?? (sameRepo ? prev?.lastAction : undefined);
-    const resolvedGh = next.gh ?? (skipGh && sameRepo ? prev?.gh : undefined);
-    const resolvedPr = next.pr ?? (skipGh && sameBranch && !options?.refreshPrIfAuthed ? prev?.pr : undefined);
-
-    this.sourceControl = {
-      ...next,
-      ...(resolvedLastAction ? { lastAction: resolvedLastAction } : {}),
-      ...(resolvedGh ? { gh: resolvedGh } : {}),
-      ...(resolvedPr ? { pr: resolvedPr } : {}),
-    };
+    const normTargetPath = normalizeProjectPath(targetPath) || targetPath;
     if (lastAction) {
+      this.pendingSourceControlAction = { workspacePath: normTargetPath, action: lastAction };
       void this.gitWatcher?.syncKnownHead();
+    } else if (this.pendingSourceControlAction && this.pendingSourceControlAction.workspacePath !== normTargetPath) {
+      this.pendingSourceControlAction = undefined;
     }
-    this.host.onSourceControlChanged?.(this.sourceControl);
-    this.schedulePush();
-
-    if (
-      skipGh &&
-      resolvedGh?.authenticated &&
-      next.available &&
-      next.root &&
-      (!sameBranch || options?.refreshPrIfAuthed)
-    ) {
-      const prRoot = next.root;
-      const prBranch = next.branch;
-      void readCurrentPrStatus(prRoot).then((pr) => {
-        if (seq !== this.sourceControlSeq || this.abort.signal.aborted || !this.sourceControl?.available) return;
-        if (this.sourceControl.root !== prRoot || this.sourceControl.branch !== prBranch) return;
-        if (pr) {
-          this.sourceControl = { ...this.sourceControl, pr };
-          this.schedulePush();
-        }
+    this.syncGitWatcher();
+    this.sourceControlRefreshInFlight += 1;
+    try {
+      const prev = this.sourceControl;
+      const prevRootNorm = prev?.root ? normalizeProjectPath(prev.root) : undefined;
+      const next = await readGitStatus(targetPath, {
+        ...(lastAction ? { lastAction } : {}),
+        ...(options?.checkGh !== undefined ? { checkGh: options.checkGh } : {}),
       });
+      if (seq !== this.sourceControlSeq || this.abort.signal.aborted) return;
+
+      const nextRootNorm = next.root ? normalizeProjectPath(next.root) : undefined;
+      const sameRepo = Boolean(prev?.available && next.available && prevRootNorm && prevRootNorm === nextRootNorm);
+      const sameBranch = sameRepo && prev?.branch === next.branch;
+      const skipGh = options?.checkGh === false;
+
+      const pendingAction =
+        this.pendingSourceControlAction?.workspacePath === normTargetPath
+          ? this.pendingSourceControlAction.action
+          : undefined;
+      const resolvedLastAction = lastAction ?? pendingAction ?? (sameRepo ? prev?.lastAction : undefined);
+      if (this.pendingSourceControlAction?.workspacePath === normTargetPath) {
+        this.pendingSourceControlAction = undefined;
+      }
+      const resolvedGh = next.gh ?? (skipGh && sameRepo ? prev?.gh : undefined);
+      const resolvedPr = next.pr ?? (skipGh && sameBranch && !options?.refreshPrIfAuthed ? prev?.pr : undefined);
+
+      this.sourceControl = {
+        ...next,
+        ...(resolvedLastAction ? { lastAction: resolvedLastAction } : {}),
+        ...(resolvedGh ? { gh: resolvedGh } : {}),
+        ...(resolvedPr ? { pr: resolvedPr } : {}),
+      };
+      if (lastAction) {
+        void this.gitWatcher?.syncKnownHead();
+      }
+      this.host.onSourceControlChanged?.(this.sourceControl);
+      this.schedulePush();
+
+      if (
+        skipGh &&
+        resolvedGh?.authenticated &&
+        next.available &&
+        next.root &&
+        (!sameBranch || options?.refreshPrIfAuthed)
+      ) {
+        const prRoot = next.root;
+        const prBranch = next.branch;
+        void readCurrentPrStatus(prRoot).then((pr) => {
+          if (seq !== this.sourceControlSeq || this.abort.signal.aborted || !this.sourceControl?.available) return;
+          if (this.sourceControl.root !== prRoot || this.sourceControl.branch !== prBranch) return;
+          if (pr) {
+            this.sourceControl = { ...this.sourceControl, pr };
+            this.schedulePush();
+          }
+        });
+      }
+    } finally {
+      this.sourceControlRefreshInFlight -= 1;
+      if (
+        this.sourceControlRefreshInFlight === 0 &&
+        this.deferredBgRefreshPr !== undefined &&
+        !this.abort.signal.aborted
+      ) {
+        const refreshPr = this.deferredBgRefreshPr;
+        this.deferredBgRefreshPr = undefined;
+        this.scheduleBackgroundSourceControlRefresh(refreshPr);
+      }
     }
   }
 
