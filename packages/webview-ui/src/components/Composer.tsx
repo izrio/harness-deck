@@ -337,6 +337,8 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     if (shouldFoldLargePaste(prefill.text)) {
       if (prefill.mode === 'restore') {
         setPastedTexts((current) => [buildPastedAttachment(prefill.text), ...current]);
+      } else if (prefill.mode === 'append') {
+        setPastedTexts((current) => [...current, buildPastedAttachment(prefill.text)]);
       } else {
         setPastedTexts([buildPastedAttachment(prefill.text)]);
         setText('');
@@ -351,7 +353,12 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
       return;
     }
     const current = ref.current?.value ?? '';
-    const next = prefill.mode === 'restore' && current.trim() ? `${prefill.text}\n${current}` : prefill.text;
+    const next =
+      prefill.mode === 'restore' && current.trim()
+        ? `${prefill.text}\n${current}`
+        : prefill.mode === 'append' && current.trim()
+          ? `${current.trimEnd()}\n\n${prefill.text}`
+          : prefill.text;
     setText(next);
     setCaret(next.length);
     requestAnimationFrame(() => {

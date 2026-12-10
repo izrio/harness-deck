@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { type TaskColumn } from '@harness-deck/shared/limits';
 import type { AgentProfile, BackendsState, KanbanTask, ProjectsState, ScheduleFrequency } from '@harness-deck/shared';
 import { postToHost } from '../../../vscode.ts';
@@ -7,17 +8,21 @@ import {
   ChatIcon,
   CheckIcon,
   ClockIcon,
+  CloseIcon,
   GitBranchIcon,
   ImageIcon,
   PencilIcon,
   PlayIcon,
   ReplyIcon,
+  ShieldAlertIcon,
   SpinnerIcon,
   TerminalIcon,
   TrashIcon,
 } from '../../icons.tsx';
 import { BackendLogo } from '../../BackendLogo.tsx';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { cn } from '../../../lib/utils.ts';
 import { useT, type MessageKey, type Translate } from '../../../i18n.ts';
 
 function formatTaskSchedule(schedule: ScheduleFrequency, t: Translate): string {
@@ -61,10 +66,17 @@ export function TaskCard({
   onEdit?: (task: KanbanTask) => void;
 }) {
   const t = useT();
+  const [gateFeedback, setGateFeedback] = useState('');
   const backendInfo = backends.items.find((b) => b.id === task.backendId);
   const backendName = backendInfo?.name ?? task.backendId;
   const assignedAgent = task.agentId ? agents.find((a) => a.id === task.agentId) : undefined;
   const effectiveProjectPath = task.worktreePath ?? task.projectPath;
+  const activeStepBackendId =
+    (task.sessionId
+      ? task.workflow?.steps.find((s) => s.sessionId === task.sessionId)?.backendId
+      : undefined) ??
+    task.workflow?.steps[task.workflow.currentStepIndex]?.backendId ??
+    task.backendId;
   const hasVerify =
     (projects.configs[effectiveProjectPath]?.verifyCommands.length ??
       projects.configs[task.projectPath]?.verifyCommands.length ??
@@ -142,6 +154,119 @@ export function TaskCard({
 
       {task.error ? (
         <p className="m-0 rounded-md bg-orange/10 px-2 py-1 text-caption text-orange">{task.error}</p>
+      ) : null}
+
+      {/* 多步 YAML 工作流进度条与人工门禁审批框 */}
+      {task.workflow && task.workflow.steps.length > 0 ? (
+        <div className="flex flex-col gap-2" data-testid={`task-workflow-${task.id}`}>
+          <div className="flex flex-wrap items-center gap-1">
+            {task.workflow.steps.map((step, i) => (
+              <span
+                key={step.id}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-micro ring-1 ring-inset',
+                  step.status === 'completed'
+                    ? 'bg-green-tint/55 text-green ring-green/25'
+                    : step.status === 'running'
+                      ? 'bg-accent-tint/70 text-accent-ink ring-brand/30'
+                      : step.status === 'waiting_approval'
+                        ? 'bg-orange-tint/70 font-medium text-orange ring-orange/35'
+                        : step.status === 'failed'
+                          ? 'bg-red-tint/60 text-red ring-red/25'
+                          : 'bg-canvas/70 text-ink-3 ring-line/55 dark:bg-page/55',
+                )}
+              >
+                <span className="font-mono">{i + 1}.</span>
+                <span className="max-w-28 truncate">{step.name}</span>
+              </span>
+            ))}
+          </div>
+
+          {task.workflow.awaitingGate ? (
+            <div
+              data-testid={`task-gate-${task.id}`}
+              className="flex flex-col gap-2 rounded-xl border border-orange/35 bg-orange-tint/40 p-2.5"
+            >
+              <div className="flex items-start gap-1.5 text-caption font-medium text-orange">
+                <ShieldAlertIcon className="mt-0.5 size-3.5 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div>{t('wb.tasks.workflow.gateWaiting', task.workflow.awaitingGate.stepName)}</div>
+                  {task.workflow.awaitingGate.prompt ? (
+                    <p className="mt-0.5 mb-0 font-normal text-ink-2">{task.workflow.awaitingGate.prompt}</p>
+                  ) : null}
+                </div>
+              </div>
+              <Input
+                size="sm"
+                value={gateFeedback}
+                onChange={(e) => setGateFeedback(e.target.value)}
+                placeholder={t('wb.tasks.workflow.gateFeedbackPlaceholder')}
+                aria-label={t('wb.tasks.workflow.gateFeedbackPlaceholder')}
+                data-testid={`task-gate-feedback-${task.id}`}
+              />
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  data-testid={`task-gate-cancel-${task.id}`}
+                  onClick={() => {
+                    postToHost({
+                      type: 'rejectTaskGate',
+                      payload: {
+                        taskId: task.id,
+                        action: 'cancel',
+                        ...(gateFeedback.trim() ? { feedback: gateFeedback.trim() } : {}),
+                      },
+                    });
+                    setGateFeedback('');
+                  }}
+                >
+                  <CloseIcon className="size-3" />
+                  <span>{t('common.cancel')}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid={`task-gate-retry-${task.id}`}
+                  onClick={() => {
+                    postToHost({
+                      type: 'rejectTaskGate',
+                      payload: {
+                        taskId: task.id,
+                        action: 'retry_prev',
+                        ...(gateFeedback.trim() ? { feedback: gateFeedback.trim() } : {}),
+                      },
+                    });
+                    setGateFeedback('');
+                  }}
+                >
+                  <ReplyIcon className="size-3" />
+                  <span>{t('wb.tasks.workflow.gateRetry')}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  data-testid={`task-gate-approve-${task.id}`}
+                  onClick={() => {
+                    postToHost({
+                      type: 'approveTaskGate',
+                      payload: {
+                        taskId: task.id,
+                        ...(gateFeedback.trim() ? { feedback: gateFeedback.trim() } : {}),
+                      },
+                    });
+                    setGateFeedback('');
+                  }}
+                >
+                  <CheckIcon className="size-3" />
+                  <span>{t('wb.tasks.workflow.gateApprove')}</span>
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {/* 轻量元信息行（项目 / 模型 / 智能体 / 定时） */}
@@ -238,7 +363,7 @@ export function TaskCard({
                     payload: {
                       projectPath: effectiveProjectPath,
                       sessionId: task.sessionId!,
-                      backendId: task.backendId,
+                      backendId: activeStepBackendId,
                     },
                   })
                 }
@@ -272,9 +397,9 @@ export function TaskCard({
                     postToHost({
                       type: 'openProjectSession',
                       payload: {
-                        projectPath: task.projectPath,
+                        projectPath: effectiveProjectPath,
                         sessionId: task.sessionId!,
-                        backendId: task.backendId,
+                        backendId: activeStepBackendId,
                       },
                     })
                   }

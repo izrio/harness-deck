@@ -11,6 +11,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { GlideMenu, ValuePill } from './beautifului/index.ts';
 import { Markdown } from './Markdown.tsx';
+import { SelectionAnnotationWrapper } from './SelectionAnnotationWrapper.tsx';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -34,11 +35,51 @@ import { useT } from '../i18n.ts';
 
 type Of<K extends PendingInteraction['kind']> = Extract<PendingInteraction, { kind: K }>;
 
-export function InteractionCard({ interaction }: { interaction: PendingInteraction }) {
-  if (interaction.kind === 'approval') return <ApprovalCard item={interaction} />;
+export function InteractionCard({ interaction, isPrimary = false }: { interaction: PendingInteraction; isPrimary?: boolean }) {
+  if (interaction.kind === 'approval') return <ApprovalCard item={interaction} isPrimary={isPrimary} />;
   const review = interaction.questions.length === 1 ? interaction.questions[0] : undefined;
   if (review?.intent?.kind === 'plan-review') return <PlanReviewCard id={interaction.id} question={review} />;
   return <QuestionCard item={interaction} />;
+}
+
+export type ApprovalShortcutAction = 'allow' | 'allowAlways' | 'reject' | 'preview';
+
+/** 解析审批卡片单键快捷键（非输入态且无遮罩弹窗时生效）。 */
+export function resolveApprovalShortcut(
+  event: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing' | 'ctrlKey' | 'metaKey' | 'altKey'>,
+  opts: {
+    readonly blocked: boolean;
+    readonly remoteReadOnly: boolean;
+    readonly allowAlways: boolean;
+    readonly previewable: boolean;
+  },
+): ApprovalShortcutAction | undefined {
+  if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return undefined;
+  if (opts.remoteReadOnly) return undefined;
+  const k = event.key;
+  if ((k === 'Enter' || k === 'y' || k === 'Y') && !opts.blocked) return 'allow';
+  if ((k === 'a' || k === 'A') && !opts.blocked && opts.allowAlways) return 'allowAlways';
+  if (k === 'Escape' || k === 'n' || k === 'N') return 'reject';
+  if ((k === 'p' || k === 'P') && opts.previewable) return 'preview';
+  return undefined;
+}
+
+export function shouldIgnoreApprovalShortcutTarget(target: EventTarget | null, key: string): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (
+    key === 'Enter' &&
+    Boolean(
+      target.closest(
+        'button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="checkbox"], [role="switch"]',
+      ),
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Beautiful UI odometer digits */
@@ -122,12 +163,13 @@ function usePendingReply<T extends string>(resetKey?: string) {
   return [sent, setSent] as const;
 }
 
-function ApprovalCard({ item }: { item: Of<'approval'> }) {
+function ApprovalCard({ item, isPrimary = false }: { item: Of<'approval'>; isPrimary?: boolean }) {
   const dirtyKey = item.dirtyFiles.join('\0');
   const [sent, setSent] = usePendingReply<'allow' | 'allowAlways' | 'reject'>(`${item.id}\0${dirtyKey}`);
   const t = useT();
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
+  const overlayOpen = useView((s) => Boolean(s.settingsOpen || s.markdownPreview || s.diffContent));
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
   const blocked = item.dirtyFiles.length > 0 || remoteReadOnly;
   const showApprovalHint = useView((s) => {
@@ -138,6 +180,34 @@ function ApprovalCard({ item }: { item: Of<'approval'> }) {
     setSent(decision);
     postToHost({ type: 'respondApproval', commandId: `approval:${item.id}:${decision}`, payload: { id: item.id, decision } });
   };
+  useEffect(() => {
+    if (!isPrimary || sent !== undefined || remoteReadOnly || overlayOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        shouldIgnoreApprovalShortcutTarget(event.target, event.key) ||
+        shouldIgnoreApprovalShortcutTarget(document.activeElement, event.key)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [role="menu"], [data-slot="popover-content"]')) return;
+      const action = resolveApprovalShortcut(event, {
+        blocked,
+        remoteReadOnly,
+        allowAlways: Boolean(item.allowAlways),
+        previewable: Boolean(item.previewable),
+      });
+      if (!action) return;
+      event.preventDefault();
+      if (action === 'preview') {
+        postToHost({ type: 'previewApproval', payload: { id: item.id } });
+      } else {
+        respond(action);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isPrimary, sent, remoteReadOnly, overlayOpen, blocked, item.allowAlways, item.previewable, item.id]);
+  const showKbd = isPrimary && clientSurface !== 'mobile-web' && sent === undefined;
   const title = item.subjectKind === 'command' ? t('approval.command') : item.subjectKind === 'file' ? t('approval.file') : t('approval.tool', item.toolName);
   const approvalIcon =
     item.subjectKind === 'command' ? (
@@ -191,23 +261,27 @@ function ApprovalCard({ item }: { item: Of<'approval'> }) {
           <Button type="button" variant="ghost" size="sm" className="interaction__preview mr-auto text-ink-2" onClick={() => postToHost({ type: 'previewApproval', payload: { id: item.id } })}>
             <EyeIcon className="size-3.5" />
             <span>{t('approval.preview')}</span>
+            {showKbd ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">P</kbd> : null}
           </Button>
         ) : (
           <span className="mr-auto" />
         )}
         <Button type="button" variant="ghost" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || remoteReadOnly} onClick={() => respond('reject')}>
           {sent === 'reject' ? <SpinnerIcon className="size-3.5" /> : <CloseIcon className="size-3.5" />}
-          {t('approval.reject')}
+          <span>{t('approval.reject')}</span>
+          {showKbd ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">Esc</kbd> : null}
         </Button>
         {item.allowAlways ? (
           <Button type="button" variant="outline" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || blocked} title={t('approval.allowAlwaysTitle')} onClick={() => respond('allowAlways')}>
             {sent === 'allowAlways' ? <SpinnerIcon className="size-3.5" /> : null}
-            {item.allowAlways}
+            <span>{item.allowAlways}</span>
+            {showKbd && !blocked ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">A</kbd> : null}
           </Button>
         ) : null}
         <Button type="button" size="sm" className="max-md:min-h-11 bg-brand text-brand-foreground hover:opacity-90" disabled={sent !== undefined || blocked} onClick={() => respond('allow')}>
           {sent === 'allow' ? <SpinnerIcon className="size-3.5" /> : <CheckIcon className="size-3.5" />}
-          {t('approval.allow')}
+          <span>{t('approval.allow')}</span>
+          {showKbd && !blocked ? <kbd className="hidden rounded border border-brand-foreground/25 bg-brand-foreground/15 px-1 font-mono text-micro text-brand-foreground sm:inline">↵</kbd> : null}
         </Button>
       </div>
     </section>
@@ -240,7 +314,16 @@ function PlanReviewCard({ id, question }: { id: string; question: QuestionView }
         </header>
         {question.detail ? (
           <div className="max-h-80 overflow-auto rounded-control bg-inset/60 p-3 shadow-hairline">
-            <Markdown text={question.detail} />
+            <SelectionAnnotationWrapper
+              sourceTitle={t('plan.title')}
+              actionLabel={t('annotation.addToPlanFeedback')}
+              disabled={sent !== undefined || remoteReadOnly}
+              onAnnotate={(text) => {
+                setFeedback((prev) => (prev?.trim() ? `${prev.trimEnd()}\n\n${text}` : text));
+              }}
+            >
+              <Markdown text={question.detail} />
+            </SelectionAnnotationWrapper>
           </div>
         ) : null}
         {feedback !== undefined ? (

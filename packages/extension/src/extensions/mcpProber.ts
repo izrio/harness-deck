@@ -212,6 +212,7 @@ async function postStreamableHttpRpc(
 ): Promise<{
   readonly status: number;
   readonly sessionId?: string;
+  readonly wwwAuthenticate?: string;
   readonly rpc?: JsonRpcResponse;
   readonly textError?: string;
 }> {
@@ -222,11 +223,13 @@ async function postStreamableHttpRpc(
     signal,
   });
   const sessionId = res.headers.get('mcp-session-id')?.trim() || undefined;
+  const wwwAuthenticate = res.headers.get('www-authenticate')?.trim() || undefined;
   if (!res.ok) {
     const snippet = (await res.text().catch(() => '')).replace(/\s+/gu, ' ').trim().slice(0, 180);
     return {
       status: res.status,
       ...(sessionId ? { sessionId } : {}),
+      ...(wwwAuthenticate ? { wwwAuthenticate } : {}),
       textError: snippet ? `HTTP ${res.status}: ${snippet}` : `HTTP ${res.status}`,
     };
   }
@@ -307,6 +310,14 @@ async function probeStreamableHttp(
       clearTimeout(timer);
       const remainingMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt));
       return await probeLegacySse(server, fetchImpl, remainingMs);
+    }
+
+    if (initRes.status === 401 && initRes.wwwAuthenticate) {
+      return {
+        status: 'auth_required',
+        authChallenge: initRes.wwwAuthenticate,
+        error: initRes.textError || 'HTTP 401: Unauthorized',
+      };
     }
 
     if (initRes.sessionId) sessionId = initRes.sessionId;
@@ -450,7 +461,18 @@ async function probeLegacySse(
     });
     if (!sseRes.ok) {
       const snippet = (await sseRes.text().catch(() => '')).replace(/\s+/gu, ' ').trim().slice(0, 180);
-      return { status: 'error', error: snippet ? `HTTP ${sseRes.status}: ${snippet}` : `HTTP ${sseRes.status}` };
+      const errText = snippet ? `HTTP ${sseRes.status}: ${snippet}` : `HTTP ${sseRes.status}`;
+      if (sseRes.status === 401) {
+        const wwwAuth = sseRes.headers.get('www-authenticate')?.trim() || undefined;
+        if (wwwAuth) {
+          return {
+            status: 'auth_required',
+            authChallenge: wwwAuth,
+            error: errText,
+          };
+        }
+      }
+      return { status: 'error', error: errText };
     }
     const body = sseRes.body;
     if (!body) {

@@ -1,6 +1,31 @@
 export type { RuntimeStatus } from './runtime.ts';
 export { IMAGE_MEDIA_TYPES, MAX_IMAGES, TASK_COLUMNS, WORKBENCH_MODULES } from './limits.ts';
 export { joinLabel, splitLabel } from './labels.ts';
+export {
+  BUILTIN_WORKFLOW_TEMPLATES,
+  createInitialTaskWorkflowState,
+  interpolateWorkflowPrompt,
+  parseWorkflowYaml,
+  type BuiltinWorkflowTemplate,
+  type ParseWorkflowResult,
+  type WorkflowDefinition,
+  type WorkflowStepDefinition,
+} from './workflow.ts';
+export {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  computeE2eeFingerprint,
+  decryptE2eeEnvelope,
+  deriveE2eeSessionKey,
+  encryptE2eeEnvelope,
+  generateE2eeKeyPair,
+  importE2eeRawKey,
+  isE2eeEnvelope,
+  type DerivedE2eeKey,
+  type E2eeCryptoKey,
+  type E2eeEnvelope,
+  type E2eeKeyPair,
+} from './e2ee.ts';
 export type {
   AccountAuthStatus,
   AccountAutomationConfig,
@@ -51,6 +76,7 @@ export type {
   CloudEnvironmentProvider,
   CloudEnvironmentStatus,
   CloudEnvironmentView,
+  CloudSshConfig,
   CommandView,
   ConnectionState,
   ContextDetail,
@@ -89,6 +115,7 @@ export type {
   McpMarketDetail,
   McpMarketItem,
   McpMarketState,
+  McpOAuthProgressView,
   McpServerConfig,
   McpServerStatusView,
   McpState,
@@ -104,6 +131,8 @@ export type {
   OverviewUnreadItem,
   OverviewWaitingItem,
   PendingInteraction,
+  PaneSessionSnapshot,
+  SplitLayoutKind,
   PermissionState,
   PreferencesState,
   ProjectSessionGroup,
@@ -168,6 +197,10 @@ export type {
   TabView,
   TaskBoardState,
   TaskColumn,
+  TaskWorkflowGateView,
+  TaskWorkflowState,
+  TaskWorkflowStepStatus,
+  TaskWorkflowStepView,
   TerminalSessionView,
   TerminalState,
   ThemePreset,

@@ -51,6 +51,10 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
   const [pairingCode, setPairingCode] = useState('');
   const [name, setName] = useState('');
   const [provider, setProvider] = useState<CloudEnvironmentProvider>('colab');
+  const [sshHost, setSshHost] = useState('');
+  const [sshPort, setSshPort] = useState('22');
+  const [sshRemotePath, setSshRemotePath] = useState('~/workspace');
+  const [sshIdentityFile, setSshIdentityFile] = useState('');
   const [copiedKey, setCopiedKey] = useState<'colab' | 'linux' | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -63,19 +67,30 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
       setPairingCode('');
       setName(editing.name);
       setProvider(editing.provider);
+      setSshHost(editing.ssh ? (editing.ssh.user ? `${editing.ssh.user}@${editing.ssh.host}` : editing.ssh.host) : '');
+      setSshPort(editing.ssh?.port ? String(editing.ssh.port) : '22');
+      setSshRemotePath(editing.ssh?.remotePath ?? '~/workspace');
+      setSshIdentityFile(editing.ssh?.identityFile ?? '');
     } else {
       setEndpointInput('');
       setPairingCode('');
       setName('');
       setProvider('colab');
+      setSshHost('');
+      setSshPort('22');
+      setSshRemotePath('~/workspace');
+      setSshIdentityFile('');
     }
   }, [open, editing]);
 
+  const isSsh = provider === 'ssh';
   const trimmedEndpoint = endpointInput.trim();
   const codeDetected = useMemo(() => hasEmbeddedPairCode(trimmedEndpoint), [trimmedEndpoint]);
   // 仅当用户输入了不含 #code= 的纯服务地址（或编辑态修改地址）时按需展示配对码输入框，减少表单噪音
-  const showManualCode = Boolean(trimmedEndpoint) && !codeDetected;
-  const canSubmit = Boolean(trimmedEndpoint) && (isEdit || codeDetected || Boolean(pairingCode.trim()));
+  const showManualCode = !isSsh && Boolean(trimmedEndpoint) && !codeDetected;
+  const canSubmit = isSsh
+    ? Boolean(sshHost.trim()) && Boolean(sshRemotePath.trim())
+    : Boolean(trimmedEndpoint) && (isEdit || codeDetected || Boolean(pairingCode.trim()));
 
   const copyCommand = (key: 'colab' | 'linux', text: string): void => {
     void navigator.clipboard?.writeText(text).catch(() => undefined);
@@ -86,10 +101,47 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
 
   const handleSubmit = (event: React.FormEvent): void => {
     event.preventDefault();
-    if (!trimmedEndpoint) return;
     const trimmedCode = pairingCode.trim();
     const trimmedName = name.trim();
 
+    if (isSsh) {
+      const cleanHost = sshHost.trim();
+      const cleanPath = sshRemotePath.trim();
+      if (!cleanHost || !cleanPath) return;
+      const parsedPort = Number.parseInt(sshPort.trim(), 10);
+      const sshPayload = {
+        host: cleanHost,
+        ...(Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535 && parsedPort !== 22 ? { port: parsedPort } : {}),
+        ...(sshIdentityFile.trim() ? { identityFile: sshIdentityFile.trim() } : {}),
+        remotePath: cleanPath,
+      };
+      if (editing) {
+        postToHost({
+          type: 'updateCloudEnvironment',
+          payload: {
+            id: editing.id,
+            ...(trimmedName ? { name: trimmedName } : {}),
+            provider: 'ssh',
+            ssh: sshPayload,
+            reconnect: true,
+          },
+        });
+      } else {
+        postToHost({
+          type: 'addCloudEnvironment',
+          payload: {
+            ...(trimmedName ? { name: trimmedName } : {}),
+            provider: 'ssh',
+            ssh: sshPayload,
+            connectNow: true,
+          },
+        });
+      }
+      onOpenChange(false);
+      return;
+    }
+
+    if (!trimmedEndpoint) return;
     if (editing) {
       postToHost({
         type: 'updateCloudEnvironment',
@@ -209,26 +261,88 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
           </DialogHeader>
 
           <div className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="cloud-env-endpoint" className="text-body-sm text-ink-2">
-                {t('cloud.dialog.endpointLabel')}
-              </Label>
-              <Input
-                id="cloud-env-endpoint"
-                size="sm"
-                data-testid="cloud-env-endpoint-input"
-                value={endpointInput}
-                onChange={(e) => setEndpointInput(e.target.value)}
-                placeholder={t('cloud.dialog.endpointPlaceholder')}
-                autoFocus
-              />
-              {codeDetected ? (
-                <span className="inline-flex items-center gap-1 text-caption text-ok">
-                  <CheckIcon className="size-3 shrink-0" />
-                  <span>{t('cloud.dialog.codeDetected')}</span>
-                </span>
-              ) : null}
-            </div>
+            {isSsh ? (
+              <div className="flex flex-col gap-3" data-testid="cloud-env-ssh-fields">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="flex flex-col gap-1.5 sm:col-span-2">
+                    <Label htmlFor="cloud-ssh-host" className="text-body-sm text-ink-2">
+                      {t('cloud.dialog.sshHostLabel')}
+                    </Label>
+                    <Input
+                      id="cloud-ssh-host"
+                      size="sm"
+                      data-testid="cloud-ssh-host-input"
+                      value={sshHost}
+                      onChange={(e) => setSshHost(e.target.value)}
+                      placeholder="user@gpu-server.example.com"
+                      autoFocus
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="cloud-ssh-port" className="text-body-sm text-ink-2">
+                      {t('cloud.dialog.sshPortLabel')}
+                    </Label>
+                    <Input
+                      id="cloud-ssh-port"
+                      size="sm"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      data-testid="cloud-ssh-port-input"
+                      value={sshPort}
+                      onChange={(e) => setSshPort(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="cloud-ssh-path" className="text-body-sm text-ink-2">
+                    {t('cloud.dialog.sshPathLabel')}
+                  </Label>
+                  <Input
+                    id="cloud-ssh-path"
+                    size="sm"
+                    data-testid="cloud-ssh-path-input"
+                    value={sshRemotePath}
+                    onChange={(e) => setSshRemotePath(e.target.value)}
+                    placeholder="~/workspace"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="cloud-ssh-key" className="text-body-sm text-ink-2">
+                    {t('cloud.dialog.sshKeyLabel')}
+                  </Label>
+                  <Input
+                    id="cloud-ssh-key"
+                    size="sm"
+                    data-testid="cloud-ssh-key-input"
+                    value={sshIdentityFile}
+                    onChange={(e) => setSshIdentityFile(e.target.value)}
+                    placeholder="~/.ssh/id_ed25519"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="cloud-env-endpoint" className="text-body-sm text-ink-2">
+                  {t('cloud.dialog.endpointLabel')}
+                </Label>
+                <Input
+                  id="cloud-env-endpoint"
+                  size="sm"
+                  data-testid="cloud-env-endpoint-input"
+                  value={endpointInput}
+                  onChange={(e) => setEndpointInput(e.target.value)}
+                  placeholder={t('cloud.dialog.endpointPlaceholder')}
+                  autoFocus
+                />
+                {codeDetected ? (
+                  <span className="inline-flex items-center gap-1 text-caption text-ok">
+                    <CheckIcon className="size-3 shrink-0" />
+                    <span>{t('cloud.dialog.codeDetected')}</span>
+                  </span>
+                ) : null}
+              </div>
+            )}
 
             {showManualCode ? (
               <div className="flex flex-col gap-1.5">
@@ -280,6 +394,7 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
                   <SelectContent>
                     <SelectItem value="colab">{t('cloud.provider.colab')}</SelectItem>
                     <SelectItem value="linux">{t('cloud.provider.linux')}</SelectItem>
+                    <SelectItem value="ssh">{t('cloud.provider.ssh')}</SelectItem>
                     <SelectItem value="custom">{t('cloud.provider.custom')}</SelectItem>
                   </SelectContent>
                 </Select>

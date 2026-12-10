@@ -2,6 +2,7 @@
  * 控制器用到的纯函数：标题、上下文用量、待办、目标、模型状态、错误提示等。从投影值计算视图，不保存状态。
  */
 import type { Item, ModelOption, ModelState, ProviderConfig, SessionHeader } from '@harness-deck/shared';
+import { costOf, normalizeUsage } from '../../vm/usage.ts';
 import { providerModelOptions } from '../../providers/ProviderStore.ts';
 import type { ModelCatalog, ModelSelection } from '../DshClient.ts';
 import { RemoteError } from '../remote/errors.ts';
@@ -78,12 +79,33 @@ export function plainTitle(text: string): string {
     .trim();
 }
 
-export function contextUsageOf(projections: Readonly<Record<string, unknown>>): Pick<SessionHeader, 'contextUsage' | 'contextTokens'> {
+export function contextUsageOf(
+  projections: Readonly<Record<string, unknown>>,
+): Pick<SessionHeader, 'contextUsage' | 'contextTokens' | 'contextDetail'> {
   const pressure = projections.contextPressure as { pressureTokens?: number; contextWindow?: number } | undefined;
-  if (!pressure?.contextWindow || typeof pressure.pressureTokens !== 'number') return {};
+  const base: Pick<SessionHeader, 'contextUsage' | 'contextTokens'> =
+    pressure?.contextWindow && typeof pressure.pressureTokens === 'number'
+      ? {
+          contextUsage: Math.min(1, Math.max(0, pressure.pressureTokens / pressure.contextWindow)),
+          contextTokens: { used: pressure.pressureTokens, window: pressure.contextWindow },
+        }
+      : {};
+  const rawUsage = projections.tokenUsage ?? projections.usage;
+  if (!rawUsage || typeof rawUsage !== 'object') return base;
+  const obj = rawUsage as Record<string, unknown>;
+  const session = normalizeUsage(obj.total ?? obj.session ?? obj);
+  const lastRequest = normalizeUsage(obj.last ?? obj.lastRequest);
+  const cost = costOf(obj);
+  if (!session && !lastRequest && cost === undefined) return base;
+  const requests = typeof obj.requests === 'number' && obj.requests > 0 ? obj.requests : undefined;
   return {
-    contextUsage: Math.min(1, Math.max(0, pressure.pressureTokens / pressure.contextWindow)),
-    contextTokens: { used: pressure.pressureTokens, window: pressure.contextWindow },
+    ...base,
+    contextDetail: {
+      ...(lastRequest ? { lastRequest } : {}),
+      ...(session ? { session } : {}),
+      ...(requests ? { requests } : {}),
+      ...(cost !== undefined ? { cost: { amount: cost, currency: 'USD' } } : {}),
+    },
   };
 }
 

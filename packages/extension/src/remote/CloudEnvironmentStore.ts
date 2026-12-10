@@ -8,6 +8,7 @@ import type {
   CloudEnvironmentProvider,
   CloudEnvironmentStatus,
   CloudEnvironmentView,
+  CloudSshConfig,
 } from '@harness-deck/shared';
 import type { KeyValueStore, SecretStore } from '../host/HostPlatform.ts';
 
@@ -20,6 +21,7 @@ export interface StoredCloudEnvironment {
   readonly name: string;
   readonly endpointUrl: string;
   readonly provider: CloudEnvironmentProvider;
+  readonly ssh?: CloudSshConfig;
   readonly remoteProjectName?: string;
   readonly remoteProjectPath?: string;
   readonly lastConnectedAt?: number;
@@ -109,7 +111,7 @@ export function parseCloudPairingInput(
 }
 
 function normalizeProvider(raw: unknown): CloudEnvironmentProvider {
-  if (raw === 'colab' || raw === 'linux' || raw === 'custom') return raw;
+  if (raw === 'colab' || raw === 'linux' || raw === 'ssh' || raw === 'custom') return raw;
   return 'custom';
 }
 
@@ -126,15 +128,32 @@ export function parseStoredCloudEnvironments(raw: unknown): StoredCloudEnvironme
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
     if (typeof rec.id !== 'string' || !rec.id.trim() || seen.has(rec.id)) continue;
-    if (typeof rec.endpointUrl !== 'string') continue;
-    const parsed = parseCloudPairingInput(rec.endpointUrl);
-    if (!parsed) continue;
+    const provider = normalizeProvider(rec.provider);
+    let ssh: CloudSshConfig | undefined;
+    if (rec.ssh && typeof rec.ssh === 'object') {
+      const s = rec.ssh as Record<string, unknown>;
+      if (typeof s.host === 'string' && s.host.trim() && typeof s.remotePath === 'string' && s.remotePath.trim()) {
+        ssh = {
+          host: s.host.trim(),
+          remotePath: s.remotePath.trim(),
+          ...(typeof s.user === 'string' && s.user.trim() ? { user: s.user.trim() } : {}),
+          ...(typeof s.port === 'number' && Number.isInteger(s.port) && s.port > 0 ? { port: s.port } : {}),
+          ...(typeof s.identityFile === 'string' && s.identityFile.trim() ? { identityFile: s.identityFile.trim() } : {}),
+          ...(typeof s.remotePort === 'number' && Number.isInteger(s.remotePort) && s.remotePort > 0 ? { remotePort: s.remotePort } : {}),
+          ...(typeof s.sidecarPath === 'string' && s.sidecarPath.trim() ? { sidecarPath: s.sidecarPath.trim() } : {}),
+        };
+      }
+    }
+    const parsed = typeof rec.endpointUrl === 'string' ? parseCloudPairingInput(rec.endpointUrl) : undefined;
+    const endpointUrl = parsed?.endpointUrl ?? (ssh ? `ssh://${ssh.host}` : undefined);
+    if (!endpointUrl) continue;
     seen.add(rec.id);
     out.push({
       id: rec.id,
-      name: normalizeName(typeof rec.name === 'string' ? rec.name : undefined, parsed.suggestedName),
-      endpointUrl: parsed.endpointUrl,
-      provider: normalizeProvider(rec.provider),
+      name: normalizeName(typeof rec.name === 'string' ? rec.name : undefined, ssh?.host ?? parsed?.suggestedName ?? endpointUrl),
+      endpointUrl,
+      provider,
+      ...(ssh ? { ssh } : {}),
       ...(typeof rec.remoteProjectName === 'string' && rec.remoteProjectName.trim()
         ? { remoteProjectName: rec.remoteProjectName.trim() }
         : {}),
@@ -201,6 +220,7 @@ export class CloudEnvironmentStore {
       readonly name?: string;
       readonly endpointUrl: string;
       readonly provider: CloudEnvironmentProvider;
+      readonly ssh?: CloudSshConfig;
       readonly remoteProjectName?: string;
       readonly remoteProjectPath?: string;
     },
@@ -210,9 +230,10 @@ export class CloudEnvironmentStore {
     const endpointUrl = parsed?.endpointUrl ?? input.endpointUrl;
     const entry: StoredCloudEnvironment = {
       id: randomUUID(),
-      name: normalizeName(input.name, parsed?.suggestedName ?? endpointUrl),
+      name: normalizeName(input.name, input.ssh?.host ?? parsed?.suggestedName ?? endpointUrl),
       endpointUrl,
       provider: normalizeProvider(input.provider),
+      ...(input.ssh ? { ssh: input.ssh } : {}),
       ...(input.remoteProjectName ? { remoteProjectName: input.remoteProjectName } : {}),
       ...(input.remoteProjectPath ? { remoteProjectPath: input.remoteProjectPath } : {}),
       createdAt: this.now(),
@@ -233,6 +254,7 @@ export class CloudEnvironmentStore {
       readonly name?: string;
       readonly endpointUrl?: string;
       readonly provider?: CloudEnvironmentProvider;
+      readonly ssh?: CloudSshConfig;
       readonly remoteProjectName?: string;
       readonly remoteProjectPath?: string;
       readonly lastConnectedAt?: number;
@@ -250,6 +272,7 @@ export class CloudEnvironmentStore {
       name: patch.name !== undefined ? normalizeName(patch.name, prev.name) : prev.name,
       endpointUrl: nextEndpoint,
       provider: patch.provider ? normalizeProvider(patch.provider) : prev.provider,
+      ...(patch.ssh !== undefined ? { ssh: patch.ssh } : prev.ssh ? { ssh: prev.ssh } : {}),
       ...(patch.remoteProjectName !== undefined
         ? patch.remoteProjectName
           ? { remoteProjectName: patch.remoteProjectName }
@@ -302,6 +325,7 @@ export class CloudEnvironmentStore {
         name: entry.name,
         endpointUrl: entry.endpointUrl,
         provider: entry.provider,
+        ...(entry.ssh ? { ssh: entry.ssh } : {}),
         status: isActive ? activeStatus : 'disconnected',
         hasCredentials: this.hasCredentials(entry.id),
         ...(entry.remoteProjectName ? { remoteProjectName: entry.remoteProjectName } : {}),

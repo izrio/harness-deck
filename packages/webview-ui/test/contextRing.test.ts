@@ -97,7 +97,9 @@ describe('上下文圆环用量明细', () => {
     expect(body.textContent).not.toContain('最近一次请求');
     expect(body.textContent).toContain('本会话累计');
     expect(body.textContent).toContain('1 次请求');
-    expect(body.textContent).toContain('其中推理 672');
+    expect(body.textContent).toContain('推理');
+    expect(body.textContent).toContain('672');
+    expect(body.textContent).toContain('1.8k');
   });
 
   it('悬停 250ms 后自动弹出明细浮层', async () => {

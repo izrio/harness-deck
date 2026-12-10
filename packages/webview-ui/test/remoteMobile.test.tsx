@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from '../src/App.tsx';
 import { DiffViewerModal } from '../src/components/DiffViewerModal.tsx';
 import { MobilePairingGate } from '../src/components/MobilePairingGate.tsx';
@@ -667,10 +667,10 @@ describe('HD-23 本地 QR 编码与远程互通设置页', () => {
     try {
       render(<MobilePairingGate />);
       fireEvent.change(screen.getByTestId('mobile-pair-code-input'), { target: { value: 'bad-code' } });
-      await act(async () => {
-        fireEvent.click(screen.getByTestId('mobile-pair-submit'));
+      fireEvent.click(screen.getByTestId('mobile-pair-submit'));
+      await waitFor(() => {
+        expect(screen.getByTestId('mobile-pair-error').textContent).toContain('3');
       });
-      expect(screen.getByTestId('mobile-pair-error').textContent).toContain('3');
     } finally {
       fetchSpy.mockRestore();
     }

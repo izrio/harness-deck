@@ -723,7 +723,18 @@ export interface RecentProject {
 }
 
 /** 云端开发环境类型（用于图标/引导文案提示）。 */
-export type CloudEnvironmentProvider = 'colab' | 'linux' | 'custom';
+export type CloudEnvironmentProvider = 'colab' | 'linux' | 'ssh' | 'custom';
+
+/** SSH 远端宿主一键纳管配置（仅存主机/路径/端口与私钥路径，不存密码）。 */
+export interface CloudSshConfig {
+  readonly host: string;
+  readonly user?: string;
+  readonly port?: number;
+  readonly identityFile?: string;
+  readonly remotePath: string;
+  readonly remotePort?: number;
+  readonly sidecarPath?: string;
+}
 
 /** 云端开发环境连接状态。 */
 export type CloudEnvironmentStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
@@ -734,6 +745,7 @@ export interface CloudEnvironmentView {
   readonly name: string;
   readonly endpointUrl: string;
   readonly provider: CloudEnvironmentProvider;
+  readonly ssh?: CloudSshConfig;
   readonly status: CloudEnvironmentStatus;
   readonly hasCredentials: boolean;
   readonly remoteProjectName?: string;
@@ -1012,7 +1024,7 @@ export interface McpMarketDetail {
   readonly error?: string;
 }
 
-export type McpConnectionStatus = 'idle' | 'connecting' | 'connected' | 'error';
+export type McpConnectionStatus = 'idle' | 'connecting' | 'connected' | 'auth_required' | 'error';
 
 /** MCP 服务器暴露的单个工具摘要信息。 */
 export interface McpToolInfo {
@@ -1033,12 +1045,28 @@ export interface McpServerStatusView {
   readonly latencyMs?: number;
   readonly checkedAt?: number;
   readonly error?: string;
+  /** 401 响应返回的 WWW-Authenticate 原始挑战头（用于 OAuth 2.1 发现）。 */
+  readonly authChallenge?: string;
+  /** 是否已通过 Halo 托管的 OAuth 2.1 授权。 */
+  readonly oauthAuthorized?: boolean;
+  /** OAuth 令牌过期时间戳（毫秒）。 */
+  readonly oauthExpiresAt?: number;
+  /** 已授予的 OAuth scope。 */
+  readonly oauthScope?: string;
+}
+
+export interface McpOAuthProgressView {
+  readonly serverId: string;
+  readonly phase: 'discovering' | 'waiting_browser' | 'exchanging' | 'done' | 'error';
+  readonly authUrl?: string;
+  readonly error?: string;
 }
 
 export interface McpState {
   readonly servers: readonly McpServerConfig[];
   /** 按 server.id 索引的实时连接状态与工具目录。 */
   readonly statuses?: Readonly<Record<string, McpServerStatusView>>;
+  readonly oauthProgress?: McpOAuthProgressView;
   readonly scanningImport?: boolean;
   readonly importCandidates?: readonly McpImportCandidate[];
   readonly scannedSources?: readonly string[];
@@ -1127,11 +1155,50 @@ export interface AgentProfile {
   readonly updatedAt: number;
 }
 
+export type TaskWorkflowStepStatus = 'pending' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'skipped';
+
+export interface TaskWorkflowStepView {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: 'agent' | 'gate';
+  readonly status: TaskWorkflowStepStatus;
+  readonly backendId?: string;
+  readonly model?: string;
+  readonly agentId?: string;
+  readonly permissionPreset?: string;
+  readonly prompt?: string;
+  readonly gatePrompt?: string;
+  readonly sessionId?: string;
+  readonly output?: string;
+  readonly feedback?: string;
+  readonly startedAt?: number;
+  readonly completedAt?: number;
+}
+
+export interface TaskWorkflowGateView {
+  readonly stepIndex: number;
+  readonly stepId: string;
+  readonly stepName: string;
+  readonly prompt?: string;
+  readonly previousOutput?: string;
+  readonly requestedAt: number;
+}
+
+export interface TaskWorkflowState {
+  readonly yaml: string;
+  readonly name?: string;
+  readonly currentStepIndex: number;
+  readonly steps: readonly TaskWorkflowStepView[];
+  readonly awaitingGate?: TaskWorkflowGateView;
+}
+
 /** 工作台「任务」看板卡片（待执行 / 执行中 / 待验收 / 已完成）。 */
 export interface KanbanTask {
   readonly id: string;
   readonly title: string;
   readonly prompt: string;
+  /** 可选的多步骤 YAML 工作流状态（含人工审批门禁）。 */
+  readonly workflow?: TaskWorkflowState;
   /** 附带图片的轻量元数据（不含 base64 数据，供卡片展示数量与文件名）。 */
   readonly images?: readonly ImageView[];
   readonly status: TaskColumn;
@@ -2157,4 +2224,15 @@ export interface RemoteStoragesState {
   readonly gcloudAdcReady?: boolean;
   /** 当前进行中或最近一次一键授权的状态。 */
   readonly auth?: RemoteStorageAuthState;
+}
+
+export type SplitLayoutKind = 'single' | 'cols-2' | 'rows-2' | 'grid-3' | 'grid-4';
+
+/** 多窗格分屏时单个次级窗格的轻量实时会话切片。 */
+export interface PaneSessionSnapshot {
+  readonly tabKey: string;
+  readonly backendId: string;
+  readonly session: SessionHeader;
+  readonly items: readonly Item[];
+  readonly interactions: readonly PendingInteraction[];
 }

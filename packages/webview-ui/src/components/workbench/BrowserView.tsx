@@ -69,6 +69,7 @@ import {
   type BrowserDevToolsDock,
   type BrowserDevToolsTab,
 } from './BrowserDevTools.tsx';
+import { ElementAnnotatePopover } from './ElementAnnotatePopover.tsx';
 
 const QUICK_URLS = ['http://localhost:5173', 'http://localhost:3000', 'http://localhost:8080'] as const;
 
@@ -1092,6 +1093,7 @@ export default function BrowserView() {
             inspectMode={inspectMode}
             onToggleInspect={toggleInspectMode}
             selectedElement={selectedElement}
+            pageUrl={browser.url}
             highlightVisible={highlightSelected}
             onToggleHighlight={() => setHighlightSelected((v) => !v)}
             consoleLogs={browser.consoleLogs}
@@ -1172,6 +1174,26 @@ export default function BrowserView() {
                           <span className="absolute -top-5 left-0 max-w-64 truncate rounded bg-brand px-1.5 py-0.5 font-mono text-micro leading-none font-medium text-brand-foreground shadow-xs">
                             {activeOverlayEl.label} · {activeOverlayEl.rect.width}×{activeOverlayEl.rect.height}
                           </span>
+                        </div>
+                      ) : null}
+                      {selectedElement && !inspectMode && !remoteReadOnly ? (
+                        <div className="absolute right-2 bottom-2 z-10">
+                          <ElementAnnotatePopover
+                            element={selectedElement}
+                            pageUrl={browser.url}
+                            running={isRunning}
+                            trigger={
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="secondary"
+                                data-testid="browser-viewport-annotate-btn"
+                                className="border border-line/80 bg-surface/90 shadow-xs backdrop-blur-md"
+                              >
+                                <span className="max-w-44 truncate">{t('wb.browser.annotateElement')}</span>
+                              </Button>
+                            }
+                          />
                         </div>
                       ) : null}
                       {pulseVisible && browser.lastAiAction?.x !== undefined && browser.lastAiAction?.y !== undefined ? (

@@ -81,14 +81,39 @@ function sameBreakdown(a: TokenBreakdown | undefined, b: TokenBreakdown | undefi
   );
 }
 
-/** 一组用量的四段横向占比条：输入 / 缓存读取 / 缓存写入 / 输出。 */
+/**
+ * 将 TokenBreakdown 拆分为互斥的五维构成：
+ * Cache Read / Cache Write / Input / Output（纯文本）/ Reasoning（推理）。
+ * 因 `b.output` 包含 `b.reasoning`，此处扣除 `reasoning` 以避免堆叠占比条重复计数。
+ */
+export function splitFiveDimensions(b: TokenBreakdown): {
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly input: number;
+  readonly output: number;
+  readonly reasoning: number;
+} {
+  const reasoning = Math.min(b.output, Math.max(0, b.reasoning ?? 0));
+  const output = Math.max(0, b.output - reasoning);
+  return {
+    cacheRead: Math.max(0, b.cacheRead),
+    cacheWrite: Math.max(0, b.cacheWrite),
+    input: Math.max(0, b.input),
+    output,
+    reasoning,
+  };
+}
+
+/** 一组用量的五段横向占比条：缓存读取 / 缓存写入 / 输入 / 输出 / 推理。 */
 function BreakdownBar({ b }: { readonly b: TokenBreakdown }) {
   const t = useT();
+  const dims = splitFiveDimensions(b);
   const segments = [
-    { key: 'input', label: t('context.detail.input'), value: b.input, className: 'bg-brand' },
-    { key: 'cacheRead', label: t('context.detail.cacheRead'), value: b.cacheRead, className: 'bg-brand/45' },
-    { key: 'cacheWrite', label: t('context.detail.cacheWrite'), value: b.cacheWrite, className: 'bg-ink-3' },
-    { key: 'output', label: t('context.detail.output'), value: b.output, className: 'bg-ink' },
+    { key: 'cacheRead', label: t('context.detail.cacheRead'), value: dims.cacheRead, className: 'bg-green' },
+    { key: 'cacheWrite', label: t('context.detail.cacheWrite'), value: dims.cacheWrite, className: 'bg-orange' },
+    { key: 'input', label: t('context.detail.input'), value: dims.input, className: 'bg-brand' },
+    { key: 'output', label: t('context.detail.output'), value: dims.output, className: 'bg-ink' },
+    { key: 'reasoning', label: t('context.detail.reasoningLabel'), value: dims.reasoning, className: 'bg-accent' },
   ].filter((s) => s.value > 0);
   const total = segments.reduce((sum, s) => sum + s.value, 0);
   if (total <= 0) return null;
@@ -96,6 +121,7 @@ function BreakdownBar({ b }: { readonly b: TokenBreakdown }) {
     <div
       className="flex h-1.5 w-full overflow-hidden rounded-full bg-field shadow-hairline"
       role="img"
+      data-testid="context-detail-five-bar"
       aria-label={t('context.detail.barLabel', formatTokens(total))}
     >
       {segments.map((s) => (
@@ -105,27 +131,23 @@ function BreakdownBar({ b }: { readonly b: TokenBreakdown }) {
   );
 }
 
-/** 一组用量的逐项数字（与占比条同色的小圆点 + 数值；缓存比例与推理数内联在对应行旁）。 */
+/** 一组用量的五维逐项数字（与占比条同色的小圆点 + 数值；缓存命中率内联在缓存读取行旁）。 */
 function BreakdownRows({ b }: { readonly b: TokenBreakdown }) {
   const t = useT();
   const rate = cacheHitRate(b);
+  const dims = splitFiveDimensions(b);
   const rows = [
-    { key: 'input', label: t('context.detail.input'), value: b.input, dot: 'bg-brand' },
     {
       key: 'cacheRead',
       label: t('context.detail.cacheRead'),
-      value: b.cacheRead,
-      dot: 'bg-brand/45',
+      value: dims.cacheRead,
+      dot: 'bg-green',
       ...(rate !== undefined ? { hint: formatCacheRate(rate), hintTestId: 'context-detail-cache-rate' } : {}),
     },
-    { key: 'cacheWrite', label: t('context.detail.cacheWrite'), value: b.cacheWrite, dot: 'bg-ink-3' },
-    {
-      key: 'output',
-      label: t('context.detail.output'),
-      value: b.output,
-      dot: 'bg-ink',
-      ...(b.reasoning && b.reasoning > 0 ? { hint: t('context.detail.reasoning', formatTokens(b.reasoning)) } : {}),
-    },
+    { key: 'cacheWrite', label: t('context.detail.cacheWrite'), value: dims.cacheWrite, dot: 'bg-orange' },
+    { key: 'input', label: t('context.detail.input'), value: dims.input, dot: 'bg-brand' },
+    { key: 'output', label: t('context.detail.output'), value: dims.output, dot: 'bg-ink' },
+    { key: 'reasoning', label: t('context.detail.reasoningLabel'), value: dims.reasoning, dot: 'bg-accent' },
   ].filter((r) => r.value > 0);
   return (
     <div className="flex flex-col gap-1">
@@ -147,15 +169,17 @@ function BreakdownRows({ b }: { readonly b: TokenBreakdown }) {
   );
 }
 
-/** 紧凑两列汇总：当「最近一次请求」已展开完整明细时，用轻量网格展示「本会话累计」。 */
+/** 紧凑两列汇总：当「最近一次请求」已展开完整明细时，用轻量网格展示「本会话累计」五维数据与缓存命中率。 */
 function CompactBreakdownGrid({ b }: { readonly b: TokenBreakdown }) {
   const t = useT();
   const rate = cacheHitRate(b);
+  const dims = splitFiveDimensions(b);
   const items: { key: string; label: string; text: string; testId?: string }[] = [
-    ...(b.input > 0 ? [{ key: 'input', label: t('context.detail.input'), text: formatTokens(b.input) }] : []),
-    ...(b.cacheRead > 0 ? [{ key: 'cacheRead', label: t('context.detail.cacheRead'), text: formatTokens(b.cacheRead) }] : []),
-    ...(b.cacheWrite > 0 ? [{ key: 'cacheWrite', label: t('context.detail.cacheWrite'), text: formatTokens(b.cacheWrite) }] : []),
-    ...(b.output > 0 ? [{ key: 'output', label: t('context.detail.output'), text: formatTokens(b.output) }] : []),
+    ...(dims.cacheRead > 0 ? [{ key: 'cacheRead', label: t('context.detail.cacheRead'), text: formatTokens(dims.cacheRead) }] : []),
+    ...(dims.cacheWrite > 0 ? [{ key: 'cacheWrite', label: t('context.detail.cacheWrite'), text: formatTokens(dims.cacheWrite) }] : []),
+    ...(dims.input > 0 ? [{ key: 'input', label: t('context.detail.input'), text: formatTokens(dims.input) }] : []),
+    ...(dims.output > 0 ? [{ key: 'output', label: t('context.detail.output'), text: formatTokens(dims.output) }] : []),
+    ...(dims.reasoning > 0 ? [{ key: 'reasoning', label: t('context.detail.reasoningLabel'), text: formatTokens(dims.reasoning) }] : []),
     ...(rate !== undefined
       ? [{ key: 'cacheRate', label: t('context.detail.cacheRate'), text: formatCacheRate(rate), testId: 'context-detail-session-cache-rate' }]
       : []),

@@ -22,6 +22,7 @@ import type {
   McpMarketDetail,
   ModelState,
   PendingInteraction,
+  PaneSessionSnapshot,
   PermissionState,
   PreferencesState,
   ProjectsState,
@@ -348,7 +349,12 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('forkSessionAtTurn'),
-    payload: z.object({ turnSeq: z.number().int().positive() }),
+    payload: z.object({
+      turnSeq: z.number().int().positive(),
+      targetBackendId: z.string().min(1).max(120).optional(),
+      mode: z.enum(['send', 'prefill']).optional(),
+      note: z.string().max(4_000).optional(),
+    }),
   }),
   z.object({
     type: z.literal('editAndResendTurn'),
@@ -494,6 +500,18 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     }),
   }),
   z.object({
+    type: z.literal('browserCaptureElementScreenshot'),
+    payload: z.object({
+      requestId: z.string().min(1).max(128),
+      rect: z.object({
+        x: z.number().finite(),
+        y: z.number().finite(),
+        width: z.number().finite().positive(),
+        height: z.number().finite().positive(),
+      }),
+    }),
+  }),
+  z.object({
     type: z.literal('browserEvalConsole'),
     payload: z.object({
       expression: z.string().min(1).max(8_192),
@@ -585,6 +603,21 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('closeTabs'),
     payload: z.object({ key: z.string().min(1), scope: z.enum(['others', 'left', 'right', 'all']) }),
+  }),
+  /** 桌面端 2–4 分屏：声明当前可见的次级标签页集合，宿主据此同步推送 paneUpdate。 */
+  z.object({
+    type: z.literal('setSplitTabs'),
+    payload: z.object({
+      tabKeys: z.array(z.string().min(1).max(200)).max(4),
+    }),
+  }),
+  /** 在分屏次级窗格内直接向目标标签对应的底层会话发消息（不打断主窗格）。 */
+  z.object({
+    type: z.literal('sendPaneMessage'),
+    payload: z.object({
+      tabKey: z.string().min(1).max(200),
+      text: z.string().min(1).max(200_000),
+    }),
   }),
   z.object({ type: z.literal('loadOlder'), payload: empty }),
   z.object({
@@ -744,9 +777,20 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     type: z.literal('addCloudEnvironment'),
     payload: z.object({
       name: z.string().max(120).optional(),
-      provider: z.enum(['colab', 'linux', 'custom']).optional(),
-      pairingUrlOrEndpoint: z.string().min(1).max(2_048),
+      provider: z.enum(['colab', 'linux', 'ssh', 'custom']).optional(),
+      pairingUrlOrEndpoint: z.string().max(2_048).optional(),
       pairingCode: z.string().max(256).optional(),
+      ssh: z
+        .object({
+          host: z.string().min(1).max(255),
+          user: z.string().max(120).optional(),
+          port: z.number().int().min(1).max(65535).optional(),
+          identityFile: z.string().max(1_024).optional(),
+          remotePath: z.string().min(1).max(2_048),
+          remotePort: z.number().int().min(1).max(65535).optional(),
+          sidecarPath: z.string().max(2_048).optional(),
+        })
+        .optional(),
       connectNow: z.boolean().optional(),
     }),
   }),
@@ -756,9 +800,20 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     payload: z.object({
       id: z.string().min(1).max(120),
       name: z.string().max(120).optional(),
-      provider: z.enum(['colab', 'linux', 'custom']).optional(),
+      provider: z.enum(['colab', 'linux', 'ssh', 'custom']).optional(),
       pairingUrlOrEndpoint: z.string().min(1).max(2_048).optional(),
       pairingCode: z.string().max(256).optional(),
+      ssh: z
+        .object({
+          host: z.string().min(1).max(255),
+          user: z.string().max(120).optional(),
+          port: z.number().int().min(1).max(65535).optional(),
+          identityFile: z.string().max(1_024).optional(),
+          remotePath: z.string().min(1).max(2_048),
+          remotePort: z.number().int().min(1).max(65535).optional(),
+          sidecarPath: z.string().max(2_048).optional(),
+        })
+        .optional(),
       reconnect: z.boolean().optional(),
     }),
   }),
@@ -878,9 +933,16 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
         useWorktree: z.boolean().optional(),
         worktreeBranch: z.string().max(200).optional(),
         schedule: scheduleFrequencySchema.optional(),
+        workflowYaml: z.string().max(50_000).optional(),
         autoStart: z.boolean().optional(),
       })
-      .refine((payload) => payload.prompt.trim().length > 0 || (payload.images?.length ?? 0) > 0, { message: 'empty task' }),
+      .refine(
+        (payload) =>
+          payload.prompt.trim().length > 0 ||
+          (payload.images?.length ?? 0) > 0 ||
+          Boolean(payload.workflowYaml?.trim()),
+        { message: 'empty task' },
+      ),
   }),
   z.object({
     type: z.literal('updateTask'),
@@ -904,14 +966,31 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
         worktreeBranch: z.string().max(200).optional(),
         /** 定时规则；传 null 或省略表示关闭定时并清除 scheduledAt。 */
         schedule: scheduleFrequencySchema.nullable().optional(),
+        workflowYaml: z.string().max(50_000).nullable().optional(),
       })
       .refine(
         (payload) =>
           payload.prompt.trim().length > 0 ||
           (payload.images?.length ?? 0) > 0 ||
-          (payload.keepImageLocalIds?.length ?? 0) > 0,
+          (payload.keepImageLocalIds?.length ?? 0) > 0 ||
+          Boolean(payload.workflowYaml?.trim()),
         { message: 'empty task' },
       ),
+  }),
+  z.object({
+    type: z.literal('approveTaskGate'),
+    payload: z.object({
+      taskId: z.string().min(1).max(100),
+      feedback: z.string().max(10_000).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('rejectTaskGate'),
+    payload: z.object({
+      taskId: z.string().min(1).max(100),
+      feedback: z.string().max(10_000).optional(),
+      action: z.enum(['retry_prev', 'cancel']),
+    }),
   }),
   z.object({
     type: z.literal('pickTaskFiles'),
@@ -1043,6 +1122,26 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     type: z.literal('probeMcpServers'),
     payload: z.object({
       id: z.string().min(1).max(120).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('startMcpOAuth'),
+    payload: z.object({
+      id: z.string().min(1).max(120),
+      clientId: z.string().max(300).optional(),
+      scopes: z.array(z.string().min(1).max(120)).max(32).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('cancelMcpOAuth'),
+    payload: z.object({
+      id: z.string().min(1).max(120),
+    }),
+  }),
+  z.object({
+    type: z.literal('revokeMcpOAuth'),
+    payload: z.object({
+      id: z.string().min(1).max(120),
     }),
   }),
   z.object({ type: z.literal('scanAgentMcpConfigs'), payload: empty }),
@@ -1741,9 +1840,19 @@ export type HostToWebview =
         readonly items: readonly string[];
       };
     }
+  | {
+      readonly type: 'browserElementScreenshot';
+      readonly payload: {
+        readonly requestId: string;
+        readonly data?: string;
+        readonly mediaType?: 'image/png';
+        readonly error?: string;
+      };
+    }
   | { readonly type: 'skillMarketDetail'; readonly payload: SkillMarketDetail }
   | { readonly type: 'mcpMarketDetail'; readonly payload: McpMarketDetail }
-  | { readonly type: 'sessionCheckpoints'; readonly payload: { readonly sessionId: string; readonly turns: readonly number[] } };
+  | { readonly type: 'sessionCheckpoints'; readonly payload: { readonly sessionId: string; readonly turns: readonly number[] } }
+  | { readonly type: 'paneUpdate'; readonly payload: PaneSessionSnapshot };
 
 /**
  * 解析来自 Webview 的消息；格式不对时返回 undefined，由调用方记录日志并丢弃。

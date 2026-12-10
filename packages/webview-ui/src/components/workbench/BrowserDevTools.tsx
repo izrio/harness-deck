@@ -113,6 +113,7 @@ export interface BrowserDevToolsProps {
   readonly inspectMode: boolean;
   readonly onToggleInspect: () => void;
   readonly selectedElement?: BrowserDomElement;
+  readonly pageUrl?: string;
   readonly highlightVisible: boolean;
   readonly onToggleHighlight: () => void;
   readonly consoleLogs: readonly BrowserConsoleEntry[];
@@ -135,6 +136,7 @@ export function BrowserDevTools({
   inspectMode,
   onToggleInspect,
   selectedElement,
+  pageUrl,
   highlightVisible,
   onToggleHighlight,
   consoleLogs,
@@ -298,6 +300,7 @@ export function BrowserDevTools({
         <TabsContent value="elements" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden">
           <BrowserElements
             element={selectedElement}
+            pageUrl={pageUrl}
             dock={dock}
             running={running}
             readOnly={readOnly}

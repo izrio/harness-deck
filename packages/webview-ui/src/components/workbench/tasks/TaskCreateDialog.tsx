@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Dispatch, type KeyboardEvent, type SetStateAction } from 'react';
-import type { AgentProfile, BackendsState, ImageView, ModelOption, PermissionState, PromptImage, ScheduleFrequency } from '@harness-deck/shared';
+import {
+  BUILTIN_WORKFLOW_TEMPLATES,
+  parseWorkflowYaml,
+  type AgentProfile,
+  type BackendsState,
+  type ImageView,
+  type ModelOption,
+  type PermissionState,
+  type PromptImage,
+  type ScheduleFrequency,
+} from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -8,6 +18,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
 import { useT, type MessageKey } from '../../../i18n.ts';
 import { extractImageFiles, extractPastedImages, preparePromptImages } from '../../../lib/imageInput.ts';
 import { cn } from '../../../lib/utils.ts';
@@ -77,6 +88,10 @@ export function TaskCreateDialog({
   setIntervalMinutes,
   onceDateTime,
   setOnceDateTime,
+  workflowEnabled = false,
+  setWorkflowEnabled,
+  workflowYaml = '',
+  setWorkflowYaml,
   createOpen,
   closeCreateModal,
   projectOptions,
@@ -122,6 +137,10 @@ export function TaskCreateDialog({
   setIntervalMinutes: (v: number) => void;
   onceDateTime: string;
   setOnceDateTime: (v: string) => void;
+  workflowEnabled?: boolean;
+  setWorkflowEnabled?: (v: boolean) => void;
+  workflowYaml?: string;
+  setWorkflowYaml?: (v: string) => void;
   createOpen: boolean;
   closeCreateModal: () => void;
   projectOptions: readonly [string, string][];
@@ -269,7 +288,15 @@ export function TaskCreateDialog({
     void addImages(files);
   };
 
-  const canSubmit = prompt.trim().length > 0 || images.length > 0 || existingImages.length > 0;
+  const locale = useView((s) => s.locale);
+  const parsedWorkflow = useMemo(
+    () => (workflowEnabled && workflowYaml.trim() ? parseWorkflowYaml(workflowYaml) : undefined),
+    [workflowEnabled, workflowYaml],
+  );
+  const workflowValid = !workflowEnabled || Boolean(parsedWorkflow?.ok);
+  const canSubmit =
+    workflowValid &&
+    (prompt.trim().length > 0 || images.length > 0 || existingImages.length > 0 || (workflowEnabled && Boolean(parsedWorkflow?.ok)));
   const isEdit = mode === 'edit';
 
   const runtimeItems = useMemo(
@@ -701,6 +728,86 @@ export function TaskCreateDialog({
               </div>
             ) : null}
           </div>
+
+          {/* 5. 可选多步 YAML 工作流 + 人工审批门禁 */}
+          {setWorkflowEnabled && setWorkflowYaml ? (
+            <div className="flex flex-col gap-2 rounded-xl border border-line/70 bg-inset/45 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-body-sm font-medium text-ink">{t('wb.tasks.workflow.toggle')}</div>
+                  <div className="text-caption text-ink-3">{t('wb.tasks.workflow.hint')}</div>
+                </div>
+                <Switch
+                  size="sm"
+                  data-testid="task-workflow-switch"
+                  aria-label={t('wb.tasks.workflow.toggle')}
+                  checked={workflowEnabled}
+                  onCheckedChange={(checked) => {
+                    setWorkflowEnabled(checked);
+                    if (checked && !workflowYaml.trim()) {
+                      setWorkflowYaml(BUILTIN_WORKFLOW_TEMPLATES[0]!.yaml);
+                    }
+                  }}
+                />
+              </div>
+
+              {workflowEnabled ? (
+                <div className="flex flex-col gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {BUILTIN_WORKFLOW_TEMPLATES.map((tpl) => (
+                      <Button
+                        key={tpl.id}
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        data-testid={`task-workflow-tpl-${tpl.id}`}
+                        onClick={() => setWorkflowYaml(tpl.yaml)}
+                      >
+                        {locale === 'zh' ? tpl.labelZh : tpl.labelEn}
+                      </Button>
+                    ))}
+                  </div>
+                  <Textarea
+                    rows={7}
+                    value={workflowYaml}
+                    onChange={(e) => setWorkflowYaml(e.target.value)}
+                    placeholder={t('wb.tasks.workflow.yamlPlaceholder')}
+                    aria-label={t('wb.tasks.workflow.toggle')}
+                    data-testid="task-workflow-yaml"
+                    className="resize-y font-mono text-caption leading-5"
+                  />
+                  {parsedWorkflow ? (
+                    parsedWorkflow.ok ? (
+                      <div
+                        data-testid="task-workflow-preview"
+                        className="flex flex-wrap items-center gap-1 text-micro text-ink-2"
+                      >
+                        {parsedWorkflow.workflow.steps.map((s, idx) => (
+                          <span
+                            key={s.id}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 ring-1 ring-inset',
+                              s.kind === 'gate'
+                                ? 'bg-orange-tint/60 text-orange ring-orange/30'
+                                : 'bg-surface text-ink-2 ring-line/65',
+                            )}
+                          >
+                            <span className="font-mono opacity-70">{idx + 1}.</span>
+                            <span>{s.name}</span>
+                            {s.backendId ? <span className="font-mono text-ink-3">({s.backendId})</span> : null}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="rounded-md bg-red-tint/60 px-2 py-1 text-caption text-red">
+                        {parsedWorkflow.error}
+                      </div>
+                    )
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         <DialogFooter>

@@ -6,7 +6,7 @@
  * - 连续失败 5 次自动锁定并作废当前配对码
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { RemotePairingView, RemoteRouteKind, RemoteScope } from '@harness-deck/shared';
+import type { E2eeCryptoKey, RemotePairingView, RemoteRouteKind, RemoteScope } from '@harness-deck/shared';
 
 export const PAIR_TTL_MS = 5 * 60 * 1000;
 export const MAX_PAIR_ATTEMPTS = 5;
@@ -18,11 +18,19 @@ interface ActivePairing {
   readonly scope: RemoteScope;
   readonly routeKind: RemoteRouteKind;
   readonly expiresAt: number;
+  readonly e2eePublicKey?: string;
+  readonly e2eePrivateKey?: E2eeCryptoKey;
   attempts: number;
 }
 
 export type PairingVerifyResult =
-  | { readonly ok: true; readonly scope: RemoteScope; readonly routeKind: RemoteRouteKind }
+  | {
+      readonly ok: true;
+      readonly scope: RemoteScope;
+      readonly routeKind: RemoteRouteKind;
+      readonly e2eePublicKey?: string;
+      readonly e2eePrivateKey?: E2eeCryptoKey;
+    }
   | { readonly ok: false; readonly reason: 'missing' | 'expired' | 'locked' | 'invalid'; readonly remainingAttempts?: number };
 
 function digestCode(code: string): Buffer {
@@ -39,10 +47,13 @@ export class PairingManager {
     readonly baseUrl: string;
     readonly routeKind: RemoteRouteKind;
     readonly ttlMs?: number;
+    readonly e2eePublicKey?: string;
+    readonly e2eePrivateKey?: E2eeCryptoKey;
   }): RemotePairingView {
     const code = randomBytes(12).toString('base64url');
     const cleanBase = options.baseUrl.replace(/\/+$/u, '');
-    const url = `${cleanBase}/pair#code=${code}`;
+    const ekSuffix = options.e2eePublicKey ? `&ek=${encodeURIComponent(options.e2eePublicKey)}` : '';
+    const url = `${cleanBase}/pair#code=${code}${ekSuffix}`;
     const expiresAt = this.now() + (options.ttlMs ?? PAIR_TTL_MS);
     this.active = {
       code,
@@ -51,6 +62,9 @@ export class PairingManager {
       scope: options.scope,
       routeKind: options.routeKind,
       expiresAt,
+      ...(options.e2eePublicKey && options.e2eePrivateKey
+        ? { e2eePublicKey: options.e2eePublicKey, e2eePrivateKey: options.e2eePrivateKey }
+        : {}),
       attempts: 0,
     };
     return {
@@ -101,7 +115,14 @@ export class PairingManager {
     }
     // 一次性有效：核验成功立即作废，防止重放
     this.active = undefined;
-    return { ok: true, scope: current.scope, routeKind: current.routeKind };
+    return {
+      ok: true,
+      scope: current.scope,
+      routeKind: current.routeKind,
+      ...(current.e2eePublicKey && current.e2eePrivateKey
+        ? { e2eePublicKey: current.e2eePublicKey, e2eePrivateKey: current.e2eePrivateKey }
+        : {}),
+    };
   }
 }
 

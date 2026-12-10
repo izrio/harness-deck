@@ -170,6 +170,11 @@ import { locateClaude } from '../claude/locate.ts';
 import { locateCodebuddy } from '../codebuddy/locate.ts';
 import { locateCodex } from '../codex/locate.ts';
 import { parseMcpConfigFileContent, scanAgentMcpConfigs } from '../extensions/mcpImporter.ts';
+import {
+  McpOAuthStore,
+  startMcpLoopbackOAuth,
+  type LoopbackMcpOAuthHandle,
+} from '../extensions/mcpOAuth.ts';
 import { probeMcpServer } from '../extensions/mcpProber.ts';
 import {
   backendExtensionsSignature,
@@ -198,6 +203,7 @@ import { WorkbenchHub } from '../hub/WorkbenchHub.ts';
 import { getLocale, resolveLocale, setLocale, t, type HostMessageKey } from '../i18n.ts';
 import { NotificationDispatcher } from '../notifications/NotificationService.ts';
 import { locatePi } from '../pi/locate.ts';
+import { buildContextHandoffPrompt } from '../vm/handoff.ts';
 import {
   buildProjectsState,
   createProjectWorktree,
@@ -243,6 +249,7 @@ import { CommandReceipts } from './receipts.ts';
 import { DeviceAuthStore } from '../remote/DeviceAuthStore.ts';
 import { CloudEnvironmentStore, parseCloudPairingInput } from '../remote/CloudEnvironmentStore.ts';
 import { CloudHostConnection, pairWithCloudHost } from '../remote/CloudHostClient.ts';
+import { SshRemoteTunnelManager } from '../remote/SshRemoteTunnelManager.ts';
 import { buildMobileDiffContent, buildMobileFileContent } from '../remote/mobileDiff.ts';
 import { PushService } from '../remote/PushService.ts';
 import { RemoteBridgeServer } from '../remote/RemoteBridgeServer.ts';
@@ -665,7 +672,7 @@ export function createHarnessHostRuntime(
     },
   };
 
-  const deviceAuthStore = new DeviceAuthStore(platform.globalState);
+  const deviceAuthStore = new DeviceAuthStore(platform.globalState, undefined, platform.secrets);
   const pushService = new PushService(platform.globalState, deviceAuthStore, {
     isWindowFocused: () => platform.isWindowFocused(),
     ...(runtimeOptions.fetchImpl ? { fetchImpl: runtimeOptions.fetchImpl } : {}),
@@ -701,6 +708,71 @@ export function createHarnessHostRuntime(
   }
 
   const managedBackends = new Map<string, ManagedBackend>();
+  /** 独立 worktree 并行控制器池：按 `${backendId}::${normalizedWorktreePath}` 索引，让同底层的多个 worktree 真正并行执行。 */
+  const worktreeBackends = new Map<string, ManagedBackend>();
+  const splitTabKeys = new Set<string>();
+  const worktreePoolKey = (backendId: string, cwd: string): string =>
+    `${backendId}::${normalizeProjectPath(cwd) || cwd}`;
+  const allManagedForBackend = (backendId: string): ManagedBackend[] => {
+    const entries: ManagedBackend[] = [];
+    const main = managedBackends.get(backendId);
+    if (main) entries.push(main);
+    for (const entry of worktreeBackends.values()) {
+      if (entry.backend.profile.id === backendId) entries.push(entry);
+    }
+    return entries;
+  };
+  const findManagedForTab = (tab: {
+    readonly key: string;
+    readonly backendId: string;
+    readonly sessionId?: string;
+    readonly worktreePath?: string;
+    readonly worktreeBranch?: string;
+  }): ManagedBackend | undefined => {
+    if (tab.worktreePath) {
+      const pooled = worktreeBackends.get(worktreePoolKey(tab.backendId, tab.worktreePath));
+      if (pooled) return pooled;
+    }
+    return managedBackends.get(tab.backendId);
+  };
+  const emitPaneUpdateForTab = (tab: {
+    readonly key: string;
+    readonly backendId: string;
+    readonly sessionId?: string;
+    readonly worktreePath?: string;
+    readonly worktreeBranch?: string;
+  }): void => {
+    const entry = findManagedForTab(tab);
+    if (!entry) return;
+    const snap = entry.backend.controller.peekSnapshot?.() ?? entry.backend.controller.snapshot();
+    if (!snap) return;
+    if (tab.sessionId && snap.session.id && snap.session.id !== tab.sessionId) return;
+    if (!tab.sessionId && snap.session.id) return;
+    post({
+      type: 'paneUpdate',
+      payload: {
+        tabKey: tab.key,
+        backendId: tab.backendId,
+        session: {
+          ...snap.session,
+          ...(tab.worktreePath ? { worktreePath: tab.worktreePath } : {}),
+          ...(tab.worktreeBranch ? { worktreeBranch: tab.worktreeBranch } : {}),
+        },
+        items: snap.items,
+        interactions: snap.interactions,
+      },
+    });
+  };
+  const emitSplitUpdatesForBackend = (backendId: string, sourceEntry?: ManagedBackend): void => {
+    if (splitTabKeys.size === 0) return;
+    for (const tab of unifiedTabs.items) {
+      if (!splitTabKeys.has(tab.key)) continue;
+      if (tab.backendId !== backendId) continue;
+      if (tab.key === unifiedTabs.current?.key) continue;
+      if (sourceEntry && findManagedForTab(tab) !== sourceEntry) continue;
+      emitPaneUpdateForTab(tab);
+    }
+  };
   const notifiers = new Map<string, NotificationDispatcher>();
   const lastBackendRunning = new Map<string, boolean>();
   const runningSessionKeys = new Set<string>();
@@ -904,7 +976,7 @@ export function createHarnessHostRuntime(
           running: false,
         };
       }
-      const managed = managedBackends.get(tab.backendId);
+      const managed = findManagedForTab(tab);
       const workspaceMatches =
         !effectiveProject ||
         !managed?.workspacePath ||
@@ -972,6 +1044,10 @@ export function createHarnessHostRuntime(
       const sid = entry.backend.controller.peekSnapshot?.().session.id;
       if (sid) keys.add(`${backendId}:${sid}`);
     }
+    for (const entry of worktreeBackends.values()) {
+      const sid = entry.backend.controller.peekSnapshot?.().session.id;
+      if (sid) keys.add(`${entry.backend.profile.id}:${sid}`);
+    }
     return keys;
   };
 
@@ -1021,8 +1097,13 @@ export function createHarnessHostRuntime(
     post({ type: 'tabs', payload: next });
   };
 
-  const syncUnifiedTabsFromBackendTabs = (backendId: string, backendTabs: TabsState): void => {
-    if (suppressTabSync || active?.backend.profile.id !== backendId || !unifiedTabsRestored) return;
+  const syncUnifiedTabsFromBackendTabs = (
+    backendId: string,
+    backendTabs: TabsState,
+    sourceEntry?: ManagedBackend,
+  ): void => {
+    const isSourceActive = sourceEntry !== undefined ? active === sourceEntry : active?.backend.profile.id === backendId;
+    if (suppressTabSync || !isSourceActive || !unifiedTabsRestored) return;
     const activeBackendTab = backendTabs.items.find((item) => item.key === backendTabs.active);
     if (!activeBackendTab) return;
     const reportedSessionId = activeBackendTab.sessionId;
@@ -1067,14 +1148,17 @@ export function createHarnessHostRuntime(
     return {
       items: profiles().map((p) => {
         const managed = managedBackends.get(p.id);
-        const status = managed?.backend.currentStatus();
-        const alive =
-          status !== undefined &&
-          status.kind !== 'idle' &&
-          status.kind !== 'notInstalled' &&
-          status.kind !== 'untrusted' &&
-          status.kind !== 'failed';
-        const running = lastBackendRunning.get(p.id) === true || (managed ? isBackendRunningTurn(managed) : false);
+        const allEntries = allManagedForBackend(p.id);
+        const alive = allEntries.some((entry) => {
+          const st = entry.backend.currentStatus();
+          return (
+            st.kind !== 'idle' &&
+            st.kind !== 'notInstalled' &&
+            st.kind !== 'untrusted' &&
+            st.kind !== 'failed'
+          );
+        });
+        const running = lastBackendRunning.get(p.id) === true || allEntries.some((entry) => isBackendRunningTurn(entry));
         const webUrl = managed?.backend.webUrl?.();
         return {
           ...profileView(p, {
@@ -1929,13 +2013,50 @@ export function createHarnessHostRuntime(
   let mcpMarketSeq = 0;
   const mcpStatuses = new Map<string, McpServerStatusView>();
   const mcpProbeSeq = new Map<string, number>();
+  const mcpOAuthStore = new McpOAuthStore(platform.secrets);
+  let mcpOAuthRevision = 0;
+  let mcpOAuthProgress:
+    | {
+        readonly serverId: string;
+        readonly phase: 'discovering' | 'waiting_browser' | 'exchanging' | 'done' | 'error';
+        readonly authUrl?: string;
+        readonly error?: string;
+      }
+    | undefined;
+  let activeMcpOAuth: { readonly serverId: string; readonly handle: LoopbackMcpOAuthHandle } | undefined;
+  const resolveMcpServersForLaunch = async (): Promise<readonly McpServerConfig[]> => {
+    const fetchImpl = runtimeOptions.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
+    return mcpOAuthStore.applyToServers(readEffectiveMcpServers(), fetchImpl);
+  };
+  void mcpOAuthStore
+    .hydrateSummaries(readMcpServers().map((s) => s.id))
+    .then(() => {
+      pushExtensions();
+    })
+    .catch(() => undefined);
 
   const extensionsState = (): ExtensionsState => {
     const servers = readMcpServers();
     const validIds = new Set(servers.map((s) => s.id));
     const statuses: Record<string, McpServerStatusView> = {};
+    for (const s of servers) {
+      const existing = mcpStatuses.get(s.id);
+      const oauth = mcpOAuthStore.getSummary(s.id);
+      if (existing || oauth) {
+        statuses[s.id] = {
+          ...(existing ?? { status: 'idle' }),
+          ...(oauth
+            ? {
+                oauthAuthorized: true,
+                ...(oauth.expiresAt !== undefined ? { oauthExpiresAt: oauth.expiresAt } : {}),
+                ...(oauth.scope ? { oauthScope: oauth.scope } : {}),
+              }
+            : {}),
+        };
+      }
+    }
     for (const [id, status] of mcpStatuses.entries()) {
-      if (validIds.has(id)) statuses[id] = status;
+      if (validIds.has(id) && !statuses[id]) statuses[id] = status;
     }
     return {
       skills: {
@@ -1955,6 +2076,7 @@ export function createHarnessHostRuntime(
       mcp: {
         servers,
         ...(Object.keys(statuses).length > 0 ? { statuses } : {}),
+        ...(mcpOAuthProgress ? { oauthProgress: mcpOAuthProgress } : {}),
         ...(mcpScanningImport ? { scanningImport: true } : {}),
         ...(mcpImportCandidates !== undefined ? { importCandidates: mcpImportCandidates } : {}),
         ...(mcpScannedSources !== undefined ? { scannedSources: mcpScannedSources } : {}),
@@ -1986,7 +2108,8 @@ export function createHarnessHostRuntime(
       return;
     }
     const fetchImpl = runtimeOptions.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
-    const res = await probeMcpServer(server, {
+    const [effectiveServer] = await mcpOAuthStore.applyToServers([server], fetchImpl);
+    const res = await probeMcpServer(effectiveServer ?? server, {
       fetchImpl,
       cwd: workspacePath,
       env: processEnv(),
@@ -2373,26 +2496,28 @@ export function createHarnessHostRuntime(
     await switchWorkspace(nextPath);
   };
 
-  const postForBackend = (backendId: string, message: HostToWebview): void => {
+  const postForBackend = (backendId: string, message: HostToWebview, sourceEntry?: ManagedBackend): void => {
+    const isSourceActive = sourceEntry !== undefined ? active === sourceEntry : active?.backend.profile.id === backendId;
     if (message.type === 'tabs') {
-      syncUnifiedTabsFromBackendTabs(backendId, message.payload);
+      syncUnifiedTabsFromBackendTabs(backendId, message.payload, sourceEntry);
       pushUnifiedTabs();
       return;
     }
     if (message.type === 'snapshot') {
-      if (active?.backend.profile.id === backendId) {
+      if (isSourceActive) {
         const patched = withUnifiedTabs(message.payload);
         lastPostedTabsJson = JSON.stringify(patched.tabs);
         post({ type: 'snapshot', payload: patched });
         const sid = patched.session.id;
         if (sid && !checkpointsBySession.has(sid)) {
-          void refreshSessionCheckpoints(active.workspacePath ?? workspacePath, sid);
+          void refreshSessionCheckpoints(active?.workspacePath ?? workspacePath, sid);
         }
       }
+      emitSplitUpdatesForBackend(backendId, sourceEntry);
       return;
     }
     if (message.type === 'session') {
-      if (active?.backend.profile.id === backendId) {
+      if (isSourceActive) {
         const curTab = unifiedTabs.current;
         const sid = message.payload.id;
         const ckpts = sid ? checkpointsBySession.get(sid) : undefined;
@@ -2411,14 +2536,15 @@ export function createHarnessHostRuntime(
           },
         });
         if (sid && !checkpointsBySession.has(sid)) {
-          void refreshSessionCheckpoints(active.workspacePath ?? workspacePath, sid);
+          void refreshSessionCheckpoints(active?.workspacePath ?? workspacePath, sid);
         }
       }
+      emitSplitUpdatesForBackend(backendId, sourceEntry);
       pushUnifiedTabs();
       return;
     }
     if (message.type === 'sessions') {
-      if (active?.backend.profile.id === backendId) {
+      if (isSourceActive && active) {
         const activeSessionId = active.backend.controller.peekSnapshot?.().session.id;
         post({
           type: 'sessions',
@@ -2428,15 +2554,24 @@ export function createHarnessHostRuntime(
       pushUnifiedTabs();
       return;
     }
-    if (active?.backend.profile.id === backendId || message.type === 'toast') {
+    if (isSourceActive || message.type === 'toast') {
       post(message);
+    }
+    if (message.type === 'items' || message.type === 'interactions') {
+      emitSplitUpdatesForBackend(backendId, sourceEntry);
     }
     if (message.type === 'interactions') {
       pushUnifiedTabs();
     }
   };
 
-  const hostFor = (profile: BackendProfile): BackendHost => ({
+  const hostFor = (profile: BackendProfile, getEntry?: () => ManagedBackend | undefined): BackendHost => {
+    const resolveEntry = (): ManagedBackend | undefined => getEntry?.() ?? managedBackends.get(profile.id);
+    const isThisActive = (): boolean => {
+      const entry = resolveEntry();
+      return entry !== undefined ? active === entry : active?.backend.profile.id === profile.id;
+    };
+    return {
     globalState: platform.globalState,
     workspaceState: platform.workspaceState,
     storageRoot,
@@ -2452,16 +2587,16 @@ export function createHarnessHostRuntime(
     withCancellableProgress: (title, task) => platform.withCancellableProgress(title, task),
     log,
     runtimeLog,
-    workspacePath: () => managedBackends.get(profile.id)?.workspacePath ?? workspacePath,
+    workspacePath: () => resolveEntry()?.workspacePath ?? workspacePath,
     stateKey: (name) => {
-      const targetWs = managedBackends.get(profile.id)?.workspacePath ?? workspacePath;
+      const targetWs = resolveEntry()?.workspacePath ?? workspacePath;
       return folders().length > 1 || targetWs !== defaultWorkspacePath() ? `${name}:${targetWs}` : name;
     },
     onStatus: (nextStatus) => {
-      if (active?.backend.profile.id === profile.id) {
+      if (isThisActive()) {
         updateStatusBar();
       }
-      const entry = managedBackends.get(profile.id);
+      const entry = resolveEntry();
       const sessionId = entry?.lastObservedSessionId;
       const agentName = profile.name;
       const notifier = notifierFor(profile.id);
@@ -2487,11 +2622,11 @@ export function createHarnessHostRuntime(
     controllerOptions: () => ({
       workbench: mobileAwareWorkbench,
       includeActiveEditor: () => platform.settings.get<boolean>('context.includeActiveEditor', true),
-      post: (message) => postForBackend(profile.id, message),
-      isVisible: () => isAnyClientVisible() && active?.backend.profile.id === profile.id,
+      post: (message) => postForBackend(profile.id, message, resolveEntry()),
+      isVisible: () => isAnyClientVisible() && isThisActive(),
       log,
       folderLabel: () => {
-        const targetWs = managedBackends.get(profile.id)?.workspacePath ?? workspacePath;
+        const targetWs = resolveEntry()?.workspacePath ?? workspacePath;
         return folders().length > 1 ? folders().find((f) => (normalizeProjectPath(f.path) || f.path) === targetWs)?.name : undefined;
       },
       selectFolder: () => void selectFolderCommand(),
@@ -2515,14 +2650,14 @@ export function createHarnessHostRuntime(
           canSelectMany: true,
           canSelectFiles: !selectFolders,
           canSelectFolders: selectFolders,
-          defaultPath: managedBackends.get(profile.id)?.workspacePath ?? workspacePath,
+          defaultPath: resolveEntry()?.workspacePath ?? workspacePath,
           title: t(selectFolders ? 'files.pickFoldersTitle' : 'files.pickFilesTitle'),
         });
       },
       onSessionObserve: (obs) => {
-        const entry = managedBackends.get(profile.id);
+        const entry = resolveEntry();
         if (entry && obs.sessionId) entry.lastObservedSessionId = obs.sessionId;
-        if (!suppressTabSync && active?.backend.profile.id === profile.id && obs.sessionId && unifiedTabsRestored) {
+        if (!suppressTabSync && isThisActive() && obs.sessionId && unifiedTabsRestored) {
           const cur = unifiedTabs.current;
           if (cur && cur.backendId === profile.id && !cur.sessionId) {
             sessionChannels.commitDraftToSession(profile.id, obs.sessionId, cur.key, channelFor(profile.id));
@@ -2547,7 +2682,7 @@ export function createHarnessHostRuntime(
           },
         });
         const prevRunning = lastBackendRunning.get(profile.id) ?? false;
-        const anyRunning = obs.running || (entry ? isBackendRunningTurn(entry) : false);
+        const anyRunning = obs.running || allManagedForBackend(profile.id).some((item) => isBackendRunningTurn(item));
         const sessionKey = obs.sessionId ? `${profile.id}\u0000${obs.sessionId}` : undefined;
         const prevSessionRunning = sessionKey ? runningSessionKeys.has(sessionKey) : false;
         if (sessionKey) {
@@ -2592,9 +2727,9 @@ export function createHarnessHostRuntime(
         }
       },
       onModelChange: (label) => {
-        const entry = managedBackends.get(profile.id);
+        const entry = resolveEntry();
         if (entry) entry.modelLabel = label;
-        if (active?.backend.profile.id === profile.id) {
+        if (isThisActive()) {
           updateStatusBar();
         }
         // 会话列表按会话展示模型，模型切换后让 Hub 立即同步注册表并推送
@@ -2708,14 +2843,15 @@ export function createHarnessHostRuntime(
         storageRoot,
         profile: targetProfile,
         skills: installedSkills,
-        mcpServers: readEffectiveMcpServers(),
+        mcpServers: await resolveMcpServersForLaunch(),
         env: processEnv(),
       });
     },
-  });
+    };
+  };
 
-  const create = (profile: BackendProfile): RunningBackend => {
-    const profileHost = hostFor(profile);
+  const create = (profile: BackendProfile, getEntry?: () => ManagedBackend | undefined): RunningBackend => {
+    const profileHost = hostFor(profile, getEntry);
     if (runtimeOptions.createBackend) {
       return runtimeOptions.createBackend(profile, profileHost);
     }
@@ -2818,10 +2954,30 @@ export function createHarnessHostRuntime(
     JSON.stringify({
       base: backendExtensionsSignature(backendId, installedSkills, readMcpServers()),
       browserAiEnabled: browserManager.isAiEnabled(),
+      mcpOAuthRevision,
     });
 
+  const stopAndDeleteWorktreeBackendsForPath = async (targetPath: string): Promise<void> => {
+    const normTarget = normalizeProjectPath(targetPath) || targetPath;
+    const toStop: ManagedBackend[] = [];
+    for (const [poolKey, entry] of [...worktreeBackends.entries()]) {
+      const entryNorm = normalizeProjectPath(entry.workspacePath) || entry.workspacePath;
+      if (entryNorm === normTarget) {
+        worktreeBackends.delete(poolKey);
+        if (active === entry) {
+          active = undefined;
+        }
+        toStop.push(entry);
+      }
+    }
+    await Promise.all(
+      toStop.map((entry) => entry.backend.stop().catch((error: unknown) => log(`停止 worktree 底层失败：${String(error)}`))),
+    );
+  };
+
   const createManagedEntry = (profile: BackendProfile): ManagedBackend => {
-    const backend = create(profile);
+    const ownerRef: { entry?: ManagedBackend } = {};
+    const backend = create(profile, () => ownerRef.entry);
     const entry: ManagedBackend = {
       backend,
       profileSignature: JSON.stringify(profile),
@@ -2829,6 +2985,7 @@ export function createHarnessHostRuntime(
       extensionsSignature: extensionsSignatureFor(profile.id),
       workspacePath,
     };
+    ownerRef.entry = entry;
     managedBackends.set(profile.id, entry);
     return entry;
   };
@@ -3036,7 +3193,48 @@ export function createHarnessHostRuntime(
     const tabActivateOpts: ActivateBackendOptions = tab.sessionId
       ? { targetSessionId: tab.sessionId }
       : { openBlank: true };
-    if (tab.backendId !== active?.backend.profile.id) {
+    const pooledTarget = tab.worktreePath
+      ? worktreeBackends.get(worktreePoolKey(tab.backendId, tab.worktreePath))
+      : undefined;
+    if (pooledTarget) {
+      const switchedController = active !== pooledTarget;
+      active = pooledTarget;
+      targetBackendId = pooledTarget.backend.profile.id;
+      if (targetWorkspace && active.workspacePath !== targetWorkspace) {
+        active.workspacePath = targetWorkspace;
+        active.lastObservedSessionId = undefined;
+        notifierFor(active.backend.profile.id).reset();
+        await withSuppressedTabSync(async () => {
+          active!.backend.controller.setWorkspace(targetWorkspace, { skipAutoOpen: true });
+        });
+        active.backend.controller.backendsChanged();
+      }
+      const curSid = active.backend.controller.peekSnapshot?.().session.id;
+      if (tab.sessionId ? curSid !== tab.sessionId : Boolean(curSid)) {
+        await withSuppressedTabSync(async () => {
+          if (tab.sessionId) {
+            await active!.backend.controller.handle({
+              type: 'switchSession',
+              payload: { sessionId: tab.sessionId },
+            });
+          } else {
+            await active!.backend.controller.handle({ type: 'newSession', payload: {} });
+          }
+        });
+      }
+      updateStatusBar();
+      if (switchedController && isAnyClientVisible()) {
+        startIfNeeded();
+        const snap = withUnifiedTabs(active.backend.controller.snapshot());
+        lastPostedTabsJson = JSON.stringify(snap.tabs);
+        post({ type: 'snapshot', payload: snap });
+      }
+      if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.sessionId);
+      pushUnifiedTabs(true);
+      return;
+    }
+    const mainEntryForBackend = managedBackends.get(tab.backendId);
+    if (tab.backendId !== active?.backend.profile.id || (mainEntryForBackend && active !== mainEntryForBackend)) {
       if (await reloadSingleProcessBackendForChannel(tab.backendId, desiredChannel, tabActivateOpts)) {
         if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.sessionId);
         log(`已通过标签切换到底层 ${active?.backend.profile.name ?? tab.backendId}`);
@@ -3606,7 +3804,7 @@ export function createHarnessHostRuntime(
         storageRoot,
         profile: targetProfile,
         skills: installedSkills,
-        mcpServers: readEffectiveMcpServers(),
+        mcpServers: await resolveMcpServersForLaunch(),
         env: processEnv(),
       });
     },
@@ -4153,11 +4351,15 @@ export function createHarnessHostRuntime(
 
   let cloudConnectSeq = 0;
 
+  const sshTunnelManager = new SshRemoteTunnelManager();
+
   const disconnectCloudEnv = (restoreLocalSnapshot: boolean, notifyToast = false): void => {
     cloudConnectSeq += 1;
-    const wasActive = Boolean(cloudProxyBox.activeEnvId);
+    const prevEnvId = cloudProxyBox.activeEnvId;
+    const wasActive = Boolean(prevEnvId);
     cloudProxyBox.connection?.dispose();
     cloudProxyBox.connection = undefined;
+    if (prevEnvId) sshTunnelManager.close(prevEnvId);
     cloudProxyBox.activeEnvId = undefined;
     cloudProxyBox.status = 'disconnected';
     cloudProxyBox.error = undefined;
@@ -4181,13 +4383,6 @@ export function createHarnessHostRuntime(
       post({ type: 'toast', payload: { level: 'error', text: t('cloud.notFound') } });
       return;
     }
-    const cookieValue = await cloudEnvStore.getCookie(envId);
-    // 防止在等待 SecretStore 读取期间用户已断开或切换到了别的云环境
-    if (seq !== cloudConnectSeq) return;
-    if (!cookieValue) {
-      post({ type: 'toast', payload: { level: 'error', text: t('cloud.missingCredentials') } });
-      return;
-    }
 
     cloudProxyBox.connection?.dispose();
     cloudProxyBox.connection = undefined;
@@ -4198,9 +4393,63 @@ export function createHarnessHostRuntime(
     cloudProxyBox.lastSnapshot = undefined;
     pushProjects();
 
+    let effectiveEndpointUrl = entry.endpointUrl;
+    let cookieValue = await cloudEnvStore.getCookie(envId);
+    if (seq !== cloudConnectSeq) return;
+
+    // SSH 远端宿主：先自动拉起远端无头服务并建立本地端口转发，再复用标准配对与 WSS 代理连接
+    if (entry.provider === 'ssh' && entry.ssh) {
+      try {
+        const tunnel = await sshTunnelManager.connect(envId, entry.ssh, () => {
+          if (cloudProxyBox.activeEnvId === envId && cloudProxyBox.status === 'connected') {
+            cloudProxyBox.status = 'reconnecting';
+            pushProjects();
+          }
+        });
+        if (seq !== cloudConnectSeq) {
+          sshTunnelManager.close(envId);
+          return;
+        }
+        effectiveEndpointUrl = tunnel.localEndpointUrl;
+        if (!cookieValue && tunnel.pairingCode) {
+          const paired = await pairWithCloudHost({
+            endpointUrl: effectiveEndpointUrl,
+            code: tunnel.pairingCode,
+            deviceName: `Halo (${platform.hostKind})`,
+          });
+          if (seq !== cloudConnectSeq) return;
+          if (!paired.ok) {
+            sshTunnelManager.close(envId);
+            cloudProxyBox.status = 'error';
+            cloudProxyBox.error = paired.error;
+            pushProjects();
+            post({ type: 'toast', payload: { level: 'error', text: t('cloud.pairFailed', paired.error) } });
+            return;
+          }
+          cookieValue = paired.cookieValue;
+          await cloudEnvStore.setCookie(envId, cookieValue);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (seq !== cloudConnectSeq) return;
+        cloudProxyBox.status = 'error';
+        cloudProxyBox.error = msg;
+        pushProjects();
+        post({ type: 'toast', payload: { level: 'error', text: t('cloud.pairFailed', msg) } });
+        return;
+      }
+    }
+
+    if (!cookieValue) {
+      cloudProxyBox.status = 'error';
+      pushProjects();
+      post({ type: 'toast', payload: { level: 'error', text: t('cloud.missingCredentials') } });
+      return;
+    }
+
     const conn = new CloudHostConnection({
       envId,
-      endpointUrl: entry.endpointUrl,
+      endpointUrl: effectiveEndpointUrl,
       cookieValue,
       createWebSocket: createProxyAwareWebSocket(() => platform.settings.getHttpProxy()),
       log,
@@ -4335,7 +4584,23 @@ export function createHarnessHostRuntime(
     // ---- 云端开发环境管理（本地与云代理模式下均由本地宿主直接处理） ----
     if (message.type === 'addCloudEnvironment') {
       void (async () => {
-        const parsed = parseCloudPairingInput(message.payload.pairingUrlOrEndpoint, message.payload.pairingCode);
+        if (message.payload.provider === 'ssh' && message.payload.ssh) {
+          const ssh = message.payload.ssh;
+          const entry = await cloudEnvStore.add({
+            name: message.payload.name?.trim() || ssh.host,
+            endpointUrl: `ssh://${ssh.host}`,
+            provider: 'ssh',
+            ssh,
+            remoteProjectPath: ssh.remotePath,
+          });
+          pushProjects();
+          post({ type: 'toast', payload: { level: 'info', text: t('cloud.added', entry.name) } });
+          if (message.payload.connectNow !== false) {
+            await connectCloudEnv(entry.id);
+          }
+          return;
+        }
+        const parsed = parseCloudPairingInput(message.payload.pairingUrlOrEndpoint ?? '', message.payload.pairingCode);
         if (!parsed) {
           post({ type: 'toast', payload: { level: 'error', text: t('cloud.invalidEndpoint') } });
           return;
@@ -4413,8 +4678,9 @@ export function createHarnessHostRuntime(
           existing.id,
           {
             ...(message.payload.name !== undefined ? { name: message.payload.name } : {}),
-            endpointUrl: nextEndpoint,
+            endpointUrl: message.payload.ssh ? `ssh://${message.payload.ssh.host}` : nextEndpoint,
             provider: nextProvider,
+            ...(message.payload.ssh ? { ssh: message.payload.ssh, remoteProjectPath: message.payload.ssh.remotePath } : {}),
           },
           nextCookie,
         );
@@ -4497,6 +4763,8 @@ export function createHarnessHostRuntime(
       googleAuthSeq += 1;
       activeGoogleAuthHandle?.cancel();
       activeGoogleAuthHandle = undefined;
+      activeMcpOAuth?.handle.cancel();
+      activeMcpOAuth = undefined;
       setRemoteStorageAuthState({ status: 'idle' });
       return;
     }
@@ -6467,6 +6735,15 @@ export function createHarnessHostRuntime(
         const oldName = readMcpServers().find((s) => s.id === id)?.name ?? id;
         const next = deleteMcpServerSetting(platform.settings.get<unknown>('mcpServers', []), id);
         await writeSetting(undefined, 'mcpServers', next.length > 0 ? next : undefined);
+        if (activeMcpOAuth?.serverId === id) {
+          activeMcpOAuth.handle.cancel();
+          activeMcpOAuth = undefined;
+        }
+        if (mcpOAuthProgress?.serverId === id) {
+          mcpOAuthProgress = undefined;
+        }
+        await mcpOAuthStore.delete(id);
+        mcpOAuthRevision += 1;
         mcpProbeSeq.set(id, (mcpProbeSeq.get(id) ?? 0) + 1);
         mcpStatuses.delete(id);
         pushExtensions();
@@ -6484,6 +6761,88 @@ export function createHarnessHostRuntime(
       } else {
         probeMcpServerBatch(servers);
       }
+      return;
+    }
+    if (message.type === 'startMcpOAuth') {
+      void (async () => {
+        const server = readMcpServers().find((s) => s.id === message.payload.id);
+        if (!server || server.transport === 'stdio' || !server.url) {
+          post({ type: 'toast', payload: { level: 'error', text: t('mcp.oauthUnsupported') } });
+          return;
+        }
+        activeMcpOAuth?.handle.cancel();
+        const fetchImpl = runtimeOptions.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
+        const wwwAuthenticate = mcpStatuses.get(server.id)?.authChallenge;
+        mcpOAuthProgress = { serverId: server.id, phase: 'discovering' };
+        pushExtensions();
+
+        const handle = startMcpLoopbackOAuth({
+          serverName: server.name,
+          serverUrl: server.url,
+          wwwAuthenticate,
+          clientId: message.payload.clientId,
+          scopes: message.payload.scopes,
+          fetchImpl,
+          onPhase: (phase, authUrl) => {
+            mcpOAuthProgress = {
+              serverId: server.id,
+              phase,
+              ...(authUrl ? { authUrl } : {}),
+            };
+            pushExtensions();
+            if (phase === 'waiting_browser' && authUrl) {
+              void platform.openExternal(authUrl);
+            }
+          },
+        });
+        activeMcpOAuth = { serverId: server.id, handle };
+        try {
+          const token = await handle.promise;
+          await mcpOAuthStore.save(server.id, token);
+          mcpOAuthRevision += 1;
+          mcpOAuthProgress = undefined;
+          if (activeMcpOAuth?.serverId === server.id) activeMcpOAuth = undefined;
+          pushExtensions();
+          post({ type: 'toast', payload: { level: 'info', text: t('mcp.oauthSuccess', server.name) } });
+          reloadActiveIfExtensionsChanged();
+          void probeOneMcpServer(server);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (activeMcpOAuth?.serverId === server.id) activeMcpOAuth = undefined;
+          mcpOAuthProgress = msg.includes('cancelled')
+            ? undefined
+            : { serverId: server.id, phase: 'error', error: msg };
+          pushExtensions();
+          if (!msg.includes('cancelled')) {
+            post({ type: 'toast', payload: { level: 'error', text: t('mcp.oauthFailed', server.name, msg) } });
+          }
+        }
+      })();
+      return;
+    }
+    if (message.type === 'cancelMcpOAuth') {
+      if (activeMcpOAuth && activeMcpOAuth.serverId === message.payload.id) {
+        activeMcpOAuth.handle.cancel();
+        activeMcpOAuth = undefined;
+      }
+      if (mcpOAuthProgress?.serverId === message.payload.id) {
+        mcpOAuthProgress = undefined;
+        pushExtensions();
+      }
+      return;
+    }
+    if (message.type === 'revokeMcpOAuth') {
+      void (async () => {
+        const id = message.payload.id;
+        const server = readMcpServers().find((s) => s.id === id);
+        await mcpOAuthStore.delete(id);
+        mcpOAuthRevision += 1;
+        mcpStatuses.delete(id);
+        pushExtensions();
+        post({ type: 'toast', payload: { level: 'info', text: t('mcp.oauthRevoked', server?.name ?? id) } });
+        reloadActiveIfExtensionsChanged();
+        if (server?.enabled) void probeOneMcpServer(server);
+      })();
       return;
     }
     if (message.type === 'scanAgentMcpConfigs') {
@@ -6744,6 +7103,50 @@ export function createHarnessHostRuntime(
       })();
       return;
     }
+    if (message.type === 'setSplitTabs') {
+      splitTabKeys.clear();
+      for (const k of message.payload.tabKeys) {
+        splitTabKeys.add(k);
+      }
+      for (const tab of unifiedTabs.items) {
+        if (splitTabKeys.has(tab.key)) {
+          emitPaneUpdateForTab(tab);
+        }
+      }
+      return;
+    }
+    if (message.type === 'sendPaneMessage') {
+      void (async () => {
+        if (!platform.isWorkspaceTrusted()) {
+          post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+          return;
+        }
+        const targetTab = unifiedTabs.items.find((tab) => tab.key === message.payload.tabKey);
+        if (!targetTab) return;
+        const entry = findManagedForTab(targetTab);
+        if (!entry) return;
+        // 若次级窗格与主窗格共享同一控制器实例，避免在后台静默切换主窗格的当前会话
+        if (entry === active && targetTab.key !== unifiedTabs.current?.key) {
+          post({ type: 'toast', payload: { level: 'info', text: t('split.sameBackendFocusHint') } });
+          return;
+        }
+        if (targetTab.sessionId) {
+          const snap = entry.backend.controller.peekSnapshot?.();
+          if (snap?.session.id !== targetTab.sessionId) {
+            await entry.backend.controller.handle({
+              type: 'switchSession',
+              payload: { sessionId: targetTab.sessionId },
+            });
+          }
+        }
+        await entry.backend.controller.handle({
+          type: 'sendMessage',
+          payload: { text: message.payload.text },
+        });
+        emitPaneUpdateForTab(targetTab);
+      })();
+      return;
+    }
     if (message.type === 'newWorktreeSession') {
       void (async () => {
         if (!platform.isWorkspaceTrusted()) {
@@ -6781,11 +7184,46 @@ export function createHarnessHostRuntime(
             worktree: { path: result.worktreePath, branch: result.branch },
           });
           if (active) {
-            active.workspacePath = result.worktreePath;
-            await withSuppressedTabSync(async () => {
-              active!.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
-              await active!.backend.controller.handle({ type: 'newSession', payload: {} });
-            });
+            const normWt = normalizeProjectPath(result.worktreePath) || result.worktreePath;
+            const activeBusy = isBackendRunningTurn(active);
+            const activeOtherWorkspace = (normalizeProjectPath(active.workspacePath) || active.workspacePath) !== normWt;
+            if (activeBusy && activeOtherWorkspace) {
+              // 已有进行中的会话时，为新 worktree 分配独立并行控制器，不中断原工作区运行
+              const poolKey = worktreePoolKey(backendId, result.worktreePath);
+              let pooled = worktreeBackends.get(poolKey);
+              if (!pooled) {
+                const profile = active.backend.profile;
+                const ownerRef: { entry?: ManagedBackend } = {};
+                const parallelBackend = create(profile, () => ownerRef.entry);
+                pooled = {
+                  backend: parallelBackend,
+                  profileSignature: JSON.stringify(profile),
+                  boundProviderSignature: boundProviderSignatureFor(profile.id),
+                  extensionsSignature: extensionsSignatureFor(profile.id),
+                  workspacePath: result.worktreePath,
+                };
+                ownerRef.entry = pooled;
+                worktreeBackends.set(poolKey, pooled);
+                parallelBackend.start();
+              }
+              active = pooled;
+              await withSuppressedTabSync(async () => {
+                pooled!.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
+                await pooled!.backend.controller.handle({ type: 'newSession', payload: {} });
+              });
+              updateStatusBar();
+              if (isAnyClientVisible()) {
+                const snap = withUnifiedTabs(pooled.backend.controller.snapshot());
+                lastPostedTabsJson = JSON.stringify(snap.tabs);
+                post({ type: 'snapshot', payload: snap });
+              }
+            } else {
+              active.workspacePath = result.worktreePath;
+              await withSuppressedTabSync(async () => {
+                active!.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
+                await active!.backend.controller.handle({ type: 'newSession', payload: {} });
+              });
+            }
           }
           pushProjects();
           pushUnifiedTabs(true);
@@ -6806,9 +7244,15 @@ export function createHarnessHostRuntime(
         }
         const target = normalizeProjectPath(message.payload.path) || message.payload.path;
         // 若该 worktree 上仍有并行运行的会话标签，拒绝移除，避免中断进行中的智能体
-        const runningOnTarget = buildUnifiedTabsState().items.some(
-          (tab) => tab.running && tab.worktreePath && (normalizeProjectPath(tab.worktreePath) || tab.worktreePath) === target,
-        );
+        const runningOnTarget =
+          buildUnifiedTabsState().items.some(
+            (tab) => tab.running && tab.worktreePath && (normalizeProjectPath(tab.worktreePath) || tab.worktreePath) === target,
+          ) ||
+          [...worktreeBackends.values()].some(
+            (entry) =>
+              (normalizeProjectPath(entry.workspacePath) || entry.workspacePath) === target &&
+              isBackendRunningTurn(entry),
+          );
         if (runningOnTarget) {
           post({ type: 'toast', payload: { level: 'error', text: t('rollback.running') } });
           return;
@@ -6822,12 +7266,16 @@ export function createHarnessHostRuntime(
           ));
         if (!confirmed) return;
         try {
+          await stopAndDeleteWorktreeBackendsForPath(target);
           const { mainRepoPath } = await removeProjectWorktree({ worktreePath: target, log });
           const nextRecent = removeRecentProjectFromList(readRecentProjects(), target);
           await platform.globalState.update(RECENT_PROJECTS_KEY, nextRecent);
           hub?.removeProjectSessions(target);
-          if (target === workspacePath) {
+          if (target === workspacePath || !active) {
             await switchWorkspace(mainRepoPath);
+            if (!active) {
+              await activateBackend(targetBackendId);
+            }
           } else {
             pushProjects();
           }
@@ -7179,6 +7627,8 @@ export function createHarnessHostRuntime(
         const targetTurn = message.payload.turnSeq;
         const isEdit = message.type === 'editAndResendTurn';
         const targetCwd = active?.workspacePath ?? workspacePath;
+        const sourceBackendId = active?.backend.profile.id;
+        const sourceBackendName = active?.backend.profile.name ?? sourceBackendId;
 
         // 编辑重发且勾选了同步回滚工作区时，先回滚到上一回合检查点
         if (isEdit && message.payload.rollbackFiles && snap.session.id && targetTurn > 1) {
@@ -7186,42 +7636,72 @@ export function createHarnessHostRuntime(
           void hub?.refreshSourceControl();
         }
 
-        // 整理前 N 轮（编辑重发时为前 N-1 轮）的对话上下文摘要，跨所有底层通用
         const cutoffTurns = isEdit ? targetTurn - 1 : targetTurn;
-        const transcriptParts: string[] = [];
-        let seenTurns = 0;
-        for (const item of snap.items) {
-          if (item.kind === 'user' && item.pending !== 'queued' && !item.queue) {
-            seenTurns += 1;
-            if (seenTurns > cutoffTurns) break;
-            transcriptParts.push(`User (Turn ${seenTurns}):\n${item.text.slice(0, 2_000)}`);
-          } else if (item.kind === 'assistant' && seenTurns >= 1 && seenTurns <= cutoffTurns && item.markdown) {
-            transcriptParts.push(`Assistant (Turn ${seenTurns}):\n${item.markdown.slice(0, 2_500)}`);
-          }
+        const turns = snap.session.turns ?? deriveTurns(snap.items, snap.session.running);
+        const requestedTargetId = !isEdit ? message.payload.targetBackendId : undefined;
+        const targetProfile = requestedTargetId
+          ? profiles().find((p) => p.id === requestedTargetId)
+          : undefined;
+        if (requestedTargetId && !targetProfile) {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('handoff.unknownBackend', requestedTargetId) },
+          });
+          return;
         }
+        const isCrossBackend = Boolean(targetProfile && targetProfile.id !== sourceBackendId);
+        const handoffMode = !isEdit ? (message.payload.mode ?? 'send') : 'send';
+        const handoffNote = !isEdit ? message.payload.note : undefined;
+
+        const built = buildContextHandoffPrompt({
+          items: snap.items,
+          turns,
+          cutoffTurns,
+          sourceBackendName,
+          targetBackendName: targetProfile?.name ?? sourceBackendName,
+          workspacePath: targetCwd,
+          note: handoffNote,
+          isCrossBackend,
+        });
 
         try {
+          if (isCrossBackend && targetProfile) {
+            await switchBackend(targetProfile.id);
+          }
           await openNewTabInActive();
-          const contextBlock =
-            transcriptParts.length > 0
-              ? `[Forked conversation context up to turn ${cutoffTurns}]\n\n${transcriptParts.join('\n\n---\n\n')}\n\n---\n\n`
-              : '';
 
           if (isEdit) {
-            const combined = `${contextBlock}${message.payload.text}`;
+            const combined = `${built.contextBlock}${message.payload.text}`;
             await active?.backend.controller.handle({
               type: 'sendMessage',
               payload: { text: combined },
             });
+          } else if (handoffMode === 'prefill') {
+            post({ type: 'restoreDraft', payload: { text: built.prompt } });
+            post({ type: 'focusComposer', payload: {} });
+            post({
+              type: 'toast',
+              payload: {
+                level: 'info',
+                text: isCrossBackend && targetProfile
+                  ? t('session.handedOffDraft', targetProfile.name)
+                  : t('session.forked', targetTurn),
+              },
+            });
           } else {
-            const prompt = contextBlock
-              ? `${contextBlock}Please acknowledge the forked context above concisely and wait for my next instruction.`
-              : 'Continuing from forked session.';
             await active?.backend.controller.handle({
               type: 'sendMessage',
-              payload: { text: prompt },
+              payload: { text: built.prompt },
             });
-            post({ type: 'toast', payload: { level: 'info', text: t('session.forked', targetTurn) } });
+            post({
+              type: 'toast',
+              payload: {
+                level: 'info',
+                text: isCrossBackend && targetProfile
+                  ? t('session.handedOff', targetProfile.name, targetTurn)
+                  : t('session.forked', targetTurn),
+              },
+            });
           }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
@@ -7482,6 +7962,29 @@ export function createHarnessHostRuntime(
           post({
             type: 'browserInspectResult',
             payload: { mode: 'select', element },
+          });
+        }
+      })();
+      return;
+    }
+    if (message.type === 'browserCaptureElementScreenshot') {
+      if (!platform.isWorkspaceTrusted()) return;
+      void (async () => {
+        try {
+          const captured = await browserManager.captureElementScreenshot(message.payload.rect);
+          post({
+            type: 'browserElementScreenshot',
+            payload: captured
+              ? { requestId: message.payload.requestId, data: captured.data, mediaType: captured.mediaType }
+              : { requestId: message.payload.requestId, error: 'capture_unavailable' },
+          });
+        } catch (error) {
+          post({
+            type: 'browserElementScreenshot',
+            payload: {
+              requestId: message.payload.requestId,
+              error: error instanceof Error ? error.message : String(error),
+            },
           });
         }
       })();
@@ -8122,7 +8625,10 @@ export function createHarnessHostRuntime(
       googleAuthSeq += 1;
       activeGoogleAuthHandle?.cancel();
       activeGoogleAuthHandle = undefined;
+      activeMcpOAuth?.handle.cancel();
+      activeMcpOAuth = undefined;
       cloudProxyBox.connection?.dispose();
+      sshTunnelManager.closeAll();
       cloudProxyBox.connection = undefined;
       cloudProxyBox.activeEnvId = undefined;
       if (gatewayLogTimer) {
@@ -8143,10 +8649,12 @@ export function createHarnessHostRuntime(
       clientHub.dispose();
       hub?.dispose();
       hub = undefined;
-      const stops = [...managedBackends.values()].map((entry) =>
+      const stops = [...managedBackends.values(), ...worktreeBackends.values()].map((entry) =>
         entry.backend.stop().catch((error: unknown) => log(`停止底层失败：${String(error)}`)),
       );
       managedBackends.clear();
+      worktreeBackends.clear();
+      splitTabKeys.clear();
       lastBackendRunning.clear();
       runningSessionKeys.clear();
       notifiers.clear();

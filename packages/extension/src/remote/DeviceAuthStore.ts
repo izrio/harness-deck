@@ -6,9 +6,10 @@
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { RemoteDeviceView, RemoteScope } from '@harness-deck/shared';
-import type { KeyValueStore } from '../host/HostPlatform.ts';
+import type { KeyValueStore, SecretStore } from '../host/HostPlatform.ts';
 
 const DEVICES_KEY = 'harnessDeck.remote.devices';
+const DEVICE_E2EE_SECRET_PREFIX = 'harnessDeck.remote.e2ee.';
 export const REMOTE_COOKIE_NAME = 'hd_device_session';
 export const REMOTE_SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 const MAX_TOKEN_HASHES_PER_DEVICE = 4;
@@ -30,6 +31,8 @@ export interface StoredDeviceRecord {
   readonly createdAt: number;
   lastSeenAt: number;
   pushSubscription?: WebPushSubscriptionRecord;
+  /** 可选的应用层 E2EE 可读指纹（原始 AES 密钥仅保存在宿主 SecretStore，绝不写入 globalState）。 */
+  e2eeFingerprint?: string;
 }
 
 function hashSecretHex(secret: string): string {
@@ -89,6 +92,7 @@ function parseStoredDevices(raw: unknown): StoredDeviceRecord[] {
       createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : Date.now(),
       lastSeenAt: typeof rec.lastSeenAt === 'number' ? rec.lastSeenAt : Date.now(),
       ...(pushSubscription ? { pushSubscription } : {}),
+      ...(typeof rec.e2eeFingerprint === 'string' && rec.e2eeFingerprint ? { e2eeFingerprint: rec.e2eeFingerprint } : {}),
     });
   }
   return out;
@@ -114,11 +118,13 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
 
 export class DeviceAuthStore {
   private readonly devices = new Map<string, StoredDeviceRecord>();
+  private readonly e2eeKeyCache = new Map<string, string>();
   private lastTouchPersistAt = 0;
 
   constructor(
     private readonly store: KeyValueStore,
     private readonly now: () => number = () => Date.now(),
+    private readonly secrets?: SecretStore,
   ) {
     for (const rec of parseStoredDevices(store.get<unknown>(DEVICES_KEY))) {
       this.devices.set(rec.id, rec);
@@ -230,6 +236,8 @@ export class DeviceAuthStore {
 
   async revokeDevice(deviceId: string): Promise<boolean> {
     const existed = this.devices.delete(deviceId);
+    this.e2eeKeyCache.delete(deviceId);
+    await this.secrets?.delete(`${DEVICE_E2EE_SECRET_PREFIX}${deviceId}`);
     if (existed) {
       await this.persist();
     }
@@ -238,7 +246,12 @@ export class DeviceAuthStore {
 
   async revokeAll(): Promise<void> {
     if (this.devices.size === 0) return;
+    const ids = [...this.devices.keys()];
     this.devices.clear();
+    this.e2eeKeyCache.clear();
+    if (this.secrets) {
+      await Promise.all(ids.map((id) => this.secrets!.delete(`${DEVICE_E2EE_SECRET_PREFIX}${id}`)));
+    }
     await this.persist();
   }
 
@@ -269,6 +282,31 @@ export class DeviceAuthStore {
       await this.persist();
     }
     return changed;
+  }
+
+  async setDeviceE2eeKey(deviceId: string, keyB64: string, fingerprint: string): Promise<boolean> {
+    const record = this.devices.get(deviceId);
+    if (!record) return false;
+    this.e2eeKeyCache.set(deviceId, keyB64);
+    await this.secrets?.store(`${DEVICE_E2EE_SECRET_PREFIX}${deviceId}`, keyB64);
+    record.e2eeFingerprint = fingerprint;
+    await this.persist();
+    return true;
+  }
+
+  async getDeviceE2eeKey(deviceId: string): Promise<{ readonly keyB64: string; readonly fingerprint?: string } | undefined> {
+    const record = this.devices.get(deviceId);
+    if (!record) return undefined;
+    let keyB64 = this.e2eeKeyCache.get(deviceId);
+    if (!keyB64 && this.secrets) {
+      keyB64 = await this.secrets.get(`${DEVICE_E2EE_SECRET_PREFIX}${deviceId}`);
+      if (keyB64) this.e2eeKeyCache.set(deviceId, keyB64);
+    }
+    if (!keyB64) return undefined;
+    return {
+      keyB64,
+      ...(record.e2eeFingerprint ? { fingerprint: record.e2eeFingerprint } : {}),
+    };
   }
 
   listPushSubscriptions(): readonly { readonly deviceId: string; readonly subscription: WebPushSubscriptionRecord }[] {

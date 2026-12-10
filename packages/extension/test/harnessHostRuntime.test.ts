@@ -1413,7 +1413,7 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     const paired = await runtime.generateRemotePairing!({ routeKind: 'lan', scope: 'operate' });
     expect(paired.running).toBe(true);
     expect(paired.port).toBeTruthy();
-    const pairCode = paired.pairing?.url.split('#code=')[1];
+    const pairCode = new URLSearchParams((paired.pairing?.url.split('#')[1] ?? '')).get('code') ?? undefined;
     expect(pairCode).toBeTruthy();
 
     // 换取设备 Cookie 并建立移动端 WebSocket
@@ -1970,5 +1970,83 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     } finally {
       await rm(storageDir, { recursive: true, force: true });
     }
+  });
+
+  it('sendPaneMessage 校验工作区信任且拒绝劫持共享主控制器，并向独立底层次级窗格推送 paneUpdate', async () => {
+    const env = createFakePlatform({
+      initialSettings: { defaultBackend: 'claude' },
+      initialWorkspaceState: {
+        'harnessDeck.unifiedTabs': {
+          items: [
+            { backendId: 'claude', sessionId: 'sess-c1', title: 'Claude Primary' },
+            { backendId: 'claude', sessionId: 'sess-c2', title: 'Claude Secondary' },
+            { backendId: 'dsh', sessionId: 'sess-d1', title: 'DSH Parallel' },
+          ],
+          active: { backendId: 'claude', sessionId: 'sess-c1' },
+        },
+      },
+    });
+    const sentByBackend: Array<{ backendId: string; text: string }> = [];
+    const factory = createFakeBackendFactory();
+    const wrappedFactory = (profile: BackendProfile, host: BackendHost): RunningBackend => {
+      const rb = factory.createBackend(profile, host);
+      const inst = factory.byId.get(profile.id)?.at(-1);
+      const origHandle = rb.controller.handle.bind(rb.controller);
+      rb.controller.handle = async (msg) => {
+        if (msg.type === 'switchSession' && inst) {
+          inst.emitSnapshot({
+            session: {
+              ...rb.controller.snapshot().session,
+              id: msg.payload.sessionId,
+            },
+          });
+        }
+        if (msg.type === 'sendMessage') {
+          sentByBackend.push({ backendId: profile.id, text: msg.payload.text });
+        }
+        return origHandle(msg);
+      };
+      return rb;
+    };
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: wrappedFactory });
+    runtimes.push(runtime);
+    await flushAsync(60);
+
+    // 切到 dsh 再切回 claude，确保 dsh 控制器已常驻运行
+    const tabsMsg = [...env.posted].reverse().find((m) => m.type === 'snapshot' || m.type === 'tabs');
+    const tabs =
+      tabsMsg?.type === 'snapshot' ? tabsMsg.payload.tabs : tabsMsg?.type === 'tabs' ? tabsMsg.payload : undefined;
+    const c1Key = tabs?.items.find((t) => t.sessionId === 'sess-c1')?.key ?? '';
+    const c2Key = tabs?.items.find((t) => t.sessionId === 'sess-c2')?.key ?? '';
+    const d1Key = tabs?.items.find((t) => t.sessionId === 'sess-d1')?.key ?? '';
+    expect(c1Key && c2Key && d1Key).toBeTruthy();
+
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: d1Key } });
+    await flushAsync(40);
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: c1Key } });
+    await flushAsync(40);
+
+    env.posted.length = 0;
+    // 1. 同底层非独立 worktree 的次级标签（共享主控制器）不得静默切换主窗格会话
+    runtime.handleWebviewMessage({ type: 'sendPaneMessage', payload: { tabKey: c2Key, text: 'Do not hijack' } });
+    await flushAsync(40);
+    expect(sentByBackend).toHaveLength(0);
+    expect(env.posted.some((m) => m.type === 'toast')).toBe(true);
+
+    // 2. 独立底层次级窗格直接发送并收到 paneUpdate
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'setSplitTabs', payload: { tabKeys: [d1Key] } });
+    runtime.handleWebviewMessage({ type: 'sendPaneMessage', payload: { tabKey: d1Key, text: 'Run in parallel pane' } });
+    await flushAsync(40);
+    expect(sentByBackend).toEqual([{ backendId: 'dsh', text: 'Run in parallel pane' }]);
+    expect(env.posted.some((m) => m.type === 'paneUpdate' && m.payload.tabKey === d1Key)).toBe(true);
+
+    // 3. 非信任工作区下拦截 sendPaneMessage
+    env.platform.isWorkspaceTrusted = () => false;
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'sendPaneMessage', payload: { tabKey: d1Key, text: 'Untrusted send' } });
+    await flushAsync(40);
+    expect(sentByBackend).toHaveLength(1);
+    expect(env.posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(true);
   });
 });

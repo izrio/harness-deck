@@ -7,11 +7,16 @@ import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import {
   TASK_COLUMNS,
+  createInitialTaskWorkflowState,
+  parseWorkflowYaml,
   type ImageView,
   type KanbanTask,
   type ScheduleFrequency,
   type TaskBoardState,
   type TaskColumn,
+  type TaskWorkflowState,
+  type TaskWorkflowStepStatus,
+  type TaskWorkflowStepView,
 } from '@harness-deck/shared';
 import { normalizeProjectPath } from '../projects/ProjectService.ts';
 import { computeNextRunAt } from './ScheduleEngine.ts';
@@ -33,6 +38,7 @@ export interface CreateTaskInput {
   readonly useWorktree?: boolean;
   readonly worktreeBranch?: string;
   readonly schedule?: ScheduleFrequency;
+  readonly workflowYaml?: string;
 }
 
 export interface UpdateTaskInput {
@@ -52,6 +58,79 @@ export interface UpdateTaskInput {
   readonly worktreeBranch?: string;
   /** 新的定时计划；传 null 或 undefined 表示取消定时并清除 scheduledAt。 */
   readonly schedule?: ScheduleFrequency | null;
+  readonly workflowYaml?: string | null;
+}
+
+const VALID_WF_STATUSES = new Set<TaskWorkflowStepStatus>([
+  'pending',
+  'running',
+  'waiting_approval',
+  'completed',
+  'failed',
+  'skipped',
+]);
+
+function sanitizeWorkflowState(raw: unknown): TaskWorkflowState | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const wf = raw as Partial<TaskWorkflowState>;
+  if (typeof wf.yaml !== 'string' || !Array.isArray(wf.steps) || wf.steps.length === 0) return undefined;
+  const steps: TaskWorkflowStepView[] = [];
+  for (const s of wf.steps) {
+    if (!s || typeof s !== 'object') continue;
+    const step = s as Partial<TaskWorkflowStepView>;
+    if (typeof step.id !== 'string' || typeof step.name !== 'string') continue;
+    const kind = step.kind === 'gate' ? 'gate' : 'agent';
+    const rawStepStatus = typeof step.status === 'string' && VALID_WF_STATUSES.has(step.status as TaskWorkflowStepStatus)
+      ? (step.status as TaskWorkflowStepStatus)
+      : 'pending';
+    // 宿主重启后原运行步骤不再处于 running，回退为 pending 以便续跑；waiting_approval 原样保留
+    const status: TaskWorkflowStepStatus = rawStepStatus === 'running' ? 'pending' : rawStepStatus;
+    steps.push({
+      id: step.id,
+      name: step.name,
+      kind,
+      status,
+      ...(typeof step.backendId === 'string' && step.backendId ? { backendId: step.backendId } : {}),
+      ...(typeof step.model === 'string' && step.model ? { model: step.model } : {}),
+      ...(typeof step.agentId === 'string' && step.agentId ? { agentId: step.agentId } : {}),
+      ...(typeof step.permissionPreset === 'string' && step.permissionPreset ? { permissionPreset: step.permissionPreset } : {}),
+      ...(typeof step.prompt === 'string' && step.prompt ? { prompt: step.prompt } : {}),
+      ...(typeof step.gatePrompt === 'string' && step.gatePrompt ? { gatePrompt: step.gatePrompt } : {}),
+      ...(typeof step.sessionId === 'string' && step.sessionId ? { sessionId: step.sessionId } : {}),
+      ...(typeof step.output === 'string' && step.output ? { output: step.output } : {}),
+      ...(typeof step.feedback === 'string' && step.feedback ? { feedback: step.feedback } : {}),
+      ...(typeof step.startedAt === 'number' ? { startedAt: step.startedAt } : {}),
+      ...(typeof step.completedAt === 'number' ? { completedAt: step.completedAt } : {}),
+    });
+  }
+  if (steps.length === 0) return undefined;
+  const currentStepIndex =
+    typeof wf.currentStepIndex === 'number' && Number.isInteger(wf.currentStepIndex)
+      ? Math.max(0, Math.min(steps.length - 1, wf.currentStepIndex))
+      : 0;
+  const gate = wf.awaitingGate;
+  const validGate =
+    gate &&
+    typeof gate === 'object' &&
+    typeof gate.stepIndex === 'number' &&
+    typeof gate.stepId === 'string' &&
+    typeof gate.stepName === 'string'
+      ? {
+          stepIndex: gate.stepIndex,
+          stepId: gate.stepId,
+          stepName: gate.stepName,
+          ...(typeof gate.prompt === 'string' && gate.prompt ? { prompt: gate.prompt } : {}),
+          ...(typeof gate.previousOutput === 'string' && gate.previousOutput ? { previousOutput: gate.previousOutput } : {}),
+          requestedAt: typeof gate.requestedAt === 'number' ? gate.requestedAt : Date.now(),
+        }
+      : undefined;
+  return {
+    yaml: wf.yaml,
+    ...(typeof wf.name === 'string' && wf.name ? { name: wf.name } : {}),
+    currentStepIndex,
+    steps,
+    ...(validGate ? { awaitingGate: validGate } : {}),
+  };
 }
 
 function sanitizeImageViews(raw: unknown): readonly ImageView[] | undefined {
@@ -159,15 +238,17 @@ export function parseTaskBoardState(raw: unknown): TaskBoardState {
       if (typeof t.id !== 'string' || typeof t.prompt !== 'string' || typeof t.projectPath !== 'string' || typeof t.backendId !== 'string') {
         continue;
       }
+      const workflow = sanitizeWorkflowState(t.workflow);
       const rawStatus = isTaskColumn(t.status) ? t.status : 'todo';
-      // 宿主重启后原进程已不在跑，若之前停在 in_progress 则回到 todo 等待重新调度
+      // 宿主重启后原进程已不在跑，若之前停在 in_progress 则回到 todo 等待重新调度（停在人工门禁的 review 状态原样保留）
       const status: TaskColumn = rawStatus === 'in_progress' ? 'todo' : rawStatus;
       const projectPath = normalizeProjectPath(t.projectPath) || t.projectPath;
       const images = sanitizeImageViews(t.images);
       const parsed: KanbanTask = {
         id: t.id,
-        title: typeof t.title === 'string' && t.title.trim() ? t.title : deriveTaskTitle(t.prompt, undefined, images),
+        title: typeof t.title === 'string' && t.title.trim() ? t.title : deriveTaskTitle(t.prompt, workflow?.name, images),
         prompt: t.prompt,
+        ...(workflow ? { workflow } : {}),
         ...(images ? { images } : {}),
         status,
         projectPath,
@@ -248,10 +329,14 @@ export function createKanbanTask(
   const images = sanitizeImageViews(input.images);
   const projectPath = normalizeProjectPath(input.projectPath) || input.projectPath;
   const scheduledAt = input.schedule ? computeNextRunAt(input.schedule, nowMs) : undefined;
+  const parsedWf = input.workflowYaml?.trim() ? parseWorkflowYaml(input.workflowYaml) : undefined;
+  const workflow = parsedWf?.ok ? createInitialTaskWorkflowState(input.workflowYaml!, parsedWf.workflow) : undefined;
+  const effectiveUseWorktree = input.useWorktree === true || parsedWf?.ok && parsedWf.workflow.useWorktree === true;
   const task: KanbanTask = {
     id: `task-${randomUUID().slice(0, 8)}`,
-    title: deriveTaskTitle(prompt, input.title, images),
+    title: deriveTaskTitle(prompt, input.title?.trim() || workflow?.name, images),
     prompt,
+    ...(workflow ? { workflow } : {}),
     ...(images ? { images } : {}),
     status: 'todo',
     projectPath,
@@ -262,8 +347,8 @@ export function createKanbanTask(
     ...(input.reasoningEffort?.trim() ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
     ...(input.agentId?.trim() ? { agentId: input.agentId.trim() } : {}),
     ...(input.permissionPreset?.trim() ? { permissionPreset: input.permissionPreset.trim() } : {}),
-    ...(input.useWorktree === true ? { useWorktree: true } : {}),
-    ...(input.useWorktree === true && input.worktreeBranch?.trim() ? { worktreeBranch: input.worktreeBranch.trim() } : {}),
+    ...(effectiveUseWorktree ? { useWorktree: true } : {}),
+    ...(effectiveUseWorktree && input.worktreeBranch?.trim() ? { worktreeBranch: input.worktreeBranch.trim() } : {}),
     ...(input.schedule ? { schedule: input.schedule } : {}),
     ...(scheduledAt !== undefined ? { scheduledAt } : {}),
     createdAt: nowMs,
@@ -290,14 +375,33 @@ export function updateKanbanTask(
   const projectPath = normalizeProjectPath(input.projectPath) || input.projectPath;
   const schedule = input.schedule ?? undefined;
   const scheduledAt = schedule ? computeNextRunAt(schedule, nowMs) : undefined;
-  const useWorktree = input.useWorktree === true;
+  let nextWorkflow = existing.workflow;
+  let yamlRequestsWorktree = false;
+  if (input.workflowYaml === null) {
+    nextWorkflow = undefined;
+  } else if (typeof input.workflowYaml === 'string') {
+    const trimmedYaml = input.workflowYaml.trim();
+    if (!trimmedYaml) {
+      nextWorkflow = undefined;
+    } else {
+      const parsedWf = parseWorkflowYaml(trimmedYaml);
+      if (parsedWf.ok) {
+        yamlRequestsWorktree = parsedWf.workflow.useWorktree === true;
+        if (trimmedYaml !== existing.workflow?.yaml) {
+          nextWorkflow = createInitialTaskWorkflowState(trimmedYaml, parsedWf.workflow);
+        }
+      }
+    }
+  }
+  const useWorktree = input.useWorktree === true || yamlRequestsWorktree;
   const keepWorktreePath =
     useWorktree && existing.projectPath === projectPath && existing.worktreePath ? existing.worktreePath : undefined;
 
   const updated: KanbanTask = {
     id: existing.id,
-    title: deriveTaskTitle(prompt, input.title, images),
+    title: deriveTaskTitle(prompt, input.title?.trim() || nextWorkflow?.name, images),
     prompt,
+    ...(nextWorkflow ? { workflow: nextWorkflow } : {}),
     ...(images ? { images } : {}),
     status: existing.status,
     projectPath,
@@ -345,6 +449,7 @@ export function updateKanbanTaskStatus(
     readonly unread?: boolean;
     readonly worktreePath?: string;
     readonly worktreeBranch?: string;
+    readonly workflow?: TaskWorkflowState;
   },
 ): TaskBoardState {
   return {
@@ -362,6 +467,7 @@ export function updateKanbanTaskStatus(
         ...(extra?.summary !== undefined ? (extra.summary ? { summary: extra.summary } : {}) : {}),
         ...(extra?.worktreePath ? { worktreePath: normalizeProjectPath(extra.worktreePath) || extra.worktreePath } : {}),
         ...(extra?.worktreeBranch ? { worktreeBranch: extra.worktreeBranch } : {}),
+        ...(extra?.workflow !== undefined ? { workflow: extra.workflow } : {}),
         ...keepError,
         ...(extra?.unread ? { unread: true } : {}),
       };

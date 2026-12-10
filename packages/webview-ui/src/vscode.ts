@@ -4,9 +4,22 @@
  * - 手机浏览器 / PWA 模式：走 `WebSocketTransport` + `ConnectionSupervisor` + `localStorage`
  */
 import { useSyncExternalStore } from 'react';
-import type { BackendView, HostToWebview, WebviewToHost, WorkbenchModule } from '@harness-deck/shared';
+import {
+  decryptE2eeEnvelope,
+  deriveE2eeSessionKey,
+  encryptE2eeEnvelope,
+  generateE2eeKeyPair,
+  importE2eeRawKey,
+  isE2eeEnvelope,
+  type BackendView,
+  type E2eeCryptoKey,
+  type HostToWebview,
+  type WebviewToHost,
+  type WorkbenchModule,
+} from '@harness-deck/shared';
 import {
   ConnectionSupervisor,
+  extractE2eePubKeyFromHash,
   extractHandoffTokenFromHash,
   extractPairCodeFromHash,
   extractSessionIdFromSearch,
@@ -139,6 +152,19 @@ function ensureSupervisor(): ConnectionSupervisor {
     supervisor = new ConnectionSupervisor({
       wsUrl: buildWsUrl,
       createSocket: (url) => new WebSocket(url) as unknown as SocketLike,
+      encodeOutgoing: async (plaintextJson) => {
+        const ctx = await loadMobileE2eeKey();
+        if (!ctx) return plaintextJson;
+        const env = await encryptE2eeEnvelope(ctx.key, plaintextJson, { kid: ctx.deviceId, aad: 'w2h' });
+        return JSON.stringify(env);
+      },
+      decodeIncoming: async (rawParsed) => {
+        if (!isE2eeEnvelope(rawParsed)) return rawParsed;
+        const ctx = await loadMobileE2eeKey();
+        if (!ctx) return undefined;
+        const plain = await decryptE2eeEnvelope(ctx.key, rawParsed, { aad: 'h2w' });
+        return JSON.parse(plain) as unknown;
+      },
       onHostMessage: (msg) => messageHandler?.(msg),
       onStatusChange: (status, attempt) => {
         if (status === 'connected') {
@@ -177,18 +203,24 @@ function ensureSupervisor(): ConnectionSupervisor {
   return supervisor;
 }
 
+let pendingPairE2eeKey: string | undefined;
+
 async function checkMobileSession(): Promise<void> {
   if (typeof window === 'undefined') return;
 
   const pairCode = extractPairCodeFromHash(window.location.hash);
+  const pairE2eeKey = extractE2eePubKeyFromHash(window.location.hash);
   const handoffToken = extractHandoffTokenFromHash(window.location.hash);
   const sessionId = extractSessionIdFromSearch(window.location.search);
-  if (pairCode || handoffToken) {
+  if (pairCode || pairE2eeKey || handoffToken) {
     try {
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
     } catch {
       // ignore
     }
+  }
+  if (pairE2eeKey) {
+    pendingPairE2eeKey = pairE2eeKey;
   }
   if (pairCode) {
     updateTransportState({ pendingPairCode: pairCode });
@@ -318,16 +350,63 @@ export async function navigateToRemoteRoute(targetUrl: string): Promise<void> {
   window.location.assign(finalUrl);
 }
 
+const MOBILE_E2EE_KEY = 'halo.e2ee.v1';
+
+interface StoredMobileE2ee {
+  readonly deviceId: string;
+  readonly keyB64: string;
+  readonly fingerprint: string;
+}
+
+let cachedMobileE2ee: { readonly deviceId: string; readonly keyB64: string; readonly key: E2eeCryptoKey; readonly fingerprint: string } | undefined;
+
+function saveMobileE2eeRecord(record: StoredMobileE2ee | undefined): void {
+  cachedMobileE2ee = undefined;
+  try {
+    if (!record) {
+      window.localStorage.removeItem(MOBILE_E2EE_KEY);
+    } else {
+      window.localStorage.setItem(MOBILE_E2EE_KEY, JSON.stringify(record));
+    }
+  } catch {
+    // ignore storage quota
+  }
+}
+
+async function loadMobileE2eeKey(): Promise<{ readonly deviceId: string; readonly key: E2eeCryptoKey; readonly fingerprint: string } | undefined> {
+  if (typeof window === 'undefined' || !globalThis.crypto?.subtle) return undefined;
+  try {
+    const raw = window.localStorage.getItem(MOBILE_E2EE_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Partial<StoredMobileE2ee>;
+    if (!parsed.deviceId || !parsed.keyB64 || !parsed.fingerprint) return undefined;
+    if (cachedMobileE2ee && cachedMobileE2ee.keyB64 === parsed.keyB64 && cachedMobileE2ee.deviceId === parsed.deviceId) {
+      return cachedMobileE2ee;
+    }
+    const key = await importE2eeRawKey(parsed.keyB64);
+    cachedMobileE2ee = { deviceId: parsed.deviceId, keyB64: parsed.keyB64, key, fingerprint: parsed.fingerprint };
+    return cachedMobileE2ee;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function pairWithHost(
   code: string,
   deviceName: string,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string; readonly remainingAttempts?: number }> {
   try {
+    const cleanCode = code.trim();
+    const clientPair = globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined;
     const res = await fetch('/api/pair', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: code.trim(), deviceName: deviceName.trim() || 'Mobile Browser' }),
+      body: JSON.stringify({
+        code: cleanCode,
+        deviceName: deviceName.trim() || 'Mobile Browser',
+        ...(clientPair ? { clientPublicKey: clientPair.publicKeyB64 } : {}),
+      }),
     });
     const data = (await res.json()) as {
       ok?: boolean;
@@ -336,6 +415,7 @@ export async function pairWithHost(
       device?: MobileDeviceInfo;
       vapidPublicKey?: string;
       routes?: RemoteRouteEntry[];
+      e2ee?: { readonly hostPublicKey?: string; readonly fingerprint?: string };
     };
     if (!res.ok || !data.ok || !data.device) {
       return {
@@ -343,6 +423,33 @@ export async function pairWithHost(
         reason: data.reason ?? 'invalid',
         ...(data.remainingAttempts !== undefined ? { remainingAttempts: data.remainingAttempts } : {}),
       };
+    }
+    if (clientPair && data.e2ee?.hostPublicKey) {
+      // 若扫码 URL fragment 钉扎了宿主公钥（#ek=），强制比对以阻断恶意中继 MITM 替换公钥
+      if (pendingPairE2eeKey && data.e2ee.hostPublicKey !== pendingPairE2eeKey) {
+        saveMobileE2eeRecord(undefined);
+        return { ok: false, reason: 'e2ee_mismatch' };
+      }
+      try {
+        const derived = await deriveE2eeSessionKey({
+          privateKey: clientPair.privateKey,
+          peerPublicKeyB64: data.e2ee.hostPublicKey,
+          salt: cleanCode,
+        });
+        saveMobileE2eeRecord({
+          deviceId: data.device.id,
+          keyB64: derived.rawKeyB64,
+          fingerprint: derived.fingerprint,
+        });
+        pendingPairE2eeKey = undefined;
+      } catch {
+        saveMobileE2eeRecord(undefined);
+      }
+    } else if (pendingPairE2eeKey) {
+      saveMobileE2eeRecord(undefined);
+      return { ok: false, reason: 'e2ee_mismatch' };
+    } else {
+      saveMobileE2eeRecord(undefined);
     }
     const routes = Array.isArray(data.routes) ? data.routes : [];
     if (routes.length > 0) saveKnownRoutes(routes);

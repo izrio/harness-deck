@@ -628,6 +628,10 @@ export function McpSettings() {
                   setServerAgents={setServerAgents}
                   deleteServer={deleteServer}
                   onProbe={(id) => postToHost({ type: 'probeMcpServers', payload: { id } })}
+                  onStartOAuth={(id) => postToHost({ type: 'startMcpOAuth', payload: { id } })}
+                  onCancelOAuth={(id) => postToHost({ type: 'cancelMcpOAuth', payload: { id } })}
+                  onRevokeOAuth={(id) => postToHost({ type: 'revokeMcpOAuth', payload: { id } })}
+                  oauthProgress={mcp.oauthProgress}
                   status={mcp.statuses?.[server.id]}
                   server={server}
                 />

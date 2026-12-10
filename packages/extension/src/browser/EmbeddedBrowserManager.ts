@@ -2438,6 +2438,59 @@ export class EmbeddedBrowserManager {
     };
   }
 
+  /** 按视口元素包围盒裁剪 PNG 截图（用于用户批注元素回传对话），不记录为 AI 操作。 */
+  async captureElementScreenshot(rect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  }): Promise<{ readonly data: string; readonly mediaType: 'image/png' } | undefined> {
+    if (this.status !== 'running' || !this.client) return undefined;
+    const pad = 8;
+    const maxW = Math.max(1, this.viewportWidth);
+    const maxH = Math.max(1, this.viewportHeight);
+    const vx = Math.max(0, Math.floor(rect.x - pad));
+    const vy = Math.max(0, Math.floor(rect.y - pad));
+    const right = Math.min(maxW, Math.ceil(rect.x + rect.width + pad));
+    const bottom = Math.min(maxH, Math.ceil(rect.y + rect.height + pad));
+    const width = Math.max(1, right - vx);
+    const height = Math.max(1, bottom - vy);
+    // getBoundingClientRect() 返回视口相对坐标，而 CDP Page.captureScreenshot clip 使用页面文档坐标，需叠加当前滚动偏移
+    let scrollX = 0;
+    let scrollY = 0;
+    try {
+      const metrics = await this.client.send<{
+        cssVisualViewport?: { pageX?: number; pageY?: number };
+        cssLayoutViewport?: { pageX?: number; pageY?: number };
+        visualViewport?: { pageX?: number; pageY?: number };
+      }>('Page.getLayoutMetrics');
+      scrollX =
+        metrics?.cssVisualViewport?.pageX ??
+        metrics?.cssLayoutViewport?.pageX ??
+        metrics?.visualViewport?.pageX ??
+        0;
+      scrollY =
+        metrics?.cssVisualViewport?.pageY ??
+        metrics?.cssLayoutViewport?.pageY ??
+        metrics?.visualViewport?.pageY ??
+        0;
+    } catch {
+      // 忽略布局指标查询失败，回退为 0 滚动偏移
+    }
+    const x = Math.max(0, Math.floor(scrollX + vx));
+    const y = Math.max(0, Math.floor(scrollY + vy));
+    try {
+      const res = await this.client.send<{ data: string }>('Page.captureScreenshot', {
+        format: 'png',
+        clip: { x, y, width, height, scale: 1 },
+      });
+      if (!res?.data) return undefined;
+      return { data: res.data, mediaType: 'image/png' };
+    } catch {
+      return undefined;
+    }
+  }
+
   async aiEvaluate(expression: string): Promise<{ readonly value?: unknown; readonly error?: string }> {
     await this.ensureRunning();
     this.recordAiAction('browser_evaluate', '执行页面脚本');

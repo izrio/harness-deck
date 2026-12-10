@@ -47,6 +47,7 @@ export class ZcodeSessionProjection {
   goal?: SessionHeader['goal'];
   usage?: { readonly used: number; readonly size: number };
   readonly usageTracker = new UsageTracker();
+  private pendingTurnBreakdown?: ReturnType<typeof normalizeUsage>;
   runningSince?: number;
 
   constructor(private readonly workspacePath: string) {}
@@ -108,6 +109,7 @@ export class ZcodeSessionProjection {
     this.todos = undefined;
     this.goal = undefined;
     this.usage = undefined;
+    this.pendingTurnBreakdown = undefined;
     this.usageTracker.reset();
     this.changed();
   }
@@ -127,6 +129,7 @@ export class ZcodeSessionProjection {
 
   startTurn(now: number): void {
     if (this.runningSince === undefined) this.runningSince = now;
+    this.pendingTurnBreakdown = undefined;
     this.usageTracker.startRequest(now);
     this.changed();
   }
@@ -134,6 +137,10 @@ export class ZcodeSessionProjection {
   endTurn(now: number, outcome: 'completed' | 'cancelled' | 'failed', errorText?: string): void {
     const startedAt = this.runningSince;
     this.runningSince = undefined;
+    if (this.pendingTurnBreakdown) {
+      this.usageTracker.addSession(this.pendingTurnBreakdown, 1);
+      this.pendingTurnBreakdown = undefined;
+    }
     this.usageTracker.finishRequest(undefined, now);
     this.items = this.items.map((item) =>
       item.kind === 'assistant' && item.streaming
@@ -256,12 +263,12 @@ export class ZcodeSessionProjection {
       }
       case 'session.updated':
       case 'usage.updated': {
-        this.applyMetadata(payload);
+        this.applyMetadata(payload, { source: 'event' });
         break;
       }
       case 'turn.completed':
       case 'turn/end': {
-        this.applyMetadata(payload);
+        this.applyMetadata(payload, { source: 'turnEnd' });
         const aborted =
           payload.aborted === true ||
           payload.stopReason === 'cancelled' ||
@@ -292,7 +299,7 @@ export class ZcodeSessionProjection {
   /** 应用 `session/read` 与 `session/messages` 返回的完整会话快照（用于打开历史会话）。 */
   applySnapshot(readState?: Record<string, unknown> | null, messagesResult?: unknown): void {
     if (readState) {
-      this.applyMetadata(readState);
+      this.applyMetadata(readState, { source: 'snapshot' });
       const proj =
         readState.projection && typeof readState.projection === 'object'
           ? (readState.projection as Record<string, unknown>)
@@ -383,7 +390,10 @@ export class ZcodeSessionProjection {
     this.changed();
   }
 
-  applyMetadata(meta: Record<string, unknown>): void {
+  applyMetadata(
+    meta: Record<string, unknown>,
+    options?: { readonly source?: 'event' | 'turnEnd' | 'snapshot' },
+  ): void {
     const sess = meta.session && typeof meta.session === 'object' ? (meta.session as Record<string, unknown>) : undefined;
     const proj = meta.projection && typeof meta.projection === 'object' ? (meta.projection as Record<string, unknown>) : undefined;
     const rawTitle = typeof meta.title === 'string' ? meta.title : typeof sess?.title === 'string' ? sess.title : undefined;
@@ -454,6 +464,17 @@ export class ZcodeSessionProjection {
     const breakdown = normalizeUsage(usageObj);
     if (breakdown) {
       this.usageTracker.setLast(breakdown);
+      const totalObj = (usageObj.total ?? usageObj.session) as Record<string, unknown> | undefined;
+      const sessionBreakdown = totalObj ? normalizeUsage(totalObj) : undefined;
+      if (sessionBreakdown) {
+        this.usageTracker.setSession(sessionBreakdown);
+        this.pendingTurnBreakdown = undefined;
+      } else if (options?.source === 'turnEnd') {
+        this.usageTracker.addSession(breakdown, 1);
+        this.pendingTurnBreakdown = undefined;
+      } else if (options?.source === 'event') {
+        this.pendingTurnBreakdown = breakdown;
+      }
     }
     const cost = costOf(usageObj);
     if (cost !== undefined) {

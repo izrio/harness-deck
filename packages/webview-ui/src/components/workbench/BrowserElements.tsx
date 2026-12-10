@@ -33,6 +33,7 @@ import {
 } from '@/components/ui/context-menu';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { ElementAnnotatePopover } from './ElementAnnotatePopover.tsx';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
@@ -264,6 +265,7 @@ function formatAttrValue(val: string): string {
 
 export interface BrowserElementsProps {
   readonly element?: BrowserDomElement;
+  readonly pageUrl?: string;
   readonly dock: BrowserDevToolsDock;
   readonly running: boolean;
   readonly readOnly: boolean;
@@ -275,6 +277,7 @@ export interface BrowserElementsProps {
 
 export function BrowserElements({
   element,
+  pageUrl,
   dock,
   running,
   readOnly,
@@ -681,6 +684,12 @@ export function BrowserElements({
               />
             </form>
             <div className="flex shrink-0 items-center gap-0.5">
+              <ElementAnnotatePopover
+                element={element}
+                pageUrl={pageUrl}
+                running={running}
+                disabled={readOnly}
+              />
               <Button
                 type="button"
                 variant="ghost"

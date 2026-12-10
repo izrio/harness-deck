@@ -28,6 +28,7 @@ import {
   type McpMarketDetail,
   type McpMarketItem,
   type ModelState,
+  type PaneSessionSnapshot,
   type PendingInteraction,
   type PermissionState,
   type PreferencesState,
@@ -49,6 +50,7 @@ import {
   type SourceControlCommitDetailView,
   type SourceControlCommitFileView,
   type SourceControlCommitView,
+  type SplitLayoutKind,
   type BackendsState,
   type TabsState,
   type TerminalState,
@@ -134,6 +136,13 @@ export interface BrowserConsoleCompletionsEvent {
   readonly items: readonly string[];
 }
 
+export interface BrowserElementScreenshotEvent {
+  readonly requestId: string;
+  readonly data?: string;
+  readonly mediaType?: 'image/png';
+  readonly error?: string;
+}
+
 export interface QuotaFetchResult {
   readonly requestId: number;
   readonly quota?: QuotaView;
@@ -157,6 +166,10 @@ export interface ViewState {
   readonly connection: ConnectionState;
   readonly sessions: readonly SessionListItem[];
   readonly tabs: TabsState;
+  /** 桌面端/宽屏多窗格分屏布局与各窗格槽位绑定的标签 key。 */
+  readonly splitLayout: SplitLayoutKind;
+  readonly splitSlotKeys: readonly string[];
+  readonly paneSnapshots: Readonly<Record<string, PaneSessionSnapshot>>;
   /** 可选的底层和当前底层。 */
   readonly backends: BackendsState;
   /** 第三方编程套餐与自定义模型服务商及智能体绑定。 */
@@ -219,9 +232,9 @@ export interface ViewState {
   readonly toasts: readonly Toast[];
   /**
    * 把一段文字放进输入框；`n` 每次递增，输入框据此更新。
-   * replace：「编辑后重发」和示例任务，换掉输入框里的内容；restore：消息没发出去，放回原文，输入框里已经新写的内容保留在后面。
+   * replace：「编辑后重发」和示例任务，换掉输入框里的内容；restore：消息没发出去，放回原文，输入框里已经新写的内容保留在后面；append：在现有草稿末尾追加批注内容。
    */
-  readonly prefill: { readonly text: string; readonly n: number; readonly mode: 'replace' | 'restore' };
+  readonly prefill: { readonly text: string; readonly n: number; readonly mode: 'replace' | 'restore' | 'append' };
   /** Host 通过文件选择器传入的图片列表；`n` 每次递增，输入框据此追加。 */
   readonly pendingImages: { readonly images: readonly PromptImage[]; readonly n: number };
   /** Host 通过文件选择器传入的新建任务附件路径；`n` 每次递增，新建任务弹窗据此追加 `@path`。 */
@@ -372,6 +385,9 @@ const initialState: ViewState = {
   connection: 'idle',
   sessions: [],
   tabs: { items: [], active: '' },
+  splitLayout: 'single',
+  splitSlotKeys: [],
+  paneSnapshots: {},
   backends: readInitialBackends(),
   providers: { items: [], protocolGatewayEnabled: false },
   accounts: { items: [], channels: {} },
@@ -464,6 +480,7 @@ const browserNetworkBodyListeners = new Set<(event: BrowserNetworkBodyEvent) => 
 const browserClipboardListeners = new Set<(text: string) => void>();
 const browserConsoleObjectListeners = new Set<(event: BrowserConsoleObjectEvent) => void>();
 const browserConsoleCompletionsListeners = new Set<(event: BrowserConsoleCompletionsEvent) => void>();
+const browserElementScreenshotListeners = new Set<(event: BrowserElementScreenshotEvent) => void>();
 
 export function subscribeBrowserFrame(listener: (frame: BrowserFrameEvent) => void): () => void {
   browserFrameListeners.add(listener);
@@ -504,6 +521,13 @@ export function subscribeBrowserConsoleCompletions(
 ): () => void {
   browserConsoleCompletionsListeners.add(listener);
   return () => browserConsoleCompletionsListeners.delete(listener);
+}
+
+export function subscribeBrowserElementScreenshot(
+  listener: (event: BrowserElementScreenshotEvent) => void,
+): () => void {
+  browserElementScreenshotListeners.add(listener);
+  return () => browserElementScreenshotListeners.delete(listener);
 }
 let toastId = 0;
 let nextPanelSearchId = 1_000_000;
@@ -943,8 +967,108 @@ export function diffKey(ref: DiffRef): string {
   return JSON.stringify(ref);
 }
 
-export function requestPrefill(text: string, mode: 'replace' | 'restore' = 'replace'): void {
+function reconcileSplitState(
+  tabs: TabsState,
+  layout: SplitLayoutKind,
+  prevSlots: readonly string[],
+  prevSnapshots: Readonly<Record<string, PaneSessionSnapshot>>,
+): {
+  readonly splitSlotKeys: readonly string[];
+  readonly paneSnapshots: Readonly<Record<string, PaneSessionSnapshot>>;
+} {
+  const validKeys = new Set(tabs.items.map((t) => t.key));
+  const nextSnapshots: Record<string, PaneSessionSnapshot> = {};
+  for (const [k, snap] of Object.entries(prevSnapshots)) {
+    if (validKeys.has(k)) nextSnapshots[k] = snap;
+  }
+  if (layout === 'single') {
+    return { splitSlotKeys: prevSlots, paneSnapshots: nextSnapshots };
+  }
+  const neededSecondary = layout === 'cols-2' || layout === 'rows-2' ? 1 : layout === 'grid-3' ? 2 : 3;
+  const activeKey = tabs.active;
+  const nextSlots: string[] = [];
+  for (const k of prevSlots) {
+    if (k !== activeKey && validKeys.has(k) && !nextSlots.includes(k)) {
+      nextSlots.push(k);
+    }
+    if (nextSlots.length >= neededSecondary) break;
+  }
+  for (const tab of tabs.items) {
+    if (nextSlots.length >= neededSecondary) break;
+    if (tab.key !== activeKey && !nextSlots.includes(tab.key)) {
+      nextSlots.push(tab.key);
+    }
+  }
+  return { splitSlotKeys: nextSlots, paneSnapshots: nextSnapshots };
+}
+
+export function setSplitLayout(layout: SplitLayoutKind): void {
+  const neededSecondary =
+    layout === 'single' ? 0 : layout === 'cols-2' || layout === 'rows-2' ? 1 : layout === 'grid-3' ? 2 : 3;
+  const activeKey = state.tabs.active;
+  const others = state.tabs.items.map((t) => t.key).filter((k) => k !== activeKey);
+  const nextSlots: string[] = [];
+  for (const prevKey of state.splitSlotKeys) {
+    if (prevKey !== activeKey && others.includes(prevKey) && !nextSlots.includes(prevKey)) {
+      nextSlots.push(prevKey);
+    }
+    if (nextSlots.length >= neededSecondary) break;
+  }
+  for (const candidate of others) {
+    if (nextSlots.length >= neededSecondary) break;
+    if (!nextSlots.includes(candidate)) nextSlots.push(candidate);
+  }
+  set({ splitLayout: layout, splitSlotKeys: nextSlots });
+  postToHost({ type: 'setSplitTabs', payload: { tabKeys: layout === 'single' ? [] : nextSlots } });
+}
+
+export function setSplitSlotTab(slotIndex: number, tabKey: string): void {
+  const next = [...state.splitSlotKeys];
+  while (next.length <= slotIndex) next.push('');
+  next[slotIndex] = tabKey;
+  const cleaned = next.filter((k) => k.length > 0);
+  set({ splitSlotKeys: cleaned });
+  postToHost({ type: 'setSplitTabs', payload: { tabKeys: state.splitLayout === 'single' ? [] : cleaned } });
+}
+
+export function closeSplitPane(slotIndex: number): void {
+  const next = state.splitSlotKeys.filter((_, i) => i !== slotIndex);
+  const nextLayout: SplitLayoutKind =
+    next.length === 0 ? 'single' : next.length === 1 ? 'cols-2' : next.length === 2 ? 'grid-3' : 'grid-4';
+  set({ splitLayout: nextLayout, splitSlotKeys: next });
+  postToHost({ type: 'setSplitTabs', payload: { tabKeys: nextLayout === 'single' ? [] : next } });
+}
+
+export function requestPrefill(text: string, mode: 'replace' | 'restore' | 'append' = 'replace'): void {
   set({ prefill: { text, n: state.prefill.n + 1, mode } });
+}
+
+/** 将浏览器元素或 Markdown 选区批注追加到对话输入框，可选附带裁剪截图并切回对话面板。 */
+export function injectAnnotationToComposer(input: {
+  readonly text: string;
+  readonly image?: PromptImage;
+  readonly closePreview?: boolean;
+}): void {
+  const nextImages = input.image
+    ? {
+        ...state.images,
+        [`local:${input.image.localId}`]: `data:${input.image.mediaType};base64,${input.image.data}`,
+      }
+    : state.images;
+  set({
+    activeModule: 'sessions',
+    moduleExplicit: true,
+    settingsOpen: false,
+    ...(input.closePreview ? { markdownPreview: undefined } : {}),
+    prefill: { text: input.text, n: state.prefill.n + 1, mode: 'append' },
+    ...(input.image
+      ? {
+          images: nextImages,
+          pendingImages: { images: [input.image], n: state.pendingImages.n + 1 },
+        }
+      : {}),
+    focusRequests: state.focusRequests + 1,
+  });
 }
 
 export function dismissToast(id: number): void {
@@ -993,6 +1117,8 @@ export function applyHostMessage(message: HostToWebview): void {
       }
       const resolvedBackends = p.backends ?? state.backends;
       persistActiveBackend(p.backends);
+      const nextTabs = p.tabs ?? { items: [], active: '' };
+      const reconciledSplit = reconcileSplitState(nextTabs, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
       set({
         ...(p.hostKind ? { hostKind: p.hostKind } : {}),
         ...(p.clientSurface ? { clientSurface: p.clientSurface } : {}),
@@ -1001,7 +1127,9 @@ export function applyHostMessage(message: HostToWebview): void {
         runtime: p.runtime,
         connection: p.connection,
         sessions: p.sessions,
-        tabs: p.tabs ?? { items: [], active: '' },
+        tabs: nextTabs,
+        splitSlotKeys: reconciledSplit.splitSlotKeys,
+        paneSnapshots: reconciledSplit.paneSnapshots,
         backends: resolvedBackends,
         session: p.session,
         sessionKey: p.session.id ?? '',
@@ -1040,9 +1168,15 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'sessions':
       set({ sessions: message.payload });
       return;
-    case 'tabs':
-      set({ tabs: message.payload });
+    case 'tabs': {
+      const reconciled = reconcileSplitState(message.payload, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
+      set({
+        tabs: message.payload,
+        splitSlotKeys: reconciled.splitSlotKeys,
+        paneSnapshots: reconciled.paneSnapshots,
+      });
       return;
+    }
     case 'backends':
       persistActiveBackend(message.payload);
       set({ backends: message.payload });
@@ -1396,6 +1530,18 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'browserConsoleCompletions':
       for (const listener of browserConsoleCompletionsListeners) listener(message.payload);
       return;
+    case 'browserElementScreenshot':
+      for (const listener of browserElementScreenshotListeners) listener(message.payload);
+      return;
+    case 'paneUpdate': {
+      set({
+        paneSnapshots: {
+          ...state.paneSnapshots,
+          [message.payload.tabKey]: message.payload,
+        },
+      });
+      return;
+    }
     case 'sessionCheckpoints':
       if (state.session.id === message.payload.sessionId) {
         set({

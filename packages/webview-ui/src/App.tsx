@@ -49,6 +49,7 @@ import { RuntimeBanner } from './components/RuntimeBanner.tsx';
 import { RuntimeSetupView } from './components/RuntimeSetupView.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
 import { TabBar } from './components/TabBar.tsx';
+import { SplitPaneWorkspace } from './components/SplitPaneWorkspace.tsx';
 import { Thread } from './components/Thread.tsx';
 import { Toasts } from './components/Toasts.tsx';
 import { AgentsView } from './components/workbench/AgentsView.tsx';
@@ -341,24 +342,26 @@ export function App() {
           <SessionsView hidden={hideChat}>
             {!needsRuntimeSetup ? <TabBar /> : null}
             {ready && !needsRuntimeSetup ? <RuntimeBanner status={runtime} connection={connection} /> : null}
-            {failure && !needsRuntimeSetup ? (
-              <div className="content-column mt-2">
-                <div className="banner flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-body-sm text-ink-2 shadow-card">
-                  <span className="size-2 shrink-0 rounded-full bg-orange" />
-                  <span>{t('session.failed', failure)}</span>
+            <SplitPaneWorkspace>
+              {failure && !needsRuntimeSetup ? (
+                <div className="content-column mt-2">
+                  <div className="banner flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-body-sm text-ink-2 shadow-card">
+                    <span className="size-2 shrink-0 rounded-full bg-orange" />
+                    <span>{t('session.failed', failure)}</span>
+                  </div>
                 </div>
-              </div>
-            ) : null}
-            {needsRuntimeSetup ? (
-              <RuntimeSetupView />
-            ) : opening ? (
-              <SessionLoading />
-            ) : empty ? (
-              <EmptyState />
-            ) : (
-              <Thread />
-            )}
-            {!needsRuntimeSetup ? <Composer onNewWorktree={openNewWorktree} /> : null}
+              ) : null}
+              {needsRuntimeSetup ? (
+                <RuntimeSetupView />
+              ) : opening ? (
+                <SessionLoading />
+              ) : empty ? (
+                <EmptyState />
+              ) : (
+                <Thread />
+              )}
+              {!needsRuntimeSetup ? <Composer onNewWorktree={openNewWorktree} /> : null}
+            </SplitPaneWorkspace>
           </SessionsView>
         </main>
         {!settingsOpen ? <WorkbenchRightPanel /> : null}

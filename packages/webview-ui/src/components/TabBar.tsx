@@ -3,12 +3,13 @@
  * 支持横向滚轮/触控板滑动、溢出左右滚动按钮与边缘渐变、拖动排序与右键菜单（关闭当前 / 其他 / 左侧 / 右侧 / 全部）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { setActiveModule, useView } from '../store.ts';
+import { setActiveModule, setSplitLayout, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
 import { BackendLogo } from './BackendLogo.tsx';
-import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, GitBranchIcon, PlusIcon } from './icons.tsx';
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, ColumnsIcon, GitBranchIcon, PlusIcon } from './icons.tsx';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from './ui/context-menu.tsx';
 import { useT } from '../i18n.ts';
 
@@ -30,6 +31,7 @@ function dropIndexAt(clientX: number, strip: HTMLElement | null): number {
 
 export function TabBar() {
   const tabs = useView((s) => s.tabs);
+  const splitLayout = useView((s) => s.splitLayout);
   const backends = useView((s) => s.backends);
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
@@ -328,6 +330,50 @@ export function TabBar() {
       >
         <PlusIcon className="size-3.5" />
       </Button>
+      {clientSurface !== 'mobile-web' ? (
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="tabbar-split-layout-btn"
+              aria-label={t('split.layoutLabel')}
+              title={t('split.layoutLabel')}
+              className={cn(
+                'hidden shrink-0 text-ink-2 hover:bg-hover hover:text-ink md:inline-flex',
+                splitLayout !== 'single' && 'bg-accent-tint/70 text-accent-ink',
+              )}
+            >
+              <ColumnsIcon className="size-3.5" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-48 space-y-1 p-1.5">
+            <div className="px-2 py-1 text-micro font-medium text-ink-3">{t('split.layoutLabel')}</div>
+            {(
+              [
+                ['single', t('split.layout.single')],
+                ['cols-2', t('split.layout.cols2')],
+                ['rows-2', t('split.layout.rows2')],
+                ['grid-3', t('split.layout.grid3')],
+                ['grid-4', t('split.layout.grid4')],
+              ] as const
+            ).map(([kind, label]) => (
+              <Button
+                key={kind}
+                type="button"
+                size="xs"
+                variant={splitLayout === kind ? 'secondary' : 'ghost'}
+                data-testid={`split-layout-opt-${kind}`}
+                className="w-full justify-start"
+                onClick={() => setSplitLayout(kind)}
+              >
+                {label}
+              </Button>
+            ))}
+          </PopoverContent>
+        </Popover>
+      ) : null}
     </div>
   );
 }

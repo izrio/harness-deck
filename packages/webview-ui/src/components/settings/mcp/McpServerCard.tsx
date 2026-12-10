@@ -1,13 +1,16 @@
 import { useMemo, useState } from 'react';
-import type { BackendView, McpServerConfig, McpServerStatusView } from '@harness-deck/shared';
+import type { BackendView, McpOAuthProgressView, McpServerConfig, McpServerStatusView } from '@harness-deck/shared';
 import {
   ChevronDownIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
   GlobeIcon,
+  KeyIcon,
   MoreIcon,
   PencilIcon,
   RefreshIcon,
   SearchIcon,
+  ShieldCheckIcon,
   SpinnerIcon,
   TerminalIcon,
   ToolIcon,
@@ -28,6 +31,7 @@ import { Switch } from '@/components/ui/switch';
 import { cn } from '../../../lib/utils.ts';
 import { serverSummary } from './mcpParsers.ts';
 import { useT } from '../../../i18n.ts';
+import { postToHost } from '../../../vscode.ts';
 
 export function McpServerCard({
   agents,
@@ -36,6 +40,10 @@ export function McpServerCard({
   setServerAgents,
   deleteServer,
   onProbe,
+  onStartOAuth,
+  onCancelOAuth,
+  onRevokeOAuth,
+  oauthProgress,
   status,
   server,
 }: {
@@ -45,6 +53,10 @@ export function McpServerCard({
   setServerAgents: (server: McpServerConfig, nextAgents: string[]) => void;
   deleteServer: (id: string) => void;
   onProbe: (id: string) => void;
+  onStartOAuth?: (id: string) => void;
+  onCancelOAuth?: (id: string) => void;
+  onRevokeOAuth?: (id: string) => void;
+  oauthProgress?: McpOAuthProgressView;
   status?: McpServerStatusView;
   server: McpServerConfig;
 }) {
@@ -100,6 +112,14 @@ export function McpServerCard({
           pillCls: 'bg-accent-tint/70 ring-brand/25',
           label: t('settings.mcp.status.connecting'),
           title: t('settings.mcp.status.connecting'),
+        };
+      case 'auth_required':
+        return {
+          dotCls: 'bg-orange',
+          textCls: 'text-orange',
+          pillCls: 'bg-orange-tint/65 ring-orange/30',
+          label: t('settings.mcp.status.authRequired'),
+          title: status?.error || t('settings.mcp.status.authRequired'),
         };
       case 'error':
         return {
@@ -264,6 +284,26 @@ export function McpServerCard({
                   <PencilIcon className="size-3.5 text-ink-2" />
                   <span>{t('common.edit')}</span>
                 </DropdownMenuItem>
+                {isRemote && onStartOAuth ? (
+                  <DropdownMenuItem
+                    className="gap-2 text-body-sm"
+                    data-testid={`oauth-mcp-${server.id}`}
+                    onSelect={() => onStartOAuth(server.id)}
+                  >
+                    <KeyIcon className="size-3.5 text-ink-2" />
+                    <span>{status?.oauthAuthorized ? t('settings.mcp.oauth.reauthorize') : t('settings.mcp.oauth.authorize')}</span>
+                  </DropdownMenuItem>
+                ) : null}
+                {isRemote && status?.oauthAuthorized && onRevokeOAuth ? (
+                  <DropdownMenuItem
+                    className="gap-2 text-body-sm"
+                    data-testid={`revoke-oauth-mcp-${server.id}`}
+                    onSelect={() => onRevokeOAuth(server.id)}
+                  >
+                    <KeyIcon className="size-3.5 text-orange" />
+                    <span>{t('settings.mcp.oauth.revoke')}</span>
+                  </DropdownMenuItem>
+                ) : null}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   variant="destructive"
@@ -299,7 +339,74 @@ export function McpServerCard({
               {item}
             </span>
           ))}
+          {isRemote && status?.oauthAuthorized ? (
+            <span
+              data-testid={`mcp-oauth-badge-${server.id}`}
+              className="inline-flex items-center gap-1 rounded-md bg-green-tint/55 px-1.5 py-0.5 font-medium text-green ring-1 ring-inset ring-green/25"
+            >
+              <ShieldCheckIcon className="size-3" />
+              <span>{t('settings.mcp.oauth.authorized')}</span>
+            </span>
+          ) : null}
         </div>
+
+        {isRemote && oauthProgress && oauthProgress.serverId === server.id && oauthProgress.phase !== 'done' ? (
+          <div
+            data-testid={`mcp-oauth-progress-${server.id}`}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accent-tint/55 px-2.5 py-2 text-caption text-ink ring-1 ring-inset ring-brand/25"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              {oauthProgress.phase !== 'error' ? <SpinnerIcon className="size-3.5 shrink-0 text-accent-ink" /> : null}
+              <span className="truncate">
+                {oauthProgress.phase === 'error'
+                  ? oauthProgress.error || t('settings.mcp.oauth.failed')
+                  : oauthProgress.phase === 'waiting_browser'
+                    ? t('settings.mcp.oauth.waitingBrowser')
+                    : oauthProgress.phase === 'exchanging'
+                      ? t('settings.mcp.oauth.exchanging')
+                      : t('settings.mcp.oauth.discovering')}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {oauthProgress.authUrl ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    postToHost({ type: 'openExternal', payload: { url: oauthProgress.authUrl! } })
+                  }
+                >
+                  <ExternalLinkIcon className="size-3" />
+                  <span>{t('settings.mcp.oauth.openPage')}</span>
+                </Button>
+              ) : null}
+              {onCancelOAuth ? (
+                <Button type="button" size="xs" variant="ghost" onClick={() => onCancelOAuth(server.id)}>
+                  {t('common.cancel')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {isRemote && effectiveStatus === 'auth_required' && onStartOAuth ? (
+          <div
+            data-testid={`mcp-auth-required-${server.id}`}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-orange-tint/60 px-2.5 py-2 text-caption text-orange ring-1 ring-inset ring-orange/25"
+          >
+            <span className="min-w-0 flex-1">{t('settings.mcp.oauth.requiredHint')}</span>
+            <Button
+              type="button"
+              size="xs"
+              data-testid={`mcp-oauth-cta-${server.id}`}
+              onClick={() => onStartOAuth(server.id)}
+            >
+              <KeyIcon className="size-3" />
+              <span>{t('settings.mcp.oauth.authorize')}</span>
+            </Button>
+          </div>
+        ) : null}
 
         {effectiveStatus === 'error' && status?.error ? (
           <div

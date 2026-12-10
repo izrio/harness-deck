@@ -1,5 +1,25 @@
 # 更新记录 / Changelog
 
+## 0.27.0
+
+### 中文
+
+- **浏览器元素截图批注与 Markdown / 计划划选批注**：内置浏览器审查模式支持对选中 DOM 元素自动裁剪局部 PNG 截图（结合 `Page.getLayoutMetrics` 精确补偿页面滚动偏移），并附带标签、路径与用户批注直接回传对话输入框；Markdown 预览、计划卡片与对话文本新增划选浮动批注条（`SelectionAnnotationWrapper`），支持一键引用片段批注或直接回填计划修改意见。
+- **跨底层上下文交接（Context Handoff）**：回合操作菜单升级为支持跨智能体底层的结构化交接，自动提取目标摘要、已修改文件、工具活动与自定义备注，支持直接发送至目标底层新会话或预填到输入框二次编辑，并在目标底层无效时返回明确报错。
+- **5 维 Token 构成剖析与键盘驱动审批流**：上下文环与用量面板拆解展示 `Cache Read` / `Cache Write` / `Input` / `Output` / `Reasoning` 五维分布（无重复计数，并修复 ZCode 重复累计）；审批卡片支持 `Enter`/`Y`（允许）、`A`（始终允许）、`Esc`/`N`（拒绝）、`P`（预览 Diff）快捷键，且在焦点位于按钮/链接/输入框时保护原生交互不被劫持。
+- **远程 MCP 一键 OAuth 2.1 授权与自动刷新**：支持 RFC 9728 / RFC 8414 自动发现、RFC 7591 动态客户端注册与本地回环 PKCE（`S256`）授权流程，强制校验 HTTPS/回环端点协议，令牌仅存于宿主 `SecretStore` 并在临近过期时自动刷新，授权/撤销/删除后实时触发底层扩展热重载。
+- **看板 YAML 多步工作流与人工审批门禁（Manual Gate）**：看板任务新增零依赖轻量 YAML 多步编排，支持跨步骤变量插值（`{{task.prompt}}`、`{{steps.<id>.output}}`、`{{gate.feedback}}`）、每步独立切换底层/模型/权限与 `useWorktree`，并支持 `gateAfter` / `gate` 人工门禁暂停审批、附带修改意见重试上一步或终止任务。
+- **2–4 窗格分屏、并行 Worktree 池、Relay E2EE 与 SSH 远程主机**：宽屏与桌面端新增 2–4 窗格并行视图（支持次级窗格实时流式同步、待审批提示条与就地发送），同底层多 Git Worktree 拥有独立并行控制器实例且事件互不干扰；远程互通升级为配对链接 `#ek=` 片段钉扎宿主 ECDH 公钥 + WebCrypto ECDH P-256 / HKDF-SHA256 / AES-256-GCM WebSocket 端到端加密（密钥仅存 `SecretStore` 且禁止明文降级）；云端环境新增 SSH 远程主机一键建连与自动远端 Sidecar 引导。
+
+### English
+
+- **Browser Element Screenshot & Markdown / Plan Selection Annotations**: Embedded browser inspection now captures scroll-compensated cropped PNG screenshots (via `Page.getLayoutMetrics` + CDP `clip`) alongside element selectors and user comments directly into the composer; added floating selection annotation (`SelectionAnnotationWrapper`) across Markdown previews, plan cards, and chat replies for one-click quoted feedback or plan revisions.
+- **Cross-Backend Context Handoff**: Upgraded turn fork actions into structured cross-backend Context Handoff, assembling goals, modified files, tool summaries, and user notes with send-immediately or prefill-composer modes and explicit error reporting for unknown target backends.
+- **5-Dimension Token Breakdown & Keyboard Approval Flow**: Expanded `ContextRing` to visualize `Cache Read`, `Cache Write`, `Input`, `Output`, and `Reasoning` cleanly without double-counting (including fixing duplicate turn accumulation in ZCode); added keyboard shortcuts (`Enter`/`Y`, `A`, `Esc`/`N`, `P`) to approval cards while protecting native `Enter` activation on focused buttons, links, and inputs.
+- **One-Click Remote MCP OAuth 2.1 & Auto-Refresh**: Added RFC 9728 / RFC 8414 metadata discovery, RFC 7591 Dynamic Client Registration, and loopback PKCE (`S256`) authorization with strict HTTPS/loopback endpoint validation, `SecretStore`-only token persistence, transparent expiry refresh, CSP-safe external auth launch, and automatic backend extension reload on authorize/revoke/delete.
+- **Lightweight YAML Multi-Step Workflows & Human-in-the-Loop Manual Gates**: Added zero-dependency YAML multi-step orchestration on Kanban tasks with step variable interpolation (`{{task.prompt}}`, `{{steps.<id>.output}}`, `{{gate.feedback}}`), per-step backend/model/permission overrides, worktree isolation, and `gateAfter` / `gate` manual approval pauses with approve, retry-previous-with-feedback, or cancel actions.
+- **2–4 Split Panes, Parallel Worktree Pool, Relay E2EE & SSH Remote Host**: Added 2–4 pane split layouts with live secondary pane sync, pending interaction prompts, and safe inline messaging backed by isolated per-worktree controller instances; hardened Relay remote access with `#ek=` fragment-pinned host ECDH keys and WebCrypto ECDH P-256 + HKDF-SHA256 + AES-256-GCM WebSocket E2EE (keys stored solely in `SecretStore` with no plaintext downgrade); added one-click SSH remote host tunneling with automated remote Sidecar bootstrapping.
+
 ## 0.26.0
 
 ### 中文

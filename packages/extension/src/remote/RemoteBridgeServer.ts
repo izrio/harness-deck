@@ -10,9 +10,16 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  decryptE2eeEnvelope,
+  deriveE2eeSessionKey,
+  encryptE2eeEnvelope,
+  generateE2eeKeyPair,
+  importE2eeRawKey,
+  isE2eeEnvelope,
   normalizeRelayServerUrl,
   normalizeRelayTunnelId,
   parseWebviewMessage,
+  type E2eeCryptoKey,
   type HostIdeKind,
   type HostToWebview,
   type RemoteQuickTunnelView,
@@ -373,7 +380,15 @@ export class RemoteBridgeServer {
     const routeKind = options.routeKind ?? 'lan';
     const scope = options.scope ?? this.config.scope;
     const baseUrl = this.resolvePairingBaseUrl(routeKind);
-    const view = this.pairing.generate({ scope, baseUrl, routeKind });
+    const e2eePair = await generateE2eeKeyPair().catch(() => undefined);
+    const view = this.pairing.generate({
+      scope,
+      baseUrl,
+      routeKind,
+      ...(e2eePair
+        ? { e2eePublicKey: e2eePair.publicKeyB64, e2eePrivateKey: e2eePair.privateKey }
+        : {}),
+    });
     this.schedulePairingExpiry(view.expiresAt);
     this.options.onStateChange();
     return this.getState();
@@ -1000,6 +1015,7 @@ export class RemoteBridgeServer {
       }
       const code = typeof body?.code === 'string' ? body.code : '';
       const deviceName = typeof body?.deviceName === 'string' ? body.deviceName : 'Mobile Browser';
+      const clientPublicKey = typeof body?.clientPublicKey === 'string' ? body.clientPublicKey.trim() : '';
       const verified = this.pairing.verify(code);
       if (!verified.ok) {
         sendJson(res, 401, {
@@ -1011,6 +1027,29 @@ export class RemoteBridgeServer {
         return;
       }
       const { device, cookieValue } = await this.options.deviceAuth.issueDevice(deviceName, verified.scope);
+      let e2eeResp: { readonly hostPublicKey: string; readonly fingerprint: string } | undefined;
+      if (clientPublicKey) {
+        try {
+          const hostPrivateKey = verified.e2eePrivateKey;
+          const hostPublicKey = verified.e2eePublicKey;
+          const pair =
+            hostPrivateKey && hostPublicKey
+              ? { privateKey: hostPrivateKey, publicKeyB64: hostPublicKey }
+              : await generateE2eeKeyPair();
+          const derived = await deriveE2eeSessionKey({
+            privateKey: pair.privateKey,
+            peerPublicKeyB64: clientPublicKey,
+            salt: code.trim(),
+          });
+          await this.options.deviceAuth.setDeviceE2eeKey(device.id, derived.rawKeyB64, derived.fingerprint);
+          e2eeResp = {
+            hostPublicKey: pair.publicKeyB64,
+            fingerprint: derived.fingerprint,
+          };
+        } catch {
+          // 降级为普通 TLS 传输
+        }
+      }
       const secure = this.isSecureRequest(req) ? '; Secure' : '';
       const cookie = `${REMOTE_COOKIE_NAME}=${encodeURIComponent(cookieValue)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${REMOTE_SESSION_MAX_AGE_SEC}${secure}`;
       this.options.onStateChange();
@@ -1022,6 +1061,7 @@ export class RemoteBridgeServer {
           device: { id: device.id, name: device.name, scope: device.scope },
           vapidPublicKey: this.options.pushService.getVapidPublicKey(),
           routes: this.getRoutes(),
+          ...(e2eeResp ? { e2ee: e2eeResp } : {}),
         },
         { 'Set-Cookie': cookie },
       );
@@ -1186,6 +1226,36 @@ export class RemoteBridgeServer {
     wss.handleUpgrade(req, socket, head, (ws) => {
       const clientId = `remote:${device.id}:${randomUUID()}`;
       this.options.deviceAuth.touchDevice(device.id);
+      const requireE2ee = Boolean(device.e2eeFingerprint);
+      const e2eeKeyPromise: Promise<E2eeCryptoKey | undefined> = this.options.deviceAuth
+        .getDeviceE2eeKey(device.id)
+        .then((rec) => (rec ? importE2eeRawKey(rec.keyB64) : undefined))
+        .catch(() => undefined);
+      let sendChain: Promise<void> = Promise.resolve();
+
+      const sendPayload = (payload: unknown) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const json = JSON.stringify(payload);
+        if (!requireE2ee) {
+          ws.send(json);
+          return;
+        }
+        sendChain = sendChain
+          .then(async () => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const key = await e2eeKeyPromise;
+            if (!key) {
+              // E2EE 已启用但密钥不可用时拒绝明文回退，防止泄密
+              ws.close(4002, 'E2EE key unavailable');
+              return;
+            }
+            const envelope = await encryptE2eeEnvelope(key, json, { kid: device.id, aad: 'h2w' });
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify(envelope));
+            }
+          })
+          .catch(() => undefined);
+      };
 
       const unregister = this.options.clientHub.registerClient({
         id: clientId,
@@ -1194,9 +1264,7 @@ export class RemoteBridgeServer {
         deviceId: device.id,
         visible: true,
         send: (msg: HostToWebview) => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(msg));
-          }
+          sendPayload(msg);
         },
         close: (code, reason) => {
           if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -1208,54 +1276,67 @@ export class RemoteBridgeServer {
       this.options.onStateChange();
 
       ws.on('message', (rawData) => {
-        this.options.deviceAuth.touchDevice(device.id);
-        let rawObj: unknown;
-        try {
-          const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
-          rawObj = JSON.parse(text);
-        } catch {
-          return;
-        }
-        if (rawObj && typeof rawObj === 'object') {
-          const obj = rawObj as { type?: unknown; payload?: { visible?: unknown } };
-          if (obj.type === 'ping') {
+        void (async () => {
+          this.options.deviceAuth.touchDevice(device.id);
+          let rawObj: unknown;
+          try {
+            const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+            rawObj = JSON.parse(text);
+          } catch {
+            return;
+          }
+          if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'pong' }));
             }
             return;
           }
-          if (obj.type === 'visibility') {
-            this.options.clientHub.setClientVisible(clientId, obj.payload?.visible !== false);
+          if (isE2eeEnvelope(rawObj)) {
+            const key = await e2eeKeyPromise;
+            if (!key) return;
+            try {
+              const plain = await decryptE2eeEnvelope(key, rawObj, { aad: 'w2h' });
+              rawObj = JSON.parse(plain);
+            } catch {
+              return;
+            }
+          } else if (requireE2ee) {
+            // 已协商 E2EE 的设备严格拒绝明文业务帧，防止中继注入明文降级攻击
             return;
           }
-        }
-        const parsed = parseWebviewMessage(rawObj);
-        if (!parsed) return;
+          if (rawObj && typeof rawObj === 'object') {
+            const obj = rawObj as { type?: unknown; payload?: { visible?: unknown } };
+            if (obj.type === 'visibility') {
+              this.options.clientHub.setClientVisible(clientId, obj.payload?.visible !== false);
+              return;
+            }
+          }
+          const parsed = parseWebviewMessage(rawObj);
+          if (!parsed) return;
 
-        const liveScope = this.options.clientHub.getClient(clientId)?.scope ?? this.options.deviceAuth.getDevice(device.id)?.scope ?? device.scope;
-        const auth = authorizeRemoteMessage(liveScope, parsed);
-        if (!auth.ok) {
-          this.options.clientHub.sendTo(clientId, {
-            type: 'toast',
-            payload: { level: 'error', text: auth.reason },
-          });
-          return;
-        }
+          const liveScope = this.options.clientHub.getClient(clientId)?.scope ?? this.options.deviceAuth.getDevice(device.id)?.scope ?? device.scope;
+          const auth = authorizeRemoteMessage(liveScope, parsed);
+          if (!auth.ok) {
+            this.options.clientHub.sendTo(clientId, {
+              type: 'toast',
+              payload: { level: 'error', text: auth.reason },
+            });
+            return;
+          }
 
-        if (parsed.type === 'registerWebPushSubscription') {
-          void this.options.deviceAuth.setPushSubscription(device.id, parsed.payload).then(() => {
+          if (parsed.type === 'registerWebPushSubscription') {
+            await this.options.deviceAuth.setPushSubscription(device.id, parsed.payload);
             this.options.onStateChange();
-          });
-          return;
-        }
-        if (parsed.type === 'unregisterWebPushSubscription') {
-          void this.options.deviceAuth.setPushSubscription(device.id, undefined).then(() => {
+            return;
+          }
+          if (parsed.type === 'unregisterWebPushSubscription') {
+            await this.options.deviceAuth.setPushSubscription(device.id, undefined);
             this.options.onStateChange();
-          });
-          return;
-        }
+            return;
+          }
 
-        this.options.onWebviewMessage(parsed, clientId);
+          this.options.onWebviewMessage(parsed, clientId);
+        })();
       });
 
       ws.on('close', () => {

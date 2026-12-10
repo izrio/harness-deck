@@ -4,10 +4,11 @@
  */
 import { useEffect } from 'react';
 import { useT } from '../i18n.ts';
-import { closeMarkdownPreview, useView } from '../store.ts';
+import { closeMarkdownPreview, injectAnnotationToComposer, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { ArrowLeftIcon, FileTypeIcon, SpinnerIcon } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
+import { SelectionAnnotationWrapper } from './SelectionAnnotationWrapper.tsx';
 import { ValuePill } from './beautifului/index.ts';
 import { Button } from '@/components/ui/button';
 
@@ -71,7 +72,13 @@ export function MarkdownPreviewModal() {
           ) : preview.error ? (
             <div className="py-4 text-body text-red">{preview.error}</div>
           ) : (
-            <Markdown text={preview.content ?? ''} />
+            <SelectionAnnotationWrapper
+              sourceTitle={preview.title}
+              sourcePath={preview.path}
+              onAnnotate={(text) => injectAnnotationToComposer({ text, closePreview: true })}
+            >
+              <Markdown text={preview.content ?? ''} />
+            </SelectionAnnotationWrapper>
           )}
         </div>
       </div>

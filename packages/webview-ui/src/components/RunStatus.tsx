@@ -12,10 +12,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Textarea } from '@/components/ui/textarea';
 import { useView } from '../store.ts';
 import { cn } from '../lib/utils.ts';
 import { LoadingState } from './beautifului/index.ts';
-import { CheckIcon, CopyIcon, GitForkIcon, UndoIcon } from './icons.tsx';
+import { BackendLogo } from './BackendLogo.tsx';
+import { ArrowRightIcon, CheckIcon, CopyIcon, GitForkIcon, SendIcon, UndoIcon } from './icons.tsx';
 import { useT, type Translate } from '../i18n.ts';
 import { postToHost } from '../vscode.ts';
 
@@ -156,8 +159,15 @@ export const TurnDone = memo(function TurnDone({
   const t = useT();
   const clientSurface = useView((s) => s.clientSurface);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
+  const backends = useView((s) => s.backends);
   const [rollbackConfirmOpen, setRollbackConfirmOpen] = useState(false);
   const [checkpointConfirmOpen, setCheckpointConfirmOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoffTarget, setHandoffTarget] = useState<string>(() => {
+    const other = backends.items.find((b) => b.id !== backends.active);
+    return other?.id ?? backends.active;
+  });
+  const [handoffNote, setHandoffNote] = useState('');
   const hasActions = copyText !== undefined;
   return (
     <div className={cn('turn-done flex flex-wrap items-center gap-2 text-body-sm leading-4 text-ink-3', hasActions ? '-mt-2' : '-mt-1')} data-testid="turn-done">
@@ -199,16 +209,125 @@ export const TurnDone = memo(function TurnDone({
         </button>
       ) : null}
       {canFork && turnSeq !== undefined && !remoteReadOnly ? (
-        <button
-          type="button"
-          data-testid={`turn-fork-${turnSeq}`}
-          title={t('turn.forkTitle', turnSeq)}
-          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-caption leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
-          onClick={() => postToHost({ type: 'forkSessionAtTurn', payload: { turnSeq } })}
-        >
-          <GitForkIcon className="size-3" />
-          <span>{t('turn.fork')}</span>
-        </button>
+        <>
+          <button
+            type="button"
+            data-testid={`turn-fork-${turnSeq}`}
+            title={t('turn.forkTitle', turnSeq)}
+            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-caption leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+            onClick={() => postToHost({ type: 'forkSessionAtTurn', payload: { turnSeq } })}
+          >
+            <GitForkIcon className="size-3" />
+            <span>{t('turn.fork')}</span>
+          </button>
+          {backends.items.length > 1 ? (
+            <Popover
+              open={handoffOpen}
+              onOpenChange={(next) => {
+                setHandoffOpen(next);
+                if (next) {
+                  const other = backends.items.find((b) => b.id !== backends.active);
+                  if (other && (!handoffTarget || handoffTarget === backends.active)) {
+                    setHandoffTarget(other.id);
+                  }
+                }
+              }}
+            >
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  data-testid={`turn-handoff-${turnSeq}`}
+                  title={t('turn.handoffTitle', turnSeq)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-caption leading-4 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <ArrowRightIcon className="size-3" />
+                  <span>{t('turn.handoff')}</span>
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-80 space-y-2.5 p-3">
+                <div className="space-y-1">
+                  <div className="text-caption font-semibold text-ink">{t('turn.handoffDialogTitle')}</div>
+                  <p className="text-micro text-ink-3">{t('turn.handoffDialogDesc', turnSeq)}</p>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {backends.items.map((b) => {
+                    const selected = b.id === handoffTarget;
+                    return (
+                      <Button
+                        key={b.id}
+                        type="button"
+                        size="xs"
+                        variant={selected ? 'secondary' : 'ghost'}
+                        data-testid={`turn-handoff-target-${b.id}`}
+                        className={cn(
+                          'gap-1.5 border',
+                          selected ? 'border-accent/60 bg-accent-tint/60 text-ink' : 'border-transparent text-ink-2',
+                        )}
+                        onClick={() => setHandoffTarget(b.id)}
+                      >
+                        <BackendLogo backend={b} size="sm" />
+                        <span>{b.name}</span>
+                      </Button>
+                    );
+                  })}
+                </div>
+                <Textarea
+                  rows={2}
+                  value={handoffNote}
+                  onChange={(e) => setHandoffNote(e.target.value)}
+                  placeholder={t('turn.handoffNotePlaceholder')}
+                  aria-label={t('turn.handoffNotePlaceholder')}
+                  data-testid="turn-handoff-note"
+                  className="resize-none text-body-sm"
+                />
+                <div className="flex items-center justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="turn-handoff-prefill"
+                    onClick={() => {
+                      postToHost({
+                        type: 'forkSessionAtTurn',
+                        payload: {
+                          turnSeq,
+                          targetBackendId: handoffTarget,
+                          mode: 'prefill',
+                          ...(handoffNote.trim() ? { note: handoffNote.trim() } : {}),
+                        },
+                      });
+                      setHandoffOpen(false);
+                      setHandoffNote('');
+                    }}
+                  >
+                    {t('turn.handoffPrefill')}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="turn-handoff-send"
+                    onClick={() => {
+                      postToHost({
+                        type: 'forkSessionAtTurn',
+                        payload: {
+                          turnSeq,
+                          targetBackendId: handoffTarget,
+                          mode: 'send',
+                          ...(handoffNote.trim() ? { note: handoffNote.trim() } : {}),
+                        },
+                      });
+                      setHandoffOpen(false);
+                      setHandoffNote('');
+                    }}
+                  >
+                    <SendIcon className="size-3.5" />
+                    <span>{t('turn.handoffSend')}</span>
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+          ) : null}
+        </>
       ) : null}
       <Dialog open={rollbackConfirmOpen} onOpenChange={setRollbackConfirmOpen}>
         <DialogContent data-testid="mobile-rollback-dialog">

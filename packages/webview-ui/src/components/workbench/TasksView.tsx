@@ -77,6 +77,8 @@ export function TasksView() {
   const [weekDays, setWeekDays] = useState<number[]>([1, 3, 5]);
   const [intervalMinutes, setIntervalMinutes] = useState(60);
   const [onceDateTime, setOnceDateTime] = useState(defaultOnceDateTime);
+  const [workflowEnabled, setWorkflowEnabled] = useState(false);
+  const [workflowYaml, setWorkflowYaml] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [pendingFetch, setPendingFetch] = useState<{ readonly requestId: number; readonly backendId: string } | undefined>();
 
@@ -112,6 +114,8 @@ export function TasksView() {
     setWeekDays([1, 3, 5]);
     setIntervalMinutes(60);
     setOnceDateTime(defaultOnceDateTime());
+    setWorkflowEnabled(false);
+    setWorkflowYaml('');
     setPendingFetch(undefined);
   };
 
@@ -148,6 +152,8 @@ export function TasksView() {
     setAgentId(task.agentId ?? '');
     setUseWorktree(Boolean(task.useWorktree));
     setWorktreeBranch(task.worktreeBranch ?? '');
+    setWorkflowEnabled(Boolean(task.workflow?.yaml));
+    setWorkflowYaml(task.workflow?.yaml ?? '');
     if (task.schedule) {
       setScheduleEnabled(true);
       setFreqKind(task.schedule.kind);
@@ -311,8 +317,9 @@ export function TasksView() {
 
   const handleCreateTask = (autoStart = false) => {
     const cleanPrompt = prompt.trim();
+    const cleanWorkflowYaml = workflowEnabled ? workflowYaml.trim() : '';
     const targetProject = projectPath || defaultProject || '/';
-    if (!cleanPrompt && images.length === 0 && existingImages.length === 0) return;
+    if (!cleanPrompt && images.length === 0 && existingImages.length === 0 && !cleanWorkflowYaml) return;
     const schedule = buildSchedule();
 
     if (editingTask) {
@@ -339,6 +346,7 @@ export function TasksView() {
             ? { useWorktree: true, ...(worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}) }
             : { useWorktree: false }),
           schedule: schedule ?? null,
+          workflowYaml: cleanWorkflowYaml || null,
         },
       });
     } else {
@@ -357,6 +365,7 @@ export function TasksView() {
           ...(permissionPreset ? { permissionPreset } : {}),
           ...(useWorktree ? { useWorktree: true, ...(worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}) } : {}),
           ...(schedule ? { schedule } : {}),
+          ...(cleanWorkflowYaml ? { workflowYaml: cleanWorkflowYaml } : {}),
           ...(autoStart ? { autoStart: true } : {}),
         },
       });
@@ -366,6 +375,8 @@ export function TasksView() {
     setExistingImages([]);
     setImages([]);
     setTitle('');
+    setWorkflowEnabled(false);
+    setWorkflowYaml('');
     setCreateOpen(false);
     setPendingFetch(undefined);
   };
@@ -472,6 +483,10 @@ export function TasksView() {
         setIntervalMinutes={setIntervalMinutes}
         onceDateTime={onceDateTime}
         setOnceDateTime={setOnceDateTime}
+        workflowEnabled={workflowEnabled}
+        setWorkflowEnabled={setWorkflowEnabled}
+        workflowYaml={workflowYaml}
+        setWorkflowYaml={setWorkflowYaml}
         createOpen={createOpen}
         closeCreateModal={closeCreateModal}
         projectOptions={projectOptions}

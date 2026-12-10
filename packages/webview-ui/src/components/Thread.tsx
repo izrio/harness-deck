@@ -277,8 +277,8 @@ export function Thread() {
           </div>
         ) : null}
         <div ref={footerRef} className="thread__footer flex min-w-0 flex-col gap-[14px] empty:hidden">
-          {interactions.map((interaction) => (
-            <InteractionCard key={interaction.id} interaction={interaction} />
+          {interactions.map((interaction, idx) => (
+            <InteractionCard key={interaction.id} interaction={interaction} isPrimary={idx === 0} />
           ))}
           <RunStatus />
         </div>

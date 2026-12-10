@@ -13,8 +13,10 @@ import {
   DEFAULT_SESSION_EXPIRATION_DAYS,
   MAX_IMAGES,
   SESSION_EXPIRATION_DAY_MS,
+  interpolateWorkflowPrompt,
   isSessionExpired,
   normalizeSessionExpirationDays,
+  parseWorkflowYaml,
   type AgentProfile,
   type GroupedSessionItem,
   type HostSnapshot,
@@ -32,6 +34,7 @@ import {
   type SourceControlActionResult,
   type SourceControlState,
   type TaskBoardState,
+  type TaskWorkflowState,
   type WebviewToHost,
   type WorkbenchModule,
   type WorkbenchOverview,
@@ -1817,6 +1820,13 @@ export class WorkbenchHub {
         return true;
 
       case 'createTask': {
+        if (message.payload.workflowYaml?.trim()) {
+          const parsedWf = parseWorkflowYaml(message.payload.workflowYaml);
+          if (!parsedWf.ok) {
+            this.host.post({ type: 'toast', payload: { level: 'error', text: parsedWf.error } });
+            return true;
+          }
+        }
         const prevIds = new Set(this.taskBoard.items.map((item) => item.id));
         const rawImages = message.payload.images;
         const imageViews: readonly ImageView[] | undefined =
@@ -1850,6 +1860,13 @@ export class WorkbenchHub {
       }
 
       case 'updateTask': {
+        if (message.payload.workflowYaml?.trim()) {
+          const parsedWf = parseWorkflowYaml(message.payload.workflowYaml);
+          if (!parsedWf.ok) {
+            this.host.post({ type: 'toast', payload: { level: 'error', text: parsedWf.error } });
+            return true;
+          }
+        }
         const existing = this.taskBoard.items.find((item) => item.id === message.payload.id);
         if (!existing || existing.status === 'in_progress') {
           return true;
@@ -1896,6 +1913,7 @@ export class WorkbenchHub {
             ...(message.payload.useWorktree !== undefined ? { useWorktree: message.payload.useWorktree } : {}),
             ...(message.payload.worktreeBranch !== undefined ? { worktreeBranch: message.payload.worktreeBranch } : {}),
             schedule: message.payload.schedule ?? null,
+            ...(message.payload.workflowYaml !== undefined ? { workflowYaml: message.payload.workflowYaml } : {}),
           },
           this.now(),
         );
@@ -1924,6 +1942,121 @@ export class WorkbenchHub {
 
       case 'reorderTask': {
         this.taskBoard = reorderKanbanTask(this.taskBoard, message.payload.id, message.payload.direction);
+        await this.saveTaskBoard();
+        this.pushNow();
+        return true;
+      }
+
+      case 'approveTaskGate': {
+        const task = this.taskBoard.items.find((item) => item.id === message.payload.taskId);
+        const wf = task?.workflow;
+        const gate = wf?.awaitingGate;
+        if (!task || !wf || !gate) return true;
+        const now = this.now();
+        const feedback = message.payload.feedback?.trim() || undefined;
+        const { awaitingGate: _clearedGate, ...wfBase } = wf;
+        const nextSteps = wf.steps.map((s, idx) =>
+          idx === gate.stepIndex
+            ? {
+                ...s,
+                status: 'completed' as const,
+                ...(feedback ? { feedback } : {}),
+                completedAt: now,
+              }
+            : s,
+        );
+        const nextIdx = gate.stepIndex + 1;
+        if (nextIdx >= nextSteps.length) {
+          const nextWf: TaskWorkflowState = {
+            ...wfBase,
+            currentStepIndex: nextSteps.length - 1,
+            steps: nextSteps,
+          };
+          this.taskBoard = updateKanbanTaskStatus(this.taskBoard, task.id, 'done', now, {
+            workflow: nextWf,
+          });
+          await this.saveTaskBoard();
+          this.pushNow();
+          return true;
+        }
+        const nextWf: TaskWorkflowState = {
+          ...wfBase,
+          currentStepIndex: nextIdx,
+          steps: nextSteps,
+        };
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, task.id, 'todo', now, {
+          workflow: nextWf,
+        });
+        await this.saveTaskBoard();
+        this.pushNow();
+        void this.pumpTaskQueue(task.id);
+        return true;
+      }
+
+      case 'rejectTaskGate': {
+        const task = this.taskBoard.items.find((item) => item.id === message.payload.taskId);
+        const wf = task?.workflow;
+        const gate = wf?.awaitingGate;
+        if (!task || !wf || !gate) return true;
+        const now = this.now();
+        const feedback = message.payload.feedback?.trim() || undefined;
+        const { awaitingGate: _clearedGate, ...wfBase } = wf;
+
+        if (message.payload.action === 'retry_prev') {
+          let prevAgentIdx = -1;
+          for (let i = gate.stepIndex - 1; i >= 0; i -= 1) {
+            if (wf.steps[i]?.kind === 'agent') {
+              prevAgentIdx = i;
+              break;
+            }
+          }
+          if (prevAgentIdx >= 0) {
+            const nextSteps = wf.steps.map((s, idx) => {
+              if (idx === prevAgentIdx) {
+                return {
+                  ...s,
+                  status: 'pending' as const,
+                  ...(feedback ? { feedback } : {}),
+                };
+              }
+              if (idx >= gate.stepIndex) {
+                return { ...s, status: 'pending' as const };
+              }
+              return s;
+            });
+            const nextWf: TaskWorkflowState = {
+              ...wfBase,
+              currentStepIndex: prevAgentIdx,
+              steps: nextSteps,
+            };
+            this.taskBoard = updateKanbanTaskStatus(this.taskBoard, task.id, 'todo', now, {
+              workflow: nextWf,
+            });
+            await this.saveTaskBoard();
+            this.pushNow();
+            void this.pumpTaskQueue(task.id);
+            return true;
+          }
+        }
+
+        const nextSteps = wf.steps.map((s, idx) =>
+          idx === gate.stepIndex
+            ? {
+                ...s,
+                status: 'failed' as const,
+                ...(feedback ? { feedback } : {}),
+                completedAt: now,
+              }
+            : s,
+        );
+        const nextWf: TaskWorkflowState = {
+          ...wfBase,
+          steps: nextSteps,
+        };
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, task.id, 'review', now, {
+          workflow: nextWf,
+          ...(feedback ? { summary: feedback } : {}),
+        });
         await this.saveTaskBoard();
         this.pushNow();
         return true;
@@ -2184,9 +2317,72 @@ export class WorkbenchHub {
     let activeTask = target;
     try {
       const agents = resolveAgentProfiles(this.agentData, this.host.locale());
-      const agent: AgentProfile | undefined = target.agentId ? agents.find((a) => a.id === target.agentId) : undefined;
-      const fullPrompt = agent ? composeAgentPrompt(agent, target.prompt) : target.prompt;
-      const resolvedPermission = normalizeTaskPermissionPreset(target.permissionPreset) ?? agent?.tools.permissionPreset;
+      const activeWorkflow = target.workflow;
+      const wfStepIndex = activeWorkflow ? Math.max(0, Math.min(activeWorkflow.steps.length - 1, activeWorkflow.currentStepIndex)) : -1;
+      const wfStep = activeWorkflow && wfStepIndex >= 0 ? activeWorkflow.steps[wfStepIndex] : undefined;
+
+      if (activeWorkflow && wfStep?.kind === 'gate') {
+        const prevOutput = activeWorkflow.steps
+          .slice(0, wfStepIndex)
+          .reverse()
+          .find((s) => s.kind === 'agent' && s.output)?.output;
+        const pausedWf: TaskWorkflowState = {
+          ...activeWorkflow,
+          currentStepIndex: wfStepIndex,
+          steps: activeWorkflow.steps.map((s, idx) =>
+            idx === wfStepIndex ? { ...s, status: 'waiting_approval' as const, startedAt: now } : s,
+          ),
+          awaitingGate: {
+            stepIndex: wfStepIndex,
+            stepId: wfStep.id,
+            stepName: wfStep.name,
+            ...(wfStep.gatePrompt ? { prompt: wfStep.gatePrompt } : {}),
+            ...(prevOutput ? { previousOutput: prevOutput.slice(0, 600) } : {}),
+            requestedAt: now,
+          },
+        };
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, target.id, 'review', now, {
+          workflow: pausedWf,
+          unread: true,
+        });
+        await this.saveTaskBoard();
+        this.pushNow();
+        return;
+      }
+
+      const stepBackendId = wfStep?.backendId || target.backendId;
+      const stepModel = wfStep?.model || target.model;
+      const stepAgentId = wfStep?.agentId || target.agentId;
+      const agent: AgentProfile | undefined = stepAgentId ? agents.find((a) => a.id === stepAgentId) : undefined;
+
+      let stepPrompt = target.prompt;
+      if (activeWorkflow && wfStep) {
+        const stepOutputs: Record<string, string> = {};
+        let prevOutput: string | undefined;
+        let lastFeedback: string | undefined = wfStep.feedback;
+        for (let i = 0; i < wfStepIndex; i += 1) {
+          const s = activeWorkflow.steps[i]!;
+          if (s.output) {
+            stepOutputs[s.id] = s.output;
+            prevOutput = s.output;
+          }
+          if (s.feedback) {
+            lastFeedback = s.feedback;
+          }
+        }
+        stepPrompt = interpolateWorkflowPrompt(wfStep.prompt || '{{task.prompt}}', {
+          taskPrompt: target.prompt,
+          prevOutput,
+          stepOutputs,
+          gateFeedback: lastFeedback,
+        });
+        if (wfStep.feedback && !wfStep.prompt?.includes('{{gate.feedback}}')) {
+          stepPrompt = `${stepPrompt}\n\n[Revision Feedback]\n${wfStep.feedback}`;
+        }
+      }
+      const fullPrompt = agent ? composeAgentPrompt(agent, stepPrompt) : stepPrompt;
+      const resolvedPermission =
+        normalizeTaskPermissionPreset(wfStep?.permissionPreset || target.permissionPreset) ?? agent?.tools.permissionPreset;
 
       let preloadedImages: readonly PromptImage[] | undefined;
       if (isRecurringScheduledTask(target)) {
@@ -2234,17 +2430,36 @@ export class WorkbenchHub {
         executionProjectPath = resolvedWorktreePath;
       }
 
-      await this.host.switchProjectAndBackend(executionProjectPath, activeTask.backendId);
+      await this.host.switchProjectAndBackend(executionProjectPath, stepBackendId);
       const taskImages = preloadedImages ?? (activeTask.images?.length ? await this.loadTaskImages(activeTask.id) : undefined);
+      const runningWorkflow: TaskWorkflowState | undefined = activeTask.workflow && wfStep
+        ? (() => {
+            const { awaitingGate: _clearedGate, ...wfBase } = activeTask.workflow;
+            return {
+              ...wfBase,
+              currentStepIndex: wfStepIndex,
+              steps: activeTask.workflow.steps.map((s, idx) =>
+                idx === wfStepIndex ? { ...s, status: 'running' as const, startedAt: now } : s,
+              ),
+            };
+          })()
+        : undefined;
+      if (runningWorkflow) {
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, activeTask.id, 'in_progress', now, {
+          workflow: runningWorkflow,
+        });
+        await this.saveTaskBoard();
+        this.pushNow();
+      }
       const sessionId = await this.host.startProgrammaticSession({
         prompt: fullPrompt,
         ...(taskImages && taskImages.length > 0 ? { images: taskImages } : {}),
-        title: activeTask.title,
-        ...(activeTask.model
+        title: wfStep ? `${activeTask.title} · ${wfStep.name}` : activeTask.title,
+        ...(stepModel
           ? {
               model: {
-                ...(activeTask.provider ? { provider: activeTask.provider } : {}),
-                model: activeTask.model,
+                ...(activeTask.provider && !wfStep?.model ? { provider: activeTask.provider } : {}),
+                model: stepModel,
                 ...(activeTask.reasoningEffort ? { reasoningEffort: activeTask.reasoningEffort } : {}),
               },
             }
@@ -2267,7 +2482,7 @@ export class WorkbenchHub {
       }
 
       if (agent) {
-        this.recordAgentOnSession(activeTask.backendId, sessionId, executionProjectPath, activeTask.title, agent.name);
+        this.recordAgentOnSession(stepBackendId, sessionId, executionProjectPath, activeTask.title, agent.name);
       }
       const latest = this.taskBoard.items.find((t) => t.id === activeTask.id);
       if (latest) {
@@ -2302,15 +2517,125 @@ export class WorkbenchHub {
   ): Promise<void> {
     const ctx = backendId ? this.contextFor(backendId) : this.host.activeContext();
     const summary = ctx?.latestAssistantText(sessionId)?.slice(0, 500);
+    const existingTask = this.taskBoard.items.find((t) => t.id === taskId);
+    const wf = existingTask?.workflow;
     if (aborted) {
       const abortedNote = this.host.locale() === 'zh' ? '执行已中止，顺序队列已暂停' : 'Execution stopped; sequential queue paused';
+      let resetWf: TaskWorkflowState | undefined;
+      if (wf && wf.steps.length > 0) {
+        const { awaitingGate: _clearedGate, ...wfBase } = wf;
+        const idx = Math.max(0, Math.min(wf.steps.length - 1, wf.currentStepIndex));
+        resetWf = {
+          ...wfBase,
+          steps: wf.steps.map((s, i) =>
+            i === idx && s.status === 'running' ? { ...s, status: 'pending' as const } : s,
+          ),
+        };
+      }
       this.taskBoard = updateKanbanTaskStatus(this.taskBoard, taskId, 'todo', this.now(), {
         sessionId,
         error: abortedNote,
+        ...(resetWf ? { workflow: resetWf } : {}),
       });
       this.taskBoard = setKanbanAutoRun(this.taskBoard, false);
       await this.saveTaskBoard();
       this.pushNow();
+      return;
+    }
+
+    if (wf && wf.steps.length > 0) {
+      const { awaitingGate: _clearedGate, ...wfBase } = wf;
+      const now = this.now();
+      const idx = Math.max(0, Math.min(wf.steps.length - 1, wf.currentStepIndex));
+      const fullOutput = ctx?.latestAssistantText(sessionId)?.slice(0, 6_000) ?? summary;
+      const completedSteps = wf.steps.map((s, i) =>
+        i === idx
+          ? {
+              ...s,
+              status: 'completed' as const,
+              sessionId,
+              ...(fullOutput ? { output: fullOutput } : {}),
+              completedAt: now,
+            }
+          : s,
+      );
+      const nextIdx = idx + 1;
+      const nextStep = completedSteps[nextIdx];
+
+      if (nextStep?.kind === 'gate') {
+        const gatedSteps = completedSteps.map((s, i) =>
+          i === nextIdx ? { ...s, status: 'waiting_approval' as const, startedAt: now } : s,
+        );
+        const nextWf: TaskWorkflowState = {
+          ...wfBase,
+          currentStepIndex: nextIdx,
+          steps: gatedSteps,
+          awaitingGate: {
+            stepIndex: nextIdx,
+            stepId: nextStep.id,
+            stepName: nextStep.name,
+            ...(nextStep.gatePrompt ? { prompt: nextStep.gatePrompt } : {}),
+            ...(summary ? { previousOutput: summary } : {}),
+            requestedAt: now,
+          },
+        };
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, taskId, 'review', now, {
+          sessionId,
+          ...(summary ? { summary } : {}),
+          workflow: nextWf,
+          unread: true,
+        });
+        await this.saveTaskBoard();
+        this.pushNow();
+        this.host.post({
+          type: 'toast',
+          payload: {
+            level: 'info',
+            text:
+              this.host.locale() === 'zh'
+                ? `工作流「${existingTask.title}」已到达人工门禁：${nextStep.name}`
+                : `Workflow "${existingTask.title}" is waiting for manual gate: ${nextStep.name}`,
+          },
+        });
+        if (this.taskBoard.autoRun) {
+          await this.pumpTaskQueue();
+        }
+        return;
+      }
+
+      if (nextStep?.kind === 'agent') {
+        const nextWf: TaskWorkflowState = {
+          ...wfBase,
+          currentStepIndex: nextIdx,
+          steps: completedSteps,
+        };
+        this.taskBoard = updateKanbanTaskStatus(this.taskBoard, taskId, 'todo', now, {
+          sessionId,
+          ...(summary ? { summary } : {}),
+          workflow: nextWf,
+        });
+        await this.saveTaskBoard();
+        this.pushNow();
+        await this.pumpTaskQueue(taskId);
+        return;
+      }
+
+      const doneWf: TaskWorkflowState = {
+        ...wfBase,
+        currentStepIndex: idx,
+        steps: completedSteps,
+      };
+      this.taskBoard = updateKanbanTaskStatus(this.taskBoard, taskId, 'review', now, {
+        sessionId,
+        ...(summary ? { summary } : {}),
+        workflow: doneWf,
+        unread: true,
+      });
+      await this.saveTaskBoard();
+      this.pushNow();
+      if (this.taskBoard.autoRun) {
+        await this.pumpTaskQueue();
+      }
       return;
     }
 

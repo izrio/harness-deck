@@ -84,6 +84,15 @@ export function extractPairCodeFromHash(hash: string): string | undefined {
   return code || undefined;
 }
 
+/** 从配对链接 `#fragment` 提取宿主钉扎的 E2EE 公钥（永不随 HTTP 请求发给中继服务器）。 */
+export function extractE2eePubKeyFromHash(hash: string): string | undefined {
+  const clean = hash.replace(/^#/u, '');
+  if (!clean) return undefined;
+  const params = new URLSearchParams(clean);
+  const ek = params.get('ek')?.trim();
+  return ek || undefined;
+}
+
 export function extractHandoffTokenFromHash(hash: string): string | undefined {
   const clean = hash.replace(/^#/u, '');
   if (!clean) return undefined;
@@ -122,6 +131,9 @@ export interface ConnectionSupervisorDeps {
   readonly onRevoked?: () => void;
   readonly isOnline?: () => boolean;
   readonly isVisible?: () => boolean;
+  /** 可选的应用层 E2EE 编解码钩子（仅用于业务消息；ping/pong 保持明文心跳）。 */
+  readonly encodeOutgoing?: (plaintextJson: string) => Promise<string> | string;
+  readonly decodeIncoming?: (rawParsed: unknown) => Promise<unknown>;
   readonly random?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -137,6 +149,7 @@ export class ConnectionSupervisor {
   private attempt = 0;
   private disposed = false;
   private started = false;
+  private sendChain: Promise<void> = Promise.resolve();
 
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -328,6 +341,17 @@ export class ConnectionSupervisor {
       }
       if (!parsed || typeof parsed !== 'object') return;
       if ((parsed as { type?: unknown }).type === 'pong') return;
+      if (this.deps.decodeIncoming) {
+        void Promise.resolve(this.deps.decodeIncoming(parsed))
+          .then((decoded) => {
+            if (this.socket !== sock || this.disposed) return;
+            if (decoded && typeof decoded === 'object') {
+              this.deps.onHostMessage(decoded as HostToWebview);
+            }
+          })
+          .catch(() => undefined);
+        return;
+      }
       this.deps.onHostMessage(parsed as HostToWebview);
     };
 
@@ -415,12 +439,28 @@ export class ConnectionSupervisor {
   }
 
   private sendRaw(data: unknown): void {
-    if (!this.socket || this.socket.readyState !== WS_OPEN_STATE) return;
-    try {
-      this.socket.send(JSON.stringify(data));
-    } catch {
-      // ignore send errors; close event triggers retry
+    const sock = this.socket;
+    if (!sock || sock.readyState !== WS_OPEN_STATE) return;
+    const json = JSON.stringify(data);
+    const isPing = Boolean(data && typeof data === 'object' && (data as { type?: unknown }).type === 'ping');
+    if (isPing || !this.deps.encodeOutgoing) {
+      try {
+        sock.send(json);
+      } catch {
+        // ignore send errors; close event triggers retry
+      }
+      return;
     }
+    const encoder = this.deps.encodeOutgoing;
+    this.sendChain = this.sendChain
+      .then(async () => {
+        if (this.socket !== sock || sock.readyState !== WS_OPEN_STATE) return;
+        const encoded = await encoder(json);
+        if (this.socket === sock && sock.readyState === WS_OPEN_STATE) {
+          sock.send(encoded);
+        }
+      })
+      .catch(() => undefined);
   }
 }
 

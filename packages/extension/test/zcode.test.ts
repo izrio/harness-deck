@@ -320,6 +320,33 @@ describe('ZCode 会话投影与控制器', () => {
     expect(p.fileChanges()).toMatchObject([{ path: '/repo/src/index.ts', additions: 2, deletions: 1 }]);
   });
 
+  it('不因流式 usage.updated 与快照回放重复累计会话 Token 用量', () => {
+    const p = new ZcodeSessionProjection('/repo');
+    p.startTurn(1000);
+    p.applyEvent({
+      type: 'usage.updated',
+      usage: { inputTokens: 100, outputTokens: 20, reasoningTokens: 5 },
+    }, 1200);
+    p.applyEvent({
+      type: 'usage.updated',
+      usage: { inputTokens: 100, outputTokens: 50, reasoningTokens: 10 },
+    }, 1500);
+    p.applyEvent({
+      type: 'turn.completed',
+      usage: { inputTokens: 100, outputTokens: 80, reasoningTokens: 20 },
+    }, 2000);
+    // 再次回放历史快照不得重复加一次请求数与 Token
+    p.applySnapshot({
+      usage: { inputTokens: 100, outputTokens: 80, reasoningTokens: 20 },
+    });
+
+    const stats = p.usageTracker.detail();
+    expect(stats?.requests).toBe(1);
+    expect(stats?.session?.input).toBe(100);
+    expect(stats?.session?.output).toBe(80);
+    expect(stats?.session?.reasoning).toBe(20);
+  });
+
   it('兼容 ZCode Protocol v1 字符串 delta 流式帧、tool.updated kind 状态与嵌套快照', () => {
     setLocale('zh');
     expect(defaultRuntimePreferences(false)).toEqual({
