@@ -802,9 +802,21 @@ describe('ImBotManager (配对授权 + 斜杠指令 + 双向对话 + 审批/提�
         type: 'updateImBotChannel',
         payload: { platform: 'wecom', enabled: true },
       }).ok,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       authorizeRemoteMessage('operate', {
+        type: 'generateImBotPairing',
+        payload: {},
+      }).ok,
+    ).toBe(true);
+    expect(
+      authorizeRemoteMessage('read-only', {
+        type: 'updateImBotChannel',
+        payload: { platform: 'wecom', enabled: true },
+      }).ok,
+    ).toBe(false);
+    expect(
+      authorizeRemoteMessage('read-only', {
         type: 'generateImBotPairing',
         payload: {},
       }).ok,

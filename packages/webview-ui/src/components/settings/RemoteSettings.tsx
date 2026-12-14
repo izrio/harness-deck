@@ -158,8 +158,17 @@ function isRouteReady(kind: RemoteRouteKind, remote: RemoteState | undefined): b
 
 export function RemoteSettings() {
   const clientSurface = useView((s) => s.clientSurface);
+  const clientScope = useView((s) => s.clientScope);
   if (clientSurface === 'mobile-web') {
-    return <MobileRemoteSelfPanel />;
+    if (clientScope === 'read-only') {
+      return <MobileRemoteSelfPanel />;
+    }
+    return (
+      <div className="flex flex-col gap-8">
+        <MobileRemoteSelfPanel />
+        <IdeRemoteSettingsPanel />
+      </div>
+    );
   }
   return <IdeRemoteSettingsPanel />;
 }
@@ -277,8 +286,6 @@ function MobileRemoteSelfPanel() {
               </div>
             </div>
           ) : null}
-
-          <p className="m-0 py-3.5 text-body-sm text-ink-3">{t('remote.mobileBlockedHint')}</p>
         </div>
       </SettingsSection>
     </div>

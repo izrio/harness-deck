@@ -763,8 +763,11 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       verifyCommands: z.array(z.string().max(2_000)).max(50),
     }),
   }),
-  /** 选择并添加一个本地项目目录到最近项目列表。 */
-  z.object({ type: z.literal('addRecentProject'), payload: empty }),
+  /** 选择并添加一个本地项目目录到最近项目列表；传入 `path` 时直接添加（便于移动端/无头宿主输入路径）。 */
+  z.object({
+    type: z.literal('addRecentProject'),
+    payload: z.object({ path: z.string().min(1).max(4_096).optional() }),
+  }),
   /** 从最近项目列表中移除（不删除磁盘文件）。 */
   z.object({ type: z.literal('removeRecentProject'), payload: z.object({ path: z.string().min(1).max(4_096) }) }),
   /** 在当前会话或新窗口中打开对应项目目录；`inPlace: true` 表示在当前面板内就地切换工作区。 */

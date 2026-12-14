@@ -6,6 +6,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CloudEnvironmentStatus, CloudEnvironmentView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -54,6 +62,8 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   const clientScope = useView((s) => s.clientScope);
 
   const [projectOpen, setProjectOpen] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectPath, setAddProjectPath] = useState('');
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false);
   const [editingCloudEnv, setEditingCloudEnv] = useState<CloudEnvironmentView | null>(null);
   const [branchOpen, setBranchOpen] = useState(false);
@@ -63,8 +73,8 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   const lastActionAtRef = useRef<number | undefined>(undefined);
 
   const isMobileRemote = clientSurface === 'mobile-web';
-  const canManageCloud = !isMobileRemote || clientScope === 'owner';
   const remoteReadOnly = isMobileRemote && clientScope === 'read-only';
+  const canManageCloud = !remoteReadOnly;
 
   const projectOptions = useMemo(() => getProjectOptions(projects), [projects]);
   const cloudEnvironments = projects.cloudEnvironments ?? [];
@@ -441,7 +451,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                       <span>{t('composer.disconnectCloud')}</span>
                     </Button>
                   ) : null}
-                  {!isMobileRemote ? (
+                  {!remoteReadOnly ? (
                     <Button
                       type="button"
                       variant="ghost"
@@ -450,7 +460,12 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                       className="w-full justify-start gap-2 px-2 text-ink-2 hover:text-ink"
                       onClick={() => {
                         setProjectOpen(false);
-                        postToHost({ type: 'addRecentProject', payload: {} });
+                        if (isMobileRemote) {
+                          setAddProjectPath('');
+                          setAddProjectOpen(true);
+                        } else {
+                          postToHost({ type: 'addRecentProject', payload: {} });
+                        }
                       }}
                     >
                       <PlusIcon className="size-3.5 shrink-0" />
@@ -661,6 +676,49 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
       <div className="flex shrink-0 items-center">
         <UsageBadge />
       </div>
+
+      <Dialog open={addProjectOpen} onOpenChange={setAddProjectOpen}>
+        <DialogContent data-testid="composer-add-project-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('settings.projects.addPathTitle')}</DialogTitle>
+            <DialogDescription className="sr-only">{t('settings.projects.addPathPlaceholder')}</DialogDescription>
+          </DialogHeader>
+          <Input
+            size="sm"
+            className="font-mono text-body-sm"
+            data-testid="composer-add-project-input"
+            value={addProjectPath}
+            placeholder={t('settings.projects.addPathPlaceholder')}
+            onChange={(e) => setAddProjectPath(e.target.value)}
+            onKeyDown={(e) => {
+              const trimmed = addProjectPath.trim();
+              if (e.key === 'Enter' && trimmed) {
+                postToHost({ type: 'addRecentProject', payload: { path: trimmed } });
+                setAddProjectOpen(false);
+              }
+            }}
+          />
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setAddProjectOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!addProjectPath.trim()}
+              data-testid="composer-add-project-confirm"
+              onClick={() => {
+                const trimmed = addProjectPath.trim();
+                if (!trimmed) return;
+                postToHost({ type: 'addRecentProject', payload: { path: trimmed } });
+                setAddProjectOpen(false);
+              }}
+            >
+              {t('settings.projects.add')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <DeleteBranchDialog
         branch={deleteBranchTarget}

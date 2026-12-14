@@ -105,7 +105,7 @@ export function WorkbenchSidebar({
   const clientScope = useView((s) => s.clientScope);
   const isMobileRemote = clientSurface === 'mobile-web';
   const remoteReadOnly = isMobileRemote && clientScope === 'read-only';
-  const canManageCloud = !isMobileRemote || clientScope === 'owner';
+  const canManageCloud = !remoteReadOnly;
 
   const activeModule = useView((s) => s.activeModule);
   const settingsOpen = useView((s) => s.settingsOpen);
@@ -126,6 +126,8 @@ export function WorkbenchSidebar({
   const [projectsExpanded, setProjectsExpanded] = useState<boolean>(() => loadState().projectsExpanded ?? false);
   const [pendingDelete, setPendingDelete] = useState<GroupedSessionItem | undefined>(undefined);
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectPath, setAddProjectPath] = useState('');
 
   useEffect(() => {
     if (searchOpen) {
@@ -413,11 +415,18 @@ export function WorkbenchSidebar({
                         </DropdownMenuItem>
                       ))}
                       <DropdownMenuSeparator />
-                      {!isMobileRemote ? (
+                      {!remoteReadOnly ? (
                         <DropdownMenuItem
                           data-testid="sidebar-add-project-item"
                           className="gap-2 text-body-sm"
-                          onSelect={() => postToHost({ type: 'addRecentProject', payload: {} })}
+                          onSelect={() => {
+                            if (isMobileRemote) {
+                              setAddProjectPath('');
+                              setAddProjectOpen(true);
+                            } else {
+                              postToHost({ type: 'addRecentProject', payload: {} });
+                            }
+                          }}
                         >
                           <FolderIcon className="size-3.5 text-ink-2" />
                           <span>{t('wb.sessions.addProject')}</span>
@@ -653,6 +662,49 @@ export function WorkbenchSidebar({
           </div>
         </Sidebar>
       ) : null}
+
+      <Dialog open={addProjectOpen} onOpenChange={setAddProjectOpen}>
+        <DialogContent data-testid="sidebar-add-project-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('settings.projects.addPathTitle')}</DialogTitle>
+            <DialogDescription className="sr-only">{t('settings.projects.addPathPlaceholder')}</DialogDescription>
+          </DialogHeader>
+          <Input
+            size="sm"
+            className="font-mono text-body-sm"
+            data-testid="sidebar-add-project-input"
+            value={addProjectPath}
+            placeholder={t('settings.projects.addPathPlaceholder')}
+            onChange={(e) => setAddProjectPath(e.target.value)}
+            onKeyDown={(e) => {
+              const trimmed = addProjectPath.trim();
+              if (e.key === 'Enter' && trimmed) {
+                postToHost({ type: 'addRecentProject', payload: { path: trimmed } });
+                setAddProjectOpen(false);
+              }
+            }}
+          />
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setAddProjectOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!addProjectPath.trim()}
+              data-testid="sidebar-add-project-confirm"
+              onClick={() => {
+                const trimmed = addProjectPath.trim();
+                if (!trimmed) return;
+                postToHost({ type: 'addRecentProject', payload: { path: trimmed } });
+                setAddProjectOpen(false);
+              }}
+            >
+              {t('settings.projects.add')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={pendingDelete !== undefined} onOpenChange={(next) => !next && setPendingDelete(undefined)}>
         <DialogContent data-testid="delete-session-dialog" className="sm:max-w-[420px]">

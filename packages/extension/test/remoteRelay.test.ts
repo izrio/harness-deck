@@ -293,15 +293,27 @@ describe('自部署中转服务（Self-hosted Relay）端到端集成', () => {
     });
     expect(receivedFromMobile.some((item) => item.msg.type === 'ready')).toBe(true);
 
-    // 10. ScopeGuard 禁止手机端篡改自建中转配置
+    // 10. ScopeGuard 对 operate 放行中转配置，对 read-only 保持拦截
     expect(
       authorizeRemoteMessage('operate', {
+        type: 'setRemoteRelayConfig',
+        payload: { serverUrl: 'https://relay.example.com' },
+      }).ok,
+    ).toBe(true);
+    expect(
+      authorizeRemoteMessage('operate', {
+        type: 'setRemoteRelayEnabled',
+        payload: { enabled: false },
+      }).ok,
+    ).toBe(true);
+    expect(
+      authorizeRemoteMessage('read-only', {
         type: 'setRemoteRelayConfig',
         payload: { serverUrl: 'https://evil.example.com' },
       }).ok,
     ).toBe(false);
     expect(
-      authorizeRemoteMessage('operate', {
+      authorizeRemoteMessage('read-only', {
         type: 'setRemoteRelayEnabled',
         payload: { enabled: false },
       }).ok,

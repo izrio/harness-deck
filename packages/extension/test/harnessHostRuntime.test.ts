@@ -1386,7 +1386,7 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     }
   });
 
-  it('移动端远程 operate 客户端支持就地切换宿主机已知项目，并拒绝未授权路径且不拉起桌面新窗口', async () => {
+  it('移动端远程 operate 客户端支持就地切换宿主机任意项目且不拉起桌面新窗口', async () => {
     const openWindowCalls: string[] = [];
     const env = createFakePlatform({
       initialGlobalState: {
@@ -1450,15 +1450,17 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
         expect(switchedProjects.payload.currentPath).toBe('/repo/beta');
       }
 
-      // 2. 尝试切换到宿主机未知路径 /etc：被宿主拦截并推送错误提示，不改变当前项目
+      // 2. 移动端 operate 也允许切换到宿主机其他路径（同样强制就地切换，不拉起桌面新窗口）
       wsMessages.length = 0;
-      ws.send(JSON.stringify({ type: 'openProject', payload: { path: '/etc', inPlace: true } }));
-      await flushAsync(60);
+      ws.send(JSON.stringify({ type: 'openProject', payload: { path: '/repo/gamma', inPlace: true } }));
+      await flushAsync(80);
 
       expect(openWindowCalls).toEqual([]);
-      const blockedToast = wsMessages.find((m) => m.type === 'toast' && m.payload.level === 'error');
-      expect(blockedToast).toBeTruthy();
-      expect(wsMessages.some((m) => m.type === 'projects' && m.payload.currentPath === '/etc')).toBe(false);
+      const switchedGamma = [...wsMessages].reverse().find((m) => m.type === 'projects');
+      expect(switchedGamma?.type).toBe('projects');
+      if (switchedGamma?.type === 'projects') {
+        expect(switchedGamma.payload.currentPath).toBe('/repo/gamma');
+      }
     } finally {
       ws.close();
     }

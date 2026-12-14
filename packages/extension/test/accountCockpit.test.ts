@@ -205,21 +205,39 @@ describe('AccountPortability (Halo JSON & cockpit-tools compatible import/export
     });
   });
 
-  it('blocks sensitive account import/export/automation messages from remote mobile clients', () => {
+  it('allows account import/export/automation messages for operate mobile clients and blocks read-only', () => {
     expect(
       authorizeRemoteMessage('operate', {
         type: 'exportAccounts',
         payload: { requestId: 1, includeSecrets: true },
       }).ok,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       authorizeRemoteMessage('operate', {
         type: 'importAccounts',
         payload: { rawJson: '[]' },
       }).ok,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       authorizeRemoteMessage('operate', {
+        type: 'setAccountAutomation',
+        payload: { autoSwitchEnabled: true },
+      }).ok,
+    ).toBe(true);
+    expect(
+      authorizeRemoteMessage('read-only', {
+        type: 'exportAccounts',
+        payload: { requestId: 1, includeSecrets: true },
+      }).ok,
+    ).toBe(false);
+    expect(
+      authorizeRemoteMessage('read-only', {
+        type: 'importAccounts',
+        payload: { rawJson: '[]' },
+      }).ok,
+    ).toBe(false);
+    expect(
+      authorizeRemoteMessage('read-only', {
         type: 'setAccountAutomation',
         payload: { autoSwitchEnabled: true },
       }).ok,

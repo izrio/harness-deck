@@ -139,7 +139,9 @@ export function AdvancedSettings() {
   const t = useT();
   const hostKind = useView((s) => s.hostKind);
   const clientSurface = useView((s) => s.clientSurface);
+  const clientScope = useView((s) => s.clientScope);
   const isMobileRemote = clientSurface === 'mobile-web';
+  const remoteReadOnly = isMobileRemote && clientScope === 'read-only';
   const preferences = useView((s) => s.preferences);
   const advanced = preferences.advanced ?? DEFAULT_ADVANCED;
   const [dshPath, setDshPath] = useState(advanced.dshPath);
@@ -181,6 +183,7 @@ export function AdvancedSettings() {
             <div className="w-52">
               <Select
                 value={preferences.schedulePermission ?? 'danger-full-access'}
+                disabled={remoteReadOnly}
                 onValueChange={(value) =>
                   updateSchedulePermission(value as NonNullable<PreferencesState['schedulePermission']>)
                 }
@@ -207,7 +210,7 @@ export function AdvancedSettings() {
             <Switch
               data-testid="adv-backend-trace"
               aria-label={t('settings.advanced.backendTrace')}
-              disabled={isMobileRemote}
+              disabled={remoteReadOnly}
               checked={advanced.backendTrace}
               onCheckedChange={(checked) => updateAdvanced({ backendTrace: checked })}
             />
@@ -223,7 +226,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-claude-path"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={claudePath}
             placeholder={t('settings.advanced.claudePathPlaceholder')}
             onChange={(e) => setClaudePath(e.target.value)}
@@ -238,7 +241,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-codex-path"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={codexPath}
             placeholder={t('settings.advanced.codexPathPlaceholder')}
             onChange={(e) => setCodexPath(e.target.value)}
@@ -253,7 +256,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-dsh-path"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={dshPath}
             placeholder={t('settings.advanced.dshPathPlaceholder')}
             onChange={(e) => setDshPath(e.target.value)}
@@ -268,7 +271,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-dsh-profile"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={dshProfile}
             placeholder={t('settings.advanced.dshProfilePlaceholder')}
             onChange={(e) => setDshProfile(e.target.value)}
@@ -283,7 +286,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-pi-path"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={piPath}
             placeholder={t('settings.advanced.piPathPlaceholder')}
             onChange={(e) => setPiPath(e.target.value)}
@@ -298,7 +301,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-codebuddy-path"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={codebuddyPath}
             placeholder={t('settings.advanced.codebuddyPathPlaceholder')}
             onChange={(e) => setCodebuddyPath(e.target.value)}
@@ -313,7 +316,7 @@ export function AdvancedSettings() {
             size="sm"
             data-testid="adv-zcode-path"
             className="font-mono text-body-sm"
-            disabled={isMobileRemote}
+            disabled={remoteReadOnly}
             value={zcodePath}
             placeholder={t('settings.advanced.zcodePathPlaceholder')}
             onChange={(e) => setZcodePath(e.target.value)}
@@ -324,30 +327,32 @@ export function AdvancedSettings() {
       </section>
 
       {/* 3. 快捷操作（直接落在画布上，无外框） */}
-      {!isMobileRemote ? (
+      {!remoteReadOnly ? (
         <div className="flex flex-wrap items-center gap-2 px-1">
           <Button type="button" variant="secondary" size="sm" onClick={() => postToHost({ type: 'restartRuntime', payload: {} })}>
             <RefreshIcon className="size-3.5 text-ink-2" />
             <span>{t('header.restart')}</span>
           </Button>
-          <Button type="button" variant="secondary" size="sm" onClick={() => postToHost({ type: 'showLogs', payload: {} })}>
-            <LogIcon className="size-3.5 text-ink-2" />
-            <span>{t('header.logs')}</span>
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="ml-auto text-ink-2 hover:text-ink"
-            data-testid="open-vscode-settings"
-            onClick={() => postToHost({ type: 'openSettings', payload: {} })}
-          >
-            {t(hostKind === 'jetbrains' ? 'settings.openIde' : 'settings.openVscode')}
-          </Button>
+          {!isMobileRemote ? (
+            <>
+              <Button type="button" variant="secondary" size="sm" onClick={() => postToHost({ type: 'showLogs', payload: {} })}>
+                <LogIcon className="size-3.5 text-ink-2" />
+                <span>{t('header.logs')}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="ml-auto text-ink-2 hover:text-ink"
+                data-testid="open-vscode-settings"
+                onClick={() => postToHost({ type: 'openSettings', payload: {} })}
+              >
+                {t(hostKind === 'jetbrains' ? 'settings.openIde' : 'settings.openVscode')}
+              </Button>
+            </>
+          ) : null}
         </div>
-      ) : (
-        <p className="m-0 px-1 text-caption text-ink-3">{t('remote.mobileBlockedHint')}</p>
-      )}
+      ) : null}
     </div>
   );
 }

@@ -34,10 +34,10 @@ export function RuntimeSetupView() {
   const [copiedId, setCopiedId] = useState<string | undefined>();
 
   useEffect(() => {
-    if (!isMobileRemote && !nodeEnv?.checked) {
+    if (!remoteReadOnly && !nodeEnv?.checked) {
       postToHost({ type: 'checkBackendEnv', payload: {} });
     }
-  }, [isMobileRemote, nodeEnv?.checked]);
+  }, [remoteReadOnly, nodeEnv?.checked]);
 
   const installedBackends = backends.items.filter((b) => b.available === true);
   const uninstalledBackends = backends.items.filter((b) => b.available !== true);
@@ -86,9 +86,6 @@ export function RuntimeSetupView() {
           <h1 className="m-0 text-title leading-tight font-semibold tracking-[-0.025em] text-balance text-ink">
             {t('setup.title')}
           </h1>
-          {isMobileRemote ? (
-            <p className="mt-1.5 mb-0 text-body-sm text-ink-3">{t('setup.mobileHint')}</p>
-          ) : null}
         </div>
 
         {installedBackends.length > 0 ? (
@@ -127,7 +124,7 @@ export function RuntimeSetupView() {
           <section className="flex w-full flex-col gap-2" data-testid="runtime-setup-installable">
             <div className="flex items-center justify-between gap-2 px-1">
               <span className="text-caption font-medium text-ink-3">{t('setup.installSection')}</span>
-              {!isMobileRemote && nodeEnv?.checked && !nodeEnv.hasNpm ? (
+              {!remoteReadOnly && nodeEnv?.checked && !nodeEnv.hasNpm ? (
                 <button
                   type="button"
                   onClick={() => postToHost({ type: 'openExternal', payload: { url: 'https://nodejs.org' } })}
@@ -141,7 +138,7 @@ export function RuntimeSetupView() {
             <div className="flex flex-col gap-2">
               {uninstalledBackends.map((backend) => {
                 const desc = describeBackend(backend);
-                const canOneClickInstall = Boolean(!isMobileRemote && backend.npmPackage && npmReady);
+                const canOneClickInstall = Boolean(!remoteReadOnly && backend.npmPackage && npmReady);
                 const copyText = backend.installCommand ?? backend.installHint;
                 const copied = copiedId === backend.id;
                 return (
@@ -196,7 +193,7 @@ export function RuntimeSetupView() {
         ) : null}
 
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-          {!isMobileRemote ? (
+          {!remoteReadOnly ? (
             <Button
               type="button"
               variant="ghost"

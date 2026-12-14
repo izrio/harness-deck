@@ -365,7 +365,7 @@ function WorkspaceFilesPane() {
 
   const isMobileRemote = clientSurface === 'mobile-web';
   const readOnly = isMobileRemote && clientScope === 'read-only';
-  const canManageStorages = !isMobileRemote || clientScope === 'owner';
+  const canManageStorages = !readOnly;
 
   const [selectedSource, setSelectedSource] = useState<string>('local');
   const [remoteDirPath, setRemoteDirPath] = useState<string>('');

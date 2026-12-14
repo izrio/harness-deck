@@ -66,8 +66,10 @@ export function ProjectSettings() {
   const clientScope = useView((s) => s.clientScope);
   const isMobileRemote = clientSurface === 'mobile-web';
   const remoteReadOnly = isMobileRemote && clientScope === 'read-only';
-  const canManageCloud = !isMobileRemote || clientScope === 'owner';
+  const canManageCloud = !remoteReadOnly;
   const folder = useView((s) => s.session.folder);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectPath, setAddProjectPath] = useState('');
   const [createWtOpen, setCreateWtOpen] = useState(false);
   const [createWtBranch, setCreateWtBranch] = useState('');
   const [removeWtOpen, setRemoveWtOpen] = useState(false);
@@ -138,9 +140,9 @@ export function ProjectSettings() {
       <SettingsSection
         title={t('settings.projects.recent')}
         actions={
-          !isMobileRemote ? (
+          !remoteReadOnly ? (
             <>
-              {folder ? (
+              {!isMobileRemote && folder ? (
                 <Button
                   type="button"
                   variant="ghost"
@@ -158,7 +160,14 @@ export function ProjectSettings() {
                 variant="secondary"
                 size="sm"
                 data-testid="project-add-btn"
-                onClick={() => postToHost({ type: 'addRecentProject', payload: {} })}
+                onClick={() => {
+                  if (isMobileRemote) {
+                    setAddProjectPath('');
+                    setAddProjectOpen(true);
+                  } else {
+                    postToHost({ type: 'addRecentProject', payload: {} });
+                  }
+                }}
               >
                 <PlusIcon className="size-3.5" />
                 <span>{t('settings.projects.add')}</span>
@@ -263,18 +272,34 @@ export function ProjectSettings() {
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </div>
-                  ) : !remoteReadOnly && !project.isCurrent ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="shrink-0 text-ink-2 hover:text-ink"
-                      data-testid={`project-mobile-open-${index}`}
-                      onClick={() => postToHost({ type: 'openProject', payload: { path: project.path, inPlace: true } })}
-                    >
-                      <FolderOpenIcon className="size-3.5" />
-                      <span>{t('settings.projects.open')}</span>
-                    </Button>
+                  ) : !remoteReadOnly ? (
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!project.isCurrent ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="shrink-0 text-ink-2 hover:text-ink"
+                          data-testid={`project-mobile-open-${index}`}
+                          onClick={() => postToHost({ type: 'openProject', payload: { path: project.path, inPlace: true } })}
+                        >
+                          <FolderOpenIcon className="size-3.5" />
+                          <span>{t('settings.projects.open')}</span>
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className="shrink-0 text-ink-3 hover:text-err"
+                        data-testid={`project-remove-${index}`}
+                        aria-label={t('settings.projects.remove')}
+                        title={t('settings.projects.remove')}
+                        onClick={() => postToHost({ type: 'removeRecentProject', payload: { path: project.path } })}
+                      >
+                        <TrashIcon className="size-3.5" />
+                      </Button>
+                    </div>
                   ) : null}
                 </div>
               );
@@ -447,6 +472,7 @@ export function ProjectSettings() {
                 type="button"
                 variant="ghost"
                 size="xs"
+                disabled={remoteReadOnly}
                 className="text-ink-2 hover:text-ink"
                 data-testid="project-create-wt-btn"
                 onClick={() => {
@@ -465,6 +491,7 @@ export function ProjectSettings() {
                 type="button"
                 variant="ghost"
                 size="xs"
+                disabled={remoteReadOnly}
                 className="text-ink-2 hover:text-ink"
                 data-testid="project-remove-wt-btn"
                 onClick={() => {
@@ -482,6 +509,7 @@ export function ProjectSettings() {
                 type="button"
                 variant="ghost"
                 size="xs"
+                disabled={remoteReadOnly}
                 className="text-ink-2 hover:text-ink"
                 data-testid="project-run-verify-btn"
                 onClick={() => postToHost({ type: 'runProjectVerify', payload: { path: activePath } })}
@@ -499,7 +527,7 @@ export function ProjectSettings() {
                 data-testid="project-copy-files"
                 rows={2}
                 className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
-                disabled={isMobileRemote}
+                disabled={remoteReadOnly}
                 value={copyFilesText}
                 placeholder={t('settings.projects.copyFilesPlaceholder')}
                 onChange={(e) => setCopyFilesText(e.target.value)}
@@ -512,7 +540,7 @@ export function ProjectSettings() {
                 data-testid="project-setup-commands"
                 rows={2}
                 className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
-                disabled={isMobileRemote}
+                disabled={remoteReadOnly}
                 value={setupText}
                 placeholder={t('settings.projects.setupCommandsPlaceholder')}
                 onChange={(e) => setSetupText(e.target.value)}
@@ -525,14 +553,14 @@ export function ProjectSettings() {
                 data-testid="project-verify-commands"
                 rows={2}
                 className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
-                disabled={isMobileRemote}
+                disabled={remoteReadOnly}
                 value={verifyText}
                 placeholder={t('settings.projects.verifyCommandsPlaceholder')}
                 onChange={(e) => setVerifyText(e.target.value)}
               />
             </label>
 
-            {!isMobileRemote ? (
+            {!remoteReadOnly ? (
               <div className="flex items-center justify-between gap-4 py-3.5">
                 <div className="flex min-w-0 items-center gap-2 text-body-sm text-ink-3">
                   {justSaved ? (
@@ -552,6 +580,49 @@ export function ProjectSettings() {
           </div>
         </SettingsSection>
       ) : null}
+
+      <Dialog open={addProjectOpen} onOpenChange={setAddProjectOpen}>
+        <DialogContent data-testid="mobile-add-project-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('settings.projects.addPathTitle')}</DialogTitle>
+            <DialogDescription className="sr-only">{t('settings.projects.addPathPlaceholder')}</DialogDescription>
+          </DialogHeader>
+          <Input
+            size="sm"
+            className="font-mono text-body-sm"
+            data-testid="mobile-add-project-input"
+            value={addProjectPath}
+            placeholder={t('settings.projects.addPathPlaceholder')}
+            onChange={(e) => setAddProjectPath(e.target.value)}
+            onKeyDown={(e) => {
+              const trimmed = addProjectPath.trim();
+              if (e.key === 'Enter' && trimmed) {
+                postToHost({ type: 'addRecentProject', payload: { path: trimmed } });
+                setAddProjectOpen(false);
+              }
+            }}
+          />
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setAddProjectOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!addProjectPath.trim()}
+              data-testid="mobile-add-project-confirm"
+              onClick={() => {
+                const trimmed = addProjectPath.trim();
+                if (!trimmed) return;
+                postToHost({ type: 'addRecentProject', payload: { path: trimmed } });
+                setAddProjectOpen(false);
+              }}
+            >
+              {t('settings.projects.add')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={createWtOpen} onOpenChange={setCreateWtOpen}>
         <DialogContent data-testid="mobile-create-worktree-dialog">

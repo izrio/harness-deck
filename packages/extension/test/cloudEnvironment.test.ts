@@ -190,8 +190,8 @@ describe('CloudEnvironmentStore', () => {
   });
 });
 
-describe('ScopeGuard owner 作用域', () => {
-  it('owner 允许云端无头管理操作，operate 允许原地切换项目但拦截云端管理，read-only 全部拦截', () => {
+describe('ScopeGuard 作用域权限', () => {
+  it('owner 与 operate 允许全部宿主与云端管理操作，read-only 全部拦截', () => {
     const openProjMsg: WebviewToHost = {
       type: 'openProject',
       payload: { path: '/content/drive/MyDrive/workspace', inPlace: true },
@@ -205,7 +205,8 @@ describe('ScopeGuard owner 作用域', () => {
     expect(authorizeRemoteMessage('operate', openProjMsg).ok).toBe(true);
     expect(authorizeRemoteMessage('read-only', openProjMsg).ok).toBe(false);
     expect(authorizeRemoteMessage('owner', addCloudMsg).ok).toBe(true);
-    expect(authorizeRemoteMessage('operate', addCloudMsg).ok).toBe(false);
+    expect(authorizeRemoteMessage('operate', addCloudMsg).ok).toBe(true);
+    expect(authorizeRemoteMessage('read-only', addCloudMsg).ok).toBe(false);
   });
 });
 

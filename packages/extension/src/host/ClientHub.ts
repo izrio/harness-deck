@@ -196,7 +196,7 @@ export class ClientHub {
   private stampForClient(client: ConnectedClient, message: HostToWebview): HostToWebview {
     if (message.type !== 'snapshot') return message;
     const remote =
-      message.payload.remote && client.surface === 'mobile-web'
+      message.payload.remote && client.surface === 'mobile-web' && client.scope === 'read-only'
         ? (() => {
             const { pairing: _omit, bots, ...rest } = message.payload.remote;
             const sanitizedBots = bots

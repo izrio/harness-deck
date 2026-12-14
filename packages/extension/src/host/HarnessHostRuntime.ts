@@ -7050,13 +7050,17 @@ export function createHarnessHostRuntime(
     }
     if (message.type === 'addRecentProject') {
       void (async () => {
-        const picked = await platform.pickOpenDialog({
-          canSelectMany: false,
-          canSelectFiles: false,
-          canSelectFolders: true,
-          title: t('project.pickTitle'),
-        });
-        const folder = picked[0];
+        const directPath = message.payload.path?.trim();
+        const folder =
+          directPath ||
+          (
+            await platform.pickOpenDialog({
+              canSelectMany: false,
+              canSelectFiles: false,
+              canSelectFolders: true,
+              title: t('project.pickTitle'),
+            })
+          )[0];
         if (!folder) return;
         await saveRecentProjectPath(folder);
         pushProjects();
@@ -7075,24 +7079,9 @@ export function createHarnessHostRuntime(
     if (message.type === 'openProject') {
       const ctx = clientRequestContext.getStore();
       const isMobileClient = ctx?.surface === 'mobile-web';
-      const isNonOwnerRemote = isMobileClient && ctx?.scope !== 'owner';
       void (async () => {
         const targetPath = normalizeProjectPath(message.payload.path) || message.payload.path;
         const matching = folders().find((f) => (normalizeProjectPath(f.path) || f.path) === targetPath);
-        if (isNonOwnerRemote) {
-          const knownPaths = new Set<string>([
-            normalizeProjectPath(workspacePath) || workspacePath,
-            ...folders().map((f) => normalizeProjectPath(f.path) || f.path),
-            ...readRecentProjects().map((r) => normalizeProjectPath(r.path) || r.path),
-          ]);
-          if (!knownPaths.has(targetPath)) {
-            post({
-              type: 'toast',
-              payload: { level: 'error', text: t('project.remoteSwitchNotAllowed') },
-            });
-            return;
-          }
-        }
         if (message.payload.inPlace || matching || isMobileClient) {
           await switchWorkspace(matching ? (normalizeProjectPath(matching.path) || matching.path) : targetPath);
         } else {

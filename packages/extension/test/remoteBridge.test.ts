@@ -107,9 +107,10 @@ function waitForClose(ws: WebSocket): Promise<{ readonly code: number; readonly 
 }
 
 describe('HD-22 ClientHub 单播与广播隔离', () => {
-  it('区分 IDE 与 mobile-web 客户端，单播不干扰其他客户端且剥离 mobile-web 快照里的配对码', () => {
+  it('区分 IDE 与 mobile-web 客户端，单播不干扰其他客户端，仅对 read-only 剥离快照里的配对码', () => {
     const ideMsgs: HostToWebview[] = [];
     const mobileMsgs: HostToWebview[] = [];
+    const readOnlyMsgs: HostToWebview[] = [];
     let remoteChanges = 0;
 
     const hub = new ClientHub({
@@ -129,9 +130,17 @@ describe('HD-22 ClientHub 单播与广播隔离', () => {
       visible: true,
       send: (m) => mobileMsgs.push(m),
     });
+    const unregisterRo = hub.registerClient({
+      id: 'remote:dev2:c2',
+      surface: 'mobile-web',
+      scope: 'read-only',
+      deviceId: 'dev2',
+      visible: false,
+      send: (m) => readOnlyMsgs.push(m),
+    });
 
-    expect(remoteChanges).toBe(1);
-    expect(hub.remoteClientCount()).toBe(1);
+    expect(remoteChanges).toBe(2);
+    expect(hub.remoteClientCount()).toBe(2);
     expect(hub.isAnyClientVisible()).toBe(true);
 
     const snap = makeMinimalSnapshot({
@@ -141,7 +150,7 @@ describe('HD-22 ClientHub 单播与广播隔离', () => {
         bindHost: '0.0.0.0',
         interfaces: [],
         scope: 'operate',
-        connectedClients: 1,
+        connectedClients: 2,
         devices: [],
         pairing: {
           url: 'http://192.168.1.2:8080/pair#code=secret',
@@ -154,21 +163,32 @@ describe('HD-22 ClientHub 单播与广播隔离', () => {
     });
 
     hub.sendTo('remote:dev1:c1', { type: 'snapshot', payload: snap });
+    hub.sendTo('remote:dev2:c2', { type: 'snapshot', payload: snap });
     expect(ideMsgs).toHaveLength(0);
     expect(mobileMsgs).toHaveLength(1);
+    expect(readOnlyMsgs).toHaveLength(1);
     const stamped = mobileMsgs[0]!;
     expect(stamped.type).toBe('snapshot');
     if (stamped.type === 'snapshot') {
       expect(stamped.payload.clientSurface).toBe('mobile-web');
       expect(stamped.payload.clientScope).toBe('operate');
-      expect(stamped.payload.remote?.pairing).toBeUndefined();
+      expect(stamped.payload.remote?.pairing?.code).toBe('secret');
+    }
+    const stampedRo = readOnlyMsgs[0]!;
+    expect(stampedRo.type).toBe('snapshot');
+    if (stampedRo.type === 'snapshot') {
+      expect(stampedRo.payload.clientSurface).toBe('mobile-web');
+      expect(stampedRo.payload.clientScope).toBe('read-only');
+      expect(stampedRo.payload.remote?.pairing).toBeUndefined();
     }
 
     hub.broadcast({ type: 'toast', payload: { level: 'info', text: 'hello' } });
     expect(ideMsgs).toHaveLength(1);
     expect(mobileMsgs).toHaveLength(2);
+    expect(readOnlyMsgs).toHaveLength(2);
 
     unregister();
+    unregisterRo();
     expect(hub.remoteClientCount()).toBe(0);
   });
 });
@@ -223,11 +243,13 @@ describe('HD-23 PairingManager / DeviceAuthStore / ScopeGuard / NetworkInterface
     expect(authorizeRemoteMessage('read-only', { type: 'ready', payload: {} }).ok).toBe(true);
     expect(authorizeRemoteMessage('read-only', { type: 'sendMessage', payload: { text: 'hi' } }).ok).toBe(false);
     expect(authorizeRemoteMessage('read-only', { type: 'openProject', payload: { path: '/repo/beta', inPlace: true } }).ok).toBe(false);
+    expect(authorizeRemoteMessage('read-only', { type: 'installBackend', payload: { id: 'pi' } }).ok).toBe(false);
+    expect(authorizeRemoteMessage('read-only', { type: 'setPreferences', payload: { advanced: { backendTrace: true } } }).ok).toBe(false);
     expect(authorizeRemoteMessage('operate', { type: 'sendMessage', payload: { text: 'hi' } }).ok).toBe(true);
     expect(authorizeRemoteMessage('operate', { type: 'openProject', payload: { path: '/repo/beta', inPlace: true } }).ok).toBe(true);
     expect(authorizeRemoteMessage('owner', { type: 'openProject', payload: { path: '/repo/beta', inPlace: true } }).ok).toBe(true);
-    expect(authorizeRemoteMessage('operate', { type: 'installBackend', payload: { id: 'pi' } }).ok).toBe(false);
-    expect(authorizeRemoteMessage('operate', { type: 'setPreferences', payload: { advanced: { backendTrace: true } } }).ok).toBe(false);
+    expect(authorizeRemoteMessage('operate', { type: 'installBackend', payload: { id: 'pi' } }).ok).toBe(true);
+    expect(authorizeRemoteMessage('operate', { type: 'setPreferences', payload: { advanced: { backendTrace: true } } }).ok).toBe(true);
   });
 
   it('NetworkInterfaces 过滤 Docker / WSL 虚拟网卡并优先私有 LAN IP', () => {
@@ -717,7 +739,7 @@ describe('远程增强：QuickTunnelService / HandoffManager / 实时权限切�
     expect(manager.getUrl()).toBeUndefined();
   });
 
-  it('HandoffManager 签发一次性跨入口票据，ScopeGuard 拦截远程管理写操作，设备重命名与权限切换实时生效', async () => {
+  it('HandoffManager 签发一次性跨入口票据，ScopeGuard 放行 operate 远程管理操作并拦截 read-only，设备重命名与权限切换实时生效', async () => {
     let now = 1_000;
     const hm = new HandoffManager(() => now);
     const { token } = hm.issue('dev-1', 5_000);
@@ -728,9 +750,12 @@ describe('远程增强：QuickTunnelService / HandoffManager / 实时权限切�
     now += 200;
     expect(hm.redeem(expToken)).toEqual({ ok: false });
 
-    expect(authorizeRemoteMessage('operate', { type: 'updateRemoteDevice', payload: { deviceId: 'd1', name: 'x' } }).ok).toBe(false);
-    expect(authorizeRemoteMessage('operate', { type: 'setQuickTunnelEnabled', payload: { enabled: true } }).ok).toBe(false);
-    expect(authorizeRemoteMessage('operate', { type: 'probeQuickTunnel', payload: {} }).ok).toBe(false);
+    expect(authorizeRemoteMessage('operate', { type: 'updateRemoteDevice', payload: { deviceId: 'd1', name: 'x' } }).ok).toBe(true);
+    expect(authorizeRemoteMessage('operate', { type: 'setQuickTunnelEnabled', payload: { enabled: true } }).ok).toBe(true);
+    expect(authorizeRemoteMessage('operate', { type: 'probeQuickTunnel', payload: {} }).ok).toBe(true);
+    expect(authorizeRemoteMessage('read-only', { type: 'updateRemoteDevice', payload: { deviceId: 'd1', name: 'x' } }).ok).toBe(false);
+    expect(authorizeRemoteMessage('read-only', { type: 'setQuickTunnelEnabled', payload: { enabled: true } }).ok).toBe(false);
+    expect(authorizeRemoteMessage('read-only', { type: 'probeQuickTunnel', payload: {} }).ok).toBe(false);
 
     const kv = new MemoryKVStore();
     const deviceAuth = new DeviceAuthStore(kv);
@@ -922,7 +947,7 @@ describe('HD-23/25 RemoteBridgeServer 端到端集成', () => {
     expect(closed.code).toBe(4001);
   });
 
-  it('operate 作用域禁止高危宿主机配置操作（如 installBackend）', async () => {
+  it('operate 作用域放行宿主机配置操作（如 installBackend），read-only 作用域拦截', async () => {
     const kv = new MemoryKVStore();
     const deviceAuth = new DeviceAuthStore(kv);
     const pushService = new PushService(kv, deviceAuth, { isWindowFocused: () => false });
@@ -932,6 +957,10 @@ describe('HD-23/25 RemoteBridgeServer 端到端集成', () => {
       isIdeVisible: () => true,
     });
     const received: WebviewToHost[] = [];
+    let resolveReceived: ((msg: WebviewToHost) => void) | undefined;
+    const receivedPromise = new Promise<WebviewToHost>((resolve) => {
+      resolveReceived = resolve;
+    });
 
     const bridge = new RemoteBridgeServer({
       hostKind: 'vscode',
@@ -942,7 +971,10 @@ describe('HD-23/25 RemoteBridgeServer 端到端集成', () => {
       bindHost: '127.0.0.1',
       port: 0,
       locale: () => 'en',
-      onWebviewMessage: (msg) => received.push(msg),
+      onWebviewMessage: (msg) => {
+        received.push(msg);
+        resolveReceived?.(msg);
+      },
       onStateChange: () => undefined,
       log: () => undefined,
     });
@@ -963,11 +995,19 @@ describe('HD-23/25 RemoteBridgeServer 端到端集成', () => {
     });
     await waitForOpen(ws);
 
+    ws.send(JSON.stringify({ type: 'installBackend', payload: { id: 'pi' } }));
+    const forwarded = await receivedPromise;
+    expect(forwarded).toEqual({ type: 'installBackend', payload: { id: 'pi' } });
+    expect(received).toHaveLength(1);
+
+    // 切换为只读权限后，installBackend 必须被拦截并推送错误提示
+    const pairJson = (await pairRes.json()) as { device: { id: string } };
+    await bridge.updateDevice(pairJson.device.id, { scope: 'read-only' });
     const toastPromise = nextJsonMessage<HostToWebview>(ws);
     ws.send(JSON.stringify({ type: 'installBackend', payload: { id: 'pi' } }));
     const toast = await toastPromise;
     expect(toast.type).toBe('toast');
-    expect(received).toHaveLength(0);
+    expect(received).toHaveLength(1);
   });
 
   it('重启桥接后持久化的 Tailscale 域名仍在 Host/Origin 白名单中，且 /api/health 仅对白名单 Origin 返回 CORS', async () => {

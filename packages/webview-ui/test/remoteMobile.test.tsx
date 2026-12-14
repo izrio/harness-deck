@@ -1040,4 +1040,92 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
 
     unmount();
   });
+
+  it('移动端 operate 权限放开项目配置、远程设置与高级设置，read-only 保持禁用', () => {
+    const { unmount } = render(<App />);
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          locale: 'zh',
+          clientSurface: 'mobile-web',
+          clientScope: 'operate',
+          projects: {
+            currentPath: '/repo/alpha',
+            recent: [
+              { path: '/repo/alpha', name: 'alpha', lastOpenedAt: 200, isCurrent: true },
+              { path: '/repo/beta', name: 'beta', lastOpenedAt: 100 },
+            ],
+            configs: {},
+          },
+          remote: {
+            enabled: true,
+            running: true,
+            bindHost: '0.0.0.0',
+            scope: 'operate',
+            interfaces: [],
+            devices: [],
+            connectedClients: 1,
+          },
+        }),
+      }),
+    );
+
+    // 1. 设置 -> 项目：支持输入路径添加项目、移除最近项目、编辑保存 Worktree 配置与管理云端环境
+    fireEvent.click(screen.getByTestId('settings-button'));
+    fireEvent.click(screen.getByTestId('settings-tab-projects'));
+    expect(screen.getByTestId('settings-cloud-add-btn')).toBeTruthy();
+    expect((screen.getByTestId('project-copy-files') as HTMLTextAreaElement).disabled).toBe(false);
+    expect(screen.getByTestId('project-save-btn')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('project-add-btn'));
+    fireEvent.change(screen.getByTestId('mobile-add-project-input'), { target: { value: '/repo/gamma' } });
+    fireEvent.click(screen.getByTestId('mobile-add-project-confirm'));
+    expect(vscode.posted).toContainEqual({
+      type: 'addRecentProject',
+      payload: { path: '/repo/gamma' },
+    });
+
+    fireEvent.click(screen.getByTestId('project-remove-1'));
+    expect(vscode.posted).toContainEqual({
+      type: 'removeRecentProject',
+      payload: { path: '/repo/beta' },
+    });
+
+    // 2. 设置 -> 远程访问：保留当前手机卡片的同时展示完整远程管理面板
+    fireEvent.click(screen.getByTestId('settings-tab-remote'));
+    expect(screen.getByTestId('remote-mobile-self')).toBeTruthy();
+    expect(screen.getByTestId('settings-remote')).toBeTruthy();
+
+    // 3. 设置 -> 其他（高级）：后端跟踪开关与 CLI 路径输入在 operate 下可用
+    fireEvent.click(screen.getByTestId('settings-tab-other'));
+    expect((screen.getByTestId('adv-claude-path') as HTMLInputElement).disabled).toBe(false);
+
+    // 4. 切回 read-only 后禁用高级配置并隐藏完整远程管理面板
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          locale: 'zh',
+          clientSurface: 'mobile-web',
+          clientScope: 'read-only',
+          remote: {
+            enabled: true,
+            running: true,
+            bindHost: '0.0.0.0',
+            scope: 'read-only',
+            interfaces: [],
+            devices: [],
+            connectedClients: 1,
+          },
+        }),
+      }),
+    );
+    expect((screen.getByTestId('adv-claude-path') as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('settings-tab-remote'));
+    expect(screen.getByTestId('remote-mobile-self')).toBeTruthy();
+    expect(screen.queryByTestId('settings-remote')).toBeNull();
+
+    unmount();
+  });
 });
