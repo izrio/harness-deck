@@ -1,5 +1,15 @@
 # 更新记录 / Changelog
 
+## 0.29.2
+
+### 中文
+
+- **重新构建与跨平台测试修复**：修复代理相关测试在 macOS / Windows 上绑定 `127.0.0.2` 环回别名导致的 `EADDRNOTAVAIL` 失败，改用可移植方式覆盖 WSL2 网关回退分支；随版本重新构建 VS Code、JetBrains 与桌面端发布产物。
+
+### English
+
+- **Rebuild & Cross-Platform Test Fix**: Fixed the proxy tests failing with `EADDRNOTAVAIL` on macOS / Windows due to binding the `127.0.0.2` loopback alias, covering the WSL2 gateway fallback branch portably; rebuilt VS Code, JetBrains, and desktop release artifacts for this version.
+
 ## 0.29.1
 
 ### 中文
