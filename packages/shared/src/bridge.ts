@@ -45,6 +45,7 @@ import type {
   TerminalState,
   WorkbenchModule,
   WorkbenchState,
+  WorkspaceContentSearchResult,
   WorkspaceFilesResult,
   WorkspaceState,
 } from './viewModel.ts';
@@ -88,7 +89,13 @@ const scheduleFrequencySchema = z.discriminatedUnion('kind', [
   }),
   z.object({ kind: z.literal('interval'), minutes: z.number().int().min(5).max(10_080) }),
   z.object({ kind: z.literal('once'), runAt: z.number().int().positive() }),
+  z.object({ kind: z.literal('cron'), expression: z.string().min(5).max(120) }),
 ]);
+
+const scheduleScopeSchema = z.object({
+  level: z.enum(['read', 'edit', 'commands']),
+  web: z.boolean(),
+});
 
 const agentToolsSchema = z.object({
   permissionPreset: z.enum(['read-only', 'workspace-write', 'danger-full-access']),
@@ -340,7 +347,12 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   /** 保存内置 CodeMirror 6 编辑器修改的工作区文件（P0-1）。 */
   z.object({
     type: z.literal('saveWorkspaceFile'),
-    payload: z.object({ path: z.string().min(1).max(4_096), content: z.string().max(2_000_000) }),
+    payload: z.object({
+      path: z.string().min(1).max(4_096),
+      content: z.string().max(2_000_000),
+      expectedVersion: z.string().max(128).optional(),
+      force: z.boolean().optional(),
+    }),
   }),
   /** 跨底层多回合 Git 检查点回滚 / 会话分叉 / 编辑历史消息重发（P0-3）。 */
   z.object({
@@ -387,6 +399,11 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     }),
   }),
   z.object({ type: z.literal('terminalClose'), payload: z.object({ id: z.string().min(1).max(100) }) }),
+  z.object({ type: z.literal('terminalCloseAll'), payload: empty }),
+  z.object({
+    type: z.literal('terminalRename'),
+    payload: z.object({ id: z.string().min(1).max(100), title: z.string().max(120) }),
+  }),
   z.object({ type: z.literal('terminalRestart'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({ type: z.literal('terminalClear'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({ type: z.literal('terminalSelect'), payload: z.object({ id: z.string().min(1).max(100) }) }),
@@ -412,7 +429,7 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     payload: z.object({
       width: z.number().int().min(320).max(2_560),
       height: z.number().int().min(240).max(2_000),
-      preset: z.enum(['responsive', 'desktop', 'mobile']).optional(),
+      preset: z.enum(['responsive', 'desktop', 'tablet', 'mobile']).optional(),
       deviceScaleFactor: z.number().min(1).max(3).optional(),
     }),
   }),
@@ -506,6 +523,15 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     }),
   }),
   z.object({
+    type: z.literal('browserFindInPage'),
+    payload: z.object({
+      query: z.string().max(512),
+      caseSensitive: z.boolean().optional(),
+      direction: z.enum(['next', 'prev']).optional(),
+      clear: z.boolean().optional(),
+    }),
+  }),
+  z.object({
     type: z.literal('browserCaptureElementScreenshot'),
     payload: z.object({
       requestId: z.string().min(1).max(128),
@@ -591,7 +617,13 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('renameSession'), payload: z.object({ title: z.string().max(200).optional() }) }),
   z.object({ type: z.literal('configureApiKey'), payload: empty }),
   z.object({ type: z.literal('selectFolder'), payload: empty }),
-  z.object({ type: z.literal('interrupt'), payload: empty }),
+  z.object({
+    type: z.literal('interrupt'),
+    payload: z.object({
+      backendId: z.string().min(1).max(100).optional(),
+      sessionId: z.string().min(1).max(100).optional(),
+    }),
+  }),
   /** 新建对话：打开一个新标签（已有空的新对话标签时切换过去），不覆盖当前会话。 */
   z.object({ type: z.literal('newSession'), payload: empty }),
   /** 打开会话：已经在某个标签里时切换过去，否则在新标签里打开。 */
@@ -636,9 +668,20 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('restartRuntime'), payload: empty }),
   z.object({ type: z.literal('showLogs'), payload: empty }),
   z.object({ type: z.literal('openWebUI'), payload: empty }),
-  /** allowAlways：底层提供「始终允许」时才有（ACP 代理的 allow_always 选项）。 */
-  z.object({ type: z.literal('respondApproval'), ...commandMeta, payload: z.object({ id: z.string().min(1), decision: z.enum(['allow', 'allowAlways', 'reject']) }) }),
-  z.object({ type: z.literal('previewApproval'), payload: z.object({ id: z.string().min(1) }) }),
+  /** allowAlways：底层提供「始终允许」时才有（ACP 代理的 allow_always 选项）；backendId 可用于从总览跨底层回复。 */
+  z.object({
+    type: z.literal('respondApproval'),
+    ...commandMeta,
+    payload: z.object({
+      id: z.string().min(1),
+      decision: z.enum(['allow', 'allowAlways', 'reject']),
+      backendId: z.string().min(1).max(100).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('previewApproval'),
+    payload: z.object({ id: z.string().min(1), backendId: z.string().min(1).max(100).optional() }),
+  }),
   z.object({
     type: z.literal('answerQuestion'),
     ...commandMeta,
@@ -646,8 +689,9 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       z.object({
         id: z.string().min(1),
         answers: z.array(z.object({ id: z.string(), selected: z.array(z.string()), custom: z.string().max(20_000).optional() })),
+        backendId: z.string().min(1).max(100).optional(),
       }),
-      z.object({ id: z.string().min(1), cancelled: z.literal(true) }),
+      z.object({ id: z.string().min(1), cancelled: z.literal(true), backendId: z.string().min(1).max(100).optional() }),
     ]),
   }),
   /** `token` 由 Webview 生成，Host 打开（或放弃）后用 `diffOpened` 回传，Webview 据此结束加载状态。 */
@@ -711,8 +755,15 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   }),
   /** 在面板内读取并预览 Markdown 文件。 */
   z.object({ type: z.literal('previewMarkdown'), payload: z.object({ path: z.string().min(1).max(4_096) }) }),
-  /** 在插件内置查看器中只读查看工作区文件（不联动宿主 IDE 编辑器，便于独立客户端复用）。 */
-  z.object({ type: z.literal('previewFile'), payload: z.object({ path: z.string().min(1).max(4_096) }) }),
+  /** 在插件内置查看器中查看或轻编辑工作区文件（支持定位行号与 SVG 源码切换）。 */
+  z.object({
+    type: z.literal('previewFile'),
+    payload: z.object({
+      path: z.string().min(1).max(4_096),
+      startLine: z.number().int().positive().max(1_000_000).optional(),
+      asText: z.boolean().optional(),
+    }),
+  }),
   /** 右侧「文件」面板：按目录懒加载列出工作区子项，或在工作区内递归搜索文件/目录。 */
   z.object({
     type: z.literal('listWorkspaceFiles'),
@@ -720,6 +771,15 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       requestId: z.number().int(),
       dirPath: z.string().max(4_096).optional(),
       query: z.string().max(1_000).optional(),
+      showHidden: z.boolean().optional(),
+    }),
+  }),
+  /** 右侧「文件」面板：在工作区内按文件内容搜索匹配行（优先 `git grep`，非 Git 仓库自动回退纯 Node 扫描）。 */
+  z.object({
+    type: z.literal('searchWorkspaceContent'),
+    payload: z.object({
+      requestId: z.number().int(),
+      query: z.string().min(1).max(1_000),
     }),
   }),
   /** 设置页里的通用偏好、定时权限、系统通知与诊断高级设置：写入 VS Code 设置。 */
@@ -881,14 +941,21 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       backendId: z.string().min(1).max(100),
       projectPath: z.string().min(1).max(4_096).optional(),
       enabled: z.boolean().optional(),
+      scope: scheduleScopeSchema.optional(),
+      permissionPreset: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+      timeLimitMinutes: z.number().int().min(5).max(720).optional(),
     }),
   }),
   z.object({ type: z.literal('toggleSchedule'), payload: z.object({ id: z.string().min(1).max(100), enabled: z.boolean() }) }),
   z.object({ type: z.literal('deleteSchedule'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({ type: z.literal('runScheduleNow'), ...commandMeta, payload: z.object({ id: z.string().min(1).max(100) }) }),
+  z.object({ type: z.literal('cancelScheduleRun'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({
     type: z.literal('markScheduleRunRead'),
-    payload: z.object({ ruleId: z.string().min(1).max(100), runId: z.string().min(1).max(100) }),
+    payload: z.object({
+      ruleId: z.string().min(1).max(100).optional(),
+      runId: z.string().min(1).max(100).optional(),
+    }),
   }),
   /** 智能体模块：新增或编辑智能体预设、直接开启会话或委派任务。 */
   z.object({
@@ -1596,6 +1663,27 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     }),
   }),
   z.object({
+    type: z.literal('createLocalFile'),
+    payload: z.object({
+      dirPath: z.string().max(4_096).optional(),
+      name: z.string().min(1).max(256),
+    }),
+  }),
+  z.object({
+    type: z.literal('renameLocalFile'),
+    payload: z.object({
+      oldPath: z.string().min(1).max(4_096),
+      newPath: z.string().min(1).max(4_096),
+    }),
+  }),
+  z.object({
+    type: z.literal('openLocalFileInEditor'),
+    payload: z.object({
+      path: z.string().min(1).max(4_096),
+      startLine: z.number().int().positive().max(1_000_000).optional(),
+    }),
+  }),
+  z.object({
     type: z.literal('uploadLocalFiles'),
     payload: z.object({
       dirPath: z.string().max(4_096).optional(),
@@ -1664,13 +1752,13 @@ export type HostToWebview =
   | { readonly type: 'connection'; readonly payload: ConnectionState }
   | { readonly type: 'sessions'; readonly payload: readonly SessionListItem[] }
   | { readonly type: 'tabs'; readonly payload: TabsState }
-  | { readonly type: 'session'; readonly payload: SessionHeader }
+  | { readonly type: 'session'; readonly payload: SessionHeader; readonly sessionKey?: string; readonly backendId?: string }
   | { readonly type: 'items'; readonly payload: ItemsPatch }
-  | { readonly type: 'models'; readonly payload: ModelState }
-  | { readonly type: 'interactions'; readonly payload: readonly PendingInteraction[] }
-  | { readonly type: 'permissions'; readonly payload: PermissionState }
-  | { readonly type: 'workspace'; readonly payload: WorkspaceState }
-  | { readonly type: 'context'; readonly payload: ContextState }
+  | { readonly type: 'models'; readonly payload: ModelState; readonly sessionKey?: string; readonly backendId?: string }
+  | { readonly type: 'interactions'; readonly payload: readonly PendingInteraction[]; readonly sessionKey?: string; readonly backendId?: string }
+  | { readonly type: 'permissions'; readonly payload: PermissionState; readonly sessionKey?: string; readonly backendId?: string }
+  | { readonly type: 'workspace'; readonly payload: WorkspaceState; readonly sessionKey?: string; readonly backendId?: string }
+  | { readonly type: 'context'; readonly payload: ContextState; readonly sessionKey?: string; readonly backendId?: string }
   | { readonly type: 'locale'; readonly payload: Locale }
   | { readonly type: 'appearance'; readonly payload: AppearanceState }
   | { readonly type: 'preferences'; readonly payload: PreferencesState }
@@ -1710,9 +1798,11 @@ export type HostToWebview =
       readonly type: 'remoteFileActionDone';
       readonly payload: {
         readonly storageId: string;
-        readonly action: 'upload' | 'download' | 'delete' | 'mkdir' | 'test';
+        readonly action: 'upload' | 'download' | 'delete' | 'mkdir' | 'test' | 'create' | 'rename';
         readonly ok: boolean;
         readonly message?: string;
+        readonly path?: string;
+        readonly oldPath?: string;
         readonly download?: {
           readonly name: string;
           readonly mimeType?: string;
@@ -1735,8 +1825,10 @@ export type HostToWebview =
   | { readonly type: 'commands'; readonly payload: readonly CommandView[] }
   | { readonly type: 'fileCandidates'; readonly payload: { readonly requestId: number; readonly items: readonly FileCandidate[] } }
   | { readonly type: 'workspaceFilesListed'; readonly payload: WorkspaceFilesResult }
+  | { readonly type: 'workspaceContentSearched'; readonly payload: WorkspaceContentSearchResult }
+  | { readonly type: 'workspaceFilesChanged'; readonly payload: { readonly dirs?: readonly string[]; readonly timestamp: number } }
   | { readonly type: 'toast'; readonly payload: { readonly level: 'info' | 'error'; readonly text: string } }
-  | { readonly type: 'attachImages'; readonly payload: { readonly images: readonly PromptImage[] } }
+  | { readonly type: 'attachImages'; readonly payload: { readonly images: readonly PromptImage[]; readonly tabKey?: string } }
   | { readonly type: 'taskFilesPicked'; readonly payload: { readonly paths: readonly string[] } }
   | {
       readonly type: 'backendModelsFetched';
@@ -1748,9 +1840,18 @@ export type HostToWebview =
       };
     }
   /** 消息没能发出去（没连上、建不了会话…）：输入框发送时已经清空，把文字放回去。 */
-  | { readonly type: 'restoreDraft'; readonly payload: { readonly text: string } }
+  | { readonly type: 'restoreDraft'; readonly payload: { readonly text: string; readonly tabKey?: string } }
   | { readonly type: 'focusComposer'; readonly payload: Record<string, never> }
-  | { readonly type: 'fileSaved'; readonly payload: { readonly path: string; readonly ok: boolean; readonly error?: string } }
+  | {
+      readonly type: 'fileSaved';
+      readonly payload: {
+        readonly path: string;
+        readonly ok: boolean;
+        readonly error?: string;
+        readonly version?: string;
+        readonly conflict?: boolean;
+      };
+    }
   | {
       readonly type: 'sourceControlDraftGenerated';
       readonly payload: {
@@ -1859,9 +1960,20 @@ export type HostToWebview =
         readonly error?: string;
       };
     }
+  | {
+      readonly type: 'browserFindInPageResult';
+      readonly payload: {
+        readonly query: string;
+        readonly activeIndex: number;
+        readonly total: number;
+      };
+    }
   | { readonly type: 'skillMarketDetail'; readonly payload: SkillMarketDetail }
   | { readonly type: 'mcpMarketDetail'; readonly payload: McpMarketDetail }
-  | { readonly type: 'sessionCheckpoints'; readonly payload: { readonly sessionId: string; readonly turns: readonly number[] } }
+  | {
+      readonly type: 'sessionCheckpoints';
+      readonly payload: { readonly sessionId: string; readonly turns: readonly number[]; readonly backendId?: string };
+    }
   | { readonly type: 'paneUpdate'; readonly payload: PaneSessionSnapshot };
 
 /**

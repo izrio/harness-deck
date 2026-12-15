@@ -328,7 +328,11 @@ describe('ChatController', () => {
       expect(await request.outcome).toEqual({ kind: 'result', value: 'allowed-once' });
       await flush();
       expect(controller.snapshot().interactions).toEqual([]);
-      expect(posted.filter((m) => m.type === 'interactions').at(-1)).toEqual({ type: 'interactions', payload: [] });
+      expect(posted.filter((m) => m.type === 'interactions').at(-1)).toEqual({
+        type: 'interactions',
+        payload: [],
+        sessionKey: 's1',
+      });
     });
 
     it('审批：要修改的文件有未保存内容时不能允许，可以拒绝', async () => {

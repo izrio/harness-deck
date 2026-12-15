@@ -36,12 +36,21 @@ import {
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 
+export interface CodeMirrorSelection {
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly text: string;
+}
+
 export interface CodeMirrorEditorProps {
   readonly value: string;
   readonly language?: string;
   readonly readOnly?: boolean;
+  readonly startLine?: number;
   readonly onChange?: (next: string) => void;
   readonly onSave?: (value: string) => void;
+  readonly onSelectionChange?: (selection: CodeMirrorSelection | null) => void;
+  readonly onQuoteSelection?: () => void;
   readonly searchSignal?: number;
 }
 
@@ -180,30 +189,47 @@ export default function CodeMirrorEditor({
   value,
   language,
   readOnly = false,
+  startLine,
   onChange,
   onSave,
+  onSelectionChange,
+  onQuoteSelection,
   searchSignal,
 }: CodeMirrorEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  const onQuoteSelectionRef = useRef(onQuoteSelection);
   const readOnlyComp = useRef(new Compartment());
   const langComp = useRef(new Compartment());
 
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
+  onSelectionChangeRef.current = onSelectionChange;
+  onQuoteSelectionRef.current = onQuoteSelection;
 
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
 
-    const saveKeymap = keymap.of([
+    const customKeymap = keymap.of([
       {
         key: 'Mod-s',
         run: (view) => {
           onSaveRef.current?.(view.state.doc.toString());
           return true;
+        },
+      },
+      {
+        key: 'Mod-l',
+        run: () => {
+          if (onQuoteSelectionRef.current) {
+            onQuoteSelectionRef.current();
+            return true;
+          }
+          return false;
         },
       },
     ]);
@@ -226,11 +252,27 @@ export default function CodeMirrorEditor({
         syntaxHighlighting(THEME_HIGHLIGHT, { fallback: true }),
         langComp.current.of(languageExtension(language)),
         readOnlyComp.current.of(EditorState.readOnly.of(readOnly)),
-        saveKeymap,
+        customKeymap,
         keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap, ...searchKeymap, indentWithTab]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             onChangeRef.current?.(update.state.doc.toString());
+          }
+          if (update.selectionSet || update.docChanged) {
+            const main = update.state.selection.main;
+            if (main.empty) {
+              onSelectionChangeRef.current?.(null);
+            } else {
+              const fromLine = update.state.doc.lineAt(main.from).number;
+              const toPos = main.to > main.from ? main.to - 1 : main.to;
+              const toLine = update.state.doc.lineAt(toPos).number;
+              const text = update.state.sliceDoc(main.from, main.to);
+              onSelectionChangeRef.current?.({
+                startLine: fromLine,
+                endLine: Math.max(fromLine, toLine),
+                text,
+              });
+            }
           }
         }),
       ],
@@ -242,6 +284,7 @@ export default function CodeMirrorEditor({
     return () => {
       view.destroy();
       viewRef.current = null;
+      onSelectionChangeRef.current?.(null);
     };
   }, []);
 
@@ -254,6 +297,18 @@ export default function CodeMirrorEditor({
       });
     }
   }, [value]);
+
+  useEffect(() => {
+    if (!startLine || startLine < 1) return;
+    const view = viewRef.current;
+    if (!view) return;
+    const clampedLine = Math.min(startLine, view.state.doc.lines);
+    const lineInfo = view.state.doc.line(clampedLine);
+    view.dispatch({
+      selection: { anchor: lineInfo.from, head: lineInfo.to },
+      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+    });
+  }, [startLine]);
 
   useEffect(() => {
     const view = viewRef.current;

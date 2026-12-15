@@ -54,6 +54,7 @@ import {
   type TemplateName,
 } from '../vm/context.ts';
 import { reverseToolDiffs } from '../vm/diffs.ts';
+import { nextGlobalDraftId } from '../vm/draftId.ts';
 import { EditorContext, type GatherOptions } from '../vm/EditorContext.ts';
 import { displayPath } from '../vm/paths.ts';
 import { attachPickedPaths } from '../vm/pickedFiles.ts';
@@ -176,7 +177,6 @@ export class ClaudeController implements ChatBackendController {
   private stored: StoredSession[];
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private queueCounter = 0;
-  private draftCounter = 0;
   private selectedModel: ClaudePreferredModel | undefined;
   private readonly sessionModels = new Map<string, ClaudePreferredModel>();
   private readonly sessionModes = new Map<string, string>();
@@ -372,7 +372,7 @@ export class ClaudeController implements ChatBackendController {
       return undefined;
     }
     this.tabs.openNew();
-    const pendingKey = `pending:${++this.draftCounter}`;
+    const pendingKey = nextGlobalDraftId();
     this.activeId = pendingKey;
     this.tabs.setCurrentSession(pendingKey);
     const projection = this.projectionFor(pendingKey);
@@ -582,7 +582,8 @@ export class ClaudeController implements ChatBackendController {
     if (!title?.trim()) return;
     const trimmed = title.trim();
     this.remember(sessionId, trimmed, true);
-    const filePath = await findClaudeSessionFile(sessionId, this.workspacePath, this.options.claudeConfigDir?.());
+    const targetCwd = this.sessionCwds.get(sessionId) ?? this.workspacePath;
+    const filePath = await findClaudeSessionFile(sessionId, targetCwd, this.options.claudeConfigDir?.(sessionId));
     if (filePath) {
       const record = JSON.stringify({ type: 'custom-title', sessionId, customTitle: trimmed });
       await appendFile(filePath, `${record}\n`, 'utf8').catch(() => undefined);
@@ -635,7 +636,7 @@ export class ClaudeController implements ChatBackendController {
         this.options.selectFolder?.();
         return;
       case 'interrupt':
-        await this.interrupt();
+        await this.interrupt(message.payload.sessionId);
         return;
       case 'newSession':
         this.tabs.openNew();
@@ -897,6 +898,7 @@ export class ClaudeController implements ChatBackendController {
     // bypassPermissions 通过客户端拦截器立即放行所有 can_use_tool 请求，避免 root 环境下 CLI 拒绝 --permission-mode bypassPermissions
     const cliMode = mode === 'bypassPermissions' ? 'default' : mode;
     const spawnProviderSig = this.boundProviderSig(currentKey);
+    const pinnedCwd = this.sessionCwds.get(currentKey) ?? this.workspacePath;
 
     const link = await this.spawner({
       sessionId: currentKey,
@@ -904,7 +906,7 @@ export class ClaudeController implements ChatBackendController {
       ...(chosenModel ? { model: chosenModel } : {}),
       ...(chosenEffort ? { effort: chosenEffort } : {}),
       ...(cliMode ? { permissionMode: cliMode } : {}),
-      cwd: this.workspacePath,
+      cwd: pinnedCwd,
       onEvent: (event) => {
         const emittedId =
           typeof event.session_id === 'string' && event.session_id
@@ -981,7 +983,7 @@ export class ClaudeController implements ChatBackendController {
 
     this.links.set(currentKey, link);
     this.linkProviderSigs.set(currentKey, spawnProviderSig);
-    this.sessionCwds.set(currentKey, this.workspacePath);
+    this.sessionCwds.set(currentKey, pinnedCwd);
     return { key: currentKey, link };
   }
 
@@ -1024,7 +1026,7 @@ export class ClaudeController implements ChatBackendController {
     let isResume = Boolean(sessionKey && !sessionKey.startsWith('pending:'));
     if (!sessionKey) {
       const initialModel = this.buildModelState(undefined).current;
-      sessionKey = `pending:${++this.draftCounter}`;
+      sessionKey = nextGlobalDraftId();
       isResume = false;
       this.activeId = sessionKey;
       this.tabs.setCurrentSession(sessionKey);
@@ -1128,8 +1130,8 @@ export class ClaudeController implements ChatBackendController {
     await this.dispatchSend(sessionKey, next.text, next.images, !sessionKey.startsWith('pending:'));
   }
 
-  private async interrupt(): Promise<void> {
-    const sessionKey = this.activeId;
+  private async interrupt(targetSessionId?: string): Promise<void> {
+    const sessionKey = targetSessionId ?? this.activeId;
     if (!sessionKey) return;
     this.interactions.clear(sessionKey);
     const link = this.links.get(sessionKey);

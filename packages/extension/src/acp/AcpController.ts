@@ -689,7 +689,7 @@ export class AcpController implements ChatBackendController {
         this.options.selectFolder?.();
         return;
       case 'interrupt':
-        return this.interrupt();
+        return this.interrupt(message.payload.sessionId);
       case 'newSession':
         this.tabs.openNew();
         return;
@@ -1281,8 +1281,8 @@ export class AcpController implements ChatBackendController {
     else if (this.options.singleSession && this.link && this.activeId === undefined && this.draftId === undefined) void this.ensureDraft();
   }
 
-  private async interrupt(): Promise<void> {
-    const sessionId = this.currentId();
+  private async interrupt(targetSessionId?: string): Promise<void> {
+    const sessionId = targetSessionId ?? this.currentId();
     if (!sessionId || !this.link) return;
     this.cancelPermissions(sessionId);
     this.link.notify('session/cancel', { sessionId });

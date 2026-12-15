@@ -296,7 +296,7 @@ export class CodexController implements ChatBackendController {
       return;
     }
 
-    const threadId = typeof obj.threadId === 'string' && obj.threadId ? obj.threadId : this.activeId;
+    const threadId = this.resolveScopedThreadId(typeof obj.threadId === 'string' ? obj.threadId : undefined);
     if (!threadId) return;
 
     const projection = this.projectionFor(threadId);
@@ -310,21 +310,40 @@ export class CodexController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  /**
+   * 强隔离路由解析（fail-closed）：
+   * - 协议带明确 threadId 时优先使用；
+   * - 协议未带 threadId 时，仅在运行中线程唯一（或总投影数 ≤ 1）时回退，多会话并行时拒绝串路由到可变 activeId。
+   */
+  private resolveScopedThreadId(explicitId: string | undefined): string | undefined {
+    const clean = explicitId?.trim();
+    if (clean) return clean;
+    const runningIds: string[] = [];
+    for (const [id, proj] of this.projections) {
+      if (proj.running) runningIds.push(id);
+    }
+    if (runningIds.length === 1) return runningIds[0];
+    if (runningIds.length > 1) return undefined;
+    if (this.projections.size <= 1) return this.activeId;
+    return undefined;
+  }
+
   async onAgentRequest(method: string, params: unknown, requestId: CodexRequestId): Promise<unknown> {
+    const fallbackThreadId = this.resolveScopedThreadId(undefined);
     if (method === 'item/commandExecution/requestApproval') {
-      return this.interactions.requestCommandApproval(params, requestId, this.activeId);
+      return this.interactions.requestCommandApproval(params, requestId, fallbackThreadId);
     }
     if (method === 'item/fileChange/requestApproval') {
-      return this.interactions.requestFileChangeApproval(params, requestId, this.activeId);
+      return this.interactions.requestFileChangeApproval(params, requestId, fallbackThreadId);
     }
     if (method === 'item/permissions/requestApproval') {
-      return this.interactions.requestPermissionsApproval(params, requestId, this.activeId);
+      return this.interactions.requestPermissionsApproval(params, requestId, fallbackThreadId);
     }
     if (method === 'item/tool/requestUserInput') {
-      return this.interactions.requestUserInput(params, requestId, this.activeId);
+      return this.interactions.requestUserInput(params, requestId, fallbackThreadId);
     }
     if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-      return this.interactions.requestLegacyApproval(method, params, requestId, this.activeId);
+      return this.interactions.requestLegacyApproval(method, params, requestId, fallbackThreadId);
     }
     if (method === 'mcpServer/elicitation/request') {
       return { action: 'cancel' };
@@ -631,7 +650,7 @@ export class CodexController implements ChatBackendController {
         this.options.selectFolder?.();
         return;
       case 'interrupt':
-        await this.interrupt();
+        await this.interrupt(message.payload.sessionId);
         return;
       case 'newSession':
         this.tabs.openNew();
@@ -965,10 +984,13 @@ export class CodexController implements ChatBackendController {
       this.persistSessionModels();
     }
 
+    const pinnedCwd = this.sessionCwds.get(threadId) ?? this.workspacePath;
+    if (!this.sessionCwds.has(threadId)) this.sessionCwds.set(threadId, pinnedCwd);
+
     const params: Record<string, unknown> = {
       threadId,
       input,
-      cwd: this.workspacePath,
+      cwd: pinnedCwd,
       approvalPolicy: modeCfg.approvalPolicy,
       sandboxPolicy: modeCfg.sandboxPolicy,
       ...(selected?.model ? { model: selected.model } : {}),
@@ -997,8 +1019,8 @@ export class CodexController implements ChatBackendController {
     await this.dispatchSend(link, threadId, next.text, next.images);
   }
 
-  private async interrupt(): Promise<void> {
-    const threadId = this.activeId;
+  private async interrupt(targetThreadId?: string): Promise<void> {
+    const threadId = targetThreadId ?? this.activeId;
     if (!threadId || !this.link) return;
     this.interactions.clear(threadId);
     const projection = this.projections.get(threadId);

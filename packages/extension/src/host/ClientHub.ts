@@ -25,6 +25,7 @@ export interface ClientHubOptions {
 export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = new Set([
   'fileCandidates',
   'workspaceFilesListed',
+  'workspaceContentSearched',
   'markdownPreview',
   'diffContent',
   'diffOpened',

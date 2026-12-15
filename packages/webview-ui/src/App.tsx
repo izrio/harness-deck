@@ -54,6 +54,7 @@ import { Thread } from './components/Thread.tsx';
 import { Toasts } from './components/Toasts.tsx';
 import { AgentsView } from './components/workbench/AgentsView.tsx';
 import { OverviewView } from './components/workbench/OverviewView.tsx';
+import { SchedulesView } from './components/workbench/SchedulesView.tsx';
 import { SessionsView } from './components/workbench/SessionsView.tsx';
 import { TasksView } from './components/workbench/TasksView.tsx';
 import { WorkbenchRightPanel } from './components/workbench/WorkbenchRightPanel.tsx';
@@ -87,7 +88,10 @@ export function App() {
   const clientScope = useView((s) => s.clientScope);
   const settingsOpen = useView((s) => s.settingsOpen);
   const hasPreview = useView((s) => s.markdownPreview !== undefined);
-  const hasDiff = useView((s) => s.diffContent !== undefined);
+  // 文件查看统一收敛到右侧「文件」模块内展示，不再覆盖主会话区；主区域 DiffViewerModal 仅承接 Git Diff 对比
+  const hasDiff = useView(
+    (s) => s.diffContent !== undefined && (s.diffContent.kind === 'pair' || s.diffContent.kind === 'unified'),
+  );
   const activeModule = useView((s) => s.activeModule);
   const empty = useView((s) => s.items.length === 0 && s.interactions.length === 0 && !s.session.running && !s.session.hasOlder);
   const failure = useView((s) => (s.session.sync === 'failed' ? s.session.failure : undefined));
@@ -317,6 +321,16 @@ export function App() {
               className="flex min-h-0 flex-1 flex-col overflow-hidden"
             >
               <OverviewView />
+            </div>
+          ) : null}
+          {!settingsOpen && !viewerOpen && activeModule === 'schedules' ? (
+            <div
+              id="workbench-panel-schedules"
+              role="tabpanel"
+              aria-labelledby="workbench-tab-schedules"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <SchedulesView />
             </div>
           ) : null}
           {!settingsOpen && !viewerOpen && activeModule === 'agents' ? (

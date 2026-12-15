@@ -11,6 +11,7 @@ import { CodexConnection, CodexTimeoutError } from '../codex/connection.ts';
 import { CodexController, type CodexPreferredModel } from '../codex/CodexController.ts';
 import { locateCodex } from '../codex/locate.ts';
 import { t } from '../i18n.ts';
+import type { PreparedBackendLaunch } from '../extensions/mcpService.ts';
 import { prepareCodexProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { verifyExecutableFile } from '../runtime/locate.ts';
 import { commandSpecForProfile } from './envCache.ts';
@@ -34,6 +35,17 @@ export function createCodexBackend(
   let status: RuntimeStatus = { kind: 'idle' };
   let connection: CodexConnection | undefined;
   let generation = 0;
+  const pendingCleanups = new Set<() => Promise<void>>();
+  const trackCleanup = (cleanup?: () => Promise<void>): (() => Promise<void>) | undefined => {
+    if (!cleanup) return undefined;
+    pendingCleanups.add(cleanup);
+    return cleanup;
+  };
+  const releaseCleanup = async (cleanup?: () => Promise<void>): Promise<void> => {
+    if (!cleanup) return;
+    pendingCleanups.delete(cleanup);
+    await cleanup().catch(() => undefined);
+  };
 
   const common = host.controllerOptions();
   const controller = new CodexController({
@@ -131,14 +143,15 @@ export function createCodexBackend(
     const boundProvider = host.boundProvider?.(profile.id);
     if (boundProvider && host.ensureProviderProxy) {
       try {
-        const proxy = await host.ensureProviderProxy();
+        const proxyScope = buildProviderProxyScope(profile.id);
+        const proxy = await host.ensureProviderProxy(proxyScope);
         if (current !== generation) return;
         const adapted = prepareCodexProviderRuntime({
           provider: boundProvider,
           proxyOrigin: proxy.origin,
           proxyToken: proxy.token,
           baseEnv,
-          proxyScope: buildProviderProxyScope(profile.id),
+          proxyScope,
         });
         if (adapted) {
           launchEnv = adapted.env;
@@ -165,10 +178,15 @@ export function createCodexBackend(
       }
     }
 
+    let launchCleanup: (() => Promise<void>) | undefined;
     if (host.prepareBackendLaunch) {
       try {
-        const prepared = await host.prepareBackendLaunch(profile);
-        if (current !== generation) return;
+        const prepared: PreparedBackendLaunch = await host.prepareBackendLaunch(profile);
+        launchCleanup = trackCleanup(prepared.cleanup);
+        if (current !== generation) {
+          await releaseCleanup(launchCleanup);
+          return;
+        }
         if (prepared.extraArgs.length > 0) {
           extraArgs = [...extraArgs, ...prepared.extraArgs];
         }
@@ -195,6 +213,7 @@ export function createCodexBackend(
       onNotification: (method, params) => controller.onNotification(method, params),
       onRequest: (method, params, requestId) => controller.onAgentRequest(method, params, requestId),
       onExit: (code, signal, stderr) => {
+        void releaseCleanup(launchCleanup);
         if (current !== generation) return;
         host.log(`Codex 退出（${signal ?? code}）`);
         connection = undefined;
@@ -211,10 +230,14 @@ export function createCodexBackend(
       await conn.start();
       host.log(`已启动 Codex：${executablePath} ${spawnArgs.join(' ')}`);
       await conn.initialize(host.extensionVersion, STARTUP_PROBE_TIMEOUT_MS);
-      if (current !== generation) return;
+      if (current !== generation) {
+        await releaseCleanup(launchCleanup);
+        return;
+      }
       setStatus({ kind: 'connected', version, newerThanTested: false });
       controller.setLink(conn);
     } catch (error) {
+      await releaseCleanup(launchCleanup);
       if (current !== generation) return;
       const message =
         error instanceof CodexTimeoutError
@@ -235,6 +258,7 @@ export function createCodexBackend(
     connection = undefined;
     controller.setLink(undefined);
     await conn?.dispose();
+    await Promise.all([...pendingCleanups].map((cleanup) => releaseCleanup(cleanup)));
   };
 
   const restart = async (): Promise<void> => {

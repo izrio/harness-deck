@@ -306,12 +306,16 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
 
     // 左侧不再显示「改动」菜单
     expect(screen.queryByTestId('workbench-tab-changes')).toBeNull();
-    // 默认收起右侧面板，点击顶栏按钮展开
+    // 默认收起右侧面板，点击顶栏按钮展开，首次进入空白启动页（不预打开任何标签）
     expect(screen.queryByTestId('workbench-right-panel')).toBeNull();
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
     expect(screen.getByTestId('workbench-right-panel')).toBeTruthy();
+    expect(screen.getByTestId('right-panel-empty-launcher')).toBeTruthy();
+    expect(screen.queryByTestId('right-panel-files')).toBeNull();
+    expect(posted.some((m) => (m as { type?: string }).type === 'listWorkspaceFiles')).toBe(false);
 
-    // 默认进入「文件」标签页并按目录懒加载请求工作区根目录
+    // 从启动页主动打开「文件」标签页后，按目录懒加载请求工作区根目录
+    fireEvent.click(screen.getByTestId('right-panel-launch-files'));
     expect(screen.getByTestId('right-panel-files')).toBeTruthy();
     const rootListMsg = posted.find((m) => (m as { type?: string }).type === 'listWorkspaceFiles') as
       | { type: 'listWorkspaceFiles'; payload: { requestId: number; dirPath?: string; query?: string } }
@@ -367,7 +371,7 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(posted).toContainEqual({ type: 'previewFile', payload: { path: 'src/a.ts' } });
     expect(posted.some((m) => (m as { type?: string }).type === 'openFile')).toBe(false);
 
-    // 宿主返回 diffContent 后在插件内置查看器中展示，且桌面右侧面板保持可见便于连续切换文件
+    // 宿主返回 diffContent（kind: 'file'）后直接在右侧文件模块内展示，不再覆盖会话主区域
     host({
       type: 'diffContent',
       payload: {
@@ -379,13 +383,18 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
         readonly: true,
       },
     });
-    expect(screen.getByTestId('diff-viewer-modal')).toBeTruthy();
-    expect(screen.getByTestId('workbench-right-panel')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('diff-viewer-close'));
     expect(screen.queryByTestId('diff-viewer-modal')).toBeNull();
+    expect(screen.getByTestId('workbench-right-panel')).toBeTruthy();
+    expect(screen.getByTestId('files-workspace-stage')).toBeTruthy();
+    expect(screen.getByTestId('file-viewer-tabbar')).toBeTruthy();
+    expect(screen.getByTestId('diff-file-preview')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('file-viewer-close-src/a.ts'));
+    expect(screen.queryByTestId('files-workspace-stage')).toBeNull();
 
-    // 切换到「Git」标签页展示 IDEA 风格分支、工具栏与变更列表
-    fireEvent.click(screen.getByTestId('right-panel-tab-git'));
+    // 通过顶栏「+」菜单打开「Git」标签页展示 IDEA 风格分支、工具栏与变更列表
+    fireEvent.click(screen.getByTestId('right-panel-add-tab'));
+    fireEvent.click(screen.getByTestId('right-panel-add-option-git'));
+    expect(screen.getByTestId('right-panel-tab-git')).toBeTruthy();
     const view = screen.getByTestId('workbench-changes');
     expect(view.textContent).toContain('feature/changes');
     expect(screen.getByTestId('changes-file-src/a.ts')).toBeTruthy();
@@ -524,19 +533,28 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(posted).toContainEqual({ type: 'newWorktreeSession', payload: {} });
   });
 
-  it('总览模块：默认展示等我、待办、在跑、接下来、未读五大区块，支持标为已读并保留会话草稿', () => {
+  it('总览模块：Kettu 风格三栏收件箱，展示等你/消息、运行中抽屉、任务上下文与已处理回看，并保留会话草稿', () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
     expect(screen.getByTestId('workbench-overview')).toBeTruthy();
     expect(screen.getByTestId('overview-block-waiting').textContent).toContain('重构支付网关模块');
+    expect(screen.getByTestId('overview-block-unread').textContent).toContain('类型检查与 42 个测试全部通过');
     expect(screen.getByTestId('overview-block-todos').textContent).toContain('补充 E2E 用例');
+
+    // 打开底部「正在运行」上弹抽屉，可查看运行中任务与即将触发的定时计划
+    fireEvent.click(screen.getByTestId('overview-running-now-trigger'));
     expect(screen.getByTestId('overview-block-running').textContent).toContain('性能优化分析');
     expect(screen.getByTestId('overview-block-upcoming').textContent).toContain('每日晨间代码体检');
-    expect(screen.getByTestId('overview-block-unread').textContent).toContain('类型检查与 42 个测试全部通过');
+    fireEvent.click(screen.getByTestId('overview-running-now-trigger'));
 
     fireEvent.click(screen.getByTestId('overview-mark-all-read'));
     expect(posted).toContainEqual({ type: 'markUnreadRead', payload: { all: true } });
+
+    // 标为已读后条目进入「已处理」标签页
+    fireEvent.click(screen.getByTestId('overview-tab-done'));
+    expect(screen.getByTestId('overview-done-list')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('overview-tab-open'));
 
     // 切到会话模块写草稿，再切回总览，再回会话，草稿始终保留
     fireEvent.click(screen.getByTestId('workbench-tab-sessions'));
@@ -550,18 +568,18 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('跨模块保留的草稿');
   });
 
-  it('已移除独立定时菜单和模块，总览点击定时或排队条目统一跳转任务模块', () => {
+  it('恢复独立定时任务菜单和模块，总览点击定时条目直接跳转定时任务详情', () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
-    expect(screen.queryByTestId('workbench-tab-schedules')).toBeNull();
-    expect(screen.queryByTestId('workbench-schedules')).toBeNull();
+    expect(screen.getByTestId('workbench-tab-schedules')).toBeTruthy();
 
-    // 总览「接下来」区块点击后进入任务模块
+    // 总览底部「正在运行」浮层中点击即将触发的定时条目，直接跳转定时任务模块
+    fireEvent.click(screen.getByTestId('overview-running-now-trigger'));
     const upcomingBtn = screen.getByTestId('overview-block-upcoming').querySelector('button') as HTMLElement;
     expect(upcomingBtn).toBeTruthy();
     fireEvent.click(upcomingBtn);
-    expect(screen.getByTestId('workbench-tasks')).toBeTruthy();
+    expect(screen.getByTestId('schedules-editor')).toBeTruthy();
   });
 
   it('智能体模块：保存专长、指令、模型与工具配置，支持直接开始会话或接受委派', () => {
@@ -798,7 +816,7 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(posted).toContainEqual({ type: 'updateTaskStatus', payload: { id: 'task-r1', status: 'done' } });
   });
 
-  it('会话模块：会话大菜单带展开收起图标且支持点击整行展开收起，双行展示项目/分支与右侧模型图标', async () => {
+  it('会话模块：Kettu 风格按项目文件夹分组、单行展示左侧模型图标与右侧三态指示器，支持折叠聚合与项目内新建', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
@@ -812,25 +830,41 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(screen.queryByTestId('grouped-session-s1')).toBeNull();
     expect(screen.queryByTestId('grouped-session-s2')).toBeNull();
 
-    // 搜索时自动展开命中项；清除搜索后恢复原收起态
+    // 搜索时自动展开命中项目与会话；清除搜索后恢复原收起态
     const sidebar = screen.getByTestId('project-sessions-sidebar');
     fireEvent.click(screen.getByTestId('sidebar-search-toggle'));
     const searchInput = sidebar.querySelector('input[aria-label="搜索会话"]') as HTMLInputElement;
     expect(searchInput).toBeTruthy();
     fireEvent.change(searchInput, { target: { value: 'Claude' } });
     expect(screen.queryByTestId('grouped-session-s1')).toBeNull();
+    expect(screen.getByTestId('project-group-beta')).toBeTruthy();
     expect(screen.getByTestId('grouped-session-s2')).toBeTruthy();
     fireEvent.click(sidebar.querySelector('button[aria-label="关闭"]') as HTMLElement);
     expect(screen.queryByTestId('grouped-session-s2')).toBeNull();
 
-    // 点击「会话」整行即可展开会话列表（无需精确点到右侧箭头按钮），不再按项目折叠分组
+    // 点击「会话」整行即可展开 Kettu 风格项目文件夹分组列表（各项目默认展开）
     fireEvent.click(sessionsTab);
     expect(sessionsToggle.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId('sidebar-projects-chevron').getAttribute('class') ?? '').toContain('rotate-90');
-    expect(screen.queryByTestId('project-group-alpha')).toBeNull();
-    expect(screen.queryByTestId('project-group-beta')).toBeNull();
+    expect(screen.getByTestId('project-group-alpha')).toBeTruthy();
+    expect(screen.getByTestId('project-group-beta')).toBeTruthy();
     expect(screen.getByTestId('grouped-session-s1')).toBeTruthy();
     expect(screen.getByTestId('grouped-session-s2')).toBeTruthy();
+
+    // 折叠单个项目文件夹后隐藏其子会话，并在文件夹行尾聚合展示最高优先级状态
+    fireEvent.click(screen.getByTestId('project-group-toggle-alpha'));
+    expect(screen.queryByTestId('grouped-session-s1')).toBeNull();
+    expect(screen.getByTestId('project-status-alpha').getAttribute('data-status')).toBe('running');
+    expect(screen.getByTestId('project-status-alpha').querySelector('[data-variant="Chase"]')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('project-group-toggle-alpha'));
+    expect(screen.getByTestId('grouped-session-s1')).toBeTruthy();
+
+    // 点击项目行悬停「+」按钮可在指定项目下直接新建会话
+    fireEvent.click(screen.getByTestId('project-new-session-beta'));
+    expect(posted).toContainEqual({
+      type: 'startProjectSession',
+      payload: { projectPath: '/repo/beta' },
+    });
 
     // 再次点击「会话」整行可收起，再点击右侧箭头按钮也能重新展开
     fireEvent.click(sessionsTab);
@@ -847,11 +881,9 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
       payload: { projectPath: '/repo/beta', sessionId: 's2', backendId: 'claude' },
     });
 
-    // 第二行左侧展示项目/分支，右侧放模型图标，且不展示具体模型名称
+    // 单行展示左侧模型/底层图标、中间标题与右侧状态指示，不展示冗长模型名称
     const s1Button = screen.getByTestId('grouped-session-s1');
     const s2Button = screen.getByTestId('grouped-session-s2');
-    expect(screen.getByTestId('session-project-branch-s1').textContent).toBe('alpha/main');
-    expect(screen.getByTestId('session-project-branch-s2').textContent).toBe('beta');
     expect(screen.getByTestId('session-model-icon-s1')).toBeTruthy();
     expect(screen.getByTestId('session-model-icon-s2')).toBeTruthy();
     expect(s1Button.textContent).not.toContain('DeepSeek R1');
@@ -921,10 +953,14 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(settingsBtn).toBeTruthy();
     expect(settingsBtn.getAttribute('data-variant')).toBe('ghost');
 
-    // 4. 会话标题前按优先级展示状态标识（待确认 > 运行中 > 未读），空闲不展示多余状态标识
+    // 4. 会话行尾按 Kettu 三态色语义展示（等你橙点 > 运行中九点 > 已完成未读蓝点），空闲不占位
     fireEvent.click(screen.getByTestId('sidebar-projects-toggle'));
-    expect(screen.getByTestId('session-status-s1').getAttribute('data-status')).toBe('running');
-    expect(screen.getByTestId('session-status-s2').getAttribute('data-status')).toBe('unread');
+    const s1Status = screen.getByTestId('session-status-s1');
+    const s2Status = screen.getByTestId('session-status-s2');
+    expect(s1Status.getAttribute('data-status')).toBe('running');
+    expect(s1Status.querySelector('[data-variant="Chase"]')).toBeTruthy();
+    expect(s2Status.getAttribute('data-status')).toBe('unread');
+    expect(s2Status.querySelector('.session-status-dot-unread')).toBeTruthy();
 
     const withAttention = workbenchSnapshot();
     const alphaGroup = withAttention.workbench!.sessionGroups[0]!;
@@ -941,8 +977,10 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
         ],
       },
     });
-    expect(screen.getByTestId('session-status-s1').getAttribute('data-status')).toBe('attention');
-    expect(screen.getByTestId('session-status-s1').getAttribute('aria-label')).toBe('等待确认');
+    const attentionStatus = screen.getByTestId('session-status-s1');
+    expect(attentionStatus.getAttribute('data-status')).toBe('attention');
+    expect(attentionStatus.getAttribute('aria-label')).toBe('等待确认');
+    expect(attentionStatus.querySelector('.session-status-dot-waiting')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('workbench-tab-sessions'));
     const textarea = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement;
@@ -1072,5 +1110,54 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(rightClosing.getAttribute('data-state')).toBe('collapsed');
     expect(rightClosing.style.width).toBe('0px');
     await waitFor(() => expect(screen.queryByTestId('workbench-right-panel')).toBeNull());
+  });
+
+  it('右侧面板首次展开为空白启动页，支持单键快捷打开、加号菜单添加、逐个关闭与加宽/恢复', async () => {
+    render(createElement(App));
+    host({ type: 'snapshot', payload: workbenchSnapshot() });
+
+    fireEvent.click(screen.getByTestId('toggle-right-panel'));
+    const launcher = screen.getByTestId('right-panel-empty-launcher');
+    expect(launcher.textContent).toContain('在侧边面板里打开');
+    expect(screen.getByTestId('right-panel-launch-terminal')).toBeTruthy();
+    expect(screen.getByTestId('right-panel-launch-browser')).toBeTruthy();
+    expect(screen.getByTestId('right-panel-launch-files')).toBeTruthy();
+    expect(screen.getByTestId('right-panel-launch-git')).toBeTruthy();
+    expect(screen.queryByTestId('right-panel-tab-files')).toBeNull();
+
+    // 1. 空白启动页单键按 G 直接打开 Git 标签页
+    fireEvent.keyDown(window, { key: 'g' });
+    expect(screen.getByTestId('right-panel-tab-git')).toBeTruthy();
+    expect(screen.queryByTestId('right-panel-empty-launcher')).toBeNull();
+
+    // 2. 通过顶栏「+」按钮打开「文件」标签页，菜单不展示已打开勾选且支持同类多开
+    fireEvent.click(screen.getByTestId('right-panel-add-tab'));
+    expect(screen.getByTestId('right-panel-add-option-git').querySelectorAll('svg')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('right-panel-add-option-files'));
+    expect(screen.getByTestId('right-panel-tab-git')).toBeTruthy();
+    expect(screen.getByTestId('right-panel-tab-files')).toBeTruthy();
+
+    // 再次通过「+」多开第二个「文件」标签，自动带序号并可独立关闭
+    fireEvent.click(screen.getByTestId('right-panel-add-tab'));
+    fireEvent.click(screen.getByTestId('right-panel-add-option-files'));
+    expect(screen.getByTestId('right-panel-tab-files').textContent).toContain('1');
+    expect(screen.getByTestId('right-panel-tab-files-2').textContent).toContain('2');
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-files-2'));
+    expect(screen.queryByTestId('right-panel-tab-files-2')).toBeNull();
+
+    // 3. 顶栏右上角加宽与恢复宽度切换
+    const panel = screen.getByTestId('workbench-right-panel');
+    const widthBefore = panel.style.width;
+    fireEvent.click(screen.getByTestId('right-panel-expand'));
+    expect(panel.style.width).not.toBe(widthBefore);
+    fireEvent.click(screen.getByTestId('right-panel-expand'));
+    expect(panel.style.width).toBe(widthBefore);
+
+    // 4. 关闭所有打开的标签后自动回到空白启动页
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-files'));
+    expect(screen.queryByTestId('right-panel-tab-files')).toBeNull();
+    expect(screen.getByTestId('right-panel-tab-git')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-git'));
+    expect(screen.getByTestId('right-panel-empty-launcher')).toBeTruthy();
   });
 });

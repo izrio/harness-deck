@@ -24,7 +24,8 @@ describe('App jsdom 冒烟测试', () => {
 
     expect(screen.getByTestId('suggestions')).toBeTruthy();
 
-    expect(screen.queryByTestId('workbench-tab-schedules')).toBeNull();
+    fireEvent.click(screen.getByTestId('workbench-tab-schedules'));
+    expect(screen.getByTestId('schedules-view')).toBeTruthy();
     fireEvent.click(screen.getByTestId('workbench-tab-tasks'));
     expect(screen.getByTestId('workbench-tasks')).toBeTruthy();
   });

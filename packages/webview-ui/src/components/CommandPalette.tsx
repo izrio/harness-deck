@@ -26,6 +26,7 @@ import {
 import type { ThemeMode } from '../theme.ts';
 import { postToHost } from '../vscode.ts';
 import {
+  CalendarIcon,
   FilesIcon,
   GitBranchIcon,
   GlobeIcon,
@@ -126,6 +127,10 @@ export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPal
           <CommandItem onSelect={() => run(() => setActiveModule('overview'))}>
             <LayoutDashboardIcon className="size-3.5" />
             <span>{t('wb.nav.overview')}</span>
+          </CommandItem>
+          <CommandItem onSelect={() => run(() => setActiveModule('schedules'))}>
+            <CalendarIcon className="size-3.5" />
+            <span>{t('wb.nav.schedules')}</span>
           </CommandItem>
           <CommandItem onSelect={() => run(() => setActiveModule('tasks'))}>
             <ListTodoIcon className="size-3.5" />

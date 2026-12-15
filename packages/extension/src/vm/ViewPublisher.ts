@@ -83,7 +83,7 @@ export class ViewPublisher {
     const modelsJson = JSON.stringify(view.models);
     if (modelsJson !== this.sentJson.models) {
       this.sentJson.models = modelsJson;
-      this.post({ type: 'models', payload: view.models });
+      this.post({ type: 'models', payload: view.models, sessionKey: view.sessionKey });
       const current = view.models.current;
       const option = view.models.options.find((o) => o.provider === current?.provider && o.model === current?.model);
       this.onModelChange?.(option?.name ?? current?.model);
@@ -92,24 +92,24 @@ export class ViewPublisher {
     const sessionJson = JSON.stringify(session);
     if (sessionJson !== this.sentJson.session) {
       this.sentJson.session = sessionJson;
-      this.post({ type: 'session', payload: session });
+      this.post({ type: 'session', payload: session, sessionKey: view.sessionKey });
     }
     this.postItems(view.sessionKey, view.items);
     // 卡片放在条目之后推送：Webview 先有条目，再显示末尾的审批
     const interactionsJson = JSON.stringify(view.interactions);
     if (interactionsJson !== this.sentJson.interactions) {
       this.sentJson.interactions = interactionsJson;
-      this.post({ type: 'interactions', payload: view.interactions });
+      this.post({ type: 'interactions', payload: view.interactions, sessionKey: view.sessionKey });
     }
     const permissionsJson = JSON.stringify(view.permissions);
     if (permissionsJson !== this.sentJson.permissions) {
       this.sentJson.permissions = permissionsJson;
-      this.post({ type: 'permissions', payload: view.permissions });
+      this.post({ type: 'permissions', payload: view.permissions, sessionKey: view.sessionKey });
     }
     const contextJson = JSON.stringify(view.context);
     if (contextJson !== this.sentJson.context) {
       this.sentJson.context = contextJson;
-      this.post({ type: 'context', payload: view.context });
+      this.post({ type: 'context', payload: view.context, sessionKey: view.sessionKey });
     }
     const commandsJson = JSON.stringify(view.commands);
     if (commandsJson !== this.sentJson.commands) {
@@ -119,7 +119,7 @@ export class ViewPublisher {
     const workspaceJson = JSON.stringify(view.workspace);
     if (workspaceJson !== this.sentJson.workspace) {
       this.sentJson.workspace = workspaceJson;
-      this.post({ type: 'workspace', payload: view.workspace });
+      this.post({ type: 'workspace', payload: view.workspace, sessionKey: view.sessionKey });
     }
   }
 

@@ -76,8 +76,8 @@ export interface BackendHost {
   ) => Promise<AccountLaunchPatch | undefined>;
   /** 同步解析指定会话对应官方账号的隔离配置目录（未隔离时返回 undefined）。 */
   readonly resolveAccountConfigDir?: (backendId: string, sessionId?: string) => string | undefined;
-  /** 启动或复用本机回环服务商代理，返回代理 origin 与一次性本地令牌。 */
-  readonly ensureProviderProxy?: () => Promise<{ readonly origin: string; readonly token: string }>;
+  /** 启动或复用本机回环服务商代理，返回代理 origin 与一次性（或按作用域隔离的）本地令牌。 */
+  readonly ensureProviderProxy?: (scope?: string) => Promise<{ readonly origin: string; readonly token: string }>;
   /** 是否启用本地协议转换网关（将 OpenAI 兼容接口转换为 Claude Anthropic 协议，默认关闭）。 */
   readonly isProtocolGatewayEnabled?: () => boolean;
   /** 记录某个服务商在指定工具/会话作用域下选中的模型（供代理按工具与会话隔离映射模型）。 */

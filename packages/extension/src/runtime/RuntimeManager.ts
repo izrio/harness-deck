@@ -36,6 +36,8 @@ export interface RuntimeConfig {
   readonly isWsl?: boolean;
   /** 可选覆盖 WSL 宿主机挂载根列表（主要用于测试）。 */
   readonly wslMountRoots?: readonly string[];
+  /** 进程结束/启动失败时清理本次启动独占的临时配置文件。 */
+  readonly cleanup?: () => Promise<void>;
 }
 
 export interface RuntimeEndpoint {
@@ -63,7 +65,11 @@ type Listener<T> = (value: T) => void;
 
 export class RuntimeManager {
   private status: RuntimeStatus = { kind: 'idle' };
-  private current: { endpoint: RuntimeEndpoint; child: ChildProcess } | undefined;
+  private current: {
+    endpoint: RuntimeEndpoint;
+    child: ChildProcess;
+    cleanup?: () => Promise<void>;
+  } | undefined;
   private starting: Promise<RuntimeEndpoint | undefined> | undefined;
   private stopping = false;
   /** 正在进行的启动：stop 时中止，不等它跑完（版本检查最多 15 秒，等待就绪最多 60 秒）。 */
@@ -125,6 +131,7 @@ export class RuntimeManager {
     if (current) {
       this.emitEndpoint(undefined);
       await stopRuntime(current.child);
+      await current.cleanup?.().catch(() => undefined);
     }
     this.setStatus({ kind: 'idle' });
   }
@@ -140,8 +147,17 @@ export class RuntimeManager {
     this.startAbort = abort;
     try {
       const config = await this.options.getConfig();
-      if (abort.signal.aborted) return undefined;
-      return await this.launch(config, abort.signal);
+      let handedOff = false;
+      try {
+        if (abort.signal.aborted) return undefined;
+        const endpoint = await this.launch(config, abort.signal);
+        handedOff = endpoint !== undefined && this.current !== undefined;
+        return endpoint;
+      } finally {
+        if (!handedOff) {
+          await config.cleanup?.().catch(() => undefined);
+        }
+      }
     } finally {
       if (this.startAbort === abort) this.startAbort = undefined;
     }
@@ -251,7 +267,11 @@ export class RuntimeManager {
     }
 
     const endpoint: RuntimeEndpoint = { origin: launched.origin, token: launched.token, version };
-    this.current = { endpoint, child: launched.child };
+    this.current = {
+      endpoint,
+      child: launched.child,
+      ...(config.cleanup ? { cleanup: config.cleanup } : {}),
+    };
     this.clearStableTimer();
     this.stableTimer = setTimeout(() => {
       this.stableTimer = undefined;
@@ -275,9 +295,11 @@ export class RuntimeManager {
 
   private onUnexpectedExit(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
     if (this.current?.child !== child) return;
+    const cleanup = this.current.cleanup;
     this.current = undefined;
     this.clearStableTimer();
     this.emitEndpoint(undefined);
+    void cleanup?.().catch(() => undefined);
     if (this.stopping) return;
     this.consecutiveFailures++;
     const max = this.options.maxRestarts ?? 3;

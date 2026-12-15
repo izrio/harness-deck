@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.29.0
+
+### 中文
+
+- **工作台总览、定时任务与会话列表全面升级**：总览模块重构为三栏收件箱（待处理 / 消息 / 已处理历史 + 任务上下文面板），支持在总览内直接审批、回答提问、审阅计划、处理工作流人工门控与任务验收，提供批量安全授权、稍后处理、运行中抽屉与停止操作；恢复独立「定时任务」模块并支持 5 字段 Cron、权限范围（只读 / 编辑项目 / 编辑并运行命令 + 联网开关）、单次运行限时、手动取消、接下来三次触发预览、运行历史与 6 个开箱模板；会话侧栏改为按项目文件夹分组、单行展示智能体图标与三态状态指示、折叠聚合状态与项目内新建。
+- **文件工作区、内容搜索与行级审阅**：右侧「文件」模块升级为多标签文件阅读 / 编辑舞台，支持目录树懒加载与 `fs.watch` 实时刷新、文件名子序列模糊搜索、`?` / 内容全文搜索（`git grep` 优先，非 Git 回退 Node 扫描）、本轮改动过滤、图片 / SVG 预览与缩放、内联新建 / 重命名 / 删除、乐观并发保存冲突提示与强制覆盖、在 IDE 中打开及相对路径复制；新增跨文件行级审阅批注停靠栏与 `Mod+L` / 选区引用到对话。
+- **终端与内置浏览器增强**：内置终端新增 512KB UTF-8 安全回放缓冲、5ms 输出合包、OSC 标题 / Bracketed Paste / 备用屏幕探测、本地 dev-server URL 一键在内置浏览器打开、前台命令忙态与自动标题、手动重命名、水平分屏、后台未读标记、零依赖缓冲区查找（大小写 / 正则）、选区发给智能体、批量关闭与关闭忙终端二次确认；内置浏览器新增页内查找（CSS Custom Highlight）、平板视口预设、单元素标注锁定与选中边框同步、页面刷新 / 跳转自动清理选中与标注、空白启动地址输入页，并统一使用内置 Elements / Console / Network 调试面板。
+- **多会话隔离、单进程 Pi 与资源清理**：Pi 底层改为按会话独立 `pi --mode rpc` 子进程，支持多会话 / 多项目真正并行；各底层启动配置（MCP / Skills / ZCode / dsh patch）改为按次隔离临时目录并在退出 / 失败 / 停止时清理；`ProviderProxy` 按作用域复用的独立令牌与审批 / 提问 / 中断消息 `backendId` / `sessionId` 路由，避免跨会话串号；增量消息携带 `sessionKey` 防止延迟更新污染当前会话；修复文件操作符号链接逃逸、`.git` 重命名保护与跨项目检查点工作区错位问题。
+
+### English
+
+- **Workbench Overview, Schedules & Session List Overhaul**: Rebuilt Overview as a three-column inbox (open / messages / done history + task context panel) with inline approvals, questions, plan review, workflow manual gates, task review, batch safe approval, later deferral, a running-now drawer, and per-session stop; restored the standalone Schedules module with 5-field Cron, permission scopes (read / edit / commands + web toggle), per-run timeout, manual cancel, next-three previews, run history, and 6 starter templates; redesigned the sessions sidebar with project-folder grouping, single-line agent icons and three-state status marks, collapsed status aggregation, and per-project new session.
+- **Files Workspace, Content Search & Line-Level Review**: Upgraded the right-side Files module into a multi-tab reader/editor with lazy directory tree and live `fs.watch` refresh, fuzzy file search, `?` / full-text content search (`git grep` first with Node fallback), turn-change scope filter, image/SVG preview with zoom, inline create/rename/delete, optimistic save conflict detection with force overwrite, open-in-IDE, and path copy; added a cross-file line-review note dock plus `Mod+L` / selection quoting into chat.
+- **Terminal & Embedded Browser Upgrades**: Added a 512KB UTF-8-safe replay buffer, 5ms output batching, OSC title / Bracketed Paste / alt-screen scanning, one-click open of detected local dev-server URLs, foreground busy state and auto titles, rename, split pane, background unread markers, dependency-free buffer search (case / regex), send selection to agent, close-all, and busy-close confirmation; embedded browser gained find-in-page (CSS Custom Highlight), tablet viewport preset, locked single-element annotation selection with synchronized overlays, automatic selection/annotation cleanup on reload/navigation, blank home URL input, and a unified built-in Elements / Console / Network debug panel.
+- **Multi-Session Isolation, Per-Session Pi & Resource Cleanup**: Pi now spawns an independent `pi --mode rpc` process per session for true multi-session / multi-project parallelism; per-launch config files (MCP / Skills / ZCode / dsh patch) are isolated by launch directory and cleaned up on exit / failure / stop; scoped `ProviderProxy` tokens are reused per scope and approval / question / interrupt routing carries `backendId` / `sessionId` to prevent cross-session leakage; incremental messages include `sessionKey` to drop stale updates; hardened file operations against symlink escapes and `.git` renames, and fixed workspace binding for cross-project checkpoints.
+
 ## 0.28.0
 
 ### 中文

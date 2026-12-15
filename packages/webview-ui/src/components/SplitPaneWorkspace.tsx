@@ -31,7 +31,12 @@ function SecondaryPane({
   const tabs = useView((s) => s.tabs);
   const backends = useView((s) => s.backends);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
-  const [draft, setDraft] = useState('');
+  const [draftsByTab, setDraftsByTab] = useState<Record<string, string>>({});
+  const draft = tabKey ? (draftsByTab[tabKey] ?? '') : '';
+  const setDraft = (next: string) => {
+    if (!tabKey) return;
+    setDraftsByTab((prev) => ({ ...prev, [tabKey]: next }));
+  };
 
   const tab = tabs.items.find((item) => item.key === tabKey);
   const backendInfo = tab ? backends.items.find((b) => b.id === tab.backendId) : undefined;

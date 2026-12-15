@@ -6,7 +6,7 @@
  * - 真实 API Key 只保存在 VS Code 的 SecretStorage 里，由本代理在转发给上游服务商时注入请求头，
  *   绝不写入智能体的配置文件、命令行参数或日志。
  */
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -178,19 +178,23 @@ function extractModelFromBody(rawBody: Buffer): string | undefined {
   }
 }
 
-function isClientAuthorized(req: IncomingMessage, expectedToken: string): boolean {
+function extractClientToken(req: IncomingMessage): string | undefined {
   const xApiKey = req.headers['x-api-key'];
-  if (typeof xApiKey === 'string' && safeTokenEquals(expectedToken, xApiKey.trim())) {
-    return true;
+  if (typeof xApiKey === 'string' && xApiKey.trim()) {
+    return xApiKey.trim();
   }
   const auth = req.headers.authorization;
   if (typeof auth === 'string') {
     const match = /^Bearer\s+(.+)$/iu.exec(auth.trim());
-    if (match?.[1] && safeTokenEquals(expectedToken, match[1].trim())) {
-      return true;
+    if (match?.[1]?.trim()) {
+      return match[1].trim();
     }
   }
-  return false;
+  return undefined;
+}
+
+function hashToken(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
 function safeTokenEquals(expected: string, actual: string | undefined): boolean {
@@ -458,6 +462,10 @@ function writeJson(res: ServerResponse, status: number, payload: unknown): void 
 
 export class ProviderProxy {
   readonly token = `sk-hd-proxy-${randomBytes(24).toString('hex')}`;
+  /** 按作用域颁发的独立令牌（SHA-256 哈希 -> scope），跨会话/跨底层复用将被严格 403 拒绝。 */
+  private readonly scopeTokens = new Map<string, string>();
+  /** 同一作用域复用同一令牌，避免每次拉起子进程都无限累积有效令牌。 */
+  private readonly tokenByScope = new Map<string, string>();
   private server: Server | undefined;
   private starting: Promise<string> | undefined;
   private boundOrigin: string | undefined;
@@ -521,6 +529,55 @@ export class ProviderProxy {
     return id;
   }
 
+  /** 为指定作用域（如 `claude::sess-1`）颁发独立代理令牌，仅允许访问 `/s/<scope>/...` 路由。 */
+  issueScopeToken(scopeKey: string): string {
+    const cleanScope = scopeKey.trim();
+    if (!cleanScope) return this.token;
+    const existing = this.tokenByScope.get(cleanScope);
+    if (existing && this.scopeTokens.has(hashToken(existing))) {
+      return existing;
+    }
+    const scopedToken = `sk-hd-scope-${randomBytes(24).toString('hex')}`;
+    this.scopeTokens.set(hashToken(scopedToken), cleanScope);
+    this.tokenByScope.set(cleanScope, scopedToken);
+    return scopedToken;
+  }
+
+  /** 吊销已颁发的作用域令牌。 */
+  revokeScopeToken(token: string): void {
+    const hash = hashToken(token);
+    const scope = this.scopeTokens.get(hash);
+    this.scopeTokens.delete(hash);
+    if (scope && this.tokenByScope.get(scope) === token) {
+      this.tokenByScope.delete(scope);
+    }
+  }
+
+  private authorizeRequest(
+    req: IncomingMessage,
+    routeScope: string | undefined,
+  ): { readonly ok: true } | { readonly ok: false; readonly status: 401 | 403; readonly message: string } {
+    const raw = extractClientToken(req);
+    if (!raw) {
+      return { ok: false, status: 401, message: 'Unauthorized local proxy token' };
+    }
+    if (safeTokenEquals(this.token, raw)) {
+      return { ok: true };
+    }
+    const boundScope = this.scopeTokens.get(hashToken(raw));
+    if (boundScope) {
+      if (routeScope && boundScope === routeScope) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        status: 403,
+        message: 'Proxy token scope mismatch',
+      };
+    }
+    return { ok: false, status: 401, message: 'Unauthorized local proxy token' };
+  }
+
   endpointFor(providerId: string, protocol: ProviderProtocol, scope?: string): string {
     if (!this.boundOrigin) throw new Error('ProviderProxy has not started yet');
     const cleanScope = scope?.trim();
@@ -577,6 +634,8 @@ export class ProviderProxy {
       res.destroy();
     }
     this.openResponses.clear();
+    this.scopeTokens.clear();
+    this.tokenByScope.clear();
     if (!srv) return;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
@@ -585,7 +644,8 @@ export class ProviderProxy {
     const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     const route = parseRoute(parsedUrl.pathname);
 
-    if (!isClientAuthorized(req, this.token)) {
+    const auth = this.authorizeRequest(req, route?.scope);
+    if (!auth.ok) {
       if (route) {
         const provider = this.options.getProvider(route.providerId);
         this.appendGatewayLog({
@@ -596,13 +656,16 @@ export class ProviderProxy {
           converted: false,
           method: req.method ?? 'POST',
           path: route.subPath,
-          status: 401,
-          message: 'Unauthorized local proxy token',
+          status: auth.status,
+          message: auth.message,
         });
       }
-      writeJson(res, 401, {
+      writeJson(res, auth.status, {
         type: 'error',
-        error: { message: 'Unauthorized local proxy token', type: 'authentication_error' },
+        error: {
+          message: auth.message,
+          type: auth.status === 403 ? 'permission_error' : 'authentication_error',
+        },
       });
       return;
     }

@@ -4,8 +4,15 @@
  * - Diff 视图：支持 Unified / Split 并排对比切换、Shiki 语法高亮、词级差异高亮、按 Hunk 暂存/撤销，
  *   以及点击任意 Diff 行直接写批注并回填到对话输入框让智能体修复。
  */
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../i18n.ts';
@@ -17,25 +24,55 @@ import {
   parseUnifiedPatchLines,
   type DiffDisplayLine,
 } from '../lib/lineDiff.ts';
+import { computeMarkdownFence } from '../lib/terminalSearch.ts';
 import { cn } from '../lib/utils.ts';
-import { closeDiffContent, requestPrefill, setActiveModule, useView } from '../store.ts';
+import {
+  addFileReviewNote,
+  clearFileReviewNotes,
+  closeDiffContent,
+  closeFileTab,
+  closeOtherFileTabs,
+  pinFileTab,
+  removeFileReviewNote,
+  requestPrefill,
+  selectFileTab,
+  setActiveModule,
+  updateFileTabDraft,
+  useView,
+  type FileReviewNote,
+} from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { ValuePill } from './beautifului/index.ts';
 import { CodeBlock } from './CodeBlock.tsx';
+import type { CodeMirrorSelection } from './CodeMirrorEditor.tsx';
 import { highlight, type Token } from './highlighter.ts';
 import {
+  AlertTriangleIcon,
   ArrowLeftIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CloseIcon,
+  CodeIcon,
   ColumnsIcon,
   CopyIcon,
   DiffIcon,
+  ExternalLinkIcon,
+  EyeIcon,
   FileTypeIcon,
+  GitCompareIcon,
   InfoIcon,
   MessageSquarePlusIcon,
   PlusIcon,
+  QuoteIcon,
+  RefreshIcon,
   SaveIcon,
   SearchIcon,
+  SendIcon,
+  TrashIcon,
   UndoIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
 } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
 import { isMarkdownPath } from './MarkdownPreviewModal.tsx';
@@ -416,9 +453,39 @@ function DiffLinesView({
   );
 }
 
+function formatFileReviewBatch(notes: readonly FileReviewNote[]): string {
+  const sections: string[] = [];
+  for (const note of notes) {
+    const loc = note.startLine === note.endLine ? `L${note.startLine}` : `L${note.startLine}-L${note.endLine}`;
+    const snippet = note.snippet.trim().slice(0, 600);
+    if (snippet) {
+      const fence = computeMarkdownFence(snippet);
+      sections.push(`[Review ${note.path}:${loc}]\n${fence}\n${snippet}\n${fence}\n${note.comment}`);
+    } else {
+      sections.push(`[Review ${note.path}:${loc}]\n${note.comment}`);
+    }
+  }
+  return sections.join('\n\n');
+}
+
+function formatByteSize(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes)) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isSvgPath(path: string): boolean {
+  return /\.svg$/iu.test(path);
+}
+
 export function DiffViewerModal() {
   const diff = useView((s) => s.diffContent);
+  const openFileTabs = useView((s) => s.openFileTabs);
+  const activeFileTabKey = useView((s) => s.activeFileTabKey);
+  const fileReviews = useView((s) => s.fileReviews);
   const fileSavedResult = useView((s) => s.fileSavedResult);
+  const sourceControl = useView((s) => s.workbench.sourceControl);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   const t = useT();
   const [markdownMode, setMarkdownMode] = useState<'preview' | 'source'>('preview');
@@ -426,31 +493,72 @@ export function DiffViewerModal() {
   const [draftContent, setDraftContent] = useState<string>('');
   const [savedContent, setSavedContent] = useState<string>('');
   const [saving, setSaving] = useState(false);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [searchSignal, setSearchSignal] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [editorSelection, setEditorSelection] = useState<CodeMirrorSelection | null>(null);
+  const [addingNote, setAddingNote] = useState<{ readonly startLine: number; readonly endLine: number; readonly snippet: string } | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [reviewDockExpanded, setReviewDockExpanded] = useState(false);
+  const [imageZoom, setImageZoom] = useState(100);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingSaveContentRef = useRef<string | undefined>(undefined);
   const pendingHunkRefreshRef = useRef(false);
-  const sourceControlUpdatedAt = useView((s) => s.workbench.sourceControl?.updatedAt);
+  const sourceControlUpdatedAt = sourceControl?.updatedAt;
+
+  const activeTab = useMemo(
+    () => openFileTabs.find((tab) => tab.key === activeFileTabKey),
+    [openFileTabs, activeFileTabKey],
+  );
+
+  // 同名多标签时附带父目录名以便区分（参考 Kettu FileTabBar）
+  const duplicateTitles = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const tab of openFileTabs) {
+      counts.set(tab.data.title, (counts.get(tab.data.title) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [title, count] of counts) {
+      if (count > 1) dups.add(title);
+    }
+    return dups;
+  }, [openFileTabs]);
+
+  const reviewCountByPath = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const note of fileReviews) {
+      const norm = note.path.replace(/\\/gu, '/');
+      map.set(norm, (map.get(norm) ?? 0) + 1);
+    }
+    return map;
+  }, [fileReviews]);
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
   useEffect(() => {
-    setMarkdownMode('preview');
+    setMarkdownMode(diff?.startLine ? 'source' : 'preview');
     setCopied(false);
     setSaving(false);
+    setSaveConflict(false);
+    setEditorSelection(null);
+    setAddingNote(null);
+    setImageZoom(100);
     pendingSaveContentRef.current = undefined;
     pendingHunkRefreshRef.current = false;
-    const initial = diff?.after ?? '';
-    setDraftContent(initial);
-    setSavedContent(initial);
-  }, [diff?.path, diff?.kind, diff?.after]);
+    const saved = activeTab?.saved ?? diff?.after ?? '';
+    const draft = activeTab?.draft ?? saved;
+    setSavedContent(saved);
+    setDraftContent(draft);
+  }, [activeFileTabKey, diff?.path, diff?.kind, diff?.after, diff?.startLine]);
 
   useEffect(() => {
     if (!fileSavedResult || !diff || fileSavedResult.path !== diff.path) return;
     setSaving(false);
     if (fileSavedResult.ok && pendingSaveContentRef.current !== undefined) {
       setSavedContent(pendingSaveContentRef.current);
+      setSaveConflict(false);
+    } else if (fileSavedResult.conflict) {
+      setSaveConflict(true);
     }
     pendingSaveContentRef.current = undefined;
   }, [fileSavedResult, diff]);
@@ -470,7 +578,7 @@ export function DiffViewerModal() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         const target = event.target as HTMLElement | null;
-        if (target?.closest('.cm-search, [data-testid="diff-line-comment-box"]')) return;
+        if (target?.closest('.cm-search, [data-testid="diff-line-comment-box"], [data-testid="file-review-note-box"]')) return;
         closeDiffContent();
       }
     };
@@ -489,21 +597,75 @@ export function DiffViewerModal() {
     return [];
   }, [diff]);
 
+  const normalizedDiffPath = diff?.path.replace(/\\/gu, '/') ?? '';
+  const hasGitChange = useMemo(() => {
+    if (!diff || diff.kind !== 'file') return false;
+    return Boolean(sourceControl?.files.some((f) => f.path.replace(/\\/gu, '/') === normalizedDiffPath));
+  }, [diff, sourceControl?.files, normalizedDiffPath]);
+
+  const quoteToChat = useCallback(() => {
+    if (!diff) return;
+    const sel = editorSelection;
+    let formatted: string;
+    if (sel && sel.text.trim()) {
+      const loc = sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
+      const raw = sel.text.trim();
+      const clipped = raw.length > 6_000 ? `${raw.slice(0, 6_000)}\n... (truncated ${raw.length - 6_000} chars)` : raw;
+      const fence = computeMarkdownFence(clipped);
+      formatted = `[${diff.path}:${loc}]\n${fence}${diff.language ?? ''}\n${clipped}\n${fence}\n`;
+    } else {
+      formatted = `@${diff.path} `;
+    }
+    closeDiffContent();
+    setActiveModule('sessions');
+    requestPrefill(formatted, 'append');
+  }, [diff, editorSelection]);
+
+  const uniqueReviewFilesCount = useMemo(
+    () => new Set(fileReviews.map((n) => n.path)).size,
+    [fileReviews],
+  );
+
   if (!diff) return null;
 
   const isFile = diff.kind === 'file';
+  const isMediaPreview = isFile && Boolean(diff.mediaDataUrl);
+  const isSvgFile = isFile && isSvgPath(diff.path);
   const isDiff = diff.kind === 'pair' || diff.kind === 'unified';
-  const isMarkdownFile = isFile && isMarkdownPath(diff.path);
+  const isMarkdownFile = isFile && !isMediaPreview && isMarkdownPath(diff.path);
   const showMarkdownPreview = isMarkdownFile && markdownMode === 'preview';
-  const canEdit = isFile && Boolean(diff.editable) && !remoteReadOnly && !diff.truncated;
+  const canEdit = isFile && !isMediaPreview && Boolean(diff.editable) && !remoteReadOnly && !diff.truncated;
   const dirty = canEdit && draftContent !== savedContent;
   const canHunkAction = Boolean(isDiff && diff.sourceControlPath && !remoteReadOnly);
 
-  const saveFile = (contentToSave = draftContent) => {
+  const handleDraftChange = (next: string) => {
+    setDraftContent(next);
+    if (activeFileTabKey) {
+      updateFileTabDraft(activeFileTabKey, next);
+    }
+  };
+
+  const saveFile = (contentToSave = draftContent, force = false) => {
     if (!canEdit || saving) return;
     pendingSaveContentRef.current = contentToSave;
     setSaving(true);
-    postToHost({ type: 'saveWorkspaceFile', payload: { path: diff.path, content: contentToSave } });
+    postToHost({
+      type: 'saveWorkspaceFile',
+      payload: {
+        path: diff.path,
+        content: contentToSave,
+        ...(diff.version && !force ? { expectedVersion: diff.version } : {}),
+        ...(force ? { force: true } : {}),
+      },
+    });
+  };
+
+  const reloadCurrentFile = () => {
+    setSaveConflict(false);
+    if (activeFileTabKey) {
+      updateFileTabDraft(activeFileTabKey, savedContent);
+    }
+    postToHost({ type: 'previewFile', payload: { path: diff.path, ...(isSvgFile && !isMediaPreview ? { asText: true } : {}) } });
   };
 
   const copyFileContent = () => {
@@ -527,6 +689,47 @@ export function DiffViewerModal() {
     requestPrefill(formatted, 'restore');
   };
 
+  const openAddFileNote = () => {
+    if (editorSelection) {
+      setAddingNote({
+        startLine: editorSelection.startLine,
+        endLine: editorSelection.endLine,
+        snippet: editorSelection.text,
+      });
+    } else {
+      const targetLine = diff.startLine ?? 1;
+      const lineText = draftContent.split('\n')[targetLine - 1] ?? '';
+      setAddingNote({ startLine: targetLine, endLine: targetLine, snippet: lineText });
+    }
+    setNoteDraft('');
+  };
+
+  const commitFileNote = () => {
+    if (!addingNote || !noteDraft.trim()) return;
+    addFileReviewNote({
+      path: diff.path,
+      startLine: addingNote.startLine,
+      endLine: addingNote.endLine,
+      snippet: addingNote.snippet,
+      comment: noteDraft.trim(),
+    });
+    setAddingNote(null);
+    setNoteDraft('');
+  };
+
+  const dispatchReviewNotes = (autoSend: boolean) => {
+    if (fileReviews.length === 0) return;
+    const text = formatFileReviewBatch(fileReviews);
+    clearFileReviewNotes();
+    closeDiffContent();
+    setActiveModule('sessions');
+    if (autoSend) {
+      postToHost({ type: 'sendMessage', payload: { text } });
+    } else {
+      requestPrefill(text, 'append');
+    }
+  };
+
   return (
     <div
       className="flex min-h-0 flex-1 flex-col bg-canvas"
@@ -534,6 +737,106 @@ export function DiffViewerModal() {
       aria-label={isFile ? t('diff.modal.fileTitle') : t('diff.modal.title')}
       data-testid="diff-viewer-modal"
     >
+      {/* 多文件标签栏（打开多个文件/Diff 时支持快速切换、固定与关闭） */}
+      {openFileTabs.length > 1 ? (
+        <div
+          className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line bg-sidebar px-2 py-1"
+          data-testid="file-viewer-tabbar"
+        >
+          {openFileTabs.map((tab) => {
+            const isTabActive = tab.key === activeFileTabKey;
+            const tabDirty =
+              tab.data.kind === 'file' &&
+              Boolean(tab.data.editable) &&
+              tab.draft !== undefined &&
+              tab.draft !== (tab.saved ?? tab.data.after ?? '');
+            const tabNormPath = tab.data.path.replace(/\\/gu, '/');
+            const tabReviews = reviewCountByPath.get(tabNormPath) ?? 0;
+            const parentDir = duplicateTitles.has(tab.data.title)
+              ? tabNormPath.slice(0, Math.max(0, tabNormPath.lastIndexOf('/'))).split('/').at(-1)
+              : undefined;
+            return (
+              <ContextMenu key={tab.key}>
+                <ContextMenuTrigger asChild>
+                  <div
+                    data-testid={`file-viewer-tab-${tabNormPath}`}
+                    data-preview={tab.pinned ? undefined : 'true'}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        closeFileTab(tab.key);
+                      }
+                    }}
+                    className={cn(
+                      'group flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption transition-colors',
+                      isTabActive
+                        ? 'bg-surface font-medium text-ink shadow-hairline dark:bg-field'
+                        : 'cursor-pointer text-ink-3 hover:bg-hover hover:text-ink',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      title={tab.data.path}
+                      onClick={() => selectFileTab(tab.key)}
+                      onDoubleClick={() => pinFileTab(tab.key)}
+                      className="flex items-center gap-1.5"
+                    >
+                      {tab.data.kind === 'file' ? (
+                        <FileTypeIcon path={tab.data.path} className="size-3.5 shrink-0" />
+                      ) : (
+                        <DiffIcon className="size-3.5 shrink-0 text-accent-ink" />
+                      )}
+                      <span className={cn('max-w-36 truncate', !tab.pinned && 'italic')}>
+                        {tab.data.title}
+                      </span>
+                      {parentDir ? (
+                        <span className="max-w-20 truncate font-mono text-micro text-ink-3">{parentDir}</span>
+                      ) : null}
+                      {tabDirty ? (
+                        <span aria-label={t('diff.modal.unsaved')} className="size-1.5 shrink-0 rounded-full bg-orange" />
+                      ) : null}
+                      {tabReviews > 0 ? (
+                        <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent-tint px-1 text-micro font-medium text-accent-ink tabular-nums">
+                          {tabReviews}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t('diff.modal.tabClose')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeFileTab(tab.key);
+                      }}
+                      className="inline-flex size-4 items-center justify-center rounded text-ink-3 opacity-60 hover:bg-hover-2 hover:text-ink hover:opacity-100"
+                    >
+                      <CloseIcon className="size-2.5" />
+                    </button>
+                  </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="w-44">
+                  {!tab.pinned ? (
+                    <ContextMenuItem onSelect={() => pinFileTab(tab.key)}>
+                      <span>{t('diff.modal.tabPin')}</span>
+                    </ContextMenuItem>
+                  ) : null}
+                  <ContextMenuItem onSelect={() => closeFileTab(tab.key)}>
+                    <span>{t('diff.modal.tabClose')}</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => closeOtherFileTabs(tab.key)}>
+                    <span>{t('diff.modal.tabCloseOthers')}</span>
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem onSelect={closeDiffContent}>
+                    <span>{t('diff.modal.tabCloseAll')}</span>
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
+            );
+          })}
+        </div>
+      ) : null}
+
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface px-3 py-1.5">
         <Button type="button" variant="ghost" size="xs" data-testid="diff-viewer-close" onClick={closeDiffContent}>
           <ArrowLeftIcon className="size-3.5" />
@@ -574,6 +877,98 @@ export function DiffViewerModal() {
               </TabsList>
             </Tabs>
           ) : null}
+          {isSvgFile ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-testid="diff-svg-toggle"
+              onClick={() =>
+                postToHost({
+                  type: 'previewFile',
+                  payload: { path: diff.path, asText: isMediaPreview },
+                })
+              }
+            >
+              {isMediaPreview ? <CodeIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+              <span>{isMediaPreview ? t('diff.modal.svgSource') : t('diff.modal.svgPreview')}</span>
+            </Button>
+          ) : null}
+          {isMediaPreview ? (
+            <div className="flex items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t('diff.modal.zoomOut')}
+                title={t('diff.modal.zoomOut')}
+                onClick={() => setImageZoom((z) => Math.max(25, z - 25))}
+              >
+                <ZoomOutIcon className="size-3.5" />
+              </Button>
+              <button
+                type="button"
+                title={t('diff.modal.zoomReset')}
+                onClick={() => setImageZoom(100)}
+                className="min-w-10 rounded px-1 text-center font-mono text-micro text-ink-3 tabular-nums hover:bg-hover hover:text-ink"
+              >
+                {imageZoom}%
+              </button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t('diff.modal.zoomIn')}
+                title={t('diff.modal.zoomIn')}
+                onClick={() => setImageZoom((z) => Math.min(400, z + 25))}
+              >
+                <ZoomInIcon className="size-3.5" />
+              </Button>
+            </div>
+          ) : null}
+          {hasGitChange ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-testid="diff-file-show-changes"
+              onClick={() => postToHost({ type: 'openSourceControlDiff', payload: { path: normalizedDiffPath } })}
+            >
+              <GitCompareIcon className="size-3.5 text-orange" />
+              <span className="hidden sm:inline">{t('diff.modal.showDiff')}</span>
+            </Button>
+          ) : null}
+          {isFile && !isMediaPreview && !showMarkdownPreview ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="diff-file-add-note"
+                title={t('diff.modal.addNote')}
+                onClick={openAddFileNote}
+              >
+                <MessageSquarePlusIcon className="size-3.5" />
+                {editorSelection ? (
+                  <span className="font-mono text-micro tabular-nums">
+                    L{editorSelection.startLine}
+                    {editorSelection.endLine > editorSelection.startLine ? `-${editorSelection.endLine}` : ''}
+                  </span>
+                ) : null}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                data-testid="diff-file-quote"
+                aria-label={editorSelection ? t('diff.modal.quoteSelection') : t('diff.modal.quoteFile')}
+                title={editorSelection ? t('diff.modal.quoteSelection') : t('diff.modal.quoteFile')}
+                onClick={quoteToChat}
+              >
+                <QuoteIcon className="size-3.5" />
+              </Button>
+            </>
+          ) : null}
           {isDiff ? (
             <Button
               type="button"
@@ -587,7 +982,7 @@ export function DiffViewerModal() {
               <span>{diffMode === 'split' ? t('diff.modal.split') : t('diff.modal.unified')}</span>
             </Button>
           ) : null}
-          {isFile && !showMarkdownPreview ? (
+          {isFile && !isMediaPreview && !showMarkdownPreview ? (
             <Button
               type="button"
               variant="ghost"
@@ -612,10 +1007,35 @@ export function DiffViewerModal() {
               <span>{saving ? t('diff.modal.saving') : t('diff.modal.save')}</span>
             </Button>
           ) : null}
-          {isFile && !showMarkdownPreview && diff.language ? (
+          {isFile && !remoteReadOnly ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="diff-file-open-ide"
+              aria-label={t('diff.modal.openInEditor')}
+              title={t('diff.modal.openInEditor')}
+              onClick={() =>
+                postToHost({
+                  type: 'openLocalFileInEditor',
+                  payload: {
+                    path: diff.path,
+                    ...(editorSelection?.startLine
+                      ? { startLine: editorSelection.startLine }
+                      : diff.startLine
+                        ? { startLine: diff.startLine }
+                        : {}),
+                  },
+                })
+              }
+            >
+              <ExternalLinkIcon className="size-3.5" />
+            </Button>
+          ) : null}
+          {isFile && !isMediaPreview && !showMarkdownPreview && diff.language ? (
             <span className="hidden font-mono text-caption text-ink-3 sm:inline">{diff.language}</span>
           ) : null}
-          {isFile && !showMarkdownPreview ? (
+          {isFile && !isMediaPreview && !showMarkdownPreview ? (
             <Button
               type="button"
               variant="ghost"
@@ -628,11 +1048,73 @@ export function DiffViewerModal() {
               {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
             </Button>
           ) : null}
-          {!canEdit && diff.readonly ? <ValuePill tone="neutral">{t('diff.modal.readonly')}</ValuePill> : null}
+          {!canEdit && diff.readonly && !isMediaPreview ? <ValuePill tone="neutral">{t('diff.modal.readonly')}</ValuePill> : null}
           {diff.additions !== undefined ? <span className="text-caption font-medium text-green tabular-nums">+{diff.additions}</span> : null}
           {diff.deletions !== undefined ? <span className="text-caption font-medium text-red tabular-nums">−{diff.deletions}</span> : null}
         </div>
       </div>
+
+      {/* 乐观并发冲突提示条（磁盘内容已被智能体或外部修改） */}
+      {saveConflict ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-red-tint px-3 py-1.5 text-caption text-err"
+          data-testid="diff-conflict-banner"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangleIcon className="size-3.5 shrink-0" />
+            <span>{t('diff.modal.conflictBanner')}</span>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button type="button" variant="outline" size="xs" onClick={reloadCurrentFile}>
+              <RefreshIcon className="size-3" />
+              <span>{t('diff.modal.conflictReload')}</span>
+            </Button>
+            <Button type="button" variant="destructive" size="xs" onClick={() => saveFile(draftContent, true)}>
+              <span>{t('diff.modal.conflictOverwrite')}</span>
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 行级审阅批注输入框 */}
+      {addingNote ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line bg-surface px-3 py-2"
+          data-testid="file-review-note-box"
+        >
+          <span className="font-mono text-caption text-accent-ink">
+            {t(
+              'diff.modal.reviewAddTitle',
+              addingNote.startLine === addingNote.endLine
+                ? String(addingNote.startLine)
+                : `${addingNote.startLine}-${addingNote.endLine}`,
+            )}
+          </span>
+          <Input
+            size="xs"
+            autoFocus
+            className="min-w-44 flex-1"
+            data-testid="file-review-note-input"
+            placeholder={t('diff.modal.reviewAddPlaceholder')}
+            value={noteDraft}
+            onChange={(e) => setNoteDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                commitFileNote();
+              } else if (e.key === 'Escape') {
+                setAddingNote(null);
+              }
+            }}
+          />
+          <Button type="button" size="xs" disabled={!noteDraft.trim()} data-testid="file-review-note-confirm" onClick={commitFileNote}>
+            {t('diff.modal.reviewAddConfirm')}
+          </Button>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setAddingNote(null)}>
+            {t('common.cancel')}
+          </Button>
+        </div>
+      ) : null}
 
       {diff.truncated ? (
         <div
@@ -648,6 +1130,24 @@ export function DiffViewerModal() {
         {diff.kind === 'cannotPreview' ? (
           <div className="p-4 text-body text-ink-2" data-testid="diff-cannot-preview">
             {diff.message ?? t('diff.modal.empty')}
+          </div>
+        ) : isMediaPreview ? (
+          <div
+            className="flex min-h-full flex-col items-center justify-center gap-3 p-6"
+            data-testid="diff-media-preview"
+          >
+            <div className="overflow-auto rounded-xl border border-line/70 bg-field/40 p-4 shadow-hairline">
+              <img
+                src={diff.mediaDataUrl}
+                alt={diff.title}
+                style={{ width: `${imageZoom}%`, maxWidth: 'none' }}
+                className="mx-auto block max-h-[68vh] object-contain"
+              />
+            </div>
+            <div className="flex items-center gap-2 font-mono text-caption text-ink-3 tabular-nums">
+              <span>{diff.mediaMimeType}</span>
+              {diff.fileSize !== undefined ? <span>· {formatByteSize(diff.fileSize)}</span> : null}
+            </div>
           </div>
         ) : showMarkdownPreview ? (
           <div className="mx-auto w-full max-w-[var(--content-width)] px-5 py-4" data-testid="diff-markdown-preview">
@@ -668,9 +1168,12 @@ export function DiffViewerModal() {
                 key={diff.path}
                 value={draftContent}
                 {...(diff.language ? { language: diff.language } : {})}
+                {...(diff.startLine !== undefined ? { startLine: diff.startLine } : {})}
                 readOnly={!canEdit}
-                onChange={setDraftContent}
+                onChange={handleDraftChange}
                 onSave={(v) => saveFile(v)}
+                onSelectionChange={setEditorSelection}
+                onQuoteSelection={quoteToChat}
                 searchSignal={searchSignal}
               />
             </Suspense>
@@ -695,6 +1198,83 @@ export function DiffViewerModal() {
           />
         )}
       </div>
+
+      {/* 底部跨文件代码审阅批注停靠栏（参考 Kettu FileReviewDock） */}
+      {fileReviews.length > 0 ? (
+        <div
+          className="flex shrink-0 flex-col border-t border-line bg-surface"
+          data-testid="file-review-dock"
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+            <button
+              type="button"
+              onClick={() => setReviewDockExpanded((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-caption font-medium text-ink hover:text-accent-ink"
+            >
+              {reviewDockExpanded ? <ChevronDownIcon className="size-3.5" /> : <ChevronUpIcon className="size-3.5" />}
+              <span className="tabular-nums">
+                {t('diff.modal.reviewDockSummary', fileReviews.length, uniqueReviewFilesCount)}
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5">
+              <Button type="button" variant="ghost" size="xs" onClick={clearFileReviewNotes}>
+                {t('diff.modal.reviewDockClear')}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="file-review-dock-move"
+                onClick={() => dispatchReviewNotes(false)}
+              >
+                {t('diff.modal.reviewDockMove')}
+              </Button>
+              {!remoteReadOnly ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  data-testid="file-review-dock-send"
+                  onClick={() => dispatchReviewNotes(true)}
+                >
+                  <SendIcon className="size-3" />
+                  <span>{t('diff.modal.reviewDockSend')}</span>
+                </Button>
+              ) : null}
+            </div>
+          </div>
+          {reviewDockExpanded ? (
+            <div className="flex max-h-44 flex-col divide-y divide-line/60 overflow-y-auto border-t border-line/60 px-3 py-1">
+              {fileReviews.map((note) => {
+                const loc = note.startLine === note.endLine ? `L${note.startLine}` : `L${note.startLine}-${note.endLine}`;
+                return (
+                  <div key={note.id} className="flex items-start justify-between gap-2 py-1.5 text-caption">
+                    <button
+                      type="button"
+                      onClick={() => postToHost({ type: 'previewFile', payload: { path: note.path, startLine: note.startLine } })}
+                      className="flex min-w-0 flex-1 flex-col gap-0.5 text-left hover:text-accent-ink"
+                    >
+                      <span className="truncate font-mono text-micro text-ink-3">
+                        {note.path}:{loc}
+                      </span>
+                      <span className="text-ink">{note.comment}</span>
+                    </button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t('common.close')}
+                      onClick={() => removeFileReviewNote(note.id)}
+                      className="shrink-0 text-ink-3 hover:text-err"
+                    >
+                      <TrashIcon className="size-3" />
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

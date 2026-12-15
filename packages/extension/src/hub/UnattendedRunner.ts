@@ -67,6 +67,13 @@ export interface UnattendedRunOutcome {
   readonly error?: string;
 }
 
+export interface UnattendedLaunchContext {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly extraArgs?: readonly string[];
+  readonly launcherArgs?: readonly string[];
+  readonly cleanup?: () => Promise<void>;
+}
+
 export interface UnattendedRunnerHost {
   readonly getActiveDshClient: () => DshClient | undefined;
   readonly getDshConfig: () => {
@@ -96,6 +103,11 @@ export interface UnattendedRunnerHost {
   };
   readonly getEnvForProfile: (profileEnv?: Readonly<Record<string, string>>) => Readonly<Record<string, string | undefined>>;
   readonly prepareBackendLaunch?: (profile: BackendProfile) => Promise<PreparedBackendLaunch>;
+  /** 按底层隔离渠道（第三方服务商代理作用域令牌 / 独立官方账号目录）准备本次后台运行的隔离环境与清理回调。 */
+  readonly prepareLaunchContext?: (
+    profile: BackendProfile,
+    baseEnv: Readonly<Record<string, string | undefined>>,
+  ) => Promise<UnattendedLaunchContext | undefined>;
   readonly extensionVersion: string;
   readonly log: (line: string) => void;
   readonly runtimeLog?: (line: string, stream: 'stdout' | 'stderr') => void;
@@ -138,6 +150,8 @@ export class UnattendedRunner {
 
     const waterfallDisposers: (() => void)[] = [];
     let sessionId: string | undefined;
+    let prepared: PreparedBackendLaunch | undefined;
+    let launchCtx: UnattendedLaunchContext | undefined;
 
     try {
       let client = existingClient;
@@ -152,13 +166,18 @@ export class UnattendedRunner {
         if (support.kind !== 'supported') {
           return { status: 'failed', error: `Unsupported dsh version ${version} (minimum ${MINIMUM_DSH_VERSION})` };
         }
-        const prepared = await this.host.prepareBackendLaunch?.(req.profile);
+        prepared = await this.host.prepareBackendLaunch?.(req.profile);
+        launchCtx = await this.host.prepareLaunchContext?.(req.profile, cfg.env);
+        const launcherArgs = [
+          ...(prepared?.launcherArgs ?? []),
+          ...(launchCtx?.launcherArgs ?? []),
+        ];
         tempLaunched = await launchRuntime({
           command: located.command,
           profile: cfg.profile,
-          ...(prepared && prepared.launcherArgs.length > 0 ? { launcherArgs: prepared.launcherArgs } : {}),
+          ...(launcherArgs.length > 0 ? { launcherArgs } : {}),
           cwd: req.projectPath,
-          env: cfg.env,
+          env: launchCtx?.env ?? cfg.env,
           onOutput: this.host.runtimeLog,
           signal: runAbort.signal,
         });
@@ -277,6 +296,8 @@ export class UnattendedRunner {
       if (tempLaunched) {
         await stopRuntime(tempLaunched.child).catch(() => undefined);
       }
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 
@@ -303,13 +324,18 @@ export class UnattendedRunner {
     req.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const prepared = await this.host.prepareBackendLaunch?.(profile);
-    const launchArgs = prepared && prepared.extraArgs.length > 0 ? [...profile.args, ...prepared.extraArgs] : profile.args;
+    const launchCtx = await this.host.prepareLaunchContext?.(profile, env);
+    const launchArgs = [
+      ...profile.args,
+      ...(prepared?.extraArgs ?? []),
+      ...(launchCtx?.extraArgs ?? []),
+    ];
 
     const conn = new AcpConnection({
       command: located.command,
       args: launchArgs,
       cwd: req.projectPath,
-      env,
+      env: launchCtx?.env ?? env,
       log: this.host.log,
       onStderr: (line) => this.host.runtimeLog?.(line, 'stderr'),
       onNotification: (method, params) => {
@@ -422,6 +448,8 @@ export class UnattendedRunner {
       req.signal?.removeEventListener('abort', onExternalAbort);
       runAbort.signal.removeEventListener('abort', abortListener);
       await conn.dispose().catch(() => undefined);
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 
@@ -459,7 +487,9 @@ export class UnattendedRunner {
     req.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const prepared = await this.host.prepareBackendLaunch?.(profile).catch(() => undefined);
-    const zcodeEnv: Record<string, string | undefined> = { ...zcodeCfg.env, ...located.extraEnv };
+    const baseZcodeEnv: Record<string, string | undefined> = { ...zcodeCfg.env, ...located.extraEnv };
+    const launchCtx = await this.host.prepareLaunchContext?.(profile, baseZcodeEnv).catch(() => undefined);
+    const zcodeEnv: Record<string, string | undefined> = { ...(launchCtx?.env ?? baseZcodeEnv) };
     const zcodeSecretFile = await ensureZcodeManagedSecretFile({ env: zcodeEnv }).catch(() => undefined);
     if (zcodeSecretFile) {
       zcodeEnv.ZCODE_CREDENTIAL_SECRET_FILE = zcodeSecretFile;
@@ -591,6 +621,8 @@ export class UnattendedRunner {
       req.signal?.removeEventListener('abort', onExternalAbort);
       runAbort.signal.removeEventListener('abort', abortListener);
       await conn.dispose().catch(() => undefined);
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 
@@ -609,6 +641,7 @@ export class UnattendedRunner {
     }
 
     const prepared = await this.host.prepareBackendLaunch?.(profile).catch(() => undefined);
+    const launchCtx = await this.host.prepareLaunchContext?.(profile, codexCfg.env).catch(() => undefined);
     const projection = new CodexSessionProjection(req.projectPath);
     let threadId: string | undefined;
     let activeTurnId: string | undefined;
@@ -638,9 +671,15 @@ export class UnattendedRunner {
 
     const conn = new CodexConnection({
       command: located.command,
-      args: ['app-server', '--listen', 'stdio://', ...(prepared?.extraArgs ?? [])],
+      args: [
+        'app-server',
+        '--listen',
+        'stdio://',
+        ...(prepared?.extraArgs ?? []),
+        ...(launchCtx?.extraArgs ?? []),
+      ],
       cwd: req.projectPath,
-      env: codexCfg.env,
+      env: launchCtx?.env ?? codexCfg.env,
       log: this.host.log,
       onStderr: (line) => this.host.runtimeLog?.(line, 'stderr'),
       onNotification: (method, params) => {
@@ -764,6 +803,8 @@ export class UnattendedRunner {
       req.signal?.removeEventListener('abort', onExternalAbort);
       runAbort.signal.removeEventListener('abort', abortListener);
       await conn.dispose().catch(() => undefined);
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 
@@ -782,6 +823,7 @@ export class UnattendedRunner {
     }
 
     const prepared = await this.host.prepareBackendLaunch?.(profile);
+    const launchCtx = await this.host.prepareLaunchContext?.(profile, cfg.env);
     const projection = new ClaudeSessionProjection(req.projectPath);
     let sessionId: string | undefined;
     let notifiedHidden = false;
@@ -804,9 +846,9 @@ export class UnattendedRunner {
     const conn = new ClaudeConnection({
       command: located.command,
       permissionMode: req.permission === 'read-only' ? 'plan' : 'default',
-      extraArgs: prepared?.extraArgs ?? [],
+      extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? [])],
       cwd: req.projectPath,
-      env: cfg.env,
+      env: launchCtx?.env ?? cfg.env,
       log: this.host.log,
       onStderr: (line) => this.host.runtimeLog?.(line, 'stderr'),
       onEvent: (event) => {
@@ -879,6 +921,8 @@ export class UnattendedRunner {
       req.signal?.removeEventListener('abort', onExternalAbort);
       runAbort.signal.removeEventListener('abort', abortListener);
       await conn.dispose().catch(() => undefined);
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 
@@ -897,6 +941,7 @@ export class UnattendedRunner {
     }
 
     const prepared = await this.host.prepareBackendLaunch?.(profile).catch(() => undefined);
+    const launchCtx = await this.host.prepareLaunchContext?.(profile, cfg.env).catch(() => undefined);
     const projection = new CodebuddySessionProjection(req.projectPath);
     let sessionId: string | undefined;
     let notifiedHidden = false;
@@ -919,9 +964,9 @@ export class UnattendedRunner {
     const conn = new CodebuddyConnection({
       command: located.command,
       permissionMode: req.permission === 'read-only' ? 'plan' : 'default',
-      extraArgs: prepared?.extraArgs ?? [],
+      extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? [])],
       cwd: req.projectPath,
-      env: cfg.env,
+      env: launchCtx?.env ?? cfg.env,
       log: this.host.log,
       onStderr: (line) => this.host.runtimeLog?.(line, 'stderr'),
       onEvent: (event) => {
@@ -994,6 +1039,8 @@ export class UnattendedRunner {
       req.signal?.removeEventListener('abort', onExternalAbort);
       runAbort.signal.removeEventListener('abort', abortListener);
       await conn.dispose().catch(() => undefined);
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 
@@ -1012,6 +1059,7 @@ export class UnattendedRunner {
     }
 
     const prepared = await this.host.prepareBackendLaunch?.(profile);
+    const launchCtx = await this.host.prepareLaunchContext?.(profile, cfg.env);
     const projection = new PiSessionProjection(req.projectPath);
     let sessionId: string | undefined;
     let resolveTurnDone: (() => void) | undefined;
@@ -1032,9 +1080,9 @@ export class UnattendedRunner {
 
     const conn = new PiConnection({
       command: located.command,
-      extraArgs: prepared?.extraArgs ?? [],
+      extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? [])],
       cwd: req.projectPath,
-      env: cfg.env,
+      env: launchCtx?.env ?? cfg.env,
       log: this.host.log,
       onStderr: (line) => this.host.runtimeLog?.(line, 'stderr'),
       onEvent: (event) => {
@@ -1112,6 +1160,8 @@ export class UnattendedRunner {
       req.signal?.removeEventListener('abort', onExternalAbort);
       runAbort.signal.removeEventListener('abort', abortListener);
       await conn.dispose().catch(() => undefined);
+      await prepared?.cleanup?.().catch(() => undefined);
+      await launchCtx?.cleanup?.().catch(() => undefined);
     }
   }
 }
@@ -1127,9 +1177,10 @@ function resolveAcpUnattendedPermission(
   };
   if (!options?.length) return { outcome: { outcome: 'cancelled' } };
 
+  // 无人值守权限上限（对标 Kettu）：仅单次放行（allow_once），严禁把 allow_always 持久化写入全局 CLI 权限配置
   const pickAllow = () =>
-    options.find((o) => o.kind === 'allow_always') ??
     options.find((o) => o.kind === 'allow_once') ??
+    options.find((o) => o.kind?.startsWith('allow') && o.kind !== 'allow_always') ??
     options.find((o) => o.kind?.startsWith('allow'));
   const pickReject = () =>
     options.find((o) => o.kind === 'reject_once') ??

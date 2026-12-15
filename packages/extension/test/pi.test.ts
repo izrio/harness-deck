@@ -457,7 +457,8 @@ rl.on('line', (line) => {
     });
     expect(prepared.extraArgs[0]).toBe('--extension');
     const extPath = prepared.extraArgs[1]!;
-    expect(extPath).toBe(join(dir, 'runtime', 'pi.mcp.extension.mjs'));
+    expect(extPath).toContain(join(dir, 'runtime', 'launches'));
+    expect(extPath.endsWith('pi.mcp.extension.mjs')).toBe(true);
 
     // 用原生 Node ESM 加载生成的扩展脚本，验证其调用 pi.registerMcpServer 并正确处理 direct exposure 与名称清洗
     const execFileAsync = promisify(execFile);

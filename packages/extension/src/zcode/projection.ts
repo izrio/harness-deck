@@ -36,6 +36,7 @@ export class ZcodeSessionProjection {
   private items: Item[] = [];
   private readonly toolIndex = new Map<string, { index: number; entry?: number }>();
   private readonly tools = new Map<string, ZcodeToolState>();
+  private readonly imageDataUrls = new Map<string, string>();
   private counter = 0;
   private changesCache: { readonly version: number; readonly value: readonly ZcodeFileChange[] } | undefined;
 
@@ -62,6 +63,10 @@ export class ZcodeSessionProjection {
 
   toolCall(callId: string): ZcodeToolState | undefined {
     return this.tools.get(callId);
+  }
+
+  imageDataUrl(attachmentId: string): string | undefined {
+    return this.imageDataUrls.get(attachmentId);
   }
 
   diffsOf(callId: string): readonly ZcodeDiff[] {
@@ -104,6 +109,7 @@ export class ZcodeSessionProjection {
     this.items = [];
     this.toolIndex.clear();
     this.tools.clear();
+    this.imageDataUrls.clear();
     this.runningSince = undefined;
     this.planEnabled = undefined;
     this.todos = undefined;
@@ -332,14 +338,17 @@ export class ZcodeSessionProjection {
     this.items = [];
     this.toolIndex.clear();
     this.tools.clear();
+    this.imageDataUrls.clear();
 
-    for (const msg of rawMessages) {
+    for (let msgIdx = 0; msgIdx < rawMessages.length; msgIdx++) {
+      const msg = rawMessages[msgIdx]!;
       const info = msg.info && typeof msg.info === 'object' ? (msg.info as Record<string, unknown>) : undefined;
       if (isHiddenSnapshotMessage(msg, info)) continue;
       const role = typeof info?.role === 'string' ? info.role : typeof msg.role === 'string' ? msg.role : '';
       if (role === 'user') {
         const text = extractMessageText(msg);
-        const images = extractMessageImages(msg);
+        const msgId = typeof info?.id === 'string' && info.id ? info.id : typeof msg.id === 'string' && msg.id ? msg.id : `m${msgIdx}`;
+        const images = extractMessageImages(msg, this.imageDataUrls, msgId);
         if (text || images.length > 0) this.addUserMessage(text, images);
         continue;
       }
@@ -850,7 +859,11 @@ function extractMessageText(msg: Record<string, unknown>): string {
     .join('\n');
 }
 
-function extractMessageImages(msg: Record<string, unknown>): ImageView[] {
+function extractMessageImages(
+  msg: Record<string, unknown>,
+  imageDataUrls: Map<string, string>,
+  msgKey: string,
+): ImageView[] {
   const parts = Array.isArray(msg.parts) ? msg.parts : Array.isArray(msg.content) ? msg.content : undefined;
   if (!parts) return [];
   const images: ImageView[] = [];
@@ -863,6 +876,14 @@ function extractMessageImages(msg: Record<string, unknown>): ImageView[] {
     if (!mime.startsWith('image/')) continue;
     const localId = typeof rec.partId === 'string' && rec.partId ? rec.partId : `zcode-img-${i}`;
     const name = typeof rec.filename === 'string' && rec.filename ? rec.filename : undefined;
+    const url = typeof rec.url === 'string' ? rec.url : undefined;
+    if (url && url.startsWith('data:image/')) {
+      const attachmentId =
+        typeof rec.partId === 'string' && rec.partId ? `zcode:${rec.partId}` : `zcode:${msgKey}:${i}`;
+      imageDataUrls.set(attachmentId, url);
+      images.push({ attachmentId, localId, mediaType: mime, ...(name ? { name } : {}) });
+      continue;
+    }
     images.push({ localId, mediaType: mime, ...(name ? { name } : {}) });
   }
   return images;

@@ -22,6 +22,7 @@ import checkIcon from '@iconify-icons/lucide/check';
 import chevronDownIcon from '@iconify-icons/lucide/chevron-down';
 import chevronLeftIcon from '@iconify-icons/lucide/chevron-left';
 import chevronRightIcon from '@iconify-icons/lucide/chevron-right';
+import chevronUpIcon from '@iconify-icons/lucide/chevron-up';
 import circleAlertIcon from '@iconify-icons/lucide/circle-alert';
 import circleQuestionMarkIcon from '@iconify-icons/lucide/circle-question-mark';
 import circleXIcon from '@iconify-icons/lucide/circle-x';
@@ -101,6 +102,7 @@ import replyIcon from '@iconify-icons/lucide/reply';
 import rotateCcwIcon from '@iconify-icons/lucide/rotate-ccw';
 import routeIcon from '@iconify-icons/lucide/route';
 import saveIcon from '@iconify-icons/lucide/save';
+import scalingIcon from '@iconify-icons/lucide/scaling';
 import searchIcon from '@iconify-icons/lucide/search';
 import sendIcon from '@iconify-icons/lucide/send';
 import serverIcon from '@iconify-icons/lucide/server';
@@ -115,9 +117,12 @@ import slidersVerticalIcon from '@iconify-icons/lucide/sliders-vertical';
 import smartphoneIcon from '@iconify-icons/lucide/smartphone';
 import sparkleIcon from '@iconify-icons/lucide/sparkle';
 import sparklesIcon from '@iconify-icons/lucide/sparkles';
+import squareCodeIcon from '@iconify-icons/lucide/square-code';
+import squareDashedMousePointerIcon from '@iconify-icons/lucide/square-dashed-mouse-pointer';
 import squareIcon from '@iconify-icons/lucide/square';
 import squareMousePointerIcon from '@iconify-icons/lucide/square-mouse-pointer';
 import sunIcon from '@iconify-icons/lucide/sun';
+import tabletIcon from '@iconify-icons/lucide/tablet';
 import tagIcon from '@iconify-icons/lucide/tag';
 import targetIcon from '@iconify-icons/lucide/target';
 import terminalIcon from '@iconify-icons/lucide/terminal';
@@ -133,67 +138,32 @@ import wrenchIcon from '@iconify-icons/lucide/wrench';
 import xIcon from '@iconify-icons/lucide/x';
 import zapIcon from '@iconify-icons/lucide/zap';
 
-// VS Code 官方风格文件与目录图标（静态按需打包，零网络请求）
-import vscodeDefaultFileIcon from '@iconify-icons/vscode-icons/default-file';
-import vscodeDefaultFolderIcon from '@iconify-icons/vscode-icons/default-folder';
-import vscodeDefaultFolderOpenedIcon from '@iconify-icons/vscode-icons/default-folder-opened';
-import vscodeAudioIcon from '@iconify-icons/vscode-icons/file-type-audio';
-import vscodeCIcon from '@iconify-icons/vscode-icons/file-type-c';
-import vscodeCppIcon from '@iconify-icons/vscode-icons/file-type-cpp';
-import vscodeCsharpIcon from '@iconify-icons/vscode-icons/file-type-csharp';
-import vscodeCssIcon from '@iconify-icons/vscode-icons/file-type-css';
-import vscodeCsvIcon from '@iconify-icons/vscode-icons/file-type-csv';
-import vscodeDiffIcon from '@iconify-icons/vscode-icons/file-type-diff';
-import vscodeDockerIcon from '@iconify-icons/vscode-icons/file-type-docker2';
-import vscodeDotenvIcon from '@iconify-icons/vscode-icons/file-type-dotenv';
-import vscodeEslintIcon from '@iconify-icons/vscode-icons/file-type-eslint';
-import vscodeExcelIcon from '@iconify-icons/vscode-icons/file-type-excel';
-import vscodeFontIcon from '@iconify-icons/vscode-icons/file-type-font';
-import vscodeGitIcon from '@iconify-icons/vscode-icons/file-type-git';
-import vscodeGoIcon from '@iconify-icons/vscode-icons/file-type-go';
-import vscodeGradleIcon from '@iconify-icons/vscode-icons/file-type-gradle';
-import vscodeGraphqlIcon from '@iconify-icons/vscode-icons/file-type-graphql';
-import vscodeHtmlIcon from '@iconify-icons/vscode-icons/file-type-html';
-import vscodeImageIcon from '@iconify-icons/vscode-icons/file-type-image';
-import vscodeIniIcon from '@iconify-icons/vscode-icons/file-type-ini';
-import vscodeJavaIcon from '@iconify-icons/vscode-icons/file-type-java';
-import vscodeJsIcon from '@iconify-icons/vscode-icons/file-type-js-official';
-import vscodeJsonIcon from '@iconify-icons/vscode-icons/file-type-json-official';
-import vscodeKeyIcon from '@iconify-icons/vscode-icons/file-type-key';
-import vscodeKotlinIcon from '@iconify-icons/vscode-icons/file-type-kotlin';
-import vscodeLessIcon from '@iconify-icons/vscode-icons/file-type-less';
-import vscodeLicenseIcon from '@iconify-icons/vscode-icons/file-type-license';
-import vscodeMarkdownIcon from '@iconify-icons/vscode-icons/file-type-markdown';
+import atSignIcon from '@iconify-icons/lucide/at-sign';
+import calendarIcon from '@iconify-icons/lucide/calendar';
+import caseSensitiveIcon from '@iconify-icons/lucide/case-sensitive';
+import checkCheckIcon from '@iconify-icons/lucide/check-check';
+import chevronsDownUpIcon from '@iconify-icons/lucide/chevrons-down-up';
+import circleCheckIcon from '@iconify-icons/lucide/circle-check';
+import eyeOffIcon from '@iconify-icons/lucide/eye-off';
+import filePlusIcon from '@iconify-icons/lucide/file-plus';
+import fileSearchIcon from '@iconify-icons/lucide/file-search';
+import pauseIcon from '@iconify-icons/lucide/pause';
+import quoteIcon from '@iconify-icons/lucide/quote';
+import squareSplitHorizontalIcon from '@iconify-icons/lucide/square-split-horizontal';
+import textSearchIcon from '@iconify-icons/lucide/text-search';
+import zoomInIcon from '@iconify-icons/lucide/zoom-in';
+import zoomOutIcon from '@iconify-icons/lucide/zoom-out';
+
+import {
+  MATERIAL_DEFAULT_FOLDER_ICON,
+  MATERIAL_DEFAULT_FOLDER_OPEN_ICON,
+  resolveMaterialFileIcon,
+  resolveMaterialFolderIcon,
+} from './materialFileIcons.tsx';
+
+// Node / npm 品牌图标（静态按需打包，零网络请求）
 import vscodeNodeIcon from '@iconify-icons/vscode-icons/file-type-node';
 import vscodeNpmIcon from '@iconify-icons/vscode-icons/file-type-npm';
-import vscodePdfIcon from '@iconify-icons/vscode-icons/file-type-pdf2';
-import vscodePhpIcon from '@iconify-icons/vscode-icons/file-type-php';
-import vscodePnpmIcon from '@iconify-icons/vscode-icons/file-type-pnpm';
-import vscodePrettierIcon from '@iconify-icons/vscode-icons/file-type-prettier';
-import vscodePrismaIcon from '@iconify-icons/vscode-icons/file-type-prisma';
-import vscodePythonIcon from '@iconify-icons/vscode-icons/file-type-python';
-import vscodeReactJsIcon from '@iconify-icons/vscode-icons/file-type-reactjs';
-import vscodeReactTsIcon from '@iconify-icons/vscode-icons/file-type-reactts';
-import vscodeRubyIcon from '@iconify-icons/vscode-icons/file-type-ruby';
-import vscodeRustIcon from '@iconify-icons/vscode-icons/file-type-rust';
-import vscodeScssIcon from '@iconify-icons/vscode-icons/file-type-scss';
-import vscodeShellIcon from '@iconify-icons/vscode-icons/file-type-shell';
-import vscodeSqlIcon from '@iconify-icons/vscode-icons/file-type-sql';
-import vscodeSvelteIcon from '@iconify-icons/vscode-icons/file-type-svelte';
-import vscodeSvgIcon from '@iconify-icons/vscode-icons/file-type-svg';
-import vscodeSwiftIcon from '@iconify-icons/vscode-icons/file-type-swift';
-import vscodeTextIcon from '@iconify-icons/vscode-icons/file-type-text';
-import vscodeTomlIcon from '@iconify-icons/vscode-icons/file-type-toml';
-import vscodeTsconfigIcon from '@iconify-icons/vscode-icons/file-type-tsconfig-official';
-import vscodeTsIcon from '@iconify-icons/vscode-icons/file-type-typescript-official';
-import vscodeVideoIcon from '@iconify-icons/vscode-icons/file-type-video';
-import vscodeViteIcon from '@iconify-icons/vscode-icons/file-type-vite';
-import vscodeVitestIcon from '@iconify-icons/vscode-icons/file-type-vitest';
-import vscodeVueIcon from '@iconify-icons/vscode-icons/file-type-vue';
-import vscodeXmlIcon from '@iconify-icons/vscode-icons/file-type-xml';
-import vscodeYamlIcon from '@iconify-icons/vscode-icons/file-type-yaml';
-import vscodeYarnIcon from '@iconify-icons/vscode-icons/file-type-yarn';
-import vscodeZipIcon from '@iconify-icons/vscode-icons/file-type-zip2';
 
 export type IconProps = Omit<IconifyReactProps, 'icon' | 'ref'>;
 
@@ -256,6 +226,7 @@ export const MoreIcon = createIcon(ellipsisIcon);
 export const ChevronDownIcon = createIcon(chevronDownIcon);
 export const ChevronLeftIcon = createIcon(chevronLeftIcon);
 export const ChevronRightIcon = createIcon(chevronRightIcon);
+export const ChevronUpIcon = createIcon(chevronUpIcon);
 export const ArrowUpIcon = createIcon(arrowUpIcon);
 export const ArrowDownIcon = createIcon(arrowDownIcon);
 export const StopIcon = createIcon(squareIcon, { fill: 'currentColor' });
@@ -348,6 +319,10 @@ export const SidebarIcon = createIcon(panelLeftIcon);
 export const PanelBottomIcon = createIcon(panelBottomIcon);
 export const PanelRightIcon = createIcon(panelRightIcon);
 export const InspectIcon = createIcon(squareMousePointerIcon);
+export const AnnotateElementIcon = createIcon(squareDashedMousePointerIcon);
+export const ScalingIcon = createIcon(scalingIcon);
+export const TabletIcon = createIcon(tabletIcon);
+export const SquareCodeIcon = createIcon(squareCodeIcon);
 export const NetworkIcon = createIcon(networkIcon);
 export const PuzzleIcon = createIcon(puzzleIcon);
 export const PlugIcon = createIcon(plugIcon);
@@ -379,8 +354,23 @@ export const AlertTriangleIcon = createIcon(triangleAlertIcon);
 export const CircleXIcon = createIcon(circleXIcon);
 export const CornerDownLeftIcon = createIcon(cornerDownLeftIcon);
 export const RegexIcon = createIcon(regexIcon);
-export const VscodeFolderIcon = createIcon(vscodeDefaultFolderIcon);
-export const VscodeFolderOpenIcon = createIcon(vscodeDefaultFolderOpenedIcon);
+export const AtSignIcon = createIcon(atSignIcon);
+export const CalendarIcon = createIcon(calendarIcon);
+export const CaseSensitiveIcon = createIcon(caseSensitiveIcon);
+export const CheckCheckIcon = createIcon(checkCheckIcon);
+export const CheckCircleIcon = createIcon(circleCheckIcon);
+export const CollapseAllIcon = createIcon(chevronsDownUpIcon);
+export const EyeOffIcon = createIcon(eyeOffIcon);
+export const FilePlusIcon = createIcon(filePlusIcon);
+export const FileSearchIcon = createIcon(fileSearchIcon);
+export const PauseIcon = createIcon(pauseIcon);
+export const QuoteIcon = createIcon(quoteIcon);
+export const SplitHorizontalIcon = createIcon(squareSplitHorizontalIcon);
+export const TextSearchIcon = createIcon(textSearchIcon);
+export const ZoomInIcon = createIcon(zoomInIcon);
+export const ZoomOutIcon = createIcon(zoomOutIcon);
+export const VscodeFolderIcon = createIcon(MATERIAL_DEFAULT_FOLDER_ICON);
+export const VscodeFolderOpenIcon = createIcon(MATERIAL_DEFAULT_FOLDER_OPEN_ICON);
 export const NodeJsIcon = createIcon(vscodeNodeIcon);
 export const NpmIcon = createIcon(vscodeNpmIcon);
 
@@ -634,76 +624,21 @@ export function resolveFileIconKind(path?: string): FileIconKind {
   }
 }
 
-const VSCODE_FILE_ICON_MAP: Record<FileIconKind, IconifyIcon> = {
-  typescript: vscodeTsIcon,
-  tsx: vscodeReactTsIcon,
-  javascript: vscodeJsIcon,
-  jsx: vscodeReactJsIcon,
-  json: vscodeJsonIcon,
-  markdown: vscodeMarkdownIcon,
-  css: vscodeCssIcon,
-  scss: vscodeScssIcon,
-  less: vscodeLessIcon,
-  html: vscodeHtmlIcon,
-  xml: vscodeXmlIcon,
-  vue: vscodeVueIcon,
-  svelte: vscodeSvelteIcon,
-  python: vscodePythonIcon,
-  go: vscodeGoIcon,
-  rust: vscodeRustIcon,
-  java: vscodeJavaIcon,
-  kotlin: vscodeKotlinIcon,
-  gradle: vscodeGradleIcon,
-  c: vscodeCIcon,
-  cpp: vscodeCppIcon,
-  csharp: vscodeCsharpIcon,
-  ruby: vscodeRubyIcon,
-  php: vscodePhpIcon,
-  swift: vscodeSwiftIcon,
-  shell: vscodeShellIcon,
-  yaml: vscodeYamlIcon,
-  toml: vscodeTomlIcon,
-  dotenv: vscodeDotenvIcon,
-  ini: vscodeIniIcon,
-  docker: vscodeDockerIcon,
-  git: vscodeGitIcon,
-  npm: vscodeNpmIcon,
-  pnpm: vscodePnpmIcon,
-  yarn: vscodeYarnIcon,
-  tsconfig: vscodeTsconfigIcon,
-  vite: vscodeViteIcon,
-  vitest: vscodeVitestIcon,
-  eslint: vscodeEslintIcon,
-  prettier: vscodePrettierIcon,
-  sql: vscodeSqlIcon,
-  graphql: vscodeGraphqlIcon,
-  prisma: vscodePrismaIcon,
-  svg: vscodeSvgIcon,
-  image: vscodeImageIcon,
-  pdf: vscodePdfIcon,
-  archive: vscodeZipIcon,
-  csv: vscodeCsvIcon,
-  excel: vscodeExcelIcon,
-  audio: vscodeAudioIcon,
-  video: vscodeVideoIcon,
-  font: vscodeFontIcon,
-  key: vscodeKeyIcon,
-  diff: vscodeDiffIcon,
-  license: vscodeLicenseIcon,
-  text: vscodeTextIcon,
-  file: vscodeDefaultFileIcon,
-};
-
-/** 按文件路径/后缀渲染离线 Iconify VS Code 图标（`@iconify-icons/vscode-icons`）。 */
+/** 按文件路径/目录名渲染 Kettu 风格离线 Material Icon Theme 图标（`@iconify-icons/material-icon-theme`）。 */
 export function FileTypeIcon({
   path,
+  folder = false,
+  open = false,
   className,
   ...rest
-}: IconProps & { readonly path?: string }) {
-  const kind = resolveFileIconKind(path);
+}: IconProps & { readonly path?: string; readonly folder?: boolean; readonly open?: boolean }) {
+  const kind = folder ? 'folder' : resolveFileIconKind(path);
+  const iconData = folder
+    ? resolveMaterialFolderIcon(path ?? '', open)
+    : resolveMaterialFileIcon(path ?? '');
   return (
     <AppIcon
-      icon={VSCODE_FILE_ICON_MAP[kind]}
+      icon={iconData}
       data-file-icon-kind={kind}
       className={className}
       {...rest}

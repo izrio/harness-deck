@@ -93,7 +93,7 @@ describe('输入框', () => {
     expect(input().value).toBe('顺便把测试也补上');
   });
 
-  it('Esc 停止生成；空闲时、输入法组合输入时不发', () => {
+  it('按 Esc 不中断正在运行的会话（停止需点击停止按钮）', () => {
     render(createElement(Composer));
     host({ type: 'snapshot', payload: snapshot() });
     fireEvent.keyDown(input(), { key: 'Escape' });
@@ -103,7 +103,7 @@ describe('输入框', () => {
     fireEvent.keyDown(input(), { key: 'Escape', isComposing: true });
     expect(posted.some((m) => m.type === 'interrupt')).toBe(false);
     fireEvent.keyDown(input(), { key: 'Escape' });
-    expect(posted.at(-1)).toMatchObject({ type: 'interrupt' });
+    expect(posted.some((m) => m.type === 'interrupt')).toBe(false);
   });
 
   it('点击附件按钮展示文件与文件夹菜单，分别发送对应 kind 的 pickFiles，并支持通过 Host 回传或隐藏 input 添加图片', async () => {

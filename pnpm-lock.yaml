@@ -142,6 +142,9 @@ importers:
       '@iconify-icons/lucide':
         specifier: ^2.0.32
         version: 2.0.32
+      '@iconify-icons/material-icon-theme':
+        specifier: ^2.0.10
+        version: 2.0.10
       '@iconify-icons/vscode-icons':
         specifier: ^2.0.27
         version: 2.0.27
@@ -836,6 +839,9 @@ packages:
 
   '@iconify-icons/lucide@2.0.32':
     resolution: {integrity: sha512-7tW2yypBZwd+4YNCeDWiO6PCwTlVsTQBX4u1MdeMI8vHU4c/P8/lgdqmmkdPARtlIT2cjExw7bfsG0NsTjuIhA==}
+
+  '@iconify-icons/material-icon-theme@2.0.10':
+    resolution: {integrity: sha512-BA5f4iDRfp8tIdJTEdMqEpyw9Kdq8ax9V2hn1iKCyETvq79ajc6+ycbGxkM5xwreTSJmBrLgyY/5DSqZYupctg==}
 
   '@iconify-icons/vscode-icons@2.0.27':
     resolution: {integrity: sha512-mNzZWMumworKSqgMWmWw7UxsvhCHsl2FlZRIZTvwBycUVbwvlAwEcSILT+TVbGbnDzigrzBGlYWTu4PIKoRQjw==}
@@ -5714,6 +5720,10 @@ snapshots:
   '@floating-ui/utils@0.2.12': {}
 
   '@iconify-icons/lucide@2.0.32':
+    dependencies:
+      '@iconify/types': 2.0.0
+
+  '@iconify-icons/material-icon-theme@2.0.10':
     dependencies:
       '@iconify/types': 2.0.0
 

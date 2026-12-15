@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import './setup.ts';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildSplitDiffRows,
@@ -43,10 +43,19 @@ describe('P0 / P1 / P2 UI Enhancements', () => {
     expect(patch).toContain('+new');
   });
 
-  it('places Terminal tab immediately to the right of Git tab in WorkbenchRightPanel (P1-4)', () => {
+  it('supports opening multiple right-panel tabs in order and closing back to empty launcher (P1-4)', () => {
     setRightPanelOpen(true);
-    setRightPanelTab('files');
     render(<WorkbenchRightPanel />);
+
+    // 首次打开右侧面板展示空白启动页，不预打开任何标签页
+    expect(screen.getByTestId('right-panel-empty-launcher')).toBeTruthy();
+    expect(screen.queryByTestId('right-panel-tab-files')).toBeNull();
+
+    act(() => {
+      setRightPanelTab('files');
+      setRightPanelTab('git');
+      setRightPanelTab('terminal');
+    });
 
     const filesTab = screen.getByTestId('right-panel-tab-files');
     const gitTab = screen.getByTestId('right-panel-tab-git');
@@ -54,6 +63,12 @@ describe('P0 / P1 / P2 UI Enhancements', () => {
 
     expect(filesTab.compareDocumentPosition(gitTab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(gitTab.compareDocumentPosition(termTab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 逐一关闭已打开标签后回到空白启动页
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-terminal'));
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-git'));
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-files'));
+    expect(screen.getByTestId('right-panel-empty-launcher')).toBeTruthy();
   });
 
   it('supports Unified/Split diff toggle and line-level review comments in DiffViewerModal (P0-1)', () => {

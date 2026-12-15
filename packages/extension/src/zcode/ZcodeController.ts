@@ -221,12 +221,13 @@ export class ZcodeController implements ChatBackendController {
     }
     const obj = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
     const inner = obj.event && typeof obj.event === 'object' ? (obj.event as Record<string, unknown>) : undefined;
-    const sessionId =
+    const explicitSessionId =
       typeof obj.sessionId === 'string' && obj.sessionId
         ? obj.sessionId
         : typeof inner?.sessionId === 'string' && inner.sessionId
           ? inner.sessionId
-          : this.activeId;
+          : undefined;
+    const sessionId = this.resolveScopedSessionId(explicitSessionId);
     if (!sessionId) return;
 
     const projection = this.projectionFor(sessionId);
@@ -242,15 +243,33 @@ export class ZcodeController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  /**
+   * 强隔离路由解析（fail-closed）：
+   * 协议未带 sessionId 时，仅在唯一运行中会话（或总投影数 ≤ 1）时回退，多会话并行时绝不落到可变 activeId。
+   */
+  private resolveScopedSessionId(explicitId: string | undefined): string | undefined {
+    const clean = explicitId?.trim();
+    if (clean) return clean;
+    const runningIds: string[] = [];
+    for (const [id, proj] of this.projections) {
+      if (proj.running) runningIds.push(id);
+    }
+    if (runningIds.length === 1) return runningIds[0];
+    if (runningIds.length > 1) return undefined;
+    if (this.projections.size <= 1) return this.activeId;
+    return undefined;
+  }
+
   async onAgentRequest(method: string, params: unknown): Promise<unknown> {
+    const fallbackSessionId = this.resolveScopedSessionId(undefined);
     if (method === 'session/requestRuntimePreferences') {
       return defaultRuntimePreferences(false);
     }
     if (method === 'interaction/requestPermission' || method === 'session/requestPermission' || method === 'permission/request') {
-      return this.interactions.requestPermission(params, this.activeId);
+      return this.interactions.requestPermission(params, fallbackSessionId);
     }
     if (method === 'interaction/requestUserInput' || method === 'session/requestUserInput' || method === 'askUserQuestion') {
-      return this.interactions.requestUserInput(params, this.activeId);
+      return this.interactions.requestUserInput(params, fallbackSessionId);
     }
     if (method === 'provider/updateAccountConfig') {
       return { ok: true };
@@ -550,7 +569,7 @@ export class ZcodeController implements ChatBackendController {
         this.options.selectFolder?.();
         return;
       case 'interrupt':
-        await this.interrupt();
+        await this.interrupt(message.payload.sessionId);
         return;
       case 'newSession':
         this.tabs.openNew();
@@ -626,9 +645,18 @@ export class ZcodeController implements ChatBackendController {
           this.preferencesChanged();
         }
         return;
-      case 'loadImage':
-        this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
+      case 'loadImage': {
+        const { attachmentId } = message.payload;
+        let dataUrl = this.activeId ? this.projections.get(this.activeId)?.imageDataUrl(attachmentId) : undefined;
+        if (!dataUrl) {
+          for (const projection of this.projections.values()) {
+            dataUrl = projection.imageDataUrl(attachmentId);
+            if (dataUrl) break;
+          }
+        }
+        this.options.post({ type: 'imageData', payload: { attachmentId, ...(dataUrl ? { dataUrl } : {}) } });
         return;
+      }
       case 'pickFiles': {
         const picked = await this.options.pickFiles?.(message.payload.kind);
         attachPickedPaths(picked, this.editorContext, {
@@ -1021,16 +1049,7 @@ export class ZcodeController implements ChatBackendController {
     this.scheduleRender();
 
     const wireText = this.enrichPromptWithSkills(sessionId, text);
-    const attachments =
-      images.length > 0
-        ? images.map((img) => ({
-            type: 'image',
-            mediaType: img.mediaType,
-            mimeType: img.mediaType,
-            data: img.data,
-            ...(img.name ? { name: img.name } : {}),
-          }))
-        : undefined;
+    const attachments = buildZcodeAttachments(images);
 
     const chosenModel = this.resolveModelEntry(sessionId);
     if (chosenModel && !this.sessionModels.has(sessionId)) {
@@ -1098,8 +1117,8 @@ export class ZcodeController implements ChatBackendController {
     await this.dispatchSend(link, sessionId, next.text, next.images);
   }
 
-  private async interrupt(): Promise<void> {
-    const sessionId = this.activeId;
+  private async interrupt(targetSessionId?: string): Promise<void> {
+    const sessionId = targetSessionId ?? this.activeId;
     if (!sessionId || !this.link) return;
     this.interactions.clear(sessionId);
     await this.link.request('session/stop', { sessionId }).catch(() => undefined);
@@ -1781,6 +1800,34 @@ function parseZcodeCommands(raw: unknown, source: 'agent' | 'skill'): CommandVie
         source,
       },
     ];
+  });
+}
+
+function imageExtForMediaType(mediaType: string): string {
+  const sub = mediaType.split('/', 2)[1]?.split(';', 1)[0]?.trim().toLowerCase() ?? 'png';
+  if (sub === 'jpeg') return 'jpg';
+  if (sub === 'svg+xml') return 'svg';
+  return sub || 'png';
+}
+
+/**
+ * 将 Halo 的 `PromptImage` 转为 `zcode app-server` `session/send` 协议识别的附件结构：
+ * ZCode 服务端仅识别 `kind: 'image'` + `filename` + `mimeType` + `dataBase64`（可选 `sizeBytes`），
+ * 缺少 `kind` 或 `dataBase64` 会被静默过滤导致模型收不到图片。
+ */
+export function buildZcodeAttachments(images: readonly PromptImage[]): Record<string, unknown>[] | undefined {
+  if (images.length === 0) return undefined;
+  return images.map((img, index) => {
+    const commaIdx = img.data.startsWith('data:') ? img.data.indexOf(',') : -1;
+    const dataBase64 = commaIdx >= 0 ? img.data.slice(commaIdx + 1) : img.data;
+    const filename = img.name?.trim() || `image-${index + 1}.${imageExtForMediaType(img.mediaType)}`;
+    return {
+      kind: 'image',
+      filename,
+      mimeType: img.mediaType,
+      sizeBytes: Buffer.byteLength(dataBase64, 'base64'),
+      dataBase64,
+    };
   });
 }
 

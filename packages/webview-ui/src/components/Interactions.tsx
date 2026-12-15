@@ -35,11 +35,45 @@ import { useT } from '../i18n.ts';
 
 type Of<K extends PendingInteraction['kind']> = Extract<PendingInteraction, { kind: K }>;
 
-export function InteractionCard({ interaction, isPrimary = false }: { interaction: PendingInteraction; isPrimary?: boolean }) {
-  if (interaction.kind === 'approval') return <ApprovalCard item={interaction} isPrimary={isPrimary} />;
+export function InteractionCard({
+  interaction,
+  isPrimary = false,
+  backendId,
+  onAnswered,
+}: {
+  interaction: PendingInteraction;
+  isPrimary?: boolean;
+  backendId?: string;
+  onAnswered?: (summary: string) => void;
+}) {
+  if (interaction.kind === 'approval') {
+    return (
+      <ApprovalCard
+        item={interaction}
+        isPrimary={isPrimary}
+        {...(backendId ? { backendId } : {})}
+        {...(onAnswered ? { onAnswered } : {})}
+      />
+    );
+  }
   const review = interaction.questions.length === 1 ? interaction.questions[0] : undefined;
-  if (review?.intent?.kind === 'plan-review') return <PlanReviewCard id={interaction.id} question={review} />;
-  return <QuestionCard item={interaction} />;
+  if (review?.intent?.kind === 'plan-review') {
+    return (
+      <PlanReviewCard
+        id={interaction.id}
+        question={review}
+        {...(backendId ? { backendId } : {})}
+        {...(onAnswered ? { onAnswered } : {})}
+      />
+    );
+  }
+  return (
+    <QuestionCard
+      item={interaction}
+      {...(backendId ? { backendId } : {})}
+      {...(onAnswered ? { onAnswered } : {})}
+    />
+  );
 }
 
 export type ApprovalShortcutAction = 'allow' | 'allowAlways' | 'reject' | 'preview';
@@ -163,7 +197,17 @@ function usePendingReply<T extends string>(resetKey?: string) {
   return [sent, setSent] as const;
 }
 
-function ApprovalCard({ item, isPrimary = false }: { item: Of<'approval'>; isPrimary?: boolean }) {
+function ApprovalCard({
+  item,
+  isPrimary = false,
+  backendId,
+  onAnswered,
+}: {
+  item: Of<'approval'>;
+  isPrimary?: boolean;
+  backendId?: string;
+  onAnswered?: (summary: string) => void;
+}) {
   const dirtyKey = item.dirtyFiles.join('\0');
   const [sent, setSent] = usePendingReply<'allow' | 'allowAlways' | 'reject'>(`${item.id}\0${dirtyKey}`);
   const t = useT();
@@ -173,12 +217,23 @@ function ApprovalCard({ item, isPrimary = false }: { item: Of<'approval'>; isPri
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
   const blocked = item.dirtyFiles.length > 0 || remoteReadOnly;
   const showApprovalHint = useView((s) => {
-    const backend = s.backends.items.find((b) => b.id === s.backends.active);
+    const backend = s.backends.items.find((b) => b.id === (backendId ?? s.backends.active));
     return backend ? (backend.capabilities ?? backendCapabilities(backend)).approvalHint : false;
   });
   const respond = (decision: 'allow' | 'allowAlways' | 'reject') => {
     setSent(decision);
-    postToHost({ type: 'respondApproval', commandId: `approval:${item.id}:${decision}`, payload: { id: item.id, decision } });
+    postToHost({
+      type: 'respondApproval',
+      commandId: `approval:${item.id}:${decision}`,
+      payload: { id: item.id, decision, ...(backendId ? { backendId } : {}) },
+    });
+    onAnswered?.(
+      decision === 'allow'
+        ? t('approval.allow')
+        : decision === 'allowAlways'
+          ? (item.allowAlways ?? t('approval.allow'))
+          : t('approval.reject'),
+    );
   };
   useEffect(() => {
     if (!isPrimary || sent !== undefined || remoteReadOnly || overlayOpen) return;
@@ -199,7 +254,7 @@ function ApprovalCard({ item, isPrimary = false }: { item: Of<'approval'>; isPri
       if (!action) return;
       event.preventDefault();
       if (action === 'preview') {
-        postToHost({ type: 'previewApproval', payload: { id: item.id } });
+        postToHost({ type: 'previewApproval', payload: { id: item.id, ...(backendId ? { backendId } : {}) } });
       } else {
         respond(action);
       }
@@ -258,7 +313,7 @@ function ApprovalCard({ item, isPrimary = false }: { item: Of<'approval'>; isPri
       </div>
       <div className="interaction__actions primitive-card-footer flex flex-wrap items-center gap-1.5 border-t border-line">
         {item.previewable ? (
-          <Button type="button" variant="ghost" size="sm" className="interaction__preview mr-auto text-ink-2" onClick={() => postToHost({ type: 'previewApproval', payload: { id: item.id } })}>
+          <Button type="button" variant="ghost" size="sm" className="interaction__preview mr-auto text-ink-2" onClick={() => postToHost({ type: 'previewApproval', payload: { id: item.id, ...(backendId ? { backendId } : {}) } })}>
             <EyeIcon className="size-3.5" />
             <span>{t('approval.preview')}</span>
             {showKbd ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">P</kbd> : null}
@@ -288,7 +343,17 @@ function ApprovalCard({ item, isPrimary = false }: { item: Of<'approval'>; isPri
   );
 }
 
-function PlanReviewCard({ id, question }: { id: string; question: QuestionView }) {
+function PlanReviewCard({
+  id,
+  question,
+  backendId,
+  onAnswered,
+}: {
+  id: string;
+  question: QuestionView;
+  backendId?: string;
+  onAnswered?: (summary: string) => void;
+}) {
   const t = useT();
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   const [feedback, setFeedback] = useState<string | undefined>();
@@ -296,7 +361,15 @@ function PlanReviewCard({ id, question }: { id: string; question: QuestionView }
   const intent = question.intent!;
   const answer = (selected: string, custom?: string) => {
     setSent(selected === intent.approve ? 'approve' : 'keep');
-    postToHost({ type: 'answerQuestion', payload: { id, answers: [{ id: question.id, selected: [selected], ...(custom ? { custom } : {}) }] } });
+    postToHost({
+      type: 'answerQuestion',
+      payload: {
+        id,
+        answers: [{ id: question.id, selected: [selected], ...(custom ? { custom } : {}) }],
+        ...(backendId ? { backendId } : {}),
+      },
+    });
+    onAnswered?.(selected === intent.approve ? t('plan.approve') : (custom ?? selected));
   };
   const keep = intent.keepPlanning ?? question.options.find((o) => o.label !== intent.approve)?.label ?? t('plan.keep');
   return (
@@ -349,7 +422,12 @@ function PlanReviewCard({ id, question }: { id: string; question: QuestionView }
           title={t('plan.replyTitle')}
           onClick={() => {
             setSent('reply');
-            postToHost({ type: 'answerQuestion', commandId: `question:${id}:cancel`, payload: { id, cancelled: true } });
+            postToHost({
+              type: 'answerQuestion',
+              commandId: `question:${id}:cancel`,
+              payload: { id, cancelled: true, ...(backendId ? { backendId } : {}) },
+            });
+            onAnswered?.(t('plan.reply'));
           }}
         >
           {sent === 'reply' ? <SpinnerIcon className="size-3.5" /> : <ChatIcon className="size-3.5" />}
@@ -391,7 +469,15 @@ interface Draft {
 const ADVANCE_DELAY_MS = 220;
 
 /** 对齐 Beautiful UI ApprovalCard 提问流。 */
-function QuestionCard({ item }: { item: Of<'question'> }) {
+function QuestionCard({
+  item,
+  backendId,
+  onAnswered,
+}: {
+  item: Of<'question'>;
+  backendId?: string;
+  onAnswered?: (summary: string) => void;
+}) {
   const t = useT();
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -423,22 +509,34 @@ function QuestionCard({ item }: { item: Of<'question'> }) {
       return;
     }
     setSent('submit');
+    const answers = questions.map((question) => {
+      const d = draftOf(question);
+      const custom = d.custom.trim();
+      return { id: question.id, selected: [...d.selected], ...(custom ? { custom } : {}) };
+    });
     postToHost({
       type: 'answerQuestion',
       commandId: `question:${item.id}:submit`,
       payload: {
         id: item.id,
-        answers: questions.map((question) => {
-          const d = draftOf(question);
-          const custom = d.custom.trim();
-          return { id: question.id, selected: [...d.selected], ...(custom ? { custom } : {}) };
-        }),
+        answers,
+        ...(backendId ? { backendId } : {}),
       },
     });
+    const summaryText = answers
+      .map((a) => [...a.selected, a.custom].filter(Boolean).join(', '))
+      .filter(Boolean)
+      .join(' · ');
+    onAnswered?.(summaryText || t('question.submit'));
   };
   const skip = () => {
     setSent('skip');
-    postToHost({ type: 'answerQuestion', commandId: `question:${item.id}:cancel`, payload: { id: item.id, cancelled: true } });
+    postToHost({
+      type: 'answerQuestion',
+      commandId: `question:${item.id}:cancel`,
+      payload: { id: item.id, cancelled: true, ...(backendId ? { backendId } : {}) },
+    });
+    onAnswered?.(t('question.skip'));
   };
   const next = () => (last ? submit() : answered(q) ? goTo(index + 1) : undefined);
 

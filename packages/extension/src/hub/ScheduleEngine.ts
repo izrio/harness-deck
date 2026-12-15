@@ -5,7 +5,7 @@
  * 确保不会进入左侧会话列表或按项目分组的会话列表。
  */
 import { randomUUID } from 'node:crypto';
-import type { ScheduleFrequency, ScheduleRule, ScheduleRunRecord } from '@harness-deck/shared';
+import type { ScheduleFrequency, ScheduleRule, ScheduleRunRecord, ScheduleScope } from '@harness-deck/shared';
 import { normalizeProjectPath } from '../projects/ProjectService.ts';
 
 export const MAX_RUNS_PER_RULE = 30;
@@ -24,6 +24,9 @@ export interface UpsertScheduleInput {
   readonly backendId: string;
   readonly projectPath: string;
   readonly enabled?: boolean;
+  readonly scope?: ScheduleScope;
+  readonly permissionPreset?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  readonly timeLimitMinutes?: number;
 }
 
 function parseTimeHm(time: string): { hours: number; minutes: number } {
@@ -37,12 +40,128 @@ function isoWeekday(date: Date): number {
   return day === 0 ? 7 : day;
 }
 
+function parseCronField(field: string, min: number, max: number, normalizeDow = false): Set<number> | undefined {
+  const out = new Set<number>();
+  const parts = field.split(',');
+  if (parts.length === 0) return undefined;
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) return undefined;
+    const [rangeStr, stepStr] = part.split('/');
+    if (part.split('/').length > 2) return undefined;
+    const step = stepStr !== undefined ? Number(stepStr) : 1;
+    if (!Number.isInteger(step) || step <= 0) return undefined;
+
+    let start: number;
+    let end: number;
+    if (rangeStr === '*') {
+      start = min;
+      end = max;
+    } else if (rangeStr?.includes('-')) {
+      const [aStr, bStr] = rangeStr.split('-');
+      if (rangeStr.split('-').length !== 2) return undefined;
+      const a = Number(aStr);
+      const b = Number(bStr);
+      if (!Number.isInteger(a) || !Number.isInteger(b) || a > b) return undefined;
+      start = a;
+      end = b;
+    } else {
+      const single = Number(rangeStr);
+      if (!Number.isInteger(single)) return undefined;
+      start = single;
+      end = single;
+    }
+
+    if (start < min || end > max) return undefined;
+    for (let v = start; v <= end; v += step) {
+      out.add(normalizeDow && v === 7 ? 0 : v);
+    }
+  }
+  return out.size > 0 ? out : undefined;
+}
+
+interface ParsedCron {
+  readonly minutes: Set<number>;
+  readonly hours: Set<number>;
+  readonly doms: Set<number>;
+  readonly months: Set<number>;
+  readonly dows: Set<number>;
+  readonly domStar: boolean;
+  readonly dowStar: boolean;
+}
+
+export function parseCronExpression(expression: string): ParsedCron | undefined {
+  const fields = expression.trim().split(/\s+/u);
+  if (fields.length !== 5) return undefined;
+  const [minF, hourF, domF, monthF, dowF] = fields as [string, string, string, string, string];
+  const minutes = parseCronField(minF, 0, 59);
+  const hours = parseCronField(hourF, 0, 23);
+  const doms = parseCronField(domF, 1, 31);
+  const months = parseCronField(monthF, 1, 12);
+  const dows = parseCronField(dowF, 0, 7, true);
+  if (!minutes || !hours || !doms || !months || !dows) return undefined;
+  return {
+    minutes,
+    hours,
+    doms,
+    months,
+    dows,
+    domStar: domF.trim() === '*',
+    dowStar: dowF.trim() === '*',
+  };
+}
+
+function computeNextCronRunAt(expression: string, nowMs: number): number | undefined {
+  const parsed = parseCronExpression(expression);
+  if (!parsed) return undefined;
+  const start = new Date(nowMs);
+  start.setSeconds(0, 0);
+  start.setMinutes(start.getMinutes() + 1);
+  // 最多向前扫描 366 天（按小时/天跳步，极速收敛）
+  const limitMs = nowMs + 366 * 24 * 60 * 60_000;
+  const cursor = new Date(start.getTime());
+
+  while (cursor.getTime() <= limitMs) {
+    if (!parsed.months.has(cursor.getMonth() + 1)) {
+      cursor.setMonth(cursor.getMonth() + 1, 1);
+      cursor.setHours(0, 0, 0, 0);
+      continue;
+    }
+    const domMatch = parsed.doms.has(cursor.getDate());
+    const dowMatch = parsed.dows.has(cursor.getDay());
+    const dayMatch =
+      parsed.domStar && parsed.dowStar
+        ? true
+        : parsed.domStar
+          ? dowMatch
+          : parsed.dowStar
+            ? domMatch
+            : domMatch || dowMatch;
+    if (!dayMatch) {
+      cursor.setDate(cursor.getDate() + 1);
+      cursor.setHours(0, 0, 0, 0);
+      continue;
+    }
+    if (!parsed.hours.has(cursor.getHours())) {
+      cursor.setHours(cursor.getHours() + 1, 0, 0, 0);
+      continue;
+    }
+    if (!parsed.minutes.has(cursor.getMinutes())) {
+      cursor.setMinutes(cursor.getMinutes() + 1, 0, 0);
+      continue;
+    }
+    return cursor.getTime();
+  }
+  return undefined;
+}
+
 /**
  * 计算规则下一次触发时间（毫秒时间戳）。
  * - `daily`：今天（若尚未过点）或明天的 HH:mm
  * - `weekly`：未来 7 天内最近一个匹配星期几的 HH:mm（1=周一 … 7=周日）
  * - `interval`：`nowMs + minutes * 60_000`
  * - `once`：若 `runAt > nowMs` 返回 `runAt`，否则返回 `undefined`
+ * - `cron`：标准 5 字段 Cron 表达式（分 时 日 月 星期）的下一次触发时间
  */
 export function computeNextRunAt(frequency: ScheduleFrequency, nowMs: number): number | undefined {
   switch (frequency.kind) {
@@ -76,7 +195,24 @@ export function computeNextRunAt(frequency: ScheduleFrequency, nowMs: number): n
     case 'once': {
       return Number.isFinite(frequency.runAt) && frequency.runAt > nowMs ? frequency.runAt : undefined;
     }
+    case 'cron': {
+      return computeNextCronRunAt(frequency.expression, nowMs);
+    }
   }
+}
+
+/** 计算未来连续 `count` 次触发时间戳，便于界面预览「接下来三次」。 */
+export function computeNextRuns(frequency: ScheduleFrequency, nowMs: number, count = 3): number[] {
+  const result: number[] = [];
+  let cursor = nowMs;
+  for (let i = 0; i < count; i++) {
+    const next = computeNextRunAt(frequency, cursor);
+    if (next === undefined || next <= cursor) break;
+    result.push(next);
+    cursor = next;
+    if (frequency.kind === 'once') break;
+  }
+  return result;
 }
 
 /** 启动时恢复数据：清理上次宿主关闭时遗留的 running 状态并重算 nextRunAt。 */
@@ -115,6 +251,23 @@ export function parseStoredScheduleData(raw: unknown, nowMs: number, interrupted
           : computeNextRunAt(r.frequency, nowMs)
         : undefined;
 
+      const scope =
+        r.scope &&
+        typeof r.scope === 'object' &&
+        (r.scope.level === 'read' || r.scope.level === 'edit' || r.scope.level === 'commands')
+          ? { level: r.scope.level, web: Boolean(r.scope.web) }
+          : undefined;
+      const permissionPreset =
+        r.permissionPreset === 'read-only' ||
+        r.permissionPreset === 'workspace-write' ||
+        r.permissionPreset === 'danger-full-access'
+          ? r.permissionPreset
+          : undefined;
+      const timeLimitMinutes =
+        typeof r.timeLimitMinutes === 'number' && Number.isFinite(r.timeLimitMinutes) && r.timeLimitMinutes >= 5
+          ? Math.min(720, Math.round(r.timeLimitMinutes))
+          : undefined;
+
       const projectPath = normalizeProjectPath(r.projectPath) || r.projectPath;
       rules.push({
         id: r.id,
@@ -124,6 +277,9 @@ export function parseStoredScheduleData(raw: unknown, nowMs: number, interrupted
         backendId: r.backendId,
         projectPath,
         enabled: enabled && (r.frequency.kind !== 'once' || nextRunAt !== undefined),
+        ...(scope ? { scope } : {}),
+        ...(permissionPreset ? { permissionPreset } : {}),
+        ...(timeLimitMinutes !== undefined ? { timeLimitMinutes } : {}),
         createdAt: typeof r.createdAt === 'number' ? r.createdAt : nowMs,
         ...(nextRunAt !== undefined ? { nextRunAt } : {}),
         ...(typeof r.lastRunAt === 'number' ? { lastRunAt: r.lastRunAt } : {}),
@@ -146,6 +302,10 @@ export function upsertScheduleRule(
   const effectiveEnabled = enabled && (input.frequency.kind !== 'once' || nextRunAt !== undefined);
   const projectPath = normalizeProjectPath(input.projectPath) || input.projectPath;
 
+  const scope = input.scope ?? existing?.scope;
+  const permissionPreset = input.permissionPreset ?? existing?.permissionPreset;
+  const timeLimitMinutes = input.timeLimitMinutes ?? existing?.timeLimitMinutes;
+
   const rule: ScheduleRule = {
     id: existing?.id ?? input.id ?? `sched-${randomUUID().slice(0, 8)}`,
     name: input.name.trim(),
@@ -154,6 +314,9 @@ export function upsertScheduleRule(
     backendId: input.backendId,
     projectPath,
     enabled: effectiveEnabled,
+    ...(scope ? { scope } : {}),
+    ...(permissionPreset ? { permissionPreset } : {}),
+    ...(timeLimitMinutes !== undefined ? { timeLimitMinutes } : {}),
     createdAt: existing?.createdAt ?? nowMs,
     ...(effectiveEnabled && nextRunAt !== undefined ? { nextRunAt } : {}),
     ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
@@ -212,6 +375,7 @@ export function beginScheduleRun(
   rules: readonly ScheduleRule[],
   ruleId: string,
   nowMs: number,
+  trigger: 'schedule' | 'manual' = 'schedule',
 ): { readonly rules: ScheduleRule[]; readonly run: ScheduleRunRecord | undefined } {
   const target = rules.find((r) => r.id === ruleId);
   if (!target) return { rules: [...rules], run: undefined };
@@ -220,6 +384,7 @@ export function beginScheduleRun(
     ruleId: target.id,
     startedAt: nowMs,
     status: 'running',
+    trigger,
     backendId: target.backendId,
     projectPath: target.projectPath,
   };
@@ -262,7 +427,7 @@ export function finishScheduleRun(
   ruleId: string,
   runId: string,
   outcome: {
-    readonly status: 'succeeded' | 'failed';
+    readonly status: 'succeeded' | 'failed' | 'cancelled';
     readonly endedAt: number;
     readonly sessionId?: string;
     readonly output?: string;

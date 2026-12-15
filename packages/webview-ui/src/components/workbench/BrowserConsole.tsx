@@ -43,8 +43,10 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { useT } from '../../i18n.ts';
+import { formatConsoleErrorForAgent } from '../../lib/devtoolsFormat.ts';
 import { cn } from '../../lib/utils.ts';
 import {
+  injectAnnotationToComposer,
   subscribeBrowserConsoleCompletions,
   type BrowserConsoleObjectEvent,
 } from '../../store.ts';
@@ -65,6 +67,7 @@ import {
   SearchIcon,
   SendIcon,
   SettingsIcon,
+  SparklesIcon,
 } from '../icons.tsx';
 
 export interface ConsoleLevelVisibility {
@@ -366,6 +369,8 @@ export interface BrowserConsoleProps {
   readonly running: boolean;
   readonly readOnly: boolean;
   readonly selectedElement?: BrowserDomElement;
+  readonly pageUrl?: string;
+  readonly pageTitle?: string;
   readonly consoleObjects: Readonly<Record<string, BrowserConsoleObjectEvent>>;
   readonly onRequestConsoleObject: (objectId: string) => void;
 }
@@ -376,6 +381,8 @@ export function BrowserConsole({
   running,
   readOnly,
   selectedElement,
+  pageUrl,
+  pageTitle,
   consoleObjects,
   onRequestConsoleObject,
 }: BrowserConsoleProps) {
@@ -389,6 +396,8 @@ export function BrowserConsole({
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<number>>(() => new Set());
   const [expandedStacks, setExpandedStacks] = useState<ReadonlySet<number>>(() => new Set());
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [sentAgentId, setSentAgentId] = useState<number | null>(null);
+  const sentAgentTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [stickToBottom, setStickToBottom] = useState(true);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
 
@@ -583,6 +592,42 @@ export function BrowserConsole({
     void navigator.clipboard?.writeText(text).catch(() => undefined);
     setCopiedId(entryId);
     setTimeout(() => setCopiedId((prev) => (prev === entryId ? null : prev)), 1_200);
+  };
+
+  useEffect(
+    () => () => {
+      if (sentAgentTimerRef.current) clearTimeout(sentAgentTimerRef.current);
+    },
+    [],
+  );
+
+  const sendErrorToAgent = (entry: BrowserConsoleEntry, repeatCount: number) => {
+    if (readOnly) return;
+    const topFrame = entry.source ?? entry.stackTrace?.[0];
+    const stackText = entry.stackTrace?.length ? formatStackText(entry.stackTrace) : undefined;
+    const formatted = formatConsoleErrorForAgent(
+      {
+        id: `cerr-${entry.id}`,
+        text: entry.text,
+        url: topFrame?.url ?? '',
+        line: topFrame?.lineNumber ?? 0,
+        column: topFrame?.columnNumber ?? 0,
+        ...(stackText ? { stack: stackText } : {}),
+        count: Math.max(1, repeatCount),
+        timestamp: entry.timestamp,
+      },
+      {
+        ...(pageUrl ? { url: pageUrl } : {}),
+        ...(pageTitle ? { title: pageTitle } : {}),
+      },
+    );
+    injectAnnotationToComposer({ text: formatted });
+    setSentAgentId(entry.id);
+    if (sentAgentTimerRef.current) clearTimeout(sentAgentTimerRef.current);
+    sentAgentTimerRef.current = setTimeout(() => {
+      sentAgentTimerRef.current = undefined;
+      setSentAgentId(null);
+    }, 1_600);
   };
 
   const submitExpr = (event?: FormEvent) => {
@@ -1134,7 +1179,7 @@ export function BrowserConsole({
                             )}
                           </div>
 
-                          {/* 右侧源码定位与悬浮快捷复制 */}
+                          {/* 右侧源码定位、一键发给 Agent 与悬浮快捷复制 */}
                           <div className="flex shrink-0 items-center gap-1">
                             {sourceShort ? (
                               <button
@@ -1145,6 +1190,33 @@ export function BrowserConsole({
                               >
                                 {sourceShort}
                               </button>
+                            ) : null}
+                            {entry.level === 'error' && entry.kind !== 'command' && !readOnly ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                data-testid={`console-send-error-${entry.id}`}
+                                data-sent={sentAgentId === entry.id ? 'true' : undefined}
+                                onClick={() => sendErrorToAgent(entry, repeatCount)}
+                                className={cn(
+                                  'gap-1 px-1.5 text-micro',
+                                  sentAgentId === entry.id
+                                    ? 'bg-green-tint/70 text-green hover:bg-green-tint hover:text-green'
+                                    : 'text-accent-ink hover:bg-accent-tint/70 hover:text-accent-ink',
+                                )}
+                              >
+                                {sentAgentId === entry.id ? (
+                                  <CheckIcon className="size-3" />
+                                ) : (
+                                  <SparklesIcon className="size-3" />
+                                )}
+                                <span>
+                                  {sentAgentId === entry.id
+                                    ? t('wb.browser.devtools.sentToAgent')
+                                    : t('wb.browser.devtools.sendToAgent')}
+                                </span>
+                              </Button>
                             ) : null}
                             <Button
                               type="button"
@@ -1215,6 +1287,12 @@ export function BrowserConsole({
                     </ContextMenuTrigger>
 
                     <ContextMenuContent className="w-48">
+                      {entry.level === 'error' && entry.kind !== 'command' && !readOnly ? (
+                        <ContextMenuItem onClick={() => sendErrorToAgent(entry, repeatCount)}>
+                          <SparklesIcon className="size-3.5" />
+                          <span>{t('wb.browser.devtools.sendToAgent')}</span>
+                        </ContextMenuItem>
+                      ) : null}
                       <ContextMenuItem onClick={() => copyEntryText(entry.id, entry.text)}>
                         <CopyIcon className="size-3.5" />
                         <span>{t('wb.browser.consoleCopyMessage')}</span>

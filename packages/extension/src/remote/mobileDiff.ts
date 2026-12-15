@@ -120,9 +120,29 @@ export function buildMobileFileContent(
   path: string,
   content: string | undefined,
   missingMessage = 'File not found',
-  options?: { readonly editable?: boolean },
+  options?: {
+    readonly editable?: boolean;
+    readonly startLine?: number;
+    readonly version?: string;
+    readonly mediaDataUrl?: string;
+    readonly mediaMimeType?: string;
+    readonly fileSize?: number;
+  },
 ): DiffContentData {
   const language = inferLanguage(path);
+  if (options?.mediaDataUrl) {
+    return {
+      path,
+      title: basename(path),
+      ...(language ? { language } : {}),
+      kind: 'file',
+      after: '',
+      readonly: true,
+      mediaDataUrl: options.mediaDataUrl,
+      ...(options.mediaMimeType ? { mediaMimeType: options.mediaMimeType } : {}),
+      ...(options.fileSize !== undefined ? { fileSize: options.fileSize } : {}),
+    };
+  }
   if (content === undefined) {
     return {
       path,
@@ -131,6 +151,7 @@ export function buildMobileFileContent(
       kind: 'cannotPreview',
       message: missingMessage,
       readonly: true,
+      ...(options?.fileSize !== undefined ? { fileSize: options.fileSize } : {}),
     };
   }
   const clipped = truncateText(content);
@@ -144,5 +165,8 @@ export function buildMobileFileContent(
     readonly: !editable,
     ...(editable ? { editable: true } : {}),
     ...(clipped.truncated ? { truncated: true } : {}),
+    ...(options?.startLine !== undefined ? { startLine: options.startLine } : {}),
+    ...(options?.version ? { version: options.version } : {}),
+    ...(options?.fileSize !== undefined ? { fileSize: options.fileSize } : {}),
   };
 }

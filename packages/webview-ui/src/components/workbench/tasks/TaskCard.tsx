@@ -41,6 +41,8 @@ function formatTaskSchedule(schedule: ScheduleFrequency, t: Translate): string {
       const formatted = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
       return t('wb.tasks.scheduleOnce', formatted);
     }
+    case 'cron':
+      return `Cron ${schedule.expression}`;
   }
 }
 

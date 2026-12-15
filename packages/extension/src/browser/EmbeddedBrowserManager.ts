@@ -166,26 +166,6 @@ const KEY_CODE_MAP: Readonly<Record<string, { readonly keyCode: number; readonly
   ' ': { keyCode: 32, code: 'Space', text: ' ' },
 };
 
-/** 从本地回环 CDP Page WebSocket 地址推导离线可用的原生 Chromium DevTools 前端地址。 */
-export function buildLocalDevtoolsFrontendUrl(pageWsUrl: string): string | undefined {
-  const trimmed = pageWsUrl.trim();
-  if (!trimmed) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return undefined;
-    const host = parsed.hostname.toLowerCase();
-    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
-      return undefined;
-    }
-    if (!parsed.pathname || parsed.pathname === '/') return undefined;
-    const httpProto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
-    const wsParamKey = parsed.protocol === 'wss:' ? 'wss' : 'ws';
-    return `${httpProto}//${parsed.host}/devtools/inspector.html?${wsParamKey}=${parsed.host}${parsed.pathname}`;
-  } catch {
-    return undefined;
-  }
-}
-
 /** 规范化用户或 AI 输入的网址；禁止危险协议（javascript:/file:/chrome: 等）。 */
 export function normalizeBrowserUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -736,7 +716,6 @@ export class Utf8LineChunkDecoder {
  */
 export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
   readyState = 0; // CONNECTING
-  resolvedWsUrl?: string;
   private readonly proc: ChildProcess;
   private readonly lineDecoder = new Utf8LineChunkDecoder();
   private stderrBuf = '';
@@ -769,11 +748,8 @@ export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
         if (!line) continue;
         if (this.readyState === 0) {
           try {
-            const parsed = JSON.parse(line) as { __halo_ready?: boolean; wsUrl?: unknown };
+            const parsed = JSON.parse(line) as { __halo_ready?: boolean };
             if (parsed.__halo_ready) {
-              if (typeof parsed.wsUrl === 'string' && parsed.wsUrl.trim()) {
-                this.resolvedWsUrl = parsed.wsUrl.trim();
-              }
               this.readyState = 1; // OPEN
               this.emit('open');
               continue;
@@ -983,7 +959,6 @@ export class EmbeddedBrowserManager {
   private aiEnabled: boolean;
   private mcpUrl?: string;
   private cdpUrl?: string;
-  private devtoolsUrl?: string;
   private executablePath?: string;
   private detectedExecutable?: string;
   private lastAiAction?: BrowserAiActionView;
@@ -1031,6 +1006,7 @@ export class EmbeddedBrowserManager {
     modifiers: number;
   };
   private navigationSeq = 0;
+  private pageGeneration = 0;
   private launching?: Promise<BrowserState>;
   private disposed = false;
 
@@ -1055,7 +1031,6 @@ export class EmbeddedBrowserManager {
       aiEnabled: this.aiEnabled,
       ...(this.mcpUrl ? { mcpUrl: this.mcpUrl } : {}),
       ...(this.cdpUrl ? { cdpUrl: this.cdpUrl } : {}),
-      ...(this.devtoolsUrl ? { devtoolsUrl: this.devtoolsUrl } : {}),
       ...(this.executablePath ? { executablePath: this.executablePath } : {}),
       ...(this.detectedExecutable ? { detectedExecutable: this.detectedExecutable } : {}),
       ...(this.lastAiAction ? { lastAiAction: this.lastAiAction } : {}),
@@ -1065,6 +1040,7 @@ export class EmbeddedBrowserManager {
         .map((id) => this.networkMap.get(id))
         .filter((entry): entry is MutableNetworkEntry => Boolean(entry))
         .map(({ startMonoSec: _ignore, ...rest }): BrowserNetworkEntry => ({ ...rest })),
+      pageGeneration: this.pageGeneration,
       ...(this.error ? { error: this.error } : {}),
     };
   }
@@ -1528,6 +1504,130 @@ export class EmbeddedBrowserManager {
     }
   }
 
+  /** 页内查找（零 DOM 侵入，优先使用 CSS Custom Highlight API 高亮匹配并滚动至当前命中项）。 */
+  async findInPage(params: {
+    readonly query: string;
+    readonly caseSensitive?: boolean;
+    readonly direction?: 'next' | 'prev';
+    readonly clear?: boolean;
+  }): Promise<{ readonly query: string; readonly activeIndex: number; readonly total: number }> {
+    const query = params.clear ? '' : params.query;
+    const caseSensitive = Boolean(params.caseSensitive);
+    const direction = params.direction;
+    const client = this.client;
+    if (!client?.connected) {
+      return { query, activeIndex: 0, total: 0 };
+    }
+    try {
+      const res = await client.send<{
+        result?: { value?: { activeIndex: number; total: number } };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const query = ${JSON.stringify(query)};
+            const caseSensitive = ${JSON.stringify(caseSensitive)};
+            const direction = ${JSON.stringify(direction ?? null)};
+            const STYLE_ID = '__halo-find-highlight-style';
+            const clearAll = () => {
+              try {
+                if (typeof CSS !== 'undefined' && CSS.highlights) {
+                  CSS.highlights.delete('halo-find');
+                  CSS.highlights.delete('halo-find-active');
+                }
+              } catch {}
+              globalThis.__haloFindState = null;
+            };
+            if (!query) {
+              clearAll();
+              return { activeIndex: 0, total: 0 };
+            }
+            const needle = caseSensitive ? query : query.toLowerCase();
+            const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'TITLE']);
+            const ranges = [];
+            const root = document.body || document.documentElement;
+            if (root && typeof document.createTreeWalker === 'function') {
+              const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+              let node;
+              while ((node = walker.nextNode())) {
+                if (ranges.length >= 500) break;
+                const parent = node.parentElement;
+                if (!parent || SKIP.has(parent.tagName)) continue;
+                const style = getComputedStyle(parent);
+                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                const raw = node.nodeValue || '';
+                if (!raw) continue;
+                const hay = caseSensitive ? raw : raw.toLowerCase();
+                let pos = 0;
+                while (pos <= hay.length - needle.length) {
+                  const idx = hay.indexOf(needle, pos);
+                  if (idx < 0) break;
+                  const range = document.createRange();
+                  range.setStart(node, idx);
+                  range.setEnd(node, idx + query.length);
+                  const rect = range.getBoundingClientRect();
+                  if (rect.width > 0 || rect.height > 0) {
+                    ranges.push(range);
+                    if (ranges.length >= 500) break;
+                  }
+                  pos = idx + Math.max(1, needle.length);
+                }
+              }
+            }
+            const total = ranges.length;
+            if (total === 0) {
+              clearAll();
+              return { activeIndex: 0, total: 0 };
+            }
+            const prev = globalThis.__haloFindState;
+            let activeIdx = 0;
+            if (prev && prev.query === query && prev.caseSensitive === caseSensitive && typeof prev.index === 'number') {
+              if (direction === 'next') activeIdx = (prev.index + 1) % total;
+              else if (direction === 'prev') activeIdx = (prev.index - 1 + total) % total;
+              else activeIdx = Math.max(0, Math.min(total - 1, prev.index));
+            }
+            globalThis.__haloFindState = { query, caseSensitive, index: activeIdx };
+            const activeRange = ranges[activeIdx];
+            if (activeRange) {
+              const el = activeRange.startContainer.parentElement;
+              if (el && typeof el.scrollIntoView === 'function') {
+                el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+              }
+            }
+            try {
+              if (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function') {
+                if (!document.getElementById(STYLE_ID)) {
+                  const styleEl = document.createElement('style');
+                  styleEl.id = STYLE_ID;
+                  styleEl.textContent = '::highlight(halo-find){background-color:rgba(250,204,21,0.45);color:inherit;}::highlight(halo-find-active){background-color:rgba(249,115,22,0.75);color:#fff;}';
+                  (document.head || document.documentElement).appendChild(styleEl);
+                }
+                const otherRanges = ranges.filter((_, i) => i !== activeIdx);
+                if (otherRanges.length > 0) CSS.highlights.set('halo-find', new Highlight(...otherRanges));
+                else CSS.highlights.delete('halo-find');
+                if (activeRange) CSS.highlights.set('halo-find-active', new Highlight(activeRange));
+                else CSS.highlights.delete('halo-find-active');
+              }
+            } catch {}
+            return { activeIndex: activeIdx + 1, total };
+          })()`,
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        4_000,
+      );
+      await this.captureQuickFrame('png');
+      const val = res.result?.value;
+      return {
+        query,
+        activeIndex: typeof val?.activeIndex === 'number' ? val.activeIndex : 0,
+        total: typeof val?.total === 'number' ? val.total : 0,
+      };
+    } catch {
+      return { query, activeIndex: 0, total: 0 };
+    }
+  }
+
   async editElementStyle(selector: string, property: string, value: string): Promise<BrowserDomElement | undefined> {
     const client = this.client;
     if (!client?.connected) return undefined;
@@ -1877,10 +1977,9 @@ export class EmbeddedBrowserManager {
         cdpHttpOrigin = await this.spawnChromium(execPath);
       }
 
-      const { client, pageWsUrl } = await this.connectCdpClient(cdpHttpOrigin, launchedWslWinExe);
+      const client = await this.connectCdpClient(cdpHttpOrigin, launchedWslWinExe);
       this.client = client;
       this.cdpUrl = cdpHttpOrigin;
-      this.devtoolsUrl = pageWsUrl ? buildLocalDevtoolsFrontendUrl(pageWsUrl) : undefined;
 
       client.onClose(() => {
         if (this.client !== client) return;
@@ -1889,7 +1988,6 @@ export class EmbeddedBrowserManager {
           this.status = 'stopped';
           this.loading = false;
           this.cdpUrl = undefined;
-          this.devtoolsUrl = undefined;
           this.emitState();
         }
       });
@@ -2017,8 +2115,8 @@ export class EmbeddedBrowserManager {
     this.status = 'stopped';
     this.loading = false;
     this.cdpUrl = undefined;
-    this.devtoolsUrl = undefined;
     this.lastFrame = undefined;
+    this.pageGeneration += 1;
     if (emit && !this.disposed) {
       this.emitState();
     }
@@ -2140,6 +2238,10 @@ export class EmbeddedBrowserManager {
     }
     this.loading = true;
     this.error = undefined;
+    this.lastSelectedElement = undefined;
+    this.lastSelectedSelector = undefined;
+    this.lastSelectedUrl = undefined;
+    this.pageGeneration += 1;
     this.emitState();
     const loadWait = this.waitForLoadEvent(client, 15_000);
     try {
@@ -2904,7 +3006,6 @@ export class EmbeddedBrowserManager {
       '--headless=new',
       '--remote-debugging-port=0',
       '--remote-debugging-address=127.0.0.1',
-      '--remote-allow-origins=*',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-crash-reporter',
@@ -2978,15 +3079,11 @@ export class EmbeddedBrowserManager {
     return cdpOrigin;
   }
 
-  private async connectCdpClient(
-    cdpHttpOrigin: string,
-    preferWslBridgeFallback: boolean,
-  ): Promise<{ readonly client: CdpClient; readonly pageWsUrl?: string }> {
+  private async connectCdpClient(cdpHttpOrigin: string, preferWslBridgeFallback: boolean): Promise<CdpClient> {
     try {
-      const pageWsUrl = await this.resolvePageTargetWsUrl(cdpHttpOrigin, preferWslBridgeFallback ? 1_500 : undefined);
+      const wsUrl = await this.resolvePageTargetWsUrl(cdpHttpOrigin, preferWslBridgeFallback ? 1_500 : undefined);
       this.usingWslBridge = false;
-      const client = await CdpClient.connect(pageWsUrl);
-      return { client, pageWsUrl };
+      return await CdpClient.connect(wsUrl);
     } catch (directError) {
       if (!preferWslBridgeFallback) throw directError;
       const psPath = findWslPowerShell();
@@ -2994,16 +3091,12 @@ export class EmbeddedBrowserManager {
       this.options.log?.(
         `WSL2 direct CDP fetch to ${cdpHttpOrigin} failed (${directError instanceof Error ? directError.message : String(directError)}); falling back to Windows stdio CDP bridge`,
       );
-      let bridgeSocket: WslCdpBridgeSocket | undefined;
       const client = await CdpClient.connect(cdpHttpOrigin, {
         timeoutMs: 15_000,
-        socketFactory: (origin) => {
-          bridgeSocket = new WslCdpBridgeSocket(origin, psPath);
-          return bridgeSocket;
-        },
+        socketFactory: (origin) => new WslCdpBridgeSocket(origin, psPath),
       });
       this.usingWslBridge = true;
-      return { client, ...(bridgeSocket?.resolvedWsUrl ? { pageWsUrl: bridgeSocket.resolvedWsUrl } : {}) };
+      return client;
     }
   }
 
@@ -3074,11 +3167,10 @@ export class EmbeddedBrowserManager {
               .catch(() => undefined);
           }
         }
-        if (frame.url !== this.lastCommittedFrameUrl) {
-          this.lastSelectedElement = undefined;
-          this.lastSelectedSelector = undefined;
-          this.lastSelectedUrl = undefined;
-        }
+        this.lastSelectedElement = undefined;
+        this.lastSelectedSelector = undefined;
+        this.lastSelectedUrl = undefined;
+        this.pageGeneration += 1;
         this.lastCommittedFrameUrl = frame.url;
         this.emitState();
         void this.syncNavigationState();

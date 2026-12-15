@@ -1,427 +1,541 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, stat, utimes, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { AccountConfig, BackendChannelBinding, ProviderConfig } from '@harness-deck/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { HostToWebview, McpServerConfig, ProviderConfig } from '@harness-deck/shared';
 import {
-  buildProviderProxyScope,
-  parseProviderProxyScope,
-  ScopedProviderModelRegistry,
-  SessionChannelStore,
-  type SessionChannelRecord,
-} from '../src/accounts/SessionIsolationStore.ts';
-import { systemAccountId } from '../src/accounts/AccountStore.ts';
-import { ClaudeController, type ClaudePreferredModel } from '../src/claude/ClaudeController.ts';
-import { CodexController, type CodexPreferredModel } from '../src/codex/CodexController.ts';
+  CLAUDE_PROFILE,
+  CODEBUDDY_PROFILE,
+  DSH_PROFILE,
+  PI_PROFILE,
+  ZCODE_PROFILE,
+} from '../src/backend/profiles.ts';
+import type { ClaudeLink } from '../src/claude/connection.ts';
+import { ClaudeController } from '../src/claude/ClaudeController.ts';
+import type { CodebuddyLink } from '../src/codebuddy/connection.ts';
+import { CodebuddyController } from '../src/codebuddy/CodebuddyController.ts';
+import type { CodexLink } from '../src/codex/connection.ts';
+import { CodexController } from '../src/codex/CodexController.ts';
+import { cleanupStaleLaunchFiles, prepareBackendLaunch } from '../src/extensions/mcpService.ts';
+import type { KeyValueStore } from '../src/host/HostPlatform.ts';
+import { WorkbenchHub } from '../src/hub/WorkbenchHub.ts';
+import type { UnattendedRunner } from '../src/hub/UnattendedRunner.ts';
+import type { PiLink } from '../src/pi/connection.ts';
+import { PiController } from '../src/pi/PiController.ts';
 import { ProviderProxy } from '../src/providers/ProviderProxy.ts';
-import {
-  prepareClaudeProviderRuntime,
-  prepareCodexProviderRuntime,
-  prepareDshProviderRuntime,
-  prepareZcodeProviderRuntime,
-  writeClaudeProviderSettingsFile,
-} from '../src/providers/ProviderRuntime.ts';
+import { nextGlobalDraftId } from '../src/vm/draftId.ts';
+import type { ZcodeLink } from '../src/zcode/connection.ts';
+import { ZcodeController } from '../src/zcode/ZcodeController.ts';
 
-const SHARED_PROVIDER: ProviderConfig = {
-  id: 'shared-gw',
-  name: 'Shared Gateway',
-  anthropicUrl: 'https://gw.example.com/anthropic',
-  openaiChatUrl: 'https://gw.example.com/openai',
-  openaiResponsesUrl: 'https://gw.example.com/openai',
-  models: [
-    { id: 'model-a', name: 'Model A' },
-    { id: 'model-b', name: 'Model B' },
-    { id: 'model-c', name: 'Model C' },
-  ],
-  defaultModel: 'model-a',
-  boundBackendIds: [],
-};
+const tempDirs: string[] = [];
 
-const CLAUDE_ACC_WORK: AccountConfig = {
-  id: 'claude-work',
-  backendId: 'claude',
-  label: 'Work Claude',
-  createdAt: 1000,
-};
-
-const CLAUDE_ACC_PERSONAL: AccountConfig = {
-  id: 'claude-personal',
-  backendId: 'claude',
-  label: 'Personal Claude',
-  createdAt: 2000,
-};
-
-describe('SessionChannelStore: per-session and cross-tool channel isolation', () => {
-  it('isolates account/provider bindings across sessions and protects committed sessions from default changes', () => {
-    let persisted: SessionChannelRecord = {};
-    const store = new SessionChannelStore({
-      load: () => persisted,
-      save: (next) => {
-        persisted = next;
-      },
-    });
-    const providers = [SHARED_PROVIDER];
-    const accounts = [CLAUDE_ACC_WORK, CLAUDE_ACC_PERSONAL];
-    let backendChannels: Record<string, BackendChannelBinding> = {
-      claude: { mode: 'official', accountId: CLAUDE_ACC_WORK.id },
-      codex: { mode: 'provider', providerId: SHARED_PROVIDER.id },
-    };
-
-    // 新会话 s1 从草稿提交时快照当前默认账号（claude-work）
-    store.commitDraftToSession('claude', 'pending:1', 'tab-1', backendChannels.claude!);
-    store.rekeySession('claude', 'pending:1', 'sess-1');
-
-    // 新会话 s2 在草稿上单独切到第三方服务商，不改工具默认渠道
-    store.setDraftTabChannel('tab-2', 'claude', { mode: 'provider', providerId: SHARED_PROVIDER.id });
-    store.commitDraftToSession('claude', 'sess-2', 'tab-2', backendChannels.claude!);
-
-    // 之后在设置里把 claude 全局默认改成 claude-personal
-    backendChannels = {
-      ...backendChannels,
-      claude: { mode: 'official', accountId: CLAUDE_ACC_PERSONAL.id },
-    };
-
-    // sess-1 依然保持 claude-work，sess-2 依然保持 shared-gw，未绑定的新标签 tab-3 继承新默认 claude-personal
-    expect(
-      store.resolveEffectiveChannel({
-        backendId: 'claude',
-        sessionId: 'sess-1',
-        backendChannels,
-        providers,
-        accounts,
-      }),
-    ).toEqual({ mode: 'official', accountId: 'claude-work' });
-
-    expect(
-      store.resolveEffectiveChannel({
-        backendId: 'claude',
-        sessionId: 'sess-2',
-        backendChannels,
-        providers,
-        accounts,
-      }),
-    ).toEqual({ mode: 'provider', providerId: 'shared-gw' });
-
-    expect(
-      store.resolveEffectiveChannel({
-        backendId: 'claude',
-        tabKey: 'tab-3',
-        backendChannels,
-        providers,
-        accounts,
-      }),
-    ).toEqual({ mode: 'official', accountId: 'claude-personal' });
-
-    // 同一 sessionId 在另一个工具（codex）上不会串读 claude 的绑定
-    expect(
-      store.resolveEffectiveChannel({
-        backendId: 'codex',
-        sessionId: 'sess-1',
-        backendChannels,
-        providers,
-        accounts,
-      }),
-    ).toEqual({ mode: 'provider', providerId: 'shared-gw' });
-
-    // 重新实例化后持久化记录正确恢复
-    const reloaded = new SessionChannelStore({
-      load: () => persisted,
-      save: () => undefined,
-    });
-    expect(reloaded.getSessionBinding('claude', 'sess-1')).toEqual({ mode: 'official', accountId: 'claude-work' });
-    expect(reloaded.getSessionBinding('claude', 'sess-2')).toEqual({ mode: 'provider', providerId: 'shared-gw' });
-  });
-
-  it('does not leak draft tab channel when switching backend and falls back cleanly on deleted account/provider', () => {
-    const store = new SessionChannelStore({
-      load: () => ({}),
-      save: () => undefined,
-    });
-    const providers = [SHARED_PROVIDER];
-    const accounts = [CLAUDE_ACC_WORK];
-    const backendChannels: Record<string, BackendChannelBinding> = {
-      claude: { mode: 'official', accountId: systemAccountId('claude') },
-      codex: { mode: 'official', accountId: systemAccountId('codex') },
-    };
-
-    store.setDraftTabChannel('tab-blank', 'claude', { mode: 'provider', providerId: SHARED_PROVIDER.id });
-    // 同一个空白标签切换到底层 codex 后，不应沿用 claude 的草稿绑定
-    expect(
-      store.resolveEffectiveChannel({
-        backendId: 'codex',
-        tabKey: 'tab-blank',
-        backendChannels,
-        providers,
-        accounts,
-      }),
-    ).toEqual({ mode: 'official', accountId: systemAccountId('codex') });
-
-    // 删除账号或服务商后自动清理并回退默认渠道
-    store.setSessionChannel('claude', 'sess-a', { mode: 'official', accountId: CLAUDE_ACC_WORK.id });
-    store.setSessionChannel('claude', 'sess-b', { mode: 'provider', providerId: SHARED_PROVIDER.id });
-    expect(store.pruneAccount('claude', CLAUDE_ACC_WORK.id)).toBe(true);
-    expect(store.pruneProvider(SHARED_PROVIDER.id)).toBe(true);
-    expect(store.getSessionBinding('claude', 'sess-a')).toBeUndefined();
-    expect(store.getSessionBinding('claude', 'sess-b')).toBeUndefined();
-  });
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
-describe('ScopedProviderModelRegistry + ProviderProxy: cross-tool and per-session model isolation', () => {
-  let proxy: ProviderProxy | undefined;
+function createMemoryStore(): KeyValueStore {
+  const data = new Map<string, unknown>();
+  return {
+    get: <T>(key: string, fallback?: T) => (data.has(key) ? (data.get(key) as T) : (fallback as T)),
+    update: async (key: string, value: unknown) => {
+      if (value === undefined) data.delete(key);
+      else data.set(key, value);
+    },
+  };
+}
 
-  afterEach(async () => {
-    await proxy?.dispose();
-    proxy = undefined;
-  });
-
-  it('routes identical provider requests to isolated models per tool and per session', async () => {
-    const registry = new ScopedProviderModelRegistry();
-    registry.set(SHARED_PROVIDER.id, 'model-a', { backendId: 'claude', sessionId: 'sess-1' });
-    registry.set(SHARED_PROVIDER.id, 'model-b', { backendId: 'claude', sessionId: 'sess-2' });
-    registry.set(SHARED_PROVIDER.id, 'model-c', { backendId: 'codex' });
-    registry.setBackendActive('codex', SHARED_PROVIDER.id, 'model-c');
-
-    // 验证作用域解析与 rekey
-    expect(parseProviderProxyScope(buildProviderProxyScope('claude', 'sess-1'))).toEqual({
-      backendId: 'claude',
-      sessionId: 'sess-1',
-    });
-    expect(registry.resolve(SHARED_PROVIDER.id, buildProviderProxyScope('claude', 'sess-1'))).toBe('model-a');
-    expect(registry.resolve(SHARED_PROVIDER.id, buildProviderProxyScope('claude', 'sess-2'))).toBe('model-b');
-    expect(registry.resolve(SHARED_PROVIDER.id, buildProviderProxyScope('codex'))).toBe('model-c');
-    // 未选过模型的工具（如 pi）绝不串读 codex/claude 的模型
-    expect(registry.resolve(SHARED_PROVIDER.id, buildProviderProxyScope('pi'))).toBeUndefined();
-
-    const upstreamModels: string[] = [];
-    proxy = new ProviderProxy({
-      getProvider: (id) => (id === SHARED_PROVIDER.id ? SHARED_PROVIDER : undefined),
-      getApiKey: async () => 'sk-real-secret',
-      getSelectedModel: (providerId, scope) => registry.resolve(providerId, scope),
-      fetchImpl: async (_url, init) => {
-        const body = JSON.parse(Buffer.from(init?.body as Uint8Array).toString('utf8')) as { model?: string };
-        upstreamModels.push(body.model ?? '');
-        return new Response(JSON.stringify({ ok: true, model: body.model }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      },
-    });
-    await proxy.ensureStarted();
-
-    const sendReq = async (scope: string, protocol: 'anthropic' | 'openai-chat') => {
-      const url = `${proxy!.endpointFor(SHARED_PROVIDER.id, protocol, scope)}/v1/messages`;
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': proxy!.token,
-        },
-        body: JSON.stringify({ model: 'default', messages: [] }),
-      });
-      expect(res.status).toBe(200);
-    };
-
-    await sendReq(buildProviderProxyScope('claude', 'sess-1'), 'anthropic');
-    await sendReq(buildProviderProxyScope('claude', 'sess-2'), 'anthropic');
-    await sendReq(buildProviderProxyScope('codex'), 'openai-chat');
-
-    expect(upstreamModels).toEqual(['model-a', 'model-b', 'model-c']);
-  });
-
-  it('scopes temp config paths and proxy URLs per tool/session in ProviderRuntime', async () => {
-    const tmp = await mkdtemp(join(tmpdir(), 'halo-iso-'));
-    try {
-      const claude1 = prepareClaudeProviderRuntime({
-        provider: SHARED_PROVIDER,
-        proxyOrigin: 'http://127.0.0.1:9999',
-        proxyToken: 'tok',
-        baseEnv: {},
-        selectedModel: 'model-a',
-        proxyScope: buildProviderProxyScope('claude', 's1'),
-      });
-      const claude2 = prepareClaudeProviderRuntime({
-        provider: SHARED_PROVIDER,
-        proxyOrigin: 'http://127.0.0.1:9999',
-        proxyToken: 'tok',
-        baseEnv: {},
-        selectedModel: 'model-b',
-        proxyScope: buildProviderProxyScope('claude', 's2'),
-      });
-      expect(claude1?.env.ANTHROPIC_BASE_URL).toContain('/s/claude%3A%3As1/p/shared-gw/anthropic');
-      expect(claude2?.env.ANTHROPIC_BASE_URL).toContain('/s/claude%3A%3As2/p/shared-gw/anthropic');
-
-      const file1 = await writeClaudeProviderSettingsFile(tmp, SHARED_PROVIDER.id, claude1!.settingsJson, 'claude::s1');
-      const file2 = await writeClaudeProviderSettingsFile(tmp, SHARED_PROVIDER.id, claude2!.settingsJson, 'claude::s2');
-      expect(file1).not.toBe(file2);
-
-      const codex = prepareCodexProviderRuntime({
-        provider: SHARED_PROVIDER,
-        proxyOrigin: 'http://127.0.0.1:9999',
-        proxyToken: 'tok',
-        baseEnv: {},
-        proxyScope: buildProviderProxyScope('codex'),
-      });
-      expect(codex?.args.join(' ')).toContain('/s/codex/p/shared-gw/openai-responses');
-
-      const dsh = await prepareDshProviderRuntime(SHARED_PROVIDER, 'http://127.0.0.1:9999', 'tok', tmp, 'dsh');
-      const zcode = await prepareZcodeProviderRuntime({
-        provider: SHARED_PROVIDER,
-        proxyOrigin: 'http://127.0.0.1:9999',
-        proxyToken: 'tok',
-        storageDir: tmp,
-        baseEnv: {},
-        proxyScope: 'zcode',
-      });
-      expect(dsh?.launcherArgs[1]).toContain('dsh-provider-dsh-shared-gw');
-      expect(zcode?.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE).toContain('zcode-provider-zcode-shared-gw');
-    } finally {
-      await rm(tmp, { recursive: true, force: true });
+describe('生产级多智能体会话底层隔离（对标 Kettu）', () => {
+  it('进程级草稿 ID 生成器跨控制器全局唯一，杜绝 pending:1 键冲突', () => {
+    const ids = new Set([nextGlobalDraftId(), nextGlobalDraftId(), nextGlobalDraftId()]);
+    expect(ids.size).toBe(3);
+    for (const id of ids) {
+      expect(id.startsWith('pending:')).toBe(true);
     }
   });
-});
 
-describe('Controllers: per-session model and channel isolation', () => {
-  it('isolates model and channel per session in ClaudeController', async () => {
-    const channelBySession = new Map<string, ProviderConfig | undefined>([
-      ['sess-1', undefined],
-      ['sess-2', SHARED_PROVIDER],
+  it('prepareBackendLaunch 按次写入独立 0600 MCP 配置文件，互不覆盖，cleanup 与过期清扫精确回收', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hd-iso-mcp-'));
+    tempDirs.push(dir);
+
+    const mcpServers: McpServerConfig[] = [
+      {
+        id: 'demo-mcp',
+        name: 'demo-mcp',
+        transport: 'stdio',
+        command: 'node',
+        args: ['-e', '0'],
+        enabled: true,
+        agents: ['claude', 'codebuddy', 'pi', 'dsh', 'zcode'],
+      },
+    ];
+
+    const [c1, c2, p1, d1, z1] = await Promise.all([
+      prepareBackendLaunch({ storageRoot: dir, profile: CLAUDE_PROFILE, skills: [], mcpServers }),
+      prepareBackendLaunch({ storageRoot: dir, profile: CLAUDE_PROFILE, skills: [], mcpServers }),
+      prepareBackendLaunch({ storageRoot: dir, profile: PI_PROFILE, skills: [], mcpServers }),
+      prepareBackendLaunch({ storageRoot: dir, profile: DSH_PROFILE, skills: [], mcpServers }),
+      prepareBackendLaunch({ storageRoot: dir, profile: ZCODE_PROFILE, skills: [], mcpServers }),
     ]);
-    let savedSessionModels: Readonly<Record<string, ClaudePreferredModel>> = {};
-    const disposedLinks: string[] = [];
 
-    const controller = new ClaudeController({
-      workspacePath: '/repo',
-      post: () => undefined,
-      log: () => undefined,
-      openExternal: () => undefined,
-      showLogs: () => undefined,
-      renderDelayMs: 0,
-      restartRuntime: () => undefined,
-      loadActiveSessionId: () => 'sess-1',
-      saveActiveSessionId: () => undefined,
-      loadSessions: () => [
-        { id: 'sess-1', title: 'S1', updatedAt: 1 },
-        { id: 'sess-2', title: 'S2', updatedAt: 2 },
-      ],
-      saveSessions: () => undefined,
-      loadSessionModels: () => savedSessionModels,
-      saveSessionModels: (models) => {
-        savedSessionModels = models;
-      },
-      boundProvider: (sid) => (sid ? channelBySession.get(sid) : undefined),
-    });
+    const claudePath1 = c1.extraArgs[c1.extraArgs.indexOf('--mcp-config') + 1]!;
+    const claudePath2 = c2.extraArgs[c2.extraArgs.indexOf('--mcp-config') + 1]!;
+    expect(claudePath1).not.toBe(claudePath2);
+    expect(claudePath1.endsWith('claude.mcp.json')).toBe(true);
+    expect(claudePath2.endsWith('claude.mcp.json')).toBe(true);
+    expect(p1.extraArgs[p1.extraArgs.indexOf('--extension') + 1]!.endsWith('pi.mcp.extension.mjs')).toBe(true);
+    expect(d1.launcherArgs[d1.launcherArgs.indexOf('--patch') + 1]!.endsWith('dsh.patch.yml')).toBe(true);
+    expect(z1.zcodeSettingsPath?.endsWith('zcode.setting.json')).toBe(true);
 
-    controller.setSpawner(async (params) => ({
-      running: true,
-      sendUserMessage: () => undefined,
-      sendControlRequest: async <T = unknown>() => ({}) as T,
-      dispose: async () => {
-        disposedLinks.push(params.sessionId ?? 'unknown');
-      },
-    }));
+    // 清理第一个启动配置绝不影响并行中的第二个配置
+    await c1.cleanup?.();
+    await expect(stat(claudePath1)).rejects.toThrow();
+    await expect(stat(claudePath2)).resolves.toBeTruthy();
 
-    // 会话 1（官方渠道）切到 opus / high
-    await controller.handle({
-      type: 'selectModel',
-      payload: { provider: 'anthropic', model: 'opus', reasoningEffort: 'high' },
-    });
-    expect(controller.modelState().current).toEqual({
-      provider: 'anthropic',
-      model: 'opus',
-      reasoningEffort: 'high',
-    });
+    // 将第二个启动目录时间戳回拨为 48 小时前，验证启动清扫会回收过期目录但保留新鲜目录
+    const staleDir = join(claudePath2, '..');
+    const oldTime = new Date(Date.now() - 48 * 3600 * 1000);
+    await utimes(staleDir, oldTime, oldTime);
+    await cleanupStaleLaunchFiles(dir, 24 * 3600 * 1000);
+    await expect(stat(claudePath2)).rejects.toThrow();
+    await expect(stat(z1.zcodeSettingsPath!)).resolves.toBeTruthy();
 
-    // 切到会话 2（绑定第三方服务商 shared-gw）并切到 model-b
-    await controller.handle({ type: 'switchSession', payload: { sessionId: 'sess-2' } });
-    expect(controller.modelState().options.map((o) => o.model)).toEqual(['model-a', 'model-b', 'model-c']);
-    await controller.handle({
-      type: 'selectModel',
-      payload: { provider: SHARED_PROVIDER.id, model: 'model-b' },
-    });
-    expect(controller.modelState().current?.model).toBe('model-b');
-
-    // 切回会话 1：模型依然是 opus / high，渠道依然是官方 Anthropic
-    await controller.handle({ type: 'switchSession', payload: { sessionId: 'sess-1' } });
-    expect(controller.modelState().current).toEqual({
-      provider: 'anthropic',
-      model: 'opus',
-      reasoningEffort: 'high',
-    });
-
-    // 两个会话各自落盘模型记录
-    expect(savedSessionModels['sess-1']).toEqual({ provider: 'anthropic', model: 'opus', effort: 'high' });
-    expect(savedSessionModels['sess-2']).toEqual({ provider: SHARED_PROVIDER.id, model: 'model-b' });
-
-    // 验证单会话渠道变更仅影响目标会话
-    await controller.onSessionChannelChanged('sess-1');
-    expect(disposedLinks).not.toContain('sess-2');
-    controller.dispose();
+    await Promise.all([p1.cleanup?.(), d1.cleanup?.(), z1.cleanup?.()]);
   });
 
-  it('isolates model per thread in CodexController', async () => {
-    let savedSessionModels: Readonly<Record<string, CodexPreferredModel>> = {};
-    const controller = new CodexController({
-      workspacePath: '/repo',
-      post: () => undefined,
-      log: () => undefined,
-      openExternal: () => undefined,
-      showLogs: () => undefined,
-      renderDelayMs: 0,
-      restartRuntime: () => undefined,
-      loadActiveSessionId: () => 'thread-1',
-      saveActiveSessionId: () => undefined,
-      loadSessions: () => [
-        { id: 'thread-1', title: 'T1', updatedAt: 1 },
-        { id: 'thread-2', title: 'T2', updatedAt: 2 },
-      ],
-      saveSessions: () => undefined,
-      loadSessionModels: () => savedSessionModels,
-      saveSessionModels: (models) => {
-        savedSessionModels = models;
-      },
+  it('ProviderProxy 按作用域颁发独立加密令牌：同作用域放行、跨作用域 403、吊销后 401', async () => {
+    const provider: ProviderConfig = {
+      id: 'demo-prov',
+      name: 'Demo Provider',
+      openaiChatUrl: 'https://upstream.example.test/v1',
+      models: [{ id: 'demo-model', name: 'Demo' }],
+      defaultModel: 'demo-model',
+      boundBackendIds: ['claude'],
+    };
+
+    const proxy = new ProviderProxy({
+      getProvider: (id) => (id === provider.id ? provider : undefined),
+      getApiKey: async () => 'sk-real-secret-key',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ id: 'ok', choices: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
     });
 
-    // 注入最小模型目录
-    controller.setLink({
-      request: async <T = unknown>(method: string) => {
-        if (method === 'model/list') {
-          return {
-            data: [
-              { id: 'gpt-5.4', model: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true },
-              { id: 'gpt-5.3-codex', model: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex' },
-            ],
-          } as T;
+    try {
+      const origin = await proxy.ensureStarted();
+      const tokenA = proxy.issueScopeToken('claude::sess-a');
+      const tokenB = proxy.issueScopeToken('claude::sess-b');
+
+      // 1. 合法作用域令牌访问自己作用域 -> 200
+      const okRes = await fetch(
+        `${origin}/s/${encodeURIComponent('claude::sess-a')}/p/demo-prov/openai-chat/chat/completions`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'demo-model', messages: [] }),
+        },
+      );
+      expect(okRes.status).toBe(200);
+
+      // 2. 令牌 A 尝试访问会话 B 的作用域 -> 403 Forbidden
+      const crossScopeRes = await fetch(
+        `${origin}/s/${encodeURIComponent('claude::sess-b')}/p/demo-prov/openai-chat/chat/completions`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'demo-model', messages: [] }),
+        },
+      );
+      expect(crossScopeRes.status).toBe(403);
+
+      // 3. 作用域令牌访问无作用域路由 /p/... -> 403 Forbidden
+      const unscopedRes = await fetch(`${origin}/p/demo-prov/openai-chat/chat/completions`, {
+        method: 'POST',
+        headers: { 'x-api-key': tokenB, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'demo-model', messages: [] }),
+      });
+      expect(unscopedRes.status).toBe(403);
+
+      // 4. 吊销令牌后 -> 401 Unauthorized
+      proxy.revokeScopeToken(tokenA);
+      const revokedRes = await fetch(
+        `${origin}/s/${encodeURIComponent('claude::sess-a')}/p/demo-prov/openai-chat/chat/completions`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'demo-model', messages: [] }),
+        },
+      );
+      expect(revokedRes.status).toBe(401);
+    } finally {
+      await proxy.dispose();
+    }
+  });
+
+  it('CodexController：排队消息坚守原会话 CWD，且多会话无 threadId 审批严格 fail-closed', async () => {
+    const turnStarts: Array<Record<string, unknown>> = [];
+    const link: CodexLink = {
+      request: async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+        if (method === 'thread/start') {
+          const idx = turnStarts.length + 1;
+          return { thread: { id: `th-${idx}` } } as T;
+        }
+        if (method === 'turn/start') {
+          turnStarts.push((params ?? {}) as Record<string, unknown>);
+          return { turn: { id: `turn-${turnStarts.length}` } } as T;
         }
         return {} as T;
       },
       notify: () => undefined,
+    };
+
+    const controller = new CodexController({
+      workspacePath: '/repo/alpha',
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      post: () => undefined,
+      isVisible: () => true,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
     });
+    controller.setLink(link);
+
+    // 在 /repo/alpha 创建会话 th-1 并排队第二条消息
+    await controller.send('first turn in alpha');
+    await controller.send('queued second turn in alpha');
+    expect(turnStarts).toHaveLength(1);
+    expect(turnStarts[0]?.cwd).toBe('/repo/alpha');
+
+    // 切工作区到 /repo/beta 并创建第二个会话，触发 th-1 结束排空队列
+    controller.setWorkspace('/repo/beta', { skipAutoOpen: true });
+    await controller.send('turn in beta');
+    expect(turnStarts[1]?.cwd).toBe('/repo/beta');
+
+    // th-1 结束回合，drainQueue 派发的第二条消息必须仍使用 /repo/alpha 而非 /repo/beta
+    controller.onNotification('turn/completed', { threadId: 'th-1', turn: { id: 'turn-1', status: 'completed' } });
     await Promise.resolve();
     await Promise.resolve();
+    expect(turnStarts).toHaveLength(3);
+    expect(turnStarts[2]?.threadId).toBe('th-1');
+    expect(turnStarts[2]?.cwd).toBe('/repo/alpha');
 
-    await controller.handle({
-      type: 'selectModel',
-      payload: { provider: 'openai', model: 'gpt-5.4', reasoningEffort: 'high' },
-    });
-    await controller.handle({ type: 'switchSession', payload: { sessionId: 'thread-2' } });
-    await controller.handle({
-      type: 'selectModel',
-      payload: { provider: 'openai', model: 'gpt-5.3-codex', reasoningEffort: 'low' },
-    });
-    expect(controller.modelState().current).toEqual({
-      provider: 'openai',
-      model: 'gpt-5.3-codex',
-      reasoningEffort: 'low',
-    });
-
-    await controller.handle({ type: 'switchSession', payload: { sessionId: 'thread-1' } });
-    expect(controller.modelState().current).toEqual({
-      provider: 'openai',
-      model: 'gpt-5.4',
-      reasoningEffort: 'high',
-    });
-    expect(savedSessionModels['thread-1']?.model).toBe('gpt-5.4');
-    expect(savedSessionModels['thread-2']?.model).toBe('gpt-5.3-codex');
+    // 此时存在两个并行运行/投影的线程：缺少 threadId 的审批必须直接 decline（fail-closed）
+    const res = await controller.onAgentRequest('item/commandExecution/requestApproval', { command: 'rm -rf /' }, 99);
+    expect(res).toEqual({ decision: 'decline' });
     controller.dispose();
+  });
+
+  it('ZcodeController：多会话并行时缺少 sessionId 的权限请求严格 fail-closed 拒绝', async () => {
+    let createdSeq = 0;
+    const link: ZcodeLink = {
+      request: async <T = unknown>(method: string): Promise<T> => {
+        if (method === 'session/create') return { sessionId: `zc-${++createdSeq}` } as T;
+        return {} as T;
+      },
+      notify: () => undefined,
+    };
+
+    const controller = new ZcodeController({
+      workspacePath: '/repo/a',
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      post: () => undefined,
+      isVisible: () => true,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+    });
+    controller.setLink(link);
+
+    await controller.send('task 1');
+    await controller.handle({ type: 'newSession', payload: {} });
+    await controller.send('task 2');
+
+    // 两个会话都在运行：缺少 sessionId 的权限审批不能落到 activeId，必须直接 deny
+    const decision = await controller.onAgentRequest('interaction/requestPermission', { toolName: 'Bash' });
+    expect(decision).toEqual({ decision: 'deny' });
+    controller.dispose();
+  });
+
+  it('ClaudeController & CodebuddyController：重连已绑定会话时坚守原 sessionCwds，不被新工作区覆盖', async () => {
+    const claudeCwds: string[] = [];
+    let claudeOnExit: ((code: number | null, signal: NodeJS.Signals | null, stderr: string) => void) | undefined;
+    const claudeCtrl = new ClaudeController({
+      workspacePath: '/repo/one',
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      post: () => undefined,
+      isVisible: () => true,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+    });
+    claudeCtrl.setSpawner(async (params) => {
+      claudeCwds.push(params.cwd);
+      claudeOnExit = params.onExit;
+      const fakeLink: ClaudeLink = {
+        running: true,
+        sendUserMessage: () => {
+          params.onEvent({ type: 'system', subtype: 'init', session_id: 'cl-sess-1' });
+          params.onEvent({ type: 'result', subtype: 'success', session_id: 'cl-sess-1' });
+        },
+        sendControlRequest: async <T = unknown>(): Promise<T> => ({}) as T,
+        dispose: async () => undefined,
+      };
+      return fakeLink;
+    });
+    await claudeCtrl.send('hello claude');
+    // 模拟进程退出后切换工作区再向原会话发消息
+    claudeOnExit?.(0, null, '');
+    claudeCtrl.setWorkspace('/repo/two', { skipAutoOpen: true });
+    await claudeCtrl.handle({ type: 'switchSession', payload: { sessionId: 'cl-sess-1' } });
+    await claudeCtrl.send('follow up in original repo');
+    expect(claudeCwds).toEqual(['/repo/one', '/repo/one']);
+    claudeCtrl.dispose();
+
+    const cbCwds: string[] = [];
+    let cbOnExit: ((code: number | null, signal: NodeJS.Signals | null, stderr: string) => void) | undefined;
+    const cbCtrl = new CodebuddyController({
+      workspacePath: '/repo/cb-one',
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      post: () => undefined,
+      isVisible: () => true,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+    });
+    cbCtrl.setSpawner(async (params) => {
+      cbCwds.push(params.cwd);
+      cbOnExit = params.onExit;
+      const fakeLink: CodebuddyLink = {
+        running: true,
+        sendUserMessage: () => {
+          params.onEvent({ type: 'system', subtype: 'init', session_id: 'cb-sess-1' });
+          params.onEvent({ type: 'result', subtype: 'success', session_id: 'cb-sess-1' });
+        },
+        sendControlRequest: async <T = unknown>(): Promise<T> => ({}) as T,
+        dispose: async () => undefined,
+      };
+      return fakeLink;
+    });
+    await cbCtrl.send('hello codebuddy');
+    cbOnExit?.(0, null, '');
+    cbCtrl.setWorkspace('/repo/cb-two', { skipAutoOpen: true });
+    await cbCtrl.handle({ type: 'switchSession', payload: { sessionId: 'cb-sess-1' } });
+    await cbCtrl.send('follow up codebuddy');
+    expect(cbCwds).toEqual(['/repo/cb-one', '/repo/cb-one']);
+    cbCtrl.dispose();
+  });
+
+  it('PiController：按会话独占进程支持双工作区真正并行流式输出与定向中断', async () => {
+    const spawned: Array<{
+      cwd: string;
+      sessionId: string;
+      onEvent: (event: Record<string, unknown>) => void;
+      aborted: boolean;
+      disposed: boolean;
+    }> = [];
+    let seq = 0;
+
+    const controller = new PiController({
+      workspacePath: '/repo/pi-a',
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      post: () => undefined,
+      isVisible: () => true,
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+    });
+
+    controller.setSpawner(async (params) => {
+      const sid = params.sessionId ?? `pi-sess-${++seq}`;
+      const record = { cwd: params.cwd, sessionId: sid, onEvent: params.onEvent, aborted: false, disposed: false };
+      spawned.push(record);
+      const link: PiLink = {
+        running: true,
+        request: async <T = unknown>(type: string): Promise<T> => {
+          if (type === 'abort') record.aborted = true;
+          if (type === 'get_state') return { sessionId: sid } as T;
+          return {} as T;
+        },
+        sendUiResponse: () => undefined,
+        dispose: async () => {
+          record.disposed = true;
+        },
+      };
+      return {
+        link,
+        initialState: { sessionId: sid },
+        dispose: async () => {
+          record.disposed = true;
+        },
+      };
+    });
+
+    // 会话 1 在 /repo/pi-a 启动流式回复
+    await controller.send('build feature A');
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.cwd).toBe('/repo/pi-a');
+    spawned[0]!.onEvent({ type: 'agent_start' });
+    spawned[0]!.onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Alpha output' } });
+
+    // 切工作区到 /repo/pi-b 开新标签并发送消息 -> 独立拉起第二个进程，绝不重启/打断会话 1
+    controller.setWorkspace('/repo/pi-b', { skipAutoOpen: true });
+    await controller.handle({ type: 'newSession', payload: {} });
+    await controller.send('build feature B');
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]!.cwd).toBe('/repo/pi-b');
+    spawned[1]!.onEvent({ type: 'agent_start' });
+    spawned[1]!.onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Beta output' } });
+
+    // 两个会话同时运行且内容严格隔离
+    expect(controller.isSessionRunning('pi-sess-1')).toBe(true);
+    expect(controller.isSessionRunning('pi-sess-2')).toBe(true);
+    expect(controller.latestAssistantText('pi-sess-1')).toBe('Alpha output');
+    expect(controller.latestAssistantText('pi-sess-2')).toBe('Beta output');
+
+    // 中断当前激活的会话 2，仅会话 2 收到 abort，会话 1 不受影响
+    await controller.handle({ type: 'interrupt', payload: {} });
+    expect(spawned[1]!.aborted).toBe(true);
+    expect(spawned[0]!.aborted).toBe(false);
+    expect(controller.isSessionRunning('pi-sess-1')).toBe(true);
+    expect(controller.isSessionRunning('pi-sess-2')).toBe(false);
+
+    controller.dispose();
+  });
+
+  it('WorkbenchHub：定时看板任务绝不抢占前台繁忙会话，且隐藏会话按 backendId 作用域隔离', async () => {
+    const store = createMemoryStore();
+    let resolveStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    const startProgrammaticSession = vi.fn(async () => {
+      resolveStarted();
+      return 'task-sess-1';
+    });
+    const switchProjectAndBackend = vi.fn(async () => undefined);
+    let foregroundRunning = true;
+
+    const fakeRunner = {
+      run: vi.fn(async (req) => {
+        req.onSessionCreated('shared-sid-1');
+        return { status: 'succeeded' as const, sessionId: 'shared-sid-1', output: 'done' };
+      }),
+    } as unknown as UnattendedRunner;
+
+    let fakeNow = 1_700_000_000_000;
+    const hub = new WorkbenchHub({
+      globalState: store,
+      runner: fakeRunner,
+      now: () => fakeNow,
+      locale: () => 'zh',
+      isWorkspaceTrusted: () => true,
+      isWebviewVisible: () => true,
+      openFile: async () => undefined,
+      openDiff: async () => undefined,
+      confirm: async () => true,
+      workspacePath: () => '/repo/main',
+      projects: () => ({ currentPath: '/repo/main', recent: [], configs: {} }),
+      profiles: () => [CLAUDE_PROFILE, CODEBUDDY_PROFILE],
+      schedulePermission: () => 'read-only',
+      activeContext: () => ({
+        backendId: 'claude',
+        backendName: 'Claude',
+        workspacePath: '/repo/main',
+        snapshot: {
+          runtime: { kind: 'connected', version: '1.0.0', newerThanTested: false },
+          connection: 'connected',
+          sessions: [],
+          tabs: { items: [], active: '' },
+          session: { id: 'fg-1', title: 'FG', running: foregroundRunning, hasOlder: false, loadingOlder: false, sync: 'live' },
+          items: [],
+          models: { options: [] },
+          interactions: [],
+          permissions: { options: [] },
+          workspace: { dirtyFiles: 0 },
+          context: { includeActiveByDefault: true, pinned: [] },
+          commands: [],
+          locale: 'zh',
+          appearance: {},
+          backends: { items: [], active: 'claude' },
+        },
+        crossProjectSessions: [],
+        latestAssistantText: () => undefined,
+      }),
+      liveContexts: () => [],
+      backendContext: () => undefined,
+      switchProjectAndBackend,
+      startProgrammaticSession,
+      switchSessionInActive: async () => undefined,
+      openNewSessionInActive: async () => undefined,
+      post: (_m: HostToWebview) => undefined,
+      focusView: async () => undefined,
+      openPanel: () => undefined,
+      log: () => undefined,
+    });
+
+    // 1. 创建定时看板任务（立刻到期）
+    await hub.handleMessage({
+      type: 'createTask',
+      payload: {
+        title: 'Scheduled Kanban',
+        prompt: 'run check',
+        projectPath: '/repo/main',
+        backendId: 'claude',
+        autoStart: false,
+        schedule: { kind: 'once', runAt: fakeNow + 1_000 },
+      },
+    });
+
+    // 推进时钟至任务到期：前台会话运行中时，tickSchedules 不得抢占前台
+    fakeNow += 2_000;
+    await hub.tickSchedules();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(startProgrammaticSession).not.toHaveBeenCalled();
+
+    // 前台空闲后，tickSchedules 正常派发任务
+    foregroundRunning = false;
+    await hub.tickSchedules();
+    await startedPromise;
+    expect(startProgrammaticSession).toHaveBeenCalledTimes(1);
+
+    // 2. 创建并执行定时规则（backendId = claude），验证隐藏标记仅隔离 claude:shared-sid-1，不误伤 codebuddy:shared-sid-1
+    await hub.handleMessage({
+      type: 'upsertSchedule',
+      payload: {
+        name: 'Daily Audit',
+        prompt: 'audit',
+        backendId: 'claude',
+        projectPath: '/repo/main',
+        frequency: { kind: 'daily', time: '09:00' },
+        enabled: true,
+      },
+    });
+    const ruleId = hub.state().schedules[0]!.id;
+    await hub.executeScheduleRule(ruleId, 'manual');
+    expect(hub.isHiddenSession('shared-sid-1', 'claude')).toBe(true);
+    expect(hub.isHiddenSession('shared-sid-1', 'codebuddy')).toBe(false);
+
+    hub.dispose();
   });
 });

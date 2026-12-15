@@ -1,8 +1,7 @@
 /**
- * 内置浏览器开发者工具面板（BrowserDevTools，参考 Kettu 原生 Chromium DevTools 架构）：
- * - 优先内嵌本机 Chromium 原生 DevTools（完整 Elements / Console / Sources / Network / Performance / Application / Lighthouse），
- *   并在顶栏集成 Kettu 风格的可折叠 Console 报错条（一键「发给 Agent」带入输入框）、独立窗口弹出与 3 向停靠；
- * - 在远端非回环设备或原生 DevTools 不可用时无缝回退至 Halo 内置 Elements / Console / Network 面板，并支持一键切换。
+ * 内置浏览器开发者工具面板（BrowserDevTools）：
+ * - 统一承载 Elements（DOM 检查与样式实时编辑）、Console（控制台日志与 JS 交互）与 Network（网络请求与响应体查看）；
+ * - 支持底部 / 左侧 / 右侧三种停靠位置，并跟随面板宽度自适应布局。
  */
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { BrowserConsoleEntry, BrowserDomElement, BrowserNetworkEntry } from '@harness-deck/shared';
@@ -11,18 +10,8 @@ import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../../i18n.ts';
-import {
-  aggregateConsoleErrors,
-  consoleErrorLocation,
-  formatConsoleErrorForAgent,
-  type AggregatedConsoleError,
-} from '../../lib/devtoolsFormat.ts';
 import { cn } from '../../lib/utils.ts';
-import {
-  injectAnnotationToComposer,
-  type BrowserConsoleObjectEvent,
-  type BrowserNetworkBodyEvent,
-} from '../../store.ts';
+import type { BrowserConsoleObjectEvent, BrowserNetworkBodyEvent } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { BrowserConsole } from './BrowserConsole.tsx';
 import { BrowserElements } from './BrowserElements.tsx';
@@ -31,22 +20,18 @@ import {
   CloseIcon,
   CodeIcon,
   CopyIcon,
-  ErrorIcon,
-  ExternalLinkIcon,
   InspectIcon,
   NetworkIcon,
   PanelBottomIcon,
   PanelRightIcon,
   SearchIcon,
   SidebarIcon,
-  SparklesIcon,
   TerminalIcon,
   TrashIcon,
 } from '../icons.tsx';
 
 export type BrowserDevToolsTab = 'elements' | 'console' | 'network';
 export type BrowserDevToolsDock = 'bottom' | 'left' | 'right';
-export type BrowserDevToolsMode = 'native' | 'builtin';
 
 type NetworkTypeFilter = 'all' | 'fetch' | 'doc' | 'js' | 'css' | 'img';
 type NetworkDetailTab = 'headers' | 'payload' | 'response';
@@ -119,12 +104,6 @@ export interface BrowserDevToolsProps {
   readonly onTabChange: (tab: BrowserDevToolsTab) => void;
   readonly dock: BrowserDevToolsDock;
   readonly onDockChange: (dock: BrowserDevToolsDock) => void;
-  readonly mode?: BrowserDevToolsMode;
-  readonly onModeChange?: (mode: BrowserDevToolsMode) => void;
-  readonly devtoolsUrl?: string;
-  readonly nativeSupported?: boolean;
-  readonly resizing?: boolean;
-  readonly onPopOut?: () => void;
   readonly onClose: () => void;
   readonly size: number;
   readonly running: boolean;
@@ -150,12 +129,6 @@ export function BrowserDevTools({
   onTabChange,
   dock,
   onDockChange,
-  mode = 'native',
-  onModeChange,
-  devtoolsUrl,
-  nativeSupported = true,
-  resizing = false,
-  onPopOut,
   onClose,
   size,
   running,
@@ -179,34 +152,6 @@ export function BrowserDevTools({
   const errorCount = consoleLogs.filter((entry) => entry.level === 'error').length;
   const warnCount = consoleLogs.filter((entry) => entry.level === 'warn').length;
   const isSide = dock === 'left' || dock === 'right';
-  const canUseNative = Boolean(devtoolsUrl) && nativeSupported && running;
-  const showingNative = canUseNative && mode === 'native';
-
-  const aggregatedErrors = useMemo(() => aggregateConsoleErrors(consoleLogs), [consoleLogs]);
-  const [errorsExpanded, setErrorsExpanded] = useState(true);
-  const [sentErrorId, setSentErrorId] = useState<string | undefined>();
-  const sentTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(
-    () => () => {
-      if (sentTimerRef.current) clearTimeout(sentTimerRef.current);
-    },
-    [],
-  );
-
-  const sendErrorToAgent = (entry: AggregatedConsoleError) => {
-    const formatted = formatConsoleErrorForAgent(entry, {
-      ...(pageUrl ? { url: pageUrl } : {}),
-      ...(pageTitle ? { title: pageTitle } : {}),
-    });
-    injectAnnotationToComposer({ text: formatted });
-    setSentErrorId(entry.id);
-    if (sentTimerRef.current) clearTimeout(sentTimerRef.current);
-    sentTimerRef.current = setTimeout(() => {
-      sentTimerRef.current = undefined;
-      setSentErrorId(undefined);
-    }, 1_600);
-  };
 
   const borderClass =
     dock === 'left'
@@ -215,226 +160,14 @@ export function BrowserDevTools({
         ? 'border-l border-sidebar-border'
         : 'border-t border-sidebar-border';
 
-  const dockActionButtons = (
-    <div className="flex shrink-0 items-center gap-0.5">
-      {showingNative && aggregatedErrors.length > 0 && !readOnly ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          data-testid="devtools-clear-errors-btn"
-          aria-label={t('wb.browser.devtools.clearErrors')}
-          title={t('wb.browser.devtools.clearErrors')}
-          onClick={() => postToHost({ type: 'browserClearConsole', payload: {} })}
-          className="text-ink-3 hover:bg-hover hover:text-ink"
-        >
-          <TrashIcon className="size-3" />
-        </Button>
-      ) : null}
-      {canUseNative && onModeChange ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          data-testid="devtools-mode-toggle"
-          aria-label={showingNative ? t('wb.browser.devtools.useBuiltin') : t('wb.browser.devtools.useNative')}
-          title={showingNative ? t('wb.browser.devtools.useBuiltin') : t('wb.browser.devtools.useNative')}
-          onClick={() => onModeChange(showingNative ? 'builtin' : 'native')}
-          className="text-ink-3 hover:bg-hover hover:text-ink"
-        >
-          {showingNative ? <TerminalIcon className="size-3" /> : <CodeIcon className="size-3" />}
-        </Button>
-      ) : null}
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        data-testid="devtools-dock-left"
-        aria-label={t('wb.browser.devtools.dockLeft')}
-        title={t('wb.browser.devtools.dockLeft')}
-        aria-pressed={dock === 'left'}
-        onClick={() => onDockChange('left')}
-        className={cn('text-ink-3 hover:bg-hover hover:text-ink', dock === 'left' && 'bg-hover text-ink')}
-      >
-        <SidebarIcon className="size-3" />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        data-testid="devtools-dock-bottom"
-        aria-label={t('wb.browser.devtools.dockBottom')}
-        title={t('wb.browser.devtools.dockBottom')}
-        aria-pressed={dock === 'bottom'}
-        onClick={() => onDockChange('bottom')}
-        className={cn('text-ink-3 hover:bg-hover hover:text-ink', dock === 'bottom' && 'bg-hover text-ink')}
-      >
-        <PanelBottomIcon className="size-3" />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        data-testid="devtools-dock-right"
-        aria-label={t('wb.browser.devtools.dockRight')}
-        title={t('wb.browser.devtools.dockRight')}
-        aria-pressed={dock === 'right'}
-        onClick={() => onDockChange('right')}
-        className={cn('text-ink-3 hover:bg-hover hover:text-ink', dock === 'right' && 'bg-hover text-ink')}
-      >
-        <PanelRightIcon className="size-3" />
-      </Button>
-      {devtoolsUrl && onPopOut ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          data-testid="devtools-popout-btn"
-          aria-label={t('wb.browser.devtools.popOut')}
-          title={t('wb.browser.devtools.popOut')}
-          onClick={onPopOut}
-          className="text-ink-3 hover:bg-hover hover:text-ink"
-        >
-          <ExternalLinkIcon className="size-3" />
-        </Button>
-      ) : null}
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        data-testid="devtools-close-btn"
-        aria-label={t('common.close')}
-        title={t('common.close')}
-        onClick={onClose}
-        className="text-ink-3 hover:bg-hover hover:text-ink"
-      >
-        <CloseIcon className="size-3" />
-      </Button>
-    </div>
-  );
-
-  if (showingNative && devtoolsUrl) {
-    const showErrorList = aggregatedErrors.length > 0 && errorsExpanded;
-    return (
-      <section
-        aria-label={t('wb.browser.devtools')}
-        data-testid="browser-devtools-panel"
-        data-dock={dock}
-        data-mode="native"
-        style={isSide ? { width: `${size}px` } : { height: `${size}px` }}
-        className={cn('flex shrink-0 flex-col overflow-hidden bg-sidebar', borderClass)}
-      >
-        {/* Kettu 风格原生 DevTools 顶栏：DevTools 标题 + 可折叠报错胶囊 + 独立窗口弹出 + 停靠/关闭 */}
-        <div className="flex shrink-0 items-center justify-between gap-1 border-b border-line/70 px-2 py-1">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <CodeIcon className="size-3.5 shrink-0 text-ink-2" />
-            <span className="text-caption font-medium text-ink">{t('wb.browser.devtools')}</span>
-            {aggregatedErrors.length > 0 ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                data-testid="devtools-errors-toggle"
-                aria-expanded={errorsExpanded}
-                aria-label={
-                  errorsExpanded ? t('wb.browser.devtools.hideErrors') : t('wb.browser.devtools.showErrors')
-                }
-                onClick={() => setErrorsExpanded((open) => !open)}
-                className="gap-1 bg-red-tint/70 px-1.5 text-caption font-medium text-red hover:bg-red-tint hover:text-red"
-              >
-                <ErrorIcon className="size-3 shrink-0" />
-                <span className="tabular-nums">
-                  {t('wb.browser.devtools.errorsCount', aggregatedErrors.length)}
-                </span>
-              </Button>
-            ) : null}
-          </div>
-          {dockActionButtons}
-        </div>
-
-        {/* Kettu 风格可折叠 Console 报错条：一键「发给 Agent」带入当前对话输入框 */}
-        {showErrorList ? (
-          <div
-            role="list"
-            data-testid="devtools-console-errors"
-            className="max-h-28 shrink-0 divide-y divide-line/40 overflow-y-auto border-b border-line/70 bg-red-tint/20"
-          >
-            {aggregatedErrors.map((entry) => {
-              const loc = consoleErrorLocation(entry);
-              const sent = sentErrorId === entry.id;
-              return (
-                <div
-                  key={entry.id}
-                  role="listitem"
-                  data-testid="devtools-console-error-row"
-                  className="flex items-center gap-1.5 px-2 py-1 text-caption"
-                >
-                  <ErrorIcon className="size-3 shrink-0 text-red" />
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate font-mono text-ink" title={entry.text}>
-                      {entry.text}
-                    </span>
-                    {entry.count > 1 ? (
-                      <span className="shrink-0 rounded-full bg-red-tint px-1 font-mono text-micro font-medium text-red tabular-nums">
-                        ×{entry.count}
-                      </span>
-                    ) : null}
-                    {loc ? (
-                      <span
-                        className="max-w-36 shrink-0 truncate font-mono text-micro text-ink-3"
-                        title={entry.url || loc}
-                      >
-                        {loc}
-                      </span>
-                    ) : null}
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    data-testid="devtools-send-error-btn"
-                    data-sent={sent ? 'true' : undefined}
-                    disabled={readOnly}
-                    onClick={() => sendErrorToAgent(entry)}
-                    className={cn(
-                      'shrink-0 gap-1 px-1.5 text-caption',
-                      sent
-                        ? 'bg-green-tint/70 text-green hover:bg-green-tint hover:text-green'
-                        : 'text-accent-ink hover:bg-accent-tint/70 hover:text-accent-ink',
-                    )}
-                  >
-                    {sent ? <CheckIcon className="size-3" /> : <SparklesIcon className="size-3" />}
-                    <span>
-                      {sent ? t('wb.browser.devtools.sentToAgent') : t('wb.browser.devtools.sendToAgent')}
-                    </span>
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
-
-        {/* 原生 Chromium DevTools 完整面板（Elements / Console / Sources / Network / Performance / Application） */}
-        <iframe
-          src={devtoolsUrl}
-          title={t('wb.browser.devtools')}
-          data-testid="browser-native-devtools-iframe"
-          allow="clipboard-read; clipboard-write"
-          className={cn('min-h-0 w-full flex-1 border-0 bg-canvas', resizing && 'pointer-events-none')}
-        />
-      </section>
-    );
-  }
-
   return (
     <div
       data-testid="browser-devtools-panel"
       data-dock={dock}
-      data-mode="builtin"
       style={isSide ? { width: `${size}px` } : { height: `${size}px` }}
       className={cn('flex shrink-0 flex-col overflow-hidden bg-sidebar', borderClass)}
     >
-      {/* 顶栏：拾取元素 + Elements/Console/Network 标签 + 模式切换 + 停靠位置切换 + 弹出 + 关闭 */}
+      {/* 顶栏：拾取元素 + Elements/Console/Network 标签 + 停靠位置切换 + 关闭 */}
       <Tabs
         value={tab}
         onValueChange={(v) => onTabChange(v as BrowserDevToolsTab)}
@@ -502,7 +235,59 @@ export function BrowserDevTools({
             </TabsList>
           </div>
 
-          {dockActionButtons}
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="devtools-dock-left"
+              aria-label={t('wb.browser.devtools.dockLeft')}
+              title={t('wb.browser.devtools.dockLeft')}
+              aria-pressed={dock === 'left'}
+              onClick={() => onDockChange('left')}
+              className={cn('text-ink-3 hover:bg-hover hover:text-ink', dock === 'left' && 'bg-hover text-ink')}
+            >
+              <SidebarIcon className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="devtools-dock-bottom"
+              aria-label={t('wb.browser.devtools.dockBottom')}
+              title={t('wb.browser.devtools.dockBottom')}
+              aria-pressed={dock === 'bottom'}
+              onClick={() => onDockChange('bottom')}
+              className={cn('text-ink-3 hover:bg-hover hover:text-ink', dock === 'bottom' && 'bg-hover text-ink')}
+            >
+              <PanelBottomIcon className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="devtools-dock-right"
+              aria-label={t('wb.browser.devtools.dockRight')}
+              title={t('wb.browser.devtools.dockRight')}
+              aria-pressed={dock === 'right'}
+              onClick={() => onDockChange('right')}
+              className={cn('text-ink-3 hover:bg-hover hover:text-ink', dock === 'right' && 'bg-hover text-ink')}
+            >
+              <PanelRightIcon className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="devtools-close-btn"
+              aria-label={t('common.close')}
+              title={t('common.close')}
+              onClick={onClose}
+              className="text-ink-3 hover:bg-hover hover:text-ink"
+            >
+              <CloseIcon className="size-3" />
+            </Button>
+          </div>
         </div>
 
         <TabsContent value="elements" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden">
@@ -528,6 +313,8 @@ export function BrowserDevTools({
             running={running}
             readOnly={readOnly}
             {...(selectedElement ? { selectedElement } : {})}
+            {...(pageUrl ? { pageUrl } : {})}
+            {...(pageTitle ? { pageTitle } : {})}
             consoleObjects={consoleObjects}
             onRequestConsoleObject={onRequestConsoleObject}
           />

@@ -57,6 +57,7 @@ import {
   type TemplateName,
 } from '../vm/context.ts';
 import { reverseToolDiffs } from '../vm/diffs.ts';
+import { nextGlobalDraftId } from '../vm/draftId.ts';
 import { EditorContext, type GatherOptions } from '../vm/EditorContext.ts';
 import { displayPath } from '../vm/paths.ts';
 import { attachPickedPaths } from '../vm/pickedFiles.ts';
@@ -101,10 +102,41 @@ export interface PiControllerOptions extends ControllerHostOptions {
   readonly saveSessionModels?: (models: Readonly<Record<string, PiPreferredModel>>) => void;
   readonly loadOpenTabs?: () => readonly string[] | undefined;
   readonly saveOpenTabs?: (sessionIds: readonly string[]) => void;
-  readonly piAgentDir?: () => string | undefined;
+  readonly piAgentDir?: (sessionId?: string) => string | undefined;
   readonly signInHint?: string;
-  readonly boundProvider?: () => ProviderConfig | undefined;
+  readonly boundProvider?: (sessionId?: string) => ProviderConfig | undefined;
+  readonly providerSignature?: (sessionId?: string) => string;
   readonly onProviderModelSelected?: (providerId: string, model: string, sessionId?: string) => void;
+}
+
+export interface PiSpawnSessionParams {
+  readonly sessionId?: string;
+  readonly cwd: string;
+  readonly onEvent: (event: Record<string, unknown>) => void;
+  readonly onUiRequest: (request: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  readonly onUiNotify: (request: Record<string, unknown>) => void;
+  readonly onExit: (code: number | null, signal: NodeJS.Signals | null, stderr: string) => void;
+}
+
+export interface PiSpawnedSession {
+  readonly link: PiLink;
+  readonly initialState?: PiRpcState;
+  readonly dispose: () => Promise<void>;
+}
+
+export type PiSessionSpawner = (params: PiSpawnSessionParams) => Promise<PiSpawnedSession>;
+
+export interface PiCatalogSeed {
+  readonly initialState?: PiRpcState;
+  readonly modelsRaw?: unknown;
+  readonly commandsRaw?: unknown;
+}
+
+interface PiSessionLinkEntry {
+  readonly link: PiLink;
+  readonly cwd: string;
+  readonly providerSig: string;
+  readonly dispose: () => Promise<void>;
 }
 
 interface QueuedPrompt {
@@ -131,6 +163,11 @@ const PI_MODES: readonly { readonly id: string; readonly zh: string; readonly en
 
 export class PiController implements ChatBackendController {
   private link: PiLink | undefined;
+  private spawner: PiSessionSpawner | undefined;
+  /** 按会话独占的 `pi --mode rpc` 子进程表（Kettu/Claude 级进程隔离）。 */
+  private readonly sessionLinks = new Map<string, PiSessionLinkEntry>();
+  /** 每个会话绑定的固定工作目录，切换标签/项目绝不篡改。 */
+  private readonly sessionCwds = new Map<string, string>();
   private runtime: RuntimeStatus = { kind: 'idle' };
   private connection: ConnectionState = 'idle';
   private activeId: string | undefined;
@@ -190,7 +227,9 @@ export class PiController implements ChatBackendController {
       load: () => this.options.loadOpenTabs?.(),
       save: (ids) => this.options.saveOpenTabs?.(ids),
       onActivate: (sessionId) => this.setActive(sessionId),
-      onClose: (tab) => tab.sessionId && this.interactions.clear(tab.sessionId),
+      onClose: (tab) => {
+        if (tab.sessionId) this.closeSession(tab.sessionId);
+      },
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
@@ -234,8 +273,99 @@ export class PiController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  onEvent(event: Record<string, unknown>): void {
-    const targetSessionId = this.rpcSessionId ?? this.activeId;
+  setSpawner(spawner: PiSessionSpawner | undefined, seed?: PiCatalogSeed): void {
+    this.spawner = spawner;
+    if (!spawner) {
+      for (const entry of this.sessionLinks.values()) {
+        void entry.dispose().catch(() => undefined);
+      }
+      this.sessionLinks.clear();
+    }
+    this.connection = spawner || this.link ? 'connected' : 'idle';
+    this.options.post({ type: 'connection', payload: this.connection });
+    if (seed) {
+      this.applyCatalogSeed(seed);
+    }
+    if (spawner) {
+      void (async () => {
+        await this.refreshDiskSessions();
+        if (this.activeId) {
+          await this.openExisting(this.activeId);
+        }
+      })();
+    }
+    this.scheduleRender();
+  }
+
+  private applyCatalogSeed(seed: PiCatalogSeed): void {
+    if (seed.modelsRaw !== undefined) {
+      this.modelOptions = parsePiModels(seed.modelsRaw);
+    }
+    if (!this.selectedModel) {
+      if (seed.initialState?.model?.provider && seed.initialState.model.id) {
+        this.selectedModel = {
+          provider: seed.initialState.model.provider,
+          model: seed.initialState.model.id,
+          ...(seed.initialState.thinkingLevel ? { effort: seed.initialState.thinkingLevel } : {}),
+        };
+      } else if (this.modelOptions[0]) {
+        const first = this.modelOptions[0];
+        this.selectedModel = {
+          provider: first.provider,
+          model: first.model,
+          ...(first.defaultEffort ? { effort: first.defaultEffort } : {}),
+        };
+      }
+    }
+    if (seed.commandsRaw !== undefined) {
+      this.agentCommands = parsePiCommands(seed.commandsRaw);
+    }
+  }
+
+  closeSession(sessionId?: string): void {
+    const target = sessionId ?? this.activeId;
+    if (!target) return;
+    this.interactions.clear(target);
+    const entry = this.sessionLinks.get(target);
+    if (entry && !(this.projections.get(target)?.running ?? false)) {
+      this.sessionLinks.delete(target);
+      void entry.dispose().catch(() => undefined);
+    }
+    this.scheduleRender();
+  }
+
+  async onSessionChannelChanged(sessionId?: string): Promise<void> {
+    if (!this.spawner) return;
+    const targets = sessionId ? [sessionId] : [...this.sessionLinks.keys()];
+    for (const sid of targets) {
+      const entry = this.sessionLinks.get(sid);
+      if (!entry) continue;
+      if (this.projections.get(sid)?.running) continue;
+      const nextSig = this.boundProviderSig(sid);
+      if (sessionId || entry.providerSig !== nextSig) {
+        this.sessionLinks.delete(sid);
+        await entry.dispose().catch(() => undefined);
+      }
+    }
+    this.scheduleRender();
+  }
+
+  private boundProviderSig(sessionId?: string): string {
+    if (this.options.providerSignature) return this.options.providerSignature(sessionId);
+    const bound = this.options.boundProvider?.(sessionId);
+    return bound ? `${bound.id}:${bound.defaultModel ?? ''}` : 'official';
+  }
+
+  private linkForSession(sessionId: string | undefined): PiLink | undefined {
+    if (sessionId) {
+      const dedicated = this.sessionLinks.get(sessionId)?.link;
+      if (dedicated) return dedicated;
+    }
+    return this.link;
+  }
+
+  onEvent(event: Record<string, unknown>, explicitSessionId?: string): void {
+    const targetSessionId = explicitSessionId ?? this.rpcSessionId ?? this.activeId;
     if (!targetSessionId) return;
     const projection = this.projectionFor(targetSessionId);
     const wasRunning = projection.running;
@@ -243,7 +373,7 @@ export class PiController implements ChatBackendController {
     if (wasRunning && !projection.running && event.type === 'agent_end') {
       void this.refreshDiskSessions();
       void this.drainQueue(targetSessionId);
-      if (this.pendingWorkspaceRestart && !this.hasRunningSession() && this.linkWorkspacePath !== this.workspacePath) {
+      if (!this.spawner && this.pendingWorkspaceRestart && !this.hasRunningSession() && this.linkWorkspacePath !== this.workspacePath) {
         this.pendingWorkspaceRestart = false;
         this.options.restartRuntime();
       }
@@ -251,17 +381,17 @@ export class PiController implements ChatBackendController {
     this.scheduleRender();
   }
 
-  onUiRequest(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.interactions.handleUiRequest(this.rpcSessionId ?? this.activeId, request);
+  onUiRequest(request: Record<string, unknown>, explicitSessionId?: string): Promise<Record<string, unknown>> {
+    return this.interactions.handleUiRequest(explicitSessionId ?? this.rpcSessionId ?? this.activeId, request);
   }
 
-  onUiNotify(request: Record<string, unknown>): void {
+  onUiNotify(request: Record<string, unknown>, explicitSessionId?: string): void {
     const method = typeof request.method === 'string' ? request.method : '';
     if (method === 'notify' && typeof request.message === 'string' && request.message.trim()) {
       const level = request.notifyType === 'error' ? 'error' : 'info';
       this.toast(level, request.message.trim());
     } else if (method === 'setTitle' && typeof request.title === 'string' && request.title.trim()) {
-      const sid = this.rpcSessionId ?? this.activeId;
+      const sid = explicitSessionId ?? this.rpcSessionId ?? this.activeId;
       if (sid) {
         this.remember(sid, request.title.trim(), true);
         this.scheduleRender();
@@ -272,6 +402,10 @@ export class PiController implements ChatBackendController {
   dispose(): void {
     if (this.renderTimer) clearTimeout(this.renderTimer);
     this.interactions.clear();
+    for (const entry of this.sessionLinks.values()) {
+      void entry.dispose().catch(() => undefined);
+    }
+    this.sessionLinks.clear();
   }
 
   private buildSnapshot(view: ControllerView, includeWorkbench: boolean): HostSnapshot {
@@ -358,7 +492,7 @@ export class PiController implements ChatBackendController {
       byId.set(id, {
         id,
         title: this.titleOf(id),
-        cwd: this.linkWorkspacePath,
+        cwd: this.sessionCwds.get(id) ?? this.linkWorkspacePath,
         updatedAt: Date.now(),
         running: proj.running,
         ...(waiting.has(id) ? { needsAttention: true } : {}),
@@ -368,6 +502,30 @@ export class PiController implements ChatBackendController {
   }
 
   async startProgrammaticSession(req: ProgrammaticSessionRequest): Promise<string | undefined> {
+    if (this.spawner) {
+      this.tabs.openNew();
+      const created = await this.ensureSessionLink(undefined, this.workspacePath);
+      if (!created) return undefined;
+      const { sessionId, link } = created;
+      this.activeId = sessionId;
+      this.options.saveActiveSessionId(sessionId);
+      this.tabs.setCurrentSession(sessionId);
+      if (req.title?.trim()) {
+        this.remember(sessionId, req.title.trim(), true);
+        await link.request('set_session_name', { name: req.title.trim() }).catch(() => undefined);
+      }
+      if (req.model?.model) {
+        await this.selectModel(req.model.provider ?? 'anthropic', req.model.model, req.model.reasoningEffort);
+      }
+      const trimmedPrompt = req.prompt?.trim() ?? '';
+      const images = req.images ?? [];
+      if (trimmedPrompt || images.length > 0) {
+        if (!req.title?.trim() && trimmedPrompt) this.remember(sessionId, trimmedPrompt);
+        void this.dispatchSend(link, sessionId, trimmedPrompt, images, true);
+      }
+      this.scheduleRender();
+      return sessionId;
+    }
     const link = await this.waitForLink(20_000);
     if (!link) {
       this.toast('error', t('notConnected'));
@@ -460,13 +618,20 @@ export class PiController implements ChatBackendController {
   setWorkspace(path: string, options?: { readonly skipAutoOpen?: boolean }): void {
     if (path === this.workspacePath) return;
     this.workspacePath = path;
-    this.agentCommands = [];
     this.workspaceSkills = [];
     this.editorContext.clearPinned();
     this.stored = [...(this.options.loadSessions() ?? [])];
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
     this.tabs.restore(this.activeId);
     void this.refreshWorkspaceSkills();
+    if (this.spawner) {
+      // 按会话独占子进程模式：每个会话锁定各自 sessionCwds 与独立进程，切项目绝不打断其他会话
+      void this.refreshDiskSessions();
+      if (this.activeId) void this.openExisting(this.activeId);
+      this.scheduleRender();
+      return;
+    }
+    this.agentCommands = [];
     if (this.hasRunningSession()) {
       // 有其他标签会话正在运行时绝不强制重启子进程，等运行结束后再对准新目录
       this.pendingWorkspaceRestart = this.linkWorkspacePath !== path;
@@ -520,8 +685,9 @@ export class PiController implements ChatBackendController {
     if (!title?.trim()) return;
     const trimmed = title.trim();
     this.remember(sessionId, trimmed, true);
-    if (this.link && this.rpcSessionId === sessionId) {
-      await this.link.request('set_session_name', { name: trimmed }).catch(() => undefined);
+    const targetLink = this.sessionLinks.get(sessionId)?.link ?? (this.link && this.rpcSessionId === sessionId ? this.link : undefined);
+    if (targetLink) {
+      await targetLink.request('set_session_name', { name: trimmed }).catch(() => undefined);
     }
     this.scheduleRender();
   }
@@ -571,7 +737,7 @@ export class PiController implements ChatBackendController {
         this.options.selectFolder?.();
         return;
       case 'interrupt':
-        await this.interrupt();
+        await this.interrupt(message.payload.sessionId);
         return;
       case 'newSession':
         this.tabs.openNew();
@@ -691,32 +857,49 @@ export class PiController implements ChatBackendController {
 
   private async openExisting(sessionId: string): Promise<void> {
     if (this.loadedSessions.has(sessionId) || this.loading.has(sessionId)) return;
-    const link = this.link;
-    if (!link) return;
+    const dedicated = this.sessionLinks.get(sessionId)?.link;
+    const link = dedicated ?? this.link;
+    if (!link && !this.spawner) return;
     this.loading.add(sessionId);
     this.scheduleRender();
 
     try {
       const sessionPath = this.resolveSessionPath(sessionId);
-      const rpcBusy = Boolean(this.rpcSessionId && this.projections.get(this.rpcSessionId)?.running);
       const projection = this.projectionFor(sessionId);
+      const diskMeta = this.diskSessions.find((s) => s.id === sessionId);
+      if (diskMeta?.cwd && !this.sessionCwds.has(sessionId)) {
+        this.sessionCwds.set(sessionId, diskMeta.cwd);
+      }
 
-      if (this.rpcSessionId === sessionId) {
-        const msgs = await link.request('get_messages');
+      if (dedicated) {
+        const msgs = await dedicated.request('get_messages');
         projection.applyMessagesSnapshot(msgs);
         this.loadedSessions.add(sessionId);
-      } else if (sessionPath && !rpcBusy) {
-        await link.request('switch_session', { sessionPath });
-        this.rpcSessionId = sessionId;
-        await this.applySelectedModelToLink(link, sessionId);
-        const msgs = await link.request('get_messages');
-        projection.applyMessagesSnapshot(msgs);
-        this.loadedSessions.add(sessionId);
-      } else if (sessionPath) {
-        // RPC 子进程正在另一个会话流式回复中：直接从磁盘 `.jsonl` 读取预览，不打断运行中的会话
-        const diskMsgs = await readPiSessionMessagesFromDisk(sessionPath);
-        projection.applyMessagesSnapshot(diskMsgs);
-        this.loadedSessions.add(sessionId);
+      } else if (this.spawner) {
+        if (sessionPath) {
+          const diskMsgs = await readPiSessionMessagesFromDisk(sessionPath);
+          projection.applyMessagesSnapshot(diskMsgs);
+          this.loadedSessions.add(sessionId);
+        }
+      } else if (link) {
+        const rpcBusy = Boolean(this.rpcSessionId && this.projections.get(this.rpcSessionId)?.running);
+        if (this.rpcSessionId === sessionId) {
+          const msgs = await link.request('get_messages');
+          projection.applyMessagesSnapshot(msgs);
+          this.loadedSessions.add(sessionId);
+        } else if (sessionPath && !rpcBusy) {
+          await link.request('switch_session', { sessionPath });
+          this.rpcSessionId = sessionId;
+          await this.applySelectedModelToLink(link, sessionId);
+          const msgs = await link.request('get_messages');
+          projection.applyMessagesSnapshot(msgs);
+          this.loadedSessions.add(sessionId);
+        } else if (sessionPath) {
+          // RPC 子进程正在另一个会话流式回复中：直接从磁盘 `.jsonl` 读取预览，不打断运行中的会话
+          const diskMsgs = await readPiSessionMessagesFromDisk(sessionPath);
+          projection.applyMessagesSnapshot(diskMsgs);
+          this.loadedSessions.add(sessionId);
+        }
       }
     } catch (error) {
       this.options.log(`打开 Pi 会话 ${sessionId} 失败：${describe(error)}`);
@@ -724,6 +907,113 @@ export class PiController implements ChatBackendController {
     } finally {
       this.loading.delete(sessionId);
       this.scheduleRender();
+    }
+  }
+
+  private async ensureSessionLink(
+    requestedSessionId: string | undefined,
+    preferredCwd?: string,
+  ): Promise<{ readonly sessionId: string; readonly link: PiLink } | undefined> {
+    const spawner = this.spawner;
+    if (!spawner) return undefined;
+    const providerSig = this.boundProviderSig(requestedSessionId);
+    if (requestedSessionId) {
+      const existing = this.sessionLinks.get(requestedSessionId);
+      if (existing) {
+        const isRunning = this.projections.get(requestedSessionId)?.running ?? false;
+        if (isRunning || existing.providerSig === providerSig) {
+          return { sessionId: requestedSessionId, link: existing.link };
+        }
+        this.sessionLinks.delete(requestedSessionId);
+        await existing.dispose().catch(() => undefined);
+      }
+    }
+
+    const pinnedCwd =
+      (requestedSessionId ? this.sessionCwds.get(requestedSessionId) : undefined) ??
+      preferredCwd ??
+      this.workspacePath;
+    let boundId = requestedSessionId ?? '';
+
+    try {
+      const spawned = await spawner({
+        ...(requestedSessionId ? { sessionId: requestedSessionId } : {}),
+        cwd: pinnedCwd,
+        onEvent: (event) => {
+          if (boundId) this.onEvent(event, boundId);
+        },
+        onUiRequest: (req) => this.onUiRequest(req, boundId || undefined),
+        onUiNotify: (req) => this.onUiNotify(req, boundId || undefined),
+        onExit: (code, signal, stderr) => {
+          if (!boundId) return;
+          const current = this.sessionLinks.get(boundId);
+          if (current?.link === spawned.link) {
+            this.sessionLinks.delete(boundId);
+          }
+          this.interactions.clear(boundId);
+          const proj = this.projections.get(boundId);
+          if (proj?.running) {
+            const detail = stderr.split('\n').slice(-5).join('\n').trim() || `Exited (${signal ?? code})`;
+            proj.endTurn(Date.now(), 'failed', this.describeAuthOrError(detail));
+          }
+          this.scheduleRender();
+        },
+      });
+
+      if (!requestedSessionId) {
+        const state = spawned.initialState ?? (await spawned.link.request<PiRpcState>('get_state'));
+        const sid = state?.sessionId;
+        if (!sid) {
+          await spawned.dispose().catch(() => undefined);
+          throw new Error('missing sessionId in get_state');
+        }
+        boundId = sid;
+        if (state.sessionFile) this.sessionPaths.set(sid, state.sessionFile);
+        this.loadedSessions.add(sid);
+        const projection = this.projectionFor(sid);
+        projection.setContextWindow(state.model?.contextWindow);
+        const initial = this.buildModelState(undefined).current;
+        if (initial) {
+          this.sessionModels.set(sid, {
+            provider: initial.provider,
+            model: initial.model,
+            ...(initial.reasoningEffort ? { effort: initial.reasoningEffort } : {}),
+          });
+          this.persistSessionModels();
+        }
+      } else {
+        boundId = requestedSessionId;
+        const sessionPath = this.resolveSessionPath(requestedSessionId);
+        if (sessionPath) {
+          await spawned.link.request('switch_session', { sessionPath });
+        }
+      }
+
+      this.sessionCwds.set(boundId, pinnedCwd);
+      this.sessionLinks.set(boundId, {
+        link: spawned.link,
+        cwd: pinnedCwd,
+        providerSig: this.boundProviderSig(boundId),
+        dispose: spawned.dispose,
+      });
+
+      if (this.modelOptions.length === 0 && this.agentCommands.length === 0) {
+        const [modelsRaw, commandsRaw] = await Promise.all([
+          spawned.link.request<unknown>('get_available_models').catch(() => undefined),
+          spawned.link.request<unknown>('get_commands').catch(() => undefined),
+        ]);
+        this.applyCatalogSeed({
+          ...(spawned.initialState ? { initialState: spawned.initialState } : {}),
+          modelsRaw,
+          commandsRaw,
+        });
+      }
+      await this.applySelectedModelToLink(spawned.link, boundId);
+      return { sessionId: boundId, link: spawned.link };
+    } catch (error) {
+      this.options.log(`启动 Pi 独立会话进程失败：${describe(error)}`);
+      this.toast('error', t('acp.newFailed', this.describeAuthOrError(error)));
+      return undefined;
     }
   }
 
@@ -866,14 +1156,62 @@ export class PiController implements ChatBackendController {
     }
 
     const full = withContext(prompt, attachments, this.workspacePath);
+    const images = options.images ?? [];
+
+    // 生产级按会话独立子进程路径：多会话/多项目真正并行运行，绝不互相篡改 rpcSessionId
+    if (this.spawner) {
+      let sessionId = this.activeId;
+      let dedicatedLink: PiLink | undefined;
+      if (!sessionId) {
+        const created = await this.ensureSessionLink(undefined, this.workspacePath);
+        if (!created) return false;
+        sessionId = created.sessionId;
+        dedicatedLink = created.link;
+        this.activeId = sessionId;
+        this.options.saveActiveSessionId(sessionId);
+        this.tabs.setCurrentSession(sessionId);
+        this.remember(sessionId, prompt || t('acp.image'));
+      }
+      this.editorContext.clearPinned();
+      const projection = this.projectionFor(sessionId);
+      if (projection.running) {
+        const queue = this.queues.get(sessionId) ?? [];
+        queue.push({ id: `q${++this.queueCounter}`, text: full, images });
+        this.queues.set(sessionId, queue);
+        this.scheduleRender();
+        return true;
+      }
+      if (!dedicatedLink) {
+        const ensured = await this.ensureSessionLink(sessionId, this.sessionCwds.get(sessionId) ?? this.workspacePath);
+        if (!ensured) return false;
+        dedicatedLink = ensured.link;
+      }
+      await this.dispatchSend(dedicatedLink, sessionId, full, images, true);
+      return true;
+    }
+
     const link = this.link;
     if (!link) {
       this.toast('error', t('notConnected'));
       return false;
     }
 
+    // 单链路模式（测试/降级）：必须先检查当前链路是否正在流式回复，绝不能在流式期间调 createBackendSession 篡改 rpcSessionId
+    const anyRpcStreaming = Boolean(this.rpcSessionId && this.projections.get(this.rpcSessionId)?.running);
     let sessionId = this.activeId;
     if (!sessionId) {
+      if (anyRpcStreaming) {
+        sessionId = nextGlobalDraftId();
+        this.activeId = sessionId;
+        this.tabs.setCurrentSession(sessionId);
+        this.remember(sessionId, prompt || t('acp.image'));
+        this.editorContext.clearPinned();
+        const queue = this.queues.get(sessionId) ?? [];
+        queue.push({ id: `q${++this.queueCounter}`, text: full, images });
+        this.queues.set(sessionId, queue);
+        this.scheduleRender();
+        return true;
+      }
       sessionId = await this.createBackendSession(link);
       if (!sessionId) return false;
       this.activeId = sessionId;
@@ -884,8 +1222,6 @@ export class PiController implements ChatBackendController {
 
     this.editorContext.clearPinned();
     const projection = this.projectionFor(sessionId);
-    const images = options.images ?? [];
-    const anyRpcStreaming = Boolean(this.rpcSessionId && this.projections.get(this.rpcSessionId)?.running);
     if (projection.running || (anyRpcStreaming && this.rpcSessionId !== sessionId)) {
       const queue = this.queues.get(sessionId) ?? [];
       queue.push({ id: `q${++this.queueCounter}`, text: full, images });
@@ -903,6 +1239,7 @@ export class PiController implements ChatBackendController {
     sessionId: string,
     text: string,
     images: readonly PromptImage[],
+    dedicated = false,
   ): Promise<void> {
     const projection = this.projectionFor(sessionId);
     projection.addUserMessage(
@@ -928,7 +1265,11 @@ export class PiController implements ChatBackendController {
     }));
 
     try {
-      await this.ensureRpcOnSession(link, sessionId);
+      if (!dedicated) {
+        await this.ensureRpcOnSession(link, sessionId);
+      } else {
+        await this.applySelectedModelToLink(link, sessionId);
+      }
       await link.request('prompt', {
         message: wireText,
         ...(rpcImages.length > 0 ? { images: rpcImages } : {}),
@@ -941,6 +1282,17 @@ export class PiController implements ChatBackendController {
   }
 
   private async drainQueue(finishedSessionId: string): Promise<void> {
+    if (this.spawner) {
+      const next = this.queues.get(finishedSessionId)?.shift();
+      if (!next) return;
+      const ensured = await this.ensureSessionLink(
+        finishedSessionId,
+        this.sessionCwds.get(finishedSessionId) ?? this.workspacePath,
+      );
+      if (!ensured) return;
+      await this.dispatchSend(ensured.link, finishedSessionId, next.text, next.images, true);
+      return;
+    }
     const link = this.link;
     if (!link) return;
     // 优先排空刚结束会话的队列，其次检查其他排队会话
@@ -948,17 +1300,38 @@ export class PiController implements ChatBackendController {
     for (const sid of candidateIds) {
       const next = this.queues.get(sid)?.shift();
       if (next) {
-        await this.dispatchSend(link, sid, next.text, next.images);
+        let targetSid = sid;
+        if (sid.startsWith('pending:')) {
+          const created = await this.createBackendSession(link);
+          if (!created) return;
+          const remaining = this.queues.get(sid);
+          if (remaining) {
+            this.queues.delete(sid);
+            this.queues.set(created, remaining);
+          }
+          if (this.activeId === sid) {
+            this.activeId = created;
+            this.options.saveActiveSessionId(created);
+            this.tabs.setCurrentSession(created);
+          }
+          this.stored = this.stored.filter((s) => s.id !== sid);
+          this.remember(created, this.titleOf(sid));
+          targetSid = created;
+        }
+        await this.dispatchSend(link, targetSid, next.text, next.images);
         return;
       }
     }
   }
 
-  private async interrupt(): Promise<void> {
-    const sessionId = this.activeId;
-    if (!sessionId || !this.link) return;
+  private async interrupt(targetSessionId?: string): Promise<void> {
+    const sessionId = targetSessionId ?? this.activeId;
+    if (!sessionId) return;
     this.interactions.clear(sessionId);
-    if (this.rpcSessionId === sessionId) {
+    const dedicated = this.sessionLinks.get(sessionId)?.link;
+    if (dedicated) {
+      await dedicated.request('abort').catch(() => undefined);
+    } else if (this.link && this.rpcSessionId === sessionId) {
       await this.link.request('abort').catch(() => undefined);
     }
     const projection = this.projections.get(sessionId);
@@ -986,23 +1359,35 @@ export class PiController implements ChatBackendController {
       const [item] = queue.splice(index, 1);
       if (!item) return;
       const running = this.projections.get(sessionId)?.running ?? false;
-      if (!running && this.link) {
+      const targetLink = this.linkForSession(sessionId);
+      if (!running && (targetLink || this.spawner)) {
         this.scheduleRender();
-        await this.dispatchSend(this.link, sessionId, item.text, item.images);
-        return;
+        if (this.spawner) {
+          const ensured = await this.ensureSessionLink(sessionId, this.sessionCwds.get(sessionId) ?? this.workspacePath);
+          if (ensured) {
+            await this.dispatchSend(ensured.link, sessionId, item.text, item.images, true);
+            return;
+          }
+        } else if (targetLink) {
+          await this.dispatchSend(targetLink, sessionId, item.text, item.images);
+          return;
+        }
       }
       queue.unshift(item);
     } else if (payload.action === 'steer') {
       const [item] = queue.splice(index, 1);
       if (!item) return;
-      if (this.link && this.rpcSessionId === sessionId && (this.projections.get(sessionId)?.running ?? false)) {
+      const steerLink =
+        this.sessionLinks.get(sessionId)?.link ??
+        (this.link && this.rpcSessionId === sessionId ? this.link : undefined);
+      if (steerLink && (this.projections.get(sessionId)?.running ?? false)) {
         try {
           const rpcImages = item.images.map((img) => ({
             type: 'image',
             data: img.data,
             mimeType: img.mediaType,
           }));
-          await this.link.request('steer', {
+          await steerLink.request('steer', {
             message: item.text,
             ...(rpcImages.length > 0 ? { images: rpcImages } : {}),
           });
@@ -1030,7 +1415,7 @@ export class PiController implements ChatBackendController {
   }
 
   private buildModelState(sessionId: string | undefined = this.activeId): ModelState {
-    const bound = this.options.boundProvider?.();
+    const bound = this.options.boundProvider?.(sessionId);
     const boundOpts: ModelOption[] =
       bound && bound.models.length > 0
         ? bound.models.map((m) => {
@@ -1100,7 +1485,7 @@ export class PiController implements ChatBackendController {
 
   private async selectModel(provider: string, model: string, effort?: string): Promise<void> {
     const sessionId = this.activeId;
-    const bound = this.options.boundProvider?.();
+    const bound = this.options.boundProvider?.(sessionId);
     if (bound && provider === bound.id) {
       this.options.onProviderModelSelected?.(bound.id, model, sessionId);
     }
@@ -1112,8 +1497,11 @@ export class PiController implements ChatBackendController {
       this.selectedModel = nextModel;
       this.options.savePreferredModel?.(nextModel);
     }
-    if (this.link && (!sessionId || this.rpcSessionId === sessionId)) {
-      await this.applySelectedModelToLink(this.link, sessionId);
+    const targetLink =
+      (sessionId ? this.sessionLinks.get(sessionId)?.link : undefined) ??
+      (this.link && (!sessionId || this.rpcSessionId === sessionId) ? this.link : undefined);
+    if (targetLink) {
+      await this.applySelectedModelToLink(targetLink, sessionId);
     }
     this.scheduleRender();
   }
@@ -1291,7 +1679,7 @@ export class PiController implements ChatBackendController {
       running,
       hasOlder: false,
       loadingOlder: false,
-      sync: !sessionId ? 'idle' : this.loading.has(sessionId) || !this.link ? 'opening' : 'live',
+      sync: !sessionId ? 'idle' : this.loading.has(sessionId) || (!this.link && !this.spawner) ? 'opening' : 'live',
       ...(usage
         ? {
             contextUsage: Math.min(1, usage.used / usage.size),

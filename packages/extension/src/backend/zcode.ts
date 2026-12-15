@@ -32,6 +32,12 @@ export function createZcodeBackend(
   let connection: ZcodeConnection | undefined;
   let latestPrepared: PreparedBackendLaunch | undefined;
   let generation = 0;
+  const pendingCleanups = new Set<() => Promise<void>>();
+  const releaseCleanup = async (cleanup?: () => Promise<void>): Promise<void> => {
+    if (!cleanup) return;
+    pendingCleanups.delete(cleanup);
+    await cleanup().catch(() => undefined);
+  };
 
   const common = host.controllerOptions();
   const controller = new ZcodeController({
@@ -121,7 +127,8 @@ export function createZcodeBackend(
     const boundProvider = host.boundProvider?.(profile.id);
     if (boundProvider && host.ensureProviderProxy) {
       try {
-        const proxy = await host.ensureProviderProxy();
+        const proxyScope = buildProviderProxyScope(profile.id);
+        const proxy = await host.ensureProviderProxy(proxyScope);
         if (current !== generation) return;
         const adapted = await prepareZcodeProviderRuntime({
           provider: boundProvider,
@@ -129,7 +136,7 @@ export function createZcodeBackend(
           proxyToken: proxy.token,
           storageDir: host.storageRoot,
           baseEnv: spawnEnv,
-          proxyScope: buildProviderProxyScope(profile.id),
+          proxyScope,
         });
         if (current !== generation) return;
         if (adapted) spawnEnv = adapted.env;
@@ -146,10 +153,18 @@ export function createZcodeBackend(
       }
     }
     latestPrepared = undefined;
+    let launchCleanup: (() => Promise<void>) | undefined;
     if (host.prepareBackendLaunch) {
       try {
         latestPrepared = await host.prepareBackendLaunch(profile);
-        if (current !== generation) return;
+        if (latestPrepared.cleanup) {
+          launchCleanup = latestPrepared.cleanup;
+          pendingCleanups.add(launchCleanup);
+        }
+        if (current !== generation) {
+          await releaseCleanup(launchCleanup);
+          return;
+        }
         if (latestPrepared.zcodeSettingsPath) {
           spawnEnv = { ...spawnEnv, ZCODE_CLI_SETTINGS_FILE: latestPrepared.zcodeSettingsPath };
         }
@@ -175,6 +190,7 @@ export function createZcodeBackend(
       onNotification: (method, params) => controller.onNotification(method, params),
       onRequest: (method, params) => controller.onAgentRequest(method, params),
       onExit: (code, signal, stderr) => {
+        void releaseCleanup(launchCleanup);
         if (current !== generation) return;
         host.log(`ZCode 退出（${signal ?? code}）`);
         connection = undefined;
@@ -194,10 +210,14 @@ export function createZcodeBackend(
       await conn.request('session/list', { limit: 1 }, STARTUP_PROBE_TIMEOUT_MS).catch((err: unknown) => {
         if (err instanceof ZcodeTimeoutError || !conn.running) throw err;
       });
-      if (current !== generation) return;
+      if (current !== generation) {
+        await releaseCleanup(launchCleanup);
+        return;
+      }
       setStatus({ kind: 'connected', version, newerThanTested: false });
       controller.setLink(conn);
     } catch (error) {
+      await releaseCleanup(launchCleanup);
       if (current !== generation) return;
       const message =
         error instanceof ZcodeTimeoutError
@@ -218,6 +238,7 @@ export function createZcodeBackend(
     connection = undefined;
     controller.setLink(undefined);
     await conn?.dispose();
+    await Promise.all([...pendingCleanups].map((cleanup) => releaseCleanup(cleanup)));
   };
 
   const restart = async (): Promise<void> => {

@@ -172,11 +172,16 @@ export function TasksView() {
         setWeekDays([1, 3, 5]);
         setIntervalMinutes(task.schedule.minutes);
         setOnceDateTime(defaultOnceDateTime());
-      } else {
+      } else if (task.schedule.kind === 'once') {
         setTimeHm('09:00');
         setWeekDays([1, 3, 5]);
         setIntervalMinutes(60);
         setOnceDateTime(formatDateTimeLocal(task.schedule.runAt));
+      } else {
+        setTimeHm('09:00');
+        setWeekDays([1, 3, 5]);
+        setIntervalMinutes(60);
+        setOnceDateTime(defaultOnceDateTime());
       }
     } else {
       setScheduleEnabled(false);

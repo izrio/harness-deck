@@ -54,6 +54,7 @@ import {
   type TemplateName,
 } from '../vm/context.ts';
 import { reverseToolDiffs } from '../vm/diffs.ts';
+import { nextGlobalDraftId } from '../vm/draftId.ts';
 import { EditorContext, type GatherOptions } from '../vm/EditorContext.ts';
 import { displayPath } from '../vm/paths.ts';
 import { attachPickedPaths } from '../vm/pickedFiles.ts';
@@ -222,7 +223,6 @@ export class CodebuddyController implements ChatBackendController {
   private stored: StoredSession[];
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private queueCounter = 0;
-  private draftCounter = 0;
   private selectedModel: CodebuddyPreferredModel | undefined;
   private readonly sessionModels = new Map<string, CodebuddyPreferredModel>();
   private readonly sessionModes = new Map<string, string>();
@@ -479,7 +479,7 @@ export class CodebuddyController implements ChatBackendController {
       return undefined;
     }
     this.tabs.openNew();
-    const pendingKey = `pending:${++this.draftCounter}`;
+    const pendingKey = nextGlobalDraftId();
     this.activeId = pendingKey;
     this.tabs.setCurrentSession(pendingKey);
     const projection = this.projectionFor(pendingKey);
@@ -736,7 +736,7 @@ export class CodebuddyController implements ChatBackendController {
         this.options.selectFolder?.();
         return;
       case 'interrupt':
-        await this.interrupt();
+        await this.interrupt(message.payload.sessionId);
         return;
       case 'newSession':
         this.tabs.openNew();
@@ -1002,6 +1002,7 @@ export class CodebuddyController implements ChatBackendController {
     // bypassPermissions 通过客户端拦截器立即放行 can_use_tool，避免 HIGH/CRITICAL 或环境差异下仍拦截
     const cliMode = mode === 'bypassPermissions' ? 'default' : mode;
     const spawnProviderSig = this.boundProviderSig(currentKey);
+    const pinnedCwd = this.sessionCwds.get(currentKey) ?? this.workspacePath;
 
     const link = await this.spawner({
       sessionId: currentKey,
@@ -1009,7 +1010,7 @@ export class CodebuddyController implements ChatBackendController {
       ...(chosenModel ? { model: chosenModel } : {}),
       ...(chosenEffort ? { effort: chosenEffort } : {}),
       ...(cliMode ? { permissionMode: cliMode } : {}),
-      cwd: this.workspacePath,
+      cwd: pinnedCwd,
       onEvent: (event) => {
         const emittedId =
           typeof event.session_id === 'string' && event.session_id
@@ -1097,7 +1098,7 @@ export class CodebuddyController implements ChatBackendController {
     if (link.running) {
       this.links.set(currentKey, link);
       this.linkProviderSigs.set(currentKey, spawnProviderSig);
-      this.sessionCwds.set(currentKey, this.workspacePath);
+      this.sessionCwds.set(currentKey, pinnedCwd);
     }
     // 发送 initialize 获取最新模型和命令列表（不阻塞错误）
     const initResp = await link
@@ -1156,7 +1157,7 @@ export class CodebuddyController implements ChatBackendController {
     let isResume = Boolean(sessionKey && !sessionKey.startsWith('pending:'));
     if (!sessionKey) {
       const initialModel = this.buildModelState(undefined).current;
-      sessionKey = `pending:${++this.draftCounter}`;
+      sessionKey = nextGlobalDraftId();
       isResume = false;
       this.activeId = sessionKey;
       this.tabs.setCurrentSession(sessionKey);
@@ -1260,8 +1261,8 @@ export class CodebuddyController implements ChatBackendController {
     await this.dispatchSend(sessionKey, next.text, next.images, !sessionKey.startsWith('pending:'));
   }
 
-  private async interrupt(): Promise<void> {
-    const sessionKey = this.activeId;
+  private async interrupt(targetSessionId?: string): Promise<void> {
+    const sessionKey = targetSessionId ?? this.activeId;
     if (!sessionKey) return;
     this.interactions.clear(sessionKey);
     const link = this.links.get(sessionKey);

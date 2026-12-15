@@ -257,6 +257,7 @@ export class WorkbenchHub {
   private registry = new Map<string, StoredRegistrySession>();
   private deletedSessionKeys: Set<string>;
   private readonly runningRuleIds = new Set<string>();
+  private readonly runningRuleAborts = new Map<string, AbortController>();
   private readonly sessionPrevRunning = new Map<string, boolean>();
   private activeTaskTracker: ActiveTaskTracker | undefined;
   private sourceControl: SourceControlState | undefined;
@@ -348,9 +349,16 @@ export class WorkbenchHub {
     if (this.pushTimer) clearTimeout(this.pushTimer);
   }
 
-  /** 判断某个会话 id 是否属于定时任务的隐藏会话（不出现在左侧会话列表中）。 */
-  isHiddenSession = (sessionId: string): boolean => {
-    return this.hiddenSet.has(sessionId);
+  /** 判断某个会话 id 是否属于定时任务的隐藏会话（按 `backendId:sessionId` 作用域隔离，并兼容历史裸 id 与无参查询）。 */
+  isHiddenSession = (sessionId: string, backendId?: string): boolean => {
+    if (backendId) {
+      return this.hiddenSet.has(`${backendId}:${sessionId}`) || this.hiddenSet.has(sessionId);
+    }
+    if (this.hiddenSet.has(sessionId)) return true;
+    for (const key of this.hiddenSet) {
+      if (key.endsWith(`:${sessionId}`)) return true;
+    }
+    return false;
   };
 
   /** 判断会话是否已被用户从列表中删除。 */
@@ -707,7 +715,7 @@ export class WorkbenchHub {
     const activeCtx = this.host.activeContext();
     const resolvedBackendId = backendId ?? activeCtx?.backendId ?? 'dsh';
     const sourceCtx = this.contextFor(resolvedBackendId, activeCtx);
-    if (obs.sessionId && !this.isHiddenSession(obs.sessionId)) {
+    if (obs.sessionId && !this.isHiddenSession(obs.sessionId, backendId)) {
       const regKey = `${resolvedBackendId}:${obs.sessionId}`;
       const prevRunning = this.sessionPrevRunning.get(regKey) ?? false;
       this.sessionPrevRunning.set(regKey, obs.running);
@@ -1762,6 +1770,11 @@ export class WorkbenchHub {
             backendId: message.payload.backendId,
             projectPath,
             ...(message.payload.enabled !== undefined ? { enabled: message.payload.enabled } : {}),
+            ...(message.payload.scope ? { scope: message.payload.scope } : {}),
+            ...(message.payload.permissionPreset ? { permissionPreset: message.payload.permissionPreset } : {}),
+            ...(message.payload.timeLimitMinutes !== undefined
+              ? { timeLimitMinutes: message.payload.timeLimitMinutes }
+              : {}),
           },
           this.now(),
         );
@@ -1778,6 +1791,7 @@ export class WorkbenchHub {
       }
 
       case 'deleteSchedule': {
+        this.runningRuleAborts.get(message.payload.id)?.abort();
         const rules = deleteScheduleRule(this.scheduleData.rules, message.payload.id);
         await this.saveScheduleData({ ...this.scheduleData, rules });
         this.pushNow();
@@ -1785,8 +1799,16 @@ export class WorkbenchHub {
       }
 
       case 'runScheduleNow':
-        void this.executeScheduleRule(message.payload.id);
+        void this.executeScheduleRule(message.payload.id, 'manual');
         return true;
+
+      case 'cancelScheduleRun': {
+        const controller = this.runningRuleAborts.get(message.payload.id);
+        if (controller) {
+          controller.abort();
+        }
+        return true;
+      }
 
       case 'markScheduleRunRead': {
         const rules = markScheduleRunAsRead(this.scheduleData.rules, message.payload.ruleId, message.payload.runId);
@@ -1854,7 +1876,10 @@ export class WorkbenchHub {
         await this.saveTaskBoard();
         this.pushNow();
         if (message.payload.autoStart || this.taskBoard.autoRun) {
-          void this.pumpTaskQueue(message.payload.autoStart ? task.id : undefined);
+          void this.pumpTaskQueue(
+            message.payload.autoStart ? task.id : undefined,
+            message.payload.autoStart ? { userInitiated: true } : undefined,
+          );
         }
         return true;
       }
@@ -1989,7 +2014,7 @@ export class WorkbenchHub {
         });
         await this.saveTaskBoard();
         this.pushNow();
-        void this.pumpTaskQueue(task.id);
+        void this.pumpTaskQueue(task.id, { userInitiated: true });
         return true;
       }
 
@@ -2034,7 +2059,7 @@ export class WorkbenchHub {
             });
             await this.saveTaskBoard();
             this.pushNow();
-            void this.pumpTaskQueue(task.id);
+            void this.pumpTaskQueue(task.id, { userInitiated: true });
             return true;
           }
         }
@@ -2097,7 +2122,7 @@ export class WorkbenchHub {
       }
 
       case 'runTaskNow':
-        void this.pumpTaskQueue(message.payload.id);
+        void this.pumpTaskQueue(message.payload.id, { userInitiated: true });
         return true;
 
       case 'startProjectSession': {
@@ -2153,12 +2178,13 @@ export class WorkbenchHub {
     }
     const dueTasks = findDueScheduledTasks(this.taskBoard, now);
     if (dueTasks.length > 0 && !activeRunningTask(this.taskBoard)) {
-      void this.pumpTaskQueue(dueTasks[0]!.id, true);
+      // 定时触发的看板任务绝不能抢占前台正在回复的用户会话
+      void this.pumpTaskQueue(dueTasks[0]!.id, { allowScheduledReRun: true, userInitiated: false });
     }
   }
 
   /** 立即在隔离后台会话里执行一条定时规则。 */
-  async executeScheduleRule(ruleId: string): Promise<void> {
+  async executeScheduleRule(ruleId: string, trigger: 'schedule' | 'manual' = 'schedule'): Promise<void> {
     if (this.runningRuleIds.has(ruleId)) return;
     const rule = this.scheduleData.rules.find((r) => r.id === ruleId);
     if (!rule) return;
@@ -2177,51 +2203,91 @@ export class WorkbenchHub {
     if (!profile) return;
 
     this.runningRuleIds.add(ruleId);
-    const { rules: startedRules, run } = beginScheduleRun(this.scheduleData.rules, ruleId, this.now());
+    const runAbort = new AbortController();
+    const onHostAbort = () => runAbort.abort();
+    if (this.abort.signal.aborted) {
+      runAbort.abort();
+    } else {
+      this.abort.signal.addEventListener('abort', onHostAbort, { once: true });
+    }
+    this.runningRuleAborts.set(ruleId, runAbort);
+
+    const { rules: startedRules, run } = beginScheduleRun(this.scheduleData.rules, ruleId, this.now(), trigger);
     if (!run) {
       this.runningRuleIds.delete(ruleId);
+      this.runningRuleAborts.delete(ruleId);
+      this.abort.signal.removeEventListener('abort', onHostAbort);
       return;
     }
     await this.saveScheduleData({ ...this.scheduleData, rules: startedRules });
     this.pushNow();
+
+    const resolvedPermission: 'read-only' | 'workspace-write' | 'danger-full-access' =
+      rule.permissionPreset ??
+      (rule.scope?.level === 'read'
+        ? 'read-only'
+        : rule.scope?.level === 'edit'
+          ? 'workspace-write'
+          : rule.scope?.level === 'commands'
+            ? 'danger-full-access'
+            : this.host.schedulePermission());
 
     try {
       const outcome = await this.host.runner.run({
         profile,
         projectPath: rule.projectPath,
         prompt: rule.prompt,
-        permission: this.host.schedulePermission(),
-        signal: this.abort.signal,
+        permission: resolvedPermission,
+        ...(rule.timeLimitMinutes ? { timeoutMs: rule.timeLimitMinutes * 60_000 } : {}),
+        signal: runAbort.signal,
         onSessionCreated: (sessionId) => {
-          this.registerHiddenSession(sessionId, ruleId, run.id);
+          this.registerHiddenSession(profile.id, sessionId, ruleId, run.id);
         },
       });
 
+      const wasCancelled = runAbort.signal.aborted && !this.abort.signal.aborted;
+      const finalStatus: 'succeeded' | 'failed' | 'cancelled' = wasCancelled ? 'cancelled' : outcome.status;
       const finishedRules = finishScheduleRun(this.scheduleData.rules, ruleId, run.id, {
-        status: outcome.status,
+        status: finalStatus,
         endedAt: this.now(),
         ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
         ...(outcome.output ? { output: outcome.output } : {}),
-        ...(outcome.error ? { error: outcome.error } : {}),
+        ...(wasCancelled
+          ? { error: this.host.locale() === 'zh' ? '已手动停止运行' : 'Stopped manually' }
+          : outcome.error
+            ? { error: outcome.error }
+            : {}),
       });
       await this.saveScheduleData({ ...this.scheduleData, rules: finishedRules });
-      this.host.notifyScheduledComplete?.(rule.name, outcome.status);
+      if (finalStatus !== 'cancelled') {
+        this.host.notifyScheduledComplete?.(rule.name, finalStatus);
+      }
     } catch (error) {
+      const wasCancelled = runAbort.signal.aborted && !this.abort.signal.aborted;
       const finishedRules = finishScheduleRun(this.scheduleData.rules, ruleId, run.id, {
-        status: 'failed',
+        status: wasCancelled ? 'cancelled' : 'failed',
         endedAt: this.now(),
-        error: error instanceof Error ? error.message : String(error),
+        error: wasCancelled
+          ? this.host.locale() === 'zh'
+            ? '已手动停止运行'
+            : 'Stopped manually'
+          : error instanceof Error
+            ? error.message
+            : String(error),
       });
       await this.saveScheduleData({ ...this.scheduleData, rules: finishedRules });
     } finally {
+      this.abort.signal.removeEventListener('abort', onHostAbort);
+      this.runningRuleAborts.delete(ruleId);
       this.runningRuleIds.delete(ruleId);
       this.pushNow();
     }
   }
 
-  private registerHiddenSession(sessionId: string, ruleId: string, runId: string): void {
-    this.hiddenSet.add(sessionId);
-    const hiddenSessionIds = appendHiddenSessionId(this.scheduleData.hiddenSessionIds, sessionId);
+  private registerHiddenSession(backendId: string, sessionId: string, ruleId: string, runId: string): void {
+    const scopedKey = `${backendId}:${sessionId}`;
+    this.hiddenSet.add(scopedKey);
+    const hiddenSessionIds = appendHiddenSessionId(this.scheduleData.hiddenSessionIds, scopedKey);
     const rules = attachRunSessionId(this.scheduleData.rules, ruleId, runId, sessionId);
     this.scheduleData = { rules, hiddenSessionIds };
     void this.host.globalState.update(SCHEDULES_STORAGE_KEY, this.scheduleData);
@@ -2291,21 +2357,28 @@ export class WorkbenchHub {
     this.host.post({ type: 'switchWorkbenchModule', payload: { module: 'tasks' as WorkbenchModule } });
     this.pushNow();
     if (shouldRun) {
-      void this.pumpTaskQueue(payload.runImmediately !== false ? task.id : undefined);
+      void this.pumpTaskQueue(
+        payload.runImmediately !== false ? task.id : undefined,
+        payload.runImmediately !== false ? { userInitiated: true } : undefined,
+      );
     }
   }
 
   /** 按顺序调度下一个待执行看板任务（同一时刻最多运行 1 条任务）。 */
-  private async pumpTaskQueue(explicitTaskId?: string, allowScheduledReRun = false): Promise<void> {
+  private async pumpTaskQueue(
+    explicitTaskId?: string,
+    options?: { readonly allowScheduledReRun?: boolean; readonly userInitiated?: boolean },
+  ): Promise<void> {
     if (this.taskDispatching || this.abort.signal.aborted) return;
     if (activeRunningTask(this.taskBoard)) return;
     if (!this.host.isWorkspaceTrusted()) return;
 
-    // 若前台当前会话正忙于回复用户的手动提问，等空闲再调度，避免打断当前轮次
+    // 若前台当前会话正忙于回复用户的手动提问，只有用户主动点击运行才允许接管，后台/定时触发必须等待空闲
     const ctx = this.host.activeContext();
-    if (ctx?.snapshot.session.running && !explicitTaskId) return;
+    if (ctx?.snapshot.session.running && !options?.userInitiated) return;
 
     const now = this.now();
+    const allowScheduledReRun = options?.allowScheduledReRun === true;
     const target = explicitTaskId
       ? this.taskBoard.items.find(
           (t) => t.id === explicitTaskId && (t.status === 'todo' || (allowScheduledReRun && t.status !== 'in_progress')),
@@ -2729,7 +2802,7 @@ export class WorkbenchHub {
     const currentProject = resolveEnclosingProjectPath(ctx.workspacePath, knownPaths);
     let dirty = false;
     const upsert = (id: string, title: string, projectPath: string, backendId: string, updatedAt: number) => {
-      if (this.isHiddenSession(id) || this.isDeletedSession(backendId, id) || !projectPath) return;
+      if (this.isHiddenSession(id, backendId) || this.isDeletedSession(backendId, id) || !projectPath) return;
       const key = `${backendId}:${id}`;
       const prev = this.registry.get(key);
       if (!prev || prev.title !== title || prev.projectPath !== projectPath || Math.abs(prev.updatedAt - updatedAt) > 1_000) {
@@ -2862,7 +2935,7 @@ export class WorkbenchHub {
     let nextExpireAt: number | undefined;
 
     for (const [key, rec] of this.registry) {
-      if (this.isHiddenSession(rec.id) || this.isDeletedSession(rec.backendId, rec.id)) continue;
+      if (this.isHiddenSession(rec.id, rec.backendId) || this.isDeletedSession(rec.backendId, rec.id)) continue;
       const targetProject = resolveEnclosingProjectPath(rec.projectPath, knownPaths);
       if (!targetProject) continue;
       const live = liveMap.get(key);
@@ -2984,12 +3057,25 @@ export class WorkbenchHub {
     for (const ctx of orderedContexts) {
       const currentSessionId = ctx.snapshot.session.id;
       const projectName = basename(ctx.workspacePath) || ctx.workspacePath;
+      const lastAssistantText = currentSessionId ? ctx.latestAssistantText(currentSessionId)?.slice(0, 600) : undefined;
+      const askedAt = ctx.snapshot.session.runningSince ?? this.now();
       for (const inter of ctx.snapshot.interactions) {
         const dedupeKey = `${ctx.backendId}:${inter.id}`;
         if (seenInteractionIds.has(dedupeKey)) continue;
         seenInteractionIds.add(dedupeKey);
         if (currentSessionId) seenAttentionSessions.add(`${ctx.backendId}:${currentSessionId}`);
         if (inter.kind === 'approval') {
+          const subjectLower = (inter.subject ?? '').toLowerCase();
+          const toolLower = inter.toolName.toLowerCase();
+          const isDestructive =
+            /\b(?:rm\s+-rf|git\s+reset\s+--hard|git\s+push\s+(?:-f|--force)|drop\s+table|truncate\s+table|mkfs|dd\s+if=)\b/u.test(
+              subjectLower,
+            );
+          const isSafe =
+            !isDestructive &&
+            (inter.subjectKind === 'file' ||
+              /\b(?:read|view|list|glob|grep|search|find|ls|cat|stat|inspect)\b/u.test(toolLower));
+          const risk: 'safe' | 'risky' | 'destructive' = isDestructive ? 'destructive' : isSafe ? 'safe' : 'risky';
           waiting.push({
             id: `inter:${ctx.backendId}:${inter.id}`,
             kind: 'interaction',
@@ -3000,6 +3086,10 @@ export class WorkbenchHub {
             ...(currentSessionId ? { sessionId: currentSessionId } : {}),
             projectPath: ctx.workspacePath,
             backendId: ctx.backendId,
+            askedAt,
+            interaction: inter,
+            ...(lastAssistantText ? { lastAssistantText } : {}),
+            risk,
           });
         } else {
           const firstQ = inter.questions[0];
@@ -3014,6 +3104,9 @@ export class WorkbenchHub {
             ...(currentSessionId ? { sessionId: currentSessionId } : {}),
             projectPath: ctx.workspacePath,
             backendId: ctx.backendId,
+            askedAt,
+            interaction: inter,
+            ...(lastAssistantText ? { lastAssistantText } : {}),
           });
         }
       }
@@ -3032,13 +3125,30 @@ export class WorkbenchHub {
             sessionId: s.id,
             projectPath: s.projectPath,
             backendId: s.backendId,
+            askedAt: s.updatedAt,
           });
         }
       }
     }
 
     for (const task of this.taskBoard.items) {
-      if (task.status === 'review') {
+      if (task.status === 'in_progress' && task.workflow?.awaitingGate) {
+        waiting.push({
+          id: `gate:${task.id}`,
+          kind: 'task-gate',
+          title: `${task.title} · ${task.workflow.awaitingGate.stepName}`,
+          subtitle:
+            task.workflow.awaitingGate.prompt ||
+            (zh ? '工作流到达人工门控节点，等待你的审批' : 'Workflow reached a human gate awaiting your approval'),
+          projectName: task.projectName,
+          backendName: backendNameOf(task.backendId),
+          ...(task.sessionId ? { sessionId: task.sessionId } : {}),
+          projectPath: task.projectPath,
+          backendId: task.backendId,
+          taskId: task.id,
+          askedAt: task.workflow.awaitingGate.requestedAt,
+        });
+      } else if (task.status === 'review') {
         waiting.push({
           id: `review:${task.id}`,
           kind: 'task-review',
@@ -3050,6 +3160,7 @@ export class WorkbenchHub {
           projectPath: task.projectPath,
           backendId: task.backendId,
           taskId: task.id,
+          askedAt: task.completedAt ?? task.createdAt,
         });
       }
     }
@@ -3094,6 +3205,10 @@ export class WorkbenchHub {
     for (const task of this.taskBoard.items) {
       if (task.status === 'in_progress') {
         if (task.sessionId) runningTaskSessionIds.add(`${task.backendId}:${task.sessionId}`);
+        const wfSteps = task.workflow?.steps;
+        const doneSteps = wfSteps ? wfSteps.filter((st) => st.status === 'completed' || st.status === 'skipped').length : undefined;
+        const totalSteps = wfSteps ? wfSteps.length : undefined;
+        const activeStep = wfSteps?.find((st) => st.status === 'running' || st.status === 'waiting_approval')?.name;
         running.push({
           id: `run-task:${task.id}`,
           kind: 'task',
@@ -3105,6 +3220,9 @@ export class WorkbenchHub {
           projectPath: task.projectPath,
           backendId: task.backendId,
           taskId: task.id,
+          ...(activeStep ? { step: activeStep } : {}),
+          ...(doneSteps !== undefined ? { doneSteps } : {}),
+          ...(totalSteps !== undefined ? { totalSteps } : {}),
         });
       }
     }
@@ -3127,16 +3245,32 @@ export class WorkbenchHub {
     }
 
     const runningSinceMap = new Map<string, number>();
+    const runningTodosMap = new Map<string, { readonly step?: string; readonly done: number; readonly total: number }>();
     for (const ctx of orderedContexts) {
-      if (ctx.snapshot.session.id && ctx.snapshot.session.runningSince) {
-        runningSinceMap.set(`${ctx.backendId}:${ctx.snapshot.session.id}`, ctx.snapshot.session.runningSince);
+      const sid = ctx.snapshot.session.id;
+      if (!sid) continue;
+      const key = `${ctx.backendId}:${sid}`;
+      if (ctx.snapshot.session.runningSince) {
+        runningSinceMap.set(key, ctx.snapshot.session.runningSince);
+      }
+      const list = ctx.snapshot.session.todos;
+      if (list && list.length > 0) {
+        const done = list.filter((td) => td.status === 'completed').length;
+        const activeTodo = list.find((td) => td.status === 'in_progress')?.content;
+        runningTodosMap.set(key, {
+          ...(activeTodo ? { step: activeTodo } : {}),
+          done,
+          total: list.length,
+        });
       }
     }
 
     for (const group of sessionGroups) {
       for (const s of group.sessions) {
         if (s.running && !runningTaskSessionIds.has(`${s.backendId}:${s.id}`)) {
-          const startedAt = runningSinceMap.get(`${s.backendId}:${s.id}`);
+          const key = `${s.backendId}:${s.id}`;
+          const startedAt = runningSinceMap.get(key);
+          const progress = runningTodosMap.get(key);
           running.push({
             id: `run-sess:${s.backendId}:${s.id}`,
             kind: 'session',
@@ -3147,6 +3281,8 @@ export class WorkbenchHub {
             sessionId: s.id,
             projectPath: s.projectPath,
             backendId: s.backendId,
+            ...(progress?.step ? { step: progress.step } : {}),
+            ...(progress ? { doneSteps: progress.done, totalSteps: progress.total } : {}),
           });
         }
       }
@@ -3231,7 +3367,7 @@ export class WorkbenchHub {
       if (
         !rec.unread ||
         !visibleSessionKeys.has(key) ||
-        this.isHiddenSession(rec.id) ||
+        this.isHiddenSession(rec.id, rec.backendId) ||
         this.isDeletedSession(rec.backendId, rec.id)
       ) {
         continue;
@@ -3263,7 +3399,7 @@ export class WorkbenchHub {
       if (typeof r.id !== 'string' || typeof r.title !== 'string' || typeof r.projectPath !== 'string' || typeof r.backendId !== 'string') {
         continue;
       }
-      if (this.hiddenSet.has(r.id)) continue;
+      if (this.isHiddenSession(r.id, r.backendId)) continue;
       if (this.deletedSessionKeys.has(`${r.backendId}:${r.id}`)) continue;
       const projectPath = normalizeProjectPath(r.projectPath) || r.projectPath;
       const updatedAt = typeof r.updatedAt === 'number' ? r.updatedAt : 0;

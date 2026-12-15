@@ -551,10 +551,6 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
       send();
       return;
     }
-    if (event.key === 'Escape' && !composing && session.running && !readOnly) {
-      event.preventDefault();
-      postToHost({ type: 'interrupt', payload: {} });
-    }
   };
 
   const syncCaret = () => setCaret(ref.current?.selectionStart ?? 0);

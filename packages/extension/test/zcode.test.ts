@@ -19,7 +19,7 @@ import { ZcodeClosedError, ZcodeConnection, ZcodeError, ZcodeTimeoutError, type 
 import { defaultRuntimePreferences, extractZcodeSessionId } from '../src/zcode/interactions.ts';
 import { isZcodeDesktopAppPath, locateZcode } from '../src/zcode/locate.ts';
 import { ZcodeSessionProjection } from '../src/zcode/projection.ts';
-import { ZcodeController } from '../src/zcode/ZcodeController.ts';
+import { buildZcodeAttachments, ZcodeController } from '../src/zcode/ZcodeController.ts';
 import { ZCODE_PROFILE, npmPackageFor } from '../src/backend/profiles.ts';
 
 const tempDirs: string[] = [];
@@ -1330,7 +1330,8 @@ rl.on('line', (line) => {
       mcpServers: [browserMcp, extraMcp],
       env: { HOME: fakeHome, USERPROFILE: fakeHome },
     });
-    expect(prepared.zcodeSettingsPath).toBe(join(storageRoot, 'runtime', 'zcode-cli', 'setting.json'));
+    expect(prepared.zcodeSettingsPath).toContain(join(storageRoot, 'runtime', 'launches'));
+    expect(prepared.zcodeSettingsPath?.endsWith('zcode.setting.json')).toBe(true);
     const generated = JSON.parse(await readFile(prepared.zcodeSettingsPath!, 'utf8')) as {
       ui?: { theme?: string };
       features?: { mcp?: boolean };
@@ -1632,7 +1633,8 @@ rl.on('line', (line) => {
       );
       expect(prepareCalled).toBe(1);
       const captured = JSON.parse(await readFile(envCaptureFile, 'utf8')) as { ZCODE_CLI_SETTINGS_FILE: string | null };
-      expect(captured.ZCODE_CLI_SETTINGS_FILE).toBe(join(storageRoot, 'runtime', 'zcode-cli', 'setting.json'));
+      expect(captured.ZCODE_CLI_SETTINGS_FILE).toContain(join(storageRoot, 'runtime', 'launches'));
+      expect(captured.ZCODE_CLI_SETTINGS_FILE?.endsWith('zcode.setting.json')).toBe(true);
       const settingsDoc = JSON.parse(await readFile(captured.ZCODE_CLI_SETTINGS_FILE!, 'utf8')) as {
         mcp?: { servers?: Record<string, { alwaysLoad?: boolean }> };
         plugins?: { enabledPlugins?: Record<string, boolean>; suppressedBuiltins?: string[] };
@@ -1643,5 +1645,128 @@ rl.on('line', (line) => {
     } finally {
       await backend.stop();
     }
+  });
+
+  it('buildZcodeAttachments 与 ZcodeController.send 按 ZCode 协议字段（kind/filename/mimeType/sizeBytes/dataBase64）发送图片附件', async () => {
+    const rawBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const base64 = rawBytes.toString('base64');
+
+    expect(buildZcodeAttachments([])).toBeUndefined();
+    expect(
+      buildZcodeAttachments([
+        { localId: 'img-1', mediaType: 'image/png', data: base64 },
+        { localId: 'img-2', mediaType: 'image/jpeg', data: `data:image/jpeg;base64,${base64}`, name: 'chart.jpg' },
+      ]),
+    ).toEqual([
+      {
+        kind: 'image',
+        filename: 'image-1.png',
+        mimeType: 'image/png',
+        sizeBytes: rawBytes.byteLength,
+        dataBase64: base64,
+      },
+      {
+        kind: 'image',
+        filename: 'chart.jpg',
+        mimeType: 'image/jpeg',
+        sizeBytes: rawBytes.byteLength,
+        dataBase64: base64,
+      },
+    ]);
+
+    const sentRequests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const posted: HostToWebview[] = [];
+    const dataUrl = `data:image/png;base64,${base64}`;
+    const link: ZcodeLink = {
+      request: async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        sentRequests.push({ method, params });
+        if (method === 'session/create') {
+          return { session: { sessionId: 'sess_img_1' } } as T;
+        }
+        if (method === 'session/messages') {
+          return {
+            messages: [
+              {
+                info: { id: 'msg_1', role: 'user' },
+                parts: [
+                  { type: 'text', text: '这个图你能看到吗' },
+                  { type: 'file', partId: 'part_img_1', mime: 'image/png', filename: 'screenshot.png', url: dataUrl },
+                ],
+              },
+            ],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      notify: () => undefined,
+    };
+
+    const controller = new ZcodeController({
+      workspacePath: '/tmp/ws',
+      workbench: {
+        activeEditor: () => undefined,
+        dirtyFiles: () => [],
+        openFile: async () => undefined,
+        openDiff: async () => undefined,
+        readFile: async () => undefined,
+        writeFile: async () => undefined,
+        deleteFile: async () => undefined,
+        saveAll: async () => undefined,
+        confirm: async () => true,
+        input: async () => undefined,
+        findFiles: async () => [],
+      },
+      post: (msg) => {
+        posted.push(msg);
+      },
+      log: () => undefined,
+      openExternal: () => undefined,
+      showLogs: () => undefined,
+      restartRuntime: () => undefined,
+      loadActiveSessionId: () => undefined,
+      saveActiveSessionId: () => undefined,
+      loadSessions: () => [],
+      saveSessions: () => undefined,
+      loadPreferredModel: () => undefined,
+      savePreferredModel: () => undefined,
+      loadOpenTabs: () => [],
+      saveOpenTabs: () => undefined,
+      backends: () => ({ items: [{ id: 'zcode', name: 'ZCode', kind: 'zcode' }], active: 'zcode' }),
+    });
+    controller.setLink(link);
+
+    await controller.send('这个图你能看到吗', {
+      images: [{ localId: 'local-1', mediaType: 'image/png', data: base64 }],
+    });
+
+    const sendCall = sentRequests.find((r) => r.method === 'session/send');
+    expect(sendCall?.params.attachments).toEqual([
+      {
+        kind: 'image',
+        filename: 'image-1.png',
+        mimeType: 'image/png',
+        sizeBytes: rawBytes.byteLength,
+        dataBase64: base64,
+      },
+    ]);
+
+    // 历史加载带 data:image/... 的图片应映射为 attachmentId 并支持 loadImage 回传缩略图
+    await controller.handle({ type: 'switchSession', payload: { sessionId: 'sess_img_2' } });
+    await vi.waitFor(() => {
+      const snap = controller.snapshot();
+      const userMsg = snap.items.find((it): it is Extract<Item, { kind: 'user' }> => it.kind === 'user');
+      expect(userMsg?.images).toEqual([
+        { attachmentId: 'zcode:part_img_1', localId: 'part_img_1', mediaType: 'image/png', name: 'screenshot.png' },
+      ]);
+    });
+
+    posted.length = 0;
+    await controller.handle({ type: 'loadImage', payload: { attachmentId: 'zcode:part_img_1' } });
+    expect(posted).toContainEqual({
+      type: 'imageData',
+      payload: { attachmentId: 'zcode:part_img_1', dataUrl },
+    });
+
+    controller.dispose();
   });
 });

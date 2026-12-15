@@ -5,7 +5,8 @@
  *   - ACP 代理：转换为标准 ACP `session/new` / `session/load` 的 `mcpServers` 参数；
  *   - DeepSeek (dsh)：连同已启用 Skills 一起生成临时 Cordis `--patch` 文件挂载 `@deepseek-ai/dsh-mcp-client`。
  */
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { InstalledSkillView, McpServerConfig, McpTransport } from '@harness-deck/shared';
@@ -600,13 +601,18 @@ export async function writeZcodeRuntimeSettingsFile(params: {
   readonly mcpServers: readonly McpServerConfig[];
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly platform?: NodeJS.Platform;
+  readonly launchId?: string;
 }): Promise<string | undefined> {
-  const settingsPath = join(params.storageRoot, 'runtime', 'zcode-cli', 'setting.json');
   const validMcp = params.mcpServers.filter(
     (s) => s.enabled && (s.transport === 'stdio' ? Boolean(s.command) : Boolean(s.url)),
   );
+  const settingsPath = params.launchId
+    ? join(params.storageRoot, 'runtime', 'launches', params.launchId, 'zcode.setting.json')
+    : join(params.storageRoot, 'runtime', 'zcode-cli', 'setting.json');
   if (validMcp.length === 0) {
-    await rm(settingsPath, { force: true }).catch(() => undefined);
+    if (!params.launchId) {
+      await rm(settingsPath, { force: true }).catch(() => undefined);
+    }
     return undefined;
   }
 
@@ -627,9 +633,37 @@ export async function writeZcodeRuntimeSettingsFile(params: {
   }
 
   const merged = buildZcodeRuntimeSettings(baseSettings, validMcp);
-  await mkdir(dirname(settingsPath), { recursive: true });
+  await mkdir(dirname(settingsPath), { recursive: true, mode: 0o700 });
   await writeFile(settingsPath, `${JSON.stringify(merged, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   return settingsPath;
+}
+
+/** 清理超过 maxAgeMs 的遗留按次启动临时配置目录（进程崩溃兜底）。 */
+export async function cleanupStaleLaunchFiles(
+  storageRoot: string,
+  maxAgeMs = 24 * 60 * 60 * 1000,
+): Promise<void> {
+  const launchesRoot = join(storageRoot, 'runtime', 'launches');
+  let entries: string[];
+  try {
+    entries = await readdir(launchesRoot);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - maxAgeMs;
+  await Promise.all(
+    entries.map(async (name) => {
+      const target = join(launchesRoot, name);
+      try {
+        const info = await stat(target);
+        if (info.mtimeMs < cutoff) {
+          await rm(target, { recursive: true, force: true });
+        }
+      } catch {
+        // 已被并发清理时静默忽略
+      }
+    }),
+  );
 }
 
 /**
@@ -721,6 +755,8 @@ export interface PreparedBackendLaunch {
   readonly skills: readonly InstalledSkillView[];
   /** 当前分配给该 Agent 的 MCP 服务器列表。 */
   readonly mcpServers: readonly McpServerConfig[];
+  /** 进程退出后清理本次启动独占的临时配置文件目录（原子隔离，互不覆盖）。 */
+  readonly cleanup?: () => Promise<void>;
 }
 
 function commandStem(cmd: string): string {
@@ -753,6 +789,11 @@ export async function prepareBackendLaunch(params: {
 }): Promise<PreparedBackendLaunch> {
   const staged = await stageSkillsForBackend(params.storageRoot, params.profile.id, params.skills);
   const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id);
+  const launchId = `${params.profile.kind}-${randomUUID().slice(0, 12)}`;
+  const launchDir = join(params.storageRoot, 'runtime', 'launches', launchId);
+  const makeCleanup = (dir: string) => async (): Promise<void> => {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  };
 
   if (params.profile.kind === 'dsh') {
     const yaml = buildDshRuntimePatchYaml({
@@ -760,10 +801,10 @@ export async function prepareBackendLaunch(params: {
       skillCount: staged.skillDirs.length,
       mcpServers: activeMcp,
     });
-    const patchPath = join(params.storageRoot, 'runtime', 'dsh.patch.yml');
     if (yaml) {
-      await mkdir(dirname(patchPath), { recursive: true });
-      await writeFile(patchPath, yaml, 'utf8');
+      const patchPath = join(launchDir, 'dsh.patch.yml');
+      await mkdir(launchDir, { recursive: true, mode: 0o700 });
+      await writeFile(patchPath, yaml, { encoding: 'utf8', mode: 0o600 });
       return {
         launcherArgs: ['--patch', patchPath],
         extraArgs: [],
@@ -771,9 +812,9 @@ export async function prepareBackendLaunch(params: {
         skillMode: 'cli',
         skills: staged.skills,
         mcpServers: activeMcp,
+        cleanup: makeCleanup(launchDir),
       };
     }
-    await rm(patchPath, { force: true }).catch(() => undefined);
     return {
       launcherArgs: [],
       extraArgs: [],
@@ -787,17 +828,17 @@ export async function prepareBackendLaunch(params: {
     const mcpJson = buildClaudeMcpConfigJson(activeMcp, {
       disableDeferForBuiltinBrowser: params.profile.kind === 'codebuddy',
     });
-    const mcpPath = join(params.storageRoot, 'runtime', `${params.profile.kind}.mcp.json`);
     const extraArgs: string[] = [];
     if (staged.skillDirs.length > 0) {
       extraArgs.push('--add-dir', staged.bundleDir);
     }
+    let cleanup: (() => Promise<void>) | undefined;
     if (mcpJson) {
-      await mkdir(dirname(mcpPath), { recursive: true });
+      const mcpPath = join(launchDir, `${params.profile.kind}.mcp.json`);
+      await mkdir(launchDir, { recursive: true, mode: 0o700 });
       await writeFile(mcpPath, mcpJson, { encoding: 'utf8', mode: 0o600 });
       extraArgs.push('--mcp-config', mcpPath);
-    } else {
-      await rm(mcpPath, { force: true }).catch(() => undefined);
+      cleanup = makeCleanup(launchDir);
     }
     return {
       launcherArgs: [],
@@ -806,19 +847,20 @@ export async function prepareBackendLaunch(params: {
       skillMode: 'cli',
       skills: staged.skills,
       mcpServers: activeMcp,
+      ...(cleanup ? { cleanup } : {}),
     };
   }
 
   if (params.profile.kind === 'pi') {
     const extraArgs: string[] = staged.skillDirs.flatMap((dir) => ['--skill', dir]);
     const mcpExtensionJs = buildPiMcpExtensionJs(activeMcp);
-    const mcpExtPath = join(params.storageRoot, 'runtime', 'pi.mcp.extension.mjs');
+    let cleanup: (() => Promise<void>) | undefined;
     if (mcpExtensionJs) {
-      await mkdir(dirname(mcpExtPath), { recursive: true });
+      const mcpExtPath = join(launchDir, 'pi.mcp.extension.mjs');
+      await mkdir(launchDir, { recursive: true, mode: 0o700 });
       await writeFile(mcpExtPath, mcpExtensionJs, { encoding: 'utf8', mode: 0o600 });
       extraArgs.push('--extension', mcpExtPath);
-    } else {
-      await rm(mcpExtPath, { force: true }).catch(() => undefined);
+      cleanup = makeCleanup(launchDir);
     }
     return {
       launcherArgs: [],
@@ -827,6 +869,7 @@ export async function prepareBackendLaunch(params: {
       skillMode: 'cli',
       skills: staged.skills,
       mcpServers: activeMcp,
+      ...(cleanup ? { cleanup } : {}),
     };
   }
 
@@ -835,12 +878,13 @@ export async function prepareBackendLaunch(params: {
       storageRoot: params.storageRoot,
       mcpServers: activeMcp,
       ...(params.env ? { env: params.env } : {}),
+      launchId,
     });
     return {
       launcherArgs: [],
       extraArgs: [],
       ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
-      ...(zcodeSettingsPath ? { zcodeSettingsPath } : {}),
+      ...(zcodeSettingsPath ? { zcodeSettingsPath, cleanup: makeCleanup(launchDir) } : {}),
       skillMode: 'prompt',
       skills: staged.skills,
       mcpServers: activeMcp,

@@ -9,7 +9,6 @@ import {
   EmbeddedBrowserManager,
   type BrowserFramePayload,
   Utf8LineChunkDecoder,
-  buildLocalDevtoolsFrontendUrl,
   discoverBrowserExecutable,
   formatChromiumEarlyExitError,
   normalizeBrowserUrl,
@@ -1335,61 +1334,19 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     expect(JSON.parse((afterClearRes.result as { content: { text: string }[] }).content[0]!.text).selected).toBe(
       false,
     );
-  });
 
-  it('buildLocalDevtoolsFrontendUrl 正确构造回环原生 DevTools 地址并拒绝非回环/非法地址，launch/stop 同步维护 state.devtoolsUrl', async () => {
-    expect(buildLocalDevtoolsFrontendUrl('ws://127.0.0.1:9222/devtools/page/ABC123')).toBe(
-      'http://127.0.0.1:9222/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/ABC123',
+    // 5. 同 URL 页面刷新（Page.frameNavigated）会递增 pageGeneration 并自动清除选中元素
+    await manager.inspectAt(600, 300, true);
+    expect(manager.getSelectedElement()).toBeDefined();
+    const genBefore = manager.getState().pageGeneration ?? 0;
+    socket.emit(
+      'message',
+      JSON.stringify({
+        method: 'Page.frameNavigated',
+        params: { frame: { url: manager.getState().url || 'http://localhost:5005/quality/dashboard' } },
+      }),
     );
-    expect(buildLocalDevtoolsFrontendUrl('ws://localhost:9333/devtools/page/TARGET')).toBe(
-      'http://localhost:9333/devtools/inspector.html?ws=localhost:9333/devtools/page/TARGET',
-    );
-    expect(buildLocalDevtoolsFrontendUrl('wss://127.0.0.1:9444/devtools/page/TLS1')).toBe(
-      'https://127.0.0.1:9444/devtools/inspector.html?wss=127.0.0.1:9444/devtools/page/TLS1',
-    );
-    // 非回环主机、非法协议或缺失 target 路径一律拒绝
-    expect(buildLocalDevtoolsFrontendUrl('ws://192.168.1.20:9222/devtools/page/1')).toBeUndefined();
-    expect(buildLocalDevtoolsFrontendUrl('ws://evil.example/devtools/page/1')).toBeUndefined();
-    expect(buildLocalDevtoolsFrontendUrl('http://127.0.0.1:9222/devtools/page/1')).toBeUndefined();
-    expect(buildLocalDevtoolsFrontendUrl('ws://127.0.0.1:9222/')).toBeUndefined();
-    expect(buildLocalDevtoolsFrontendUrl('not-a-url')).toBeUndefined();
-
-    const tmpRoot = await mkdtemp(join(tmpdir(), 'hd-browser-devtools-url-'));
-    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
-
-    const origConnect = CdpClient.connect.bind(CdpClient);
-    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation(async (wsUrl) => {
-      return origConnect(wsUrl, {
-        socketFactory: () => {
-          const socket = new FakeSocket();
-          const origSend = socket.send.bind(socket);
-          socket.send = (raw: string) => {
-            origSend(raw);
-            const msg = JSON.parse(raw) as { id: number };
-            queueMicrotask(() => {
-              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
-            });
-          };
-          queueMicrotask(() => socket.emit('open'));
-          return socket;
-        },
-      });
-    });
-    cleanups.push(() => spy.mockRestore());
-
-    const manager = new EmbeddedBrowserManager({
-      storageRoot: tmpRoot,
-      onStateChange: () => undefined,
-      onFrame: () => undefined,
-    });
-    cleanups.push(() => manager.dispose());
-
-    const launched = await manager.launch({ cdpUrl: 'ws://127.0.0.1:9555/devtools/page/PAGE-42' });
-    expect(launched.devtoolsUrl).toBe(
-      'http://127.0.0.1:9555/devtools/inspector.html?ws=127.0.0.1:9555/devtools/page/PAGE-42',
-    );
-
-    await manager.stop();
-    expect(manager.getState().devtoolsUrl).toBeUndefined();
+    expect(manager.getState().pageGeneration).toBe(genBefore + 1);
+    expect(manager.getSelectedElement()).toBeUndefined();
   });
 });

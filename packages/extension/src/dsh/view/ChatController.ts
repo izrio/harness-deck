@@ -535,7 +535,7 @@ export class ChatController implements ChatBackendController {
         this.scheduleRender();
         return;
       case 'interrupt':
-        return this.interrupt();
+        return this.interrupt(message.payload.sessionId);
       case 'newSession':
         this.tabs.openNew();
         return;
@@ -1260,10 +1260,11 @@ export class ChatController implements ChatBackendController {
       });
   }
 
-  private async interrupt(): Promise<void> {
-    if (!this.activeId || !this.service) return;
+  private async interrupt(targetSessionId?: string): Promise<void> {
+    const sessionId = targetSessionId ?? this.activeId;
+    if (!sessionId || !this.service) return;
     try {
-      await this.service.cancel(this.activeId);
+      await this.service.cancel(sessionId);
     } catch (error) {
       // 会话已经空闲时 dsh 会拒绝取消，不需要打扰用户
       if (!(error instanceof RemoteError)) this.toast('error', t('stop.failed', describe(error)));

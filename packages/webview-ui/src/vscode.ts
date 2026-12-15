@@ -65,12 +65,18 @@ export interface PersistedState {
   readonly sessionsSidebarOpen?: boolean;
   /** 左侧「项目」大菜单下的项目列表是否展开（默认首次收起）。 */
   readonly projectsExpanded?: boolean;
-  /** 左侧项目树中用户主动展开的项目路径集合（默认首次全部收起）。 */
+  /** 左侧项目树中用户主动展开的项目路径集合（旧版保留）。 */
   readonly expandedProjectPaths?: Readonly<Record<string, boolean>>;
+  /** 左侧项目会话列表中用户主动折叠的项目路径集合（默认展开）。 */
+  readonly collapsedProjectPaths?: Readonly<Record<string, boolean>>;
   /** 右侧文件/Git 面板是否展开。 */
   readonly rightPanelOpen?: boolean;
-  /** 右侧面板当前激活的标签页。 */
+  /** 右侧面板已打开的标签页列表（支持同类型多开；首次打开默认为空）。 */
+  readonly rightPanelTabs?: readonly ('files' | 'git' | 'terminal' | 'browser')[];
+  /** 右侧面板当前激活的标签页类型。 */
   readonly rightPanelTab?: 'files' | 'git' | 'terminal' | 'browser';
+  /** 右侧面板当前激活的标签页实例 ID。 */
+  readonly rightPanelActiveTabId?: string;
   /** 右侧面板桌面端拖动设定的宽度（px）。 */
   readonly rightPanelWidth?: number;
   /** 按标签页 key 缓存的内置浏览器页面元素引用芯片列表。 */

@@ -93,13 +93,14 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     render(createElement(App));
 
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
+    expect(screen.getByTestId('right-panel-empty-launcher')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('right-panel-launch-browser'));
     const tabList = screen.getByTestId('right-panel-tab-browser').closest('[data-slot="tabs-list"]') as HTMLElement;
     expect(tabList.className).toContain('overflow-y-hidden');
     expect(tabList.className).toContain('tabs');
     expect(screen.getByTestId('right-panel-tab-browser').className).toContain(
       'group-data-[orientation=horizontal]/tabs:after:bottom-0',
     );
-    fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
 
     const browserPane = await screen.findByTestId('right-panel-browser');
     expect(browserPane).toBeTruthy();
@@ -107,11 +108,18 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     // 切换到浏览器 tab 且未自定义宽度时默认提供更宽视口（520px）
     expect(screen.getByTestId('workbench-right-panel').style.width).toBe('520px');
 
-    // 点击启动浏览器按钮
-    fireEvent.click(screen.getByTestId('browser-launch-btn'));
+    // 首页不展示「启动浏览器」按钮，也不展示顶部操作栏（仅打开网页后展示）
+    expect(screen.queryByTestId('browser-launch-btn')).toBeNull();
+    expect(screen.queryByTestId('browser-toolbar')).toBeNull();
+    expect(screen.queryByTestId('browser-url-input')).toBeNull();
+    expect(screen.getByTestId('browser-empty-home').textContent).toContain('尚未打开页面');
+    const homeUrlInput = screen.getByTestId('browser-home-url-input') as HTMLInputElement;
+    fireEvent.change(homeUrlInput, { target: { value: 'http://localhost:5173' } });
+    fireEvent.keyDown(homeUrlInput, { key: 'Enter' });
     expect(posted).toContainEqual(
       expect.objectContaining({
         type: 'browserLaunch',
+        payload: expect.objectContaining({ url: 'http://localhost:5173' }),
       }),
     );
 
@@ -256,8 +264,8 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       expect(screen.getByTestId('devtools-network-response-body').textContent).toContain('"ok": true');
     });
 
-    // 开启 DOM 拾取模式，点击页面元素后展示元素详情、高亮层并支持实时修改行内样式
-    fireEvent.click(screen.getByTestId('browser-inspect-btn'));
+    // 开启 DevTools DOM 拾取模式，点击页面元素后展示元素详情、持续动效选中边框并支持实时修改行内样式
+    fireEvent.click(screen.getByTestId('devtools-inspect-btn'));
     fireEvent.mouseDown(img, { clientX: 50, clientY: 50, button: 0, detail: 1 });
     expect(posted).toContainEqual({
       type: 'browserInspectAt',
@@ -286,7 +294,8 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     });
     await waitFor(() => {
       expect(screen.getByTestId('devtools-elements-pane').textContent).toContain('button#submit-btn.primary');
-      expect(screen.getByTestId('browser-dom-highlight')).toBeTruthy();
+      const overlay = screen.getByTestId('browser-selected-overlay');
+      expect(overlay.className).toContain('halo-browser-selection-ring');
     });
     fireEvent.change(screen.getByTestId('devtools-style-prop'), { target: { value: 'color' } });
     fireEvent.change(screen.getByTestId('devtools-style-val'), { target: { value: 'red' } });
@@ -296,19 +305,64 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       payload: { selector: '#submit-btn', property: 'color', value: 'red' },
     });
 
-    // 打开 AI 连接 Popover 并切换开关
-    fireEvent.click(screen.getByTestId('browser-ai-popover-trigger'));
-    const aiSwitch = await screen.findByTestId('browser-ai-switch');
-    fireEvent.click(aiSwitch);
+    // 工具栏右侧严格只包含 5 个操作：标注页面元素 / 页面尺寸 / 在页面中查找 / 打开 DevTools / 在浏览器中打开
+    const toolbarActions = screen.getByTestId('browser-toolbar-actions');
+    expect(toolbarActions.querySelectorAll('button')).toHaveLength(5);
+    expect(screen.queryByTestId('browser-ai-popover-trigger')).toBeNull();
+    expect(screen.queryByTestId('browser-inspect-btn')).toBeNull();
+    expect(screen.queryByTestId('browser-stop-btn')).toBeNull();
+
+    // 页面尺寸下拉支持 适应窗口 / 桌面 / 平板 / 手机
+    fireEvent.click(screen.getByTestId('browser-viewport-btn'));
+    const vpPopover = await screen.findByTestId('browser-viewport-popover');
+    expect(vpPopover.textContent).toContain('适应窗口');
+    expect(vpPopover.textContent).toContain('桌面');
+    expect(vpPopover.textContent).toContain('平板');
+    expect(vpPopover.textContent).toContain('手机');
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('browser-viewport-option-tablet'));
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: 'browserResize',
+        payload: expect.objectContaining({ width: 768, height: 1024, preset: 'tablet' }),
+      }),
+    );
+
+    // 页内查找支持输入搜索、区分大小写 Aa、上下项切换与关闭清理
+    fireEvent.click(screen.getByTestId('browser-find-btn'));
+    const findInput = await screen.findByTestId('browser-find-input');
+    posted.length = 0;
+    fireEvent.change(findInput, { target: { value: 'Submit' } });
     expect(posted).toContainEqual({
-      type: 'browserSetAiEnabled',
-      payload: { enabled: false },
+      type: 'browserFindInPage',
+      payload: { query: 'Submit', caseSensitive: false },
+    });
+    host({ type: 'browserFindInPageResult', payload: { query: 'Submit', activeIndex: 1, total: 3 } });
+    expect(screen.getByTestId('browser-find-count').textContent).toBe('1/3');
+    fireEvent.click(screen.getByTestId('browser-find-case-btn'));
+    expect(posted).toContainEqual({
+      type: 'browserFindInPage',
+      payload: { query: 'Submit', caseSensitive: true },
+    });
+    fireEvent.click(screen.getByTestId('browser-find-next-btn'));
+    expect(posted).toContainEqual({
+      type: 'browserFindInPage',
+      payload: { query: 'Submit', caseSensitive: true, direction: 'next' },
+    });
+    fireEvent.click(screen.getByTestId('browser-find-close-btn'));
+    expect(screen.queryByTestId('browser-find-bar')).toBeNull();
+    expect(posted).toContainEqual({
+      type: 'browserFindInPage',
+      payload: { query: '', clear: true },
     });
 
-    // 已检测到浏览器时高级连接默认折叠，点击可展开
-    expect(screen.queryByTestId('browser-advanced-panel')).toBeNull();
-    fireEvent.click(screen.getByTestId('browser-advanced-toggle'));
-    expect(screen.getByTestId('browser-advanced-panel')).toBeTruthy();
+    // 在浏览器中打开按钮
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('browser-open-external-btn'));
+    expect(posted).toContainEqual({
+      type: 'openExternal',
+      payload: { url: 'http://localhost:5173' },
+    });
 
     // 运行中发生页面导航错误（如 localhost 端口未启动）时展示顶部错误条并支持点击重试，不退回启动页
     host({
@@ -330,7 +384,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     });
     const navErrBanner = await screen.findByTestId('browser-nav-error-banner');
     expect(navErrBanner.textContent).toContain('ERR_CONNECTION_REFUSED');
-    expect(screen.queryByTestId('browser-launch-btn')).toBeNull();
+    expect(screen.queryByTestId('browser-empty-home')).toBeNull();
     posted.length = 0;
     fireEvent.click(navErrBanner.querySelector('button')!);
     expect(posted).toContainEqual({ type: 'browserReload', payload: {} });
@@ -443,7 +497,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
 
     render(createElement(App));
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
-    fireEvent.click(await screen.findByTestId('right-panel-tab-browser'));
+    fireEvent.click(await screen.findByTestId('right-panel-launch-browser'));
     fireEvent.click(await screen.findByTestId('browser-console-toggle'));
 
     const drawer = await screen.findByTestId('browser-console-drawer');
@@ -568,7 +622,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       render(createElement(App));
 
       fireEvent.click(screen.getByTestId('toggle-right-panel'));
-      fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
+      fireEvent.click(screen.getByTestId('right-panel-launch-browser'));
       await screen.findByTestId('right-panel-browser');
 
       host({
@@ -644,7 +698,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     render(createElement(App));
 
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
-    fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
+    fireEvent.click(screen.getByTestId('right-panel-launch-browser'));
     await screen.findByTestId('right-panel-browser');
 
     host({
@@ -842,7 +896,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     render(createElement(App));
 
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
-    fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
+    fireEvent.click(screen.getByTestId('right-panel-launch-browser'));
 
     host({
       type: 'browserState',
@@ -857,6 +911,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
         viewportHeight: 800,
         viewportPreset: 'desktop',
         aiEnabled: true,
+        pageGeneration: 1,
         consoleLogs: [],
       },
     });
@@ -987,17 +1042,196 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     });
     const pinnedChip = await screen.findByTestId('browser-annotation-chip');
     expect(pinnedChip.textContent).toContain('覆盖率');
-    expect(screen.getByTestId('browser-annotate-banner')).toBeTruthy();
+    // 选中后进入单元素锁定态：持续展示动效选中边框，提示条切换为「退出选中」
+    const lockedBanner = screen.getByTestId('browser-annotate-banner');
+    expect(lockedBanner.getAttribute('data-locked')).toBe('true');
+    const selectedOverlay = await screen.findByTestId('browser-selected-overlay');
+    expect(selectedOverlay.className).toContain('halo-browser-selection-ring');
+    expect(selectedOverlay.textContent).toContain('#coverage-card');
 
-    // 按 Escape 退出标注模式
-    fireEvent.keyDown(window, { key: 'Escape' });
+    // 已锁定选中期间：再次移动/点击页面其他区域不能选中其他元素，即使宿主返回新的 annotate 也被忽略
+    posted.length = 0;
+    fireEvent.mouseMove(img, { clientX: 300, clientY: 160 });
+    fireEvent.mouseDown(img, { clientX: 300, clientY: 160, button: 0, detail: 1 });
+    expect(posted.some((m) => (m as { type?: string }).type === 'browserInspectAt')).toBe(false);
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'annotate',
+        element: {
+          tag: 'div',
+          id: 'other-card',
+          classes: [],
+          selector: '#other-card',
+          stableSelector: '#other-card',
+          label: 'div#other-card',
+          visibleText: '其他区块',
+          rect: { x: 100, y: 100, width: 200, height: 100 },
+          attributes: [{ name: 'id', value: 'other-card' }],
+          inlineStyle: '',
+          computedStyles: {},
+          outerHtml: '<div id="other-card">其他区块</div>',
+          ancestors: [],
+          children: [],
+        },
+      },
+    });
+    expect(screen.getAllByTestId('browser-annotation-chip')).toHaveLength(1);
+    expect(screen.getByTestId('browser-annotation-chip').textContent).toContain('覆盖率');
+
+    // 点击「退出选中」后解除锁定、去掉动效边框与输入框芯片，才可再次开启标注选择其他元素
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('browser-annotate-done-btn'));
+    expect(posted).toContainEqual({ type: 'browserClearSelection', payload: {} });
     await waitFor(() => {
       expect(screen.queryByTestId('browser-annotate-banner')).toBeNull();
+      expect(screen.queryByTestId('browser-selected-overlay')).toBeNull();
+      expect(screen.queryByTestId('browser-annotation-chip')).toBeNull();
     });
+
+    // 退出后重新点击标注按钮即可正常选中其他元素
+    fireEvent.click(screen.getByTestId('browser-annotate-btn'));
+    posted.length = 0;
+    fireEvent.mouseDown(img, { clientX: 120, clientY: 80, button: 0, detail: 1 });
+    expect(posted).toContainEqual({
+      type: 'browserInspectAt',
+      payload: { x: 240, y: 160, select: true, intent: 'annotate' },
+    });
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'annotate',
+        element: {
+          tag: 'div',
+          id: 'other-card',
+          classes: [],
+          selector: '#other-card',
+          stableSelector: '#other-card',
+          label: 'div#other-card',
+          visibleText: '其他区块',
+          rect: { x: 100, y: 100, width: 200, height: 100 },
+          attributes: [{ name: 'id', value: 'other-card' }],
+          inlineStyle: '',
+          computedStyles: {},
+          outerHtml: '<div id="other-card">其他区块</div>',
+          ancestors: [],
+          children: [],
+        },
+      },
+    });
+    expect(await screen.findByTestId('browser-selected-overlay')).toBeTruthy();
+
+    // 刷新页面（点击刷新按钮）后自动取消选中、移除动效边框并清空过期芯片
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('browser-reload-btn'));
+    expect(posted).toContainEqual({ type: 'browserClearSelection', payload: {} });
+    expect(posted).toContainEqual({ type: 'browserReload', payload: {} });
+    await waitFor(() => {
+      expect(screen.queryByTestId('browser-selected-overlay')).toBeNull();
+      expect(screen.queryByTestId('browser-annotation-chip')).toBeNull();
+    });
+
+    // 宿主侧同 URL 重载（pageGeneration 递增）同样会解除锁定并清理选中边框与芯片
+    fireEvent.click(screen.getByTestId('browser-annotate-btn'));
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'annotate',
+        element: {
+          tag: 'section',
+          id: 'coverage-card',
+          classes: ['metric-card'],
+          selector: '#coverage-card',
+          stableSelector: '#coverage-card',
+          label: 'section#coverage-card.metric-card',
+          visibleText: '覆盖率',
+          rect: { x: 520, y: 420, width: 280, height: 180 },
+          attributes: [{ name: 'id', value: 'coverage-card' }],
+          inlineStyle: '',
+          computedStyles: {},
+          outerHtml: '<section id="coverage-card">覆盖率</section>',
+          ancestors: [],
+          children: [],
+        },
+      },
+    });
+    expect(await screen.findByTestId('browser-selected-overlay')).toBeTruthy();
+    host({
+      type: 'browserState',
+      payload: {
+        status: 'running',
+        url: 'http://localhost:5005/subapp/gitadminweb/quality/dashboard?id=1',
+        title: '质量总览',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        viewportPreset: 'desktop',
+        aiEnabled: true,
+        pageGeneration: 2,
+        consoleLogs: [],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('browser-annotate-banner')).toBeNull();
+      expect(screen.queryByTestId('browser-selected-overlay')).toBeNull();
+      expect(screen.queryByTestId('browser-annotation-chip')).toBeNull();
+    });
+
+    // 9. 会话运行中按 Escape 仅退出页面选中元素，绝不中断正在进行的会话
+    host({
+      type: 'session',
+      payload: {
+        id: 'sess-1',
+        title: '质量分析',
+        running: true,
+        hasOlder: false,
+        loadingOlder: false,
+        sync: 'idle',
+      },
+    });
+    fireEvent.click(screen.getByTestId('browser-annotate-btn'));
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'annotate',
+        element: {
+          tag: 'section',
+          id: 'coverage-card',
+          classes: ['metric-card'],
+          selector: '#coverage-card',
+          stableSelector: '#coverage-card',
+          label: 'section#coverage-card.metric-card',
+          visibleText: '覆盖率',
+          rect: { x: 520, y: 420, width: 280, height: 180 },
+          attributes: [{ name: 'id', value: 'coverage-card' }],
+          inlineStyle: '',
+          computedStyles: {},
+          outerHtml: '<section id="coverage-card">覆盖率</section>',
+          ancestors: [],
+          children: [],
+        },
+      },
+    });
+    expect(await screen.findByTestId('browser-selected-overlay')).toBeTruthy();
+    expect(await screen.findByTestId('browser-annotation-chip')).toBeTruthy();
+
+    posted.length = 0;
+    const composerInput = document.querySelector('[data-testid="composer-dock"] textarea') as HTMLTextAreaElement;
+    expect(composerInput).toBeTruthy();
+    composerInput.focus();
+    fireEvent.keyDown(composerInput, { key: 'Escape' });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('browser-selected-overlay')).toBeNull();
+      expect(screen.queryByTestId('browser-annotation-chip')).toBeNull();
+    });
+    expect(posted.some((m) => (m as { type?: string }).type === 'interrupt')).toBe(false);
+    expect(posted).toContainEqual({ type: 'browserClearSelection', payload: {} });
   });
 
-  it('Kettu 风格原生 Chromium DevTools：内嵌真实 iframe、报错聚合条一键发给 Agent、弹窗弹出、模式切换与 F12 快捷键', async () => {
-    const devtoolsUrl = 'http://127.0.0.1:9222/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/P1';
+  it('内置 DevTools 控制台报错支持一键「发给 Agent」带入输入框，且支持 F12 快捷开关（不嵌入外部 iframe）', async () => {
     const now = Date.now();
     const snap = baseSnapshot();
     host({
@@ -1010,7 +1244,6 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
           status: 'running',
           url: 'http://localhost:5005/quality/dashboard',
           title: '质量总览',
-          devtoolsUrl,
           consoleLogs: [
             {
               id: 10,
@@ -1053,26 +1286,18 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
 
     render(createElement(App));
     fireEvent.click(screen.getByTestId('toggle-right-panel'));
-    fireEvent.click(await screen.findByTestId('right-panel-tab-browser'));
+    fireEvent.click(await screen.findByTestId('right-panel-launch-browser'));
 
-    // 1. 点击 DevTools 按钮默认以原生 Chromium DevTools 模式打开
+    // 1. 打开 DevTools 仅展示插件内置 Elements / Console / Network 面板，无外部 iframe
     fireEvent.click(await screen.findByTestId('browser-console-toggle'));
-    const panel = await screen.findByTestId('browser-devtools-panel');
-    expect(panel.getAttribute('data-mode')).toBe('native');
+    expect(await screen.findByTestId('browser-devtools-panel')).toBeTruthy();
+    expect(screen.getByTestId('devtools-tab-elements')).toBeTruthy();
+    expect(screen.getByTestId('devtools-tab-console')).toBeTruthy();
+    expect(screen.getByTestId('devtools-tab-network')).toBeTruthy();
+    expect(screen.queryByTestId('browser-native-devtools-iframe')).toBeNull();
 
-    const iframe = screen.getByTestId('browser-native-devtools-iframe') as HTMLIFrameElement;
-    expect(iframe.getAttribute('src')).toBe(devtoolsUrl);
-
-    // 2. 顶栏展示合并去重后的报错计数，报错条显示 ×2 与 file:line
-    const errToggle = screen.getByTestId('devtools-errors-toggle');
-    expect(errToggle.textContent).toContain('1');
-    const errStrip = screen.getByTestId('devtools-console-errors');
-    expect(errStrip.textContent).toContain('TypeError: snapshot is null');
-    expect(errStrip.textContent).toContain('×2');
-    expect(errStrip.textContent).toContain('build-snapshot.ts:332');
-
-    // 3. 点击「发给 Agent」将安全围栏报错块注入对话输入框并显示「已带入输入框」反馈
-    const sendBtn = screen.getByTestId('devtools-send-error-btn');
+    // 2. 点击报错行上的「发给 Agent」将带去重次数与堆栈的安全围栏报错块注入对话输入框
+    const sendBtn = await screen.findByTestId('console-send-error-10');
     fireEvent.click(sendBtn);
     expect(sendBtn.getAttribute('data-sent')).toBe('true');
     const textarea = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement;
@@ -1081,29 +1306,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(textarea.value).toContain('Occurrences: 2');
     expect(textarea.value).toContain('build-snapshot.ts:332:14');
 
-    // 4. 折叠与展开报错条、清空报错、弹出独立 DevTools 窗口
-    fireEvent.click(errToggle);
-    expect(screen.queryByTestId('devtools-console-errors')).toBeNull();
-    fireEvent.click(errToggle);
-    expect(screen.getByTestId('devtools-console-errors')).toBeTruthy();
-
-    posted.length = 0;
-    fireEvent.click(screen.getByTestId('devtools-clear-errors-btn'));
-    expect(posted).toContainEqual({ type: 'browserClearConsole', payload: {} });
-
-    fireEvent.click(screen.getByTestId('devtools-popout-btn'));
-    expect(posted).toContainEqual({ type: 'openExternal', payload: { url: devtoolsUrl } });
-
-    // 5. 一键在原生 Chromium DevTools 与内置轻量 DevTools 之间切换
-    fireEvent.click(screen.getByTestId('devtools-mode-toggle'));
-    expect(screen.getByTestId('browser-devtools-panel').getAttribute('data-mode')).toBe('builtin');
-    expect(screen.getByTestId('devtools-tab-elements')).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId('devtools-mode-toggle'));
-    expect(screen.getByTestId('browser-devtools-panel').getAttribute('data-mode')).toBe('native');
-    expect(screen.getByTestId('browser-native-devtools-iframe')).toBeTruthy();
-
-    // 6. 视口聚焦时按 F12 可直接关闭/重新打开 DevTools
+    // 3. 视口聚焦时按 F12 可直接关闭/重新打开内置 DevTools
     const viewport = screen.getByTestId('browser-viewport');
     fireEvent.keyDown(viewport, { key: 'F12' });
     expect(screen.queryByTestId('browser-devtools-panel')).toBeNull();

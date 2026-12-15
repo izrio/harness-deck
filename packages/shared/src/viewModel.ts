@@ -129,6 +129,10 @@ export interface ChatCommand {
 export interface FileCandidate {
   readonly path: string;
   readonly kind: 'file' | 'directory';
+  /** 是否属于隐藏/忽略条目（如 `.env`、`node_modules` 或 `.gitignore` 规则命中）。 */
+  readonly ignored?: boolean;
+  /** 文件字节数（目录省略）。 */
+  readonly size?: number;
 }
 
 /** 列出工作区本地目录内容或搜索工作区文件的单播结果。 */
@@ -140,6 +144,23 @@ export interface WorkspaceFilesResult {
   readonly query: string;
   readonly items: readonly FileCandidate[];
   /** 因目录或搜索命中条目过多而截断时为 true。 */
+  readonly truncated?: boolean;
+  readonly error?: string;
+}
+
+/** 工作区文件内容搜索的单条行命中结果。 */
+export interface WorkspaceContentMatch {
+  readonly path: string;
+  readonly line: number;
+  readonly column?: number;
+  readonly preview: string;
+}
+
+/** 工作区文件内容搜索的单播结果。 */
+export interface WorkspaceContentSearchResult {
+  readonly requestId: number;
+  readonly query: string;
+  readonly matches: readonly WorkspaceContentMatch[];
   readonly truncated?: boolean;
   readonly error?: string;
 }
@@ -1092,12 +1113,19 @@ export type Locale = 'zh' | 'en';
 // 工作台（Workbench）五大模块视图模型：总览 / 定时 / 智能体 / 任务 / 会话
 // ────────────────────────────────────────────────────────────
 
-/** 定时触发规则：每天、每周、固定间隔（分钟）或单次定时。 */
+/** 定时触发规则：每天、每周、固定间隔（分钟）、单次定时或 5 字段 Cron 表达式。 */
 export type ScheduleFrequency =
   | { readonly kind: 'daily'; readonly time: string }
   | { readonly kind: 'weekly'; readonly days: readonly number[]; readonly time: string }
   | { readonly kind: 'interval'; readonly minutes: number }
-  | { readonly kind: 'once'; readonly runAt: number };
+  | { readonly kind: 'once'; readonly runAt: number }
+  | { readonly kind: 'cron'; readonly expression: string };
+
+/** 定时任务权限范围（参考 Kettu：只读 / 编辑项目 / 编辑并运行命令 + 联网开关）。 */
+export interface ScheduleScope {
+  readonly level: 'read' | 'edit' | 'commands';
+  readonly web: boolean;
+}
 
 /** 单条定时规则的一次执行记录（保存在规则自身历史里，不进入左侧会话列表）。 */
 export interface ScheduleRunRecord {
@@ -1105,7 +1133,8 @@ export interface ScheduleRunRecord {
   readonly ruleId: string;
   readonly startedAt: number;
   readonly endedAt?: number;
-  readonly status: 'running' | 'succeeded' | 'failed';
+  readonly status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  readonly trigger?: 'schedule' | 'manual';
   readonly backendId: string;
   readonly projectPath: string;
   readonly sessionId?: string;
@@ -1123,10 +1152,16 @@ export interface ScheduleRule {
   readonly backendId: string;
   readonly projectPath: string;
   readonly enabled: boolean;
+  /** 可选权限范围（用于展示与默认权限推导；缺省走全局 schedulePermission）。 */
+  readonly scope?: ScheduleScope;
+  /** 可选显式权限档位覆盖。 */
+  readonly permissionPreset?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /** 单次运行最长限时（分钟）；缺省使用全局超时。 */
+  readonly timeLimitMinutes?: number;
   readonly createdAt: number;
   readonly nextRunAt?: number;
   readonly lastRunAt?: number;
-  readonly lastStatus?: 'running' | 'succeeded' | 'failed';
+  readonly lastStatus?: 'running' | 'succeeded' | 'failed' | 'cancelled';
   readonly runs: readonly ScheduleRunRecord[];
 }
 
@@ -1262,10 +1297,10 @@ export interface ProjectSessionGroup {
   readonly sessions: readonly GroupedSessionItem[];
 }
 
-/** 总览模块五大核心区块的数据条目。 */
+/** 总览模块数据条目（支持 Kettu 风格内联审批/提问、工作流门控与任务上下文展示）。 */
 export interface OverviewWaitingItem {
   readonly id: string;
-  readonly kind: 'interaction' | 'task-review';
+  readonly kind: 'interaction' | 'task-review' | 'task-gate';
   readonly title: string;
   readonly subtitle: string;
   readonly projectName?: string;
@@ -1274,6 +1309,14 @@ export interface OverviewWaitingItem {
   readonly projectPath?: string;
   readonly backendId?: string;
   readonly taskId?: string;
+  /** 发起等待的时间戳（毫秒），用于排序与相对时间展示。 */
+  readonly askedAt?: number;
+  /** 若来源为保活底层的待处理审批/提问/计划确认，附带完整交互数据以支持总览内直接回复。 */
+  readonly interaction?: PendingInteraction;
+  /** 智能体提出请求前最近一段输出摘要（"它刚刚说了什么"）。 */
+  readonly lastAssistantText?: string;
+  /** 权限风险分级：safe 允许在总览中批量一次放行，destructive 提示高风险。 */
+  readonly risk?: 'safe' | 'risky' | 'destructive';
 }
 
 export interface OverviewTodoItem {
@@ -1300,6 +1343,10 @@ export interface OverviewRunningItem {
   readonly backendId?: string;
   readonly taskId?: string;
   readonly ruleId?: string;
+  /** 当前正在执行的步骤说明（来自工作流或会话待办）。 */
+  readonly step?: string;
+  readonly doneSteps?: number;
+  readonly totalSteps?: number;
 }
 
 export interface OverviewUpcomingItem {
@@ -1527,12 +1574,25 @@ export interface SourceControlState {
 export interface TerminalSessionView {
   readonly id: string;
   readonly title: string;
+  /** 用户手动重命名的标题（优先级高于自动标题）。 */
+  readonly customTitle?: string;
+  /** 根据前台运行进程或 OSC 0/2 自动推断的命令标题。 */
+  readonly autoTitle?: string;
   readonly cwd: string;
   readonly running: boolean;
+  /** 当前是否有前台命令正在运行（用于标签忙态呼吸点与关闭二次确认）。 */
+  readonly busy?: boolean;
+  /** 从输出流实时探测到的本地开发服务器地址（如 `http://localhost:5173`），支持一键在内置浏览器打开。 */
+  readonly detectedUrl?: string;
+  /** 终端是否处于备用屏幕模式（如 vim / less / htop）。 */
+  readonly altScreen?: boolean;
+  /** 终端是否开启 Bracketed Paste（DECSET ?2004h）。 */
+  readonly bracketedPaste?: boolean;
   readonly exitCode?: number;
   readonly cols: number;
   readonly rows: number;
   readonly createdAt: number;
+  readonly lastActivityAt?: number;
 }
 
 export interface TerminalState {
@@ -1940,6 +2000,15 @@ export interface DiffContentData {
   readonly readonly?: boolean;
   /** 是否允许在内置 CodeMirror 6 编辑器中直接保存修改。 */
   readonly editable?: boolean;
+  /** 打开文件时直接定位并高亮的目标行号（1-based，例如从内容搜索或代码引用跳转）。 */
+  readonly startLine?: number;
+  /** 当前文件内容的 SHA-256 指纹，用于保存时的乐观并发冲突检测。 */
+  readonly version?: string;
+  /** 图片/SVG 媒体的内联 data URL（用于缩放预览）。 */
+  readonly mediaDataUrl?: string;
+  readonly mediaMimeType?: string;
+  /** 文件原始字节数（用于媒体与大文件提示）。 */
+  readonly fileSize?: number;
   /** 若来自 Git 工作区改动，记录相对路径与暂存态以支持按 Hunk 暂存/撤销。 */
   readonly sourceControlPath?: string;
   readonly staged?: boolean;
@@ -1948,7 +2017,7 @@ export interface DiffContentData {
 /** 右侧面板内置浏览器状态与 AI MCP 连接信息。 */
 export type BrowserStatus = 'stopped' | 'starting' | 'running' | 'error';
 
-export type BrowserViewportPreset = 'responsive' | 'desktop' | 'mobile';
+export type BrowserViewportPreset = 'responsive' | 'desktop' | 'tablet' | 'mobile';
 
 export type BrowserConsoleLevel = 'log' | 'info' | 'warn' | 'error' | 'debug';
 
@@ -2173,8 +2242,6 @@ export interface BrowserState {
   readonly mcpUrl?: string;
   /** 本地 CDP 调试地址（如 http://127.0.0.1:9222），支持外部工具直连。 */
   readonly cdpUrl?: string;
-  /** 本地 Chromium 原生 DevTools 前端地址（`http://127.0.0.1:<port>/devtools/inspector.html?ws=...`）。 */
-  readonly devtoolsUrl?: string;
   /** 当前运行中的浏览器可执行路径或附着的远程地址。 */
   readonly executablePath?: string;
   /** 本机自动检测到的浏览器路径。 */
@@ -2187,6 +2254,8 @@ export interface BrowserState {
   readonly preserveConsoleLog?: boolean;
   /** 最近网络请求记录（环形缓冲，供 DevTools Network 面板调试）。 */
   readonly networkRequests?: readonly BrowserNetworkEntry[];
+  /** 主框架每次重载、跳转或停止时递增的页面代数，供前端可靠感知同 URL 刷新并清理选中态。 */
+  readonly pageGeneration?: number;
   readonly error?: string;
 }
 

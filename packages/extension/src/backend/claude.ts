@@ -133,16 +133,6 @@ export function createClaudeBackend(
     });
 
     setStatus({ kind: 'starting', ...(version ? { version } : {}) });
-    let prepared: PreparedBackendLaunch | undefined;
-    if (host.prepareBackendLaunch) {
-      try {
-        prepared = await host.prepareBackendLaunch(profile);
-      } catch (error) {
-        host.log(`准备 Claude Code 的 Skills/MCP 挂载失败：${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    if (current !== generation) return;
-
     const resolvedCmd = executablePath;
     currentClaudeConfigDir = undefined;
     if (!host.boundProvider?.(profile.id) && host.prepareAccountLaunch) {
@@ -157,8 +147,8 @@ export function createClaudeBackend(
       const boundProvider = host.boundProvider?.(profile.id, sessionId);
       if (boundProvider && host.ensureProviderProxy) {
         try {
-          const proxy = await host.ensureProviderProxy();
           const proxyScope = buildProviderProxyScope(profile.id, sessionId);
+          const proxy = await host.ensureProviderProxy(proxyScope);
           const adapted = prepareClaudeProviderRuntime({
             provider: boundProvider,
             proxyOrigin: proxy.origin,
@@ -216,15 +206,22 @@ export function createClaudeBackend(
         launchEnv = { ...launchEnv, CLAUDE_CODE_EFFORT_LEVEL: spawnParams.effort };
       }
 
+      let launchPrepared: PreparedBackendLaunch | undefined;
       if (host.prepareBackendLaunch) {
         try {
-          prepared = await host.prepareBackendLaunch(profile);
+          launchPrepared = await host.prepareBackendLaunch(profile);
         } catch (error) {
-          host.log(`刷新 Claude Code 的 Skills/MCP 挂载失败（沿用上次配置）：${error instanceof Error ? error.message : String(error)}`);
+          host.log(`准备 Claude Code 的 Skills/MCP 挂载失败：${error instanceof Error ? error.message : String(error)}`);
         }
       }
 
-      const extraArgs = [...(prepared?.extraArgs ?? []), ...providerExtraArgs];
+      const extraArgs = [...(launchPrepared?.extraArgs ?? []), ...providerExtraArgs];
+      let launchCleaned = false;
+      const cleanupLaunch = async (): Promise<void> => {
+        if (launchCleaned) return;
+        launchCleaned = true;
+        await launchPrepared?.cleanup?.().catch(() => undefined);
+      };
       const conn = new ClaudeConnection({
         command: resolvedCmd,
         ...(spawnParams.resumeSessionId ? { resumeSessionId: spawnParams.resumeSessionId } : {}),
@@ -244,11 +241,30 @@ export function createClaudeBackend(
         },
         onControlRequest: spawnParams.onControlRequest,
         onEvent: spawnParams.onEvent,
-        onExit: spawnParams.onExit,
+        onExit: (code, signal, stderr) => {
+          void cleanupLaunch();
+          spawnParams.onExit(code, signal, stderr);
+        },
       });
-      await conn.start();
+      try {
+        await conn.start();
+      } catch (error) {
+        await cleanupLaunch();
+        throw error;
+      }
       host.log(`已启动 Claude Code 会话进程：${resolvedCmd} -p${spawnParams.resumeSessionId ? ` --resume ${spawnParams.resumeSessionId}` : ''}`);
-      return conn;
+      return {
+        get running() {
+          return conn.running;
+        },
+        sendUserMessage: (content, sessionId) => conn.sendUserMessage(content, sessionId),
+        sendControlRequest: <T = unknown>(request: Record<string, unknown>, timeoutMs?: number) =>
+          conn.sendControlRequest<T>(request, timeoutMs),
+        dispose: async () => {
+          await conn.dispose();
+          await cleanupLaunch();
+        },
+      };
     });
 
     setStatus({ kind: 'connected', version, newerThanTested: false });

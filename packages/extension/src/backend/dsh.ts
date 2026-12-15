@@ -111,13 +111,14 @@ async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' 
   let launchEnv = host.processEnv();
   if (boundProvider && host.ensureProviderProxy) {
     try {
-      const proxy = await host.ensureProviderProxy();
+      const proxyScope = buildProviderProxyScope(profile.id);
+      const proxy = await host.ensureProviderProxy(proxyScope);
       providerPatch = await prepareDshProviderRuntime(
         boundProvider,
         proxy.origin,
         proxy.token,
         host.storageRoot,
-        buildProviderProxyScope(profile.id),
+        proxyScope,
       );
       if (providerPatch?.env) {
         launchEnv = host.processEnv(providerPatch.env);
@@ -143,6 +144,7 @@ async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' 
     cwd: host.workspacePath(),
     env: launchEnv,
     ...(launcherArgs.length > 0 ? { launcherArgs } : {}),
+    ...(prepared?.cleanup ? { cleanup: prepared.cleanup } : {}),
     ...(cachedExecutable ? { cachedExecutable } : {}),
     onResolvedExecutable: (resolved) => host.setCachedExecutable?.(profile.id, cmdSpec, resolved),
   };

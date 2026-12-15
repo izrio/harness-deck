@@ -2,9 +2,13 @@
  * 工作台左侧栏（WorkbenchSidebar）：
  *
  * 顶部纵向呈现工作台核心模块导航（总览 / 任务 / 智能体 / 会话），
- * 在「会话」下方直接以扁平双行列表展示所有会话（不再按项目折叠分组），左下角固定放置「设置」入口。
- * - 宽屏桌面（>=768px）：固定左侧栏，可由顶栏按钮折叠/展开
- * - 窄屏 / 移动端（<768px）：通过 shadcn/ui Sheet 左侧抽屉承接完整导航、会话列表与设置入口
+ * 在「会话」下方参考 Kettu 风格按项目文件夹分组展示单行会话列表，左下角固定放置「设置」入口：
+ * - 项目文件夹分组：展示文件夹图标与项目名、折叠时在行尾聚合展示组内最高优先级状态（橙点+九点 / 橙点 / 九点 / 蓝点）、
+ *   悬停可一键在该项目内新建会话；每组默认展示前 5 条（活动/运行/待确认/未读永不折叠），超出可展开更多；
+ * - 单行会话条目：左侧为智能体/底层品牌图标，中间为会话标题，右侧为 Kettu 三态语义状态指示器
+ *   （运行中 = 九个橙点追逐动画、等你 = 橙点柔光环、做完了还没看 = 蓝点；空闲不占位）；
+ * - 宽屏桌面（>=768px）：固定左侧栏，可由顶栏按钮折叠/展开；
+ * - 窄屏 / 移动端（<768px）：通过 shadcn/ui Sheet 左侧抽屉承接完整导航、会话列表与设置入口。
  */
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import type { GroupedSessionItem, ProjectSessionGroup } from '@harness-deck/shared';
@@ -46,18 +50,26 @@ import { usePanelPresence } from '../../hooks/usePanelPresence.ts';
 import { useT, type MessageKey } from '../../i18n.ts';
 import { relativeTime } from '../../lib/time.ts';
 import { cn } from '../../lib/utils.ts';
-import { requestCreateTask, setActiveModule, toggleSettingsPage, useView } from '../../store.ts';
+import {
+  requestCreateSchedule,
+  requestCreateTask,
+  setActiveModule,
+  toggleSettingsPage,
+  useView,
+} from '../../store.ts';
 import { loadState, postToHost, saveState } from '../../vscode.ts';
 import { BackendLogo } from '../BackendLogo.tsx';
+import { LoaderGrid } from '../beautifului/LoaderGrid.tsx';
 import { CloudEnvironmentDialog } from '../CloudEnvironmentDialog.tsx';
 import {
+  CalendarIcon,
   ChatIcon,
   CheckIcon,
   ChevronRightIcon,
   CloseIcon,
   CloudIcon,
-  ErrorIcon,
   FolderIcon,
+  FolderOpenIcon,
   GitBranchIcon,
   LayoutDashboardIcon,
   ListTodoIcon,
@@ -65,26 +77,133 @@ import {
   SearchIcon,
   SettingsIcon,
   SlidersVerticalIcon,
-  SpinnerIcon,
   TrashIcon,
   UsersIcon,
 } from '../icons.tsx';
 
-export const SIDEBAR_MODULES = ['overview', 'tasks', 'agents', 'sessions'] as const;
+export const SIDEBAR_MODULES = ['overview', 'schedules', 'tasks', 'agents', 'sessions'] as const;
 export type SidebarModule = (typeof SIDEBAR_MODULES)[number];
 
 type SessionFilter = 'all' | 'running' | 'attention' | 'unread';
+type SessionStatusKind = 'attention' | 'running' | 'unread';
+
+/** 单个项目分组默认展示条数（参考 Kettu `SIDEBAR_ROWS_SHOWN`），超出后折叠为「展开更多」。 */
+const PROJECT_ROWS_SHOWN = 5;
 
 interface FallbackGroup extends ProjectSessionGroup {
   readonly isFallback?: boolean;
 }
 
-interface FlatSessionEntry {
-  readonly session: GroupedSessionItem;
+interface VisibleProjectGroup {
+  readonly key: string;
+  readonly group: FallbackGroup;
+  readonly sessions: readonly GroupedSessionItem[];
+  readonly activeBranch?: string;
+}
+
+function getSessionStatusKind(item: GroupedSessionItem): SessionStatusKind | undefined {
+  if (item.needsAttention) return 'attention';
+  if (item.running) return 'running';
+  if (item.unread) return 'unread';
+  return undefined;
+}
+
+/**
+ * Kettu 风格单行会话状态指示器：
+ * - 等待处理（attention）：橙点 + 柔光环
+ * - 运行中（running）：九个橙色圆点顺时针追逐动画（LoaderGrid Chase）
+ * - 做完了还没看（unread）：蓝点
+ */
+function SessionStatusMark({
+  kind,
+  label,
+  testId,
+  className,
+}: {
+  readonly kind: SessionStatusKind;
+  readonly label: string;
+  readonly testId?: string;
+  readonly className?: string;
+}) {
+  return (
+    <span
+      role="img"
+      data-testid={testId}
+      data-status={kind}
+      title={label}
+      aria-label={label}
+      className={cn('inline-flex size-4 shrink-0 items-center justify-center overflow-visible', className)}
+    >
+      {kind === 'attention' ? (
+        <span className="session-status-dot-waiting" aria-hidden="true" />
+      ) : kind === 'running' ? (
+        <LoaderGrid variant="Chase" size="sm" dotClassName="bg-orange" />
+      ) : (
+        <span className="session-status-dot-unread" aria-hidden="true" />
+      )}
+    </span>
+  );
+}
+
+/** 折叠项目文件夹时在行尾聚合展示组内最高优先级状态（橙点+九点 / 橙点 / 九点 / 蓝点）。 */
+function CollapsedFolderStatusMark({
+  sessions,
+  projectName,
+}: {
+  readonly sessions: readonly GroupedSessionItem[];
   readonly projectName: string;
-  readonly isCurrentProject: boolean;
-  readonly isFallback: boolean;
-  readonly branch?: string;
+}) {
+  const t = useT();
+  const hasAttention = sessions.some((s) => Boolean(s.needsAttention));
+  const hasRunning = sessions.some((s) => s.running);
+  const hasUnread = sessions.some((s) => Boolean(s.unread));
+
+  if (hasAttention && hasRunning) {
+    const label = `${t('wb.sessions.statusWaiting')} · ${t('wb.sessions.statusRunning')}`;
+    return (
+      <span
+        role="img"
+        data-testid={`project-status-${projectName}`}
+        data-status="attention-running"
+        title={label}
+        aria-label={label}
+        className="inline-flex shrink-0 items-center gap-1.5"
+      >
+        <span className="session-status-dot-waiting" aria-hidden="true" />
+        <span className="inline-flex size-4 items-center justify-center" aria-hidden="true">
+          <LoaderGrid variant="Chase" size="sm" dotClassName="bg-orange" />
+        </span>
+      </span>
+    );
+  }
+  if (hasAttention) {
+    return (
+      <SessionStatusMark
+        kind="attention"
+        label={t('wb.sessions.statusWaiting')}
+        testId={`project-status-${projectName}`}
+      />
+    );
+  }
+  if (hasRunning) {
+    return (
+      <SessionStatusMark
+        kind="running"
+        label={t('wb.sessions.statusRunning')}
+        testId={`project-status-${projectName}`}
+      />
+    );
+  }
+  if (hasUnread) {
+    return (
+      <SessionStatusMark
+        kind="unread"
+        label={t('wb.sessions.statusUnread')}
+        testId={`project-status-${projectName}`}
+      />
+    );
+  }
+  return null;
 }
 
 export function WorkbenchSidebar({
@@ -113,6 +232,7 @@ export function WorkbenchSidebar({
   const sessions = useView((s) => s.sessions);
   const backends = useView((s) => s.backends);
   const overview = useView((s) => s.workbench.overview);
+  const schedules = useView((s) => s.workbench.schedules);
   const tasks = useView((s) => s.workbench.tasks.items);
   const sessionGroups = useView((s) => s.workbench.sessionGroups);
   const sourceControl = useView((s) => s.workbench.sourceControl);
@@ -124,6 +244,10 @@ export function WorkbenchSidebar({
   const [query, setQuery] = useState('');
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all');
   const [projectsExpanded, setProjectsExpanded] = useState<boolean>(() => loadState().projectsExpanded ?? false);
+  const [collapsedProjects, setCollapsedProjects] = useState<Readonly<Record<string, boolean>>>(
+    () => loadState().collapsedProjectPaths ?? {},
+  );
+  const [allRowsShown, setAllRowsShown] = useState<Readonly<Record<string, boolean>>>({});
   const [pendingDelete, setPendingDelete] = useState<GroupedSessionItem | undefined>(undefined);
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
@@ -135,8 +259,12 @@ export function WorkbenchSidebar({
     }
   }, [searchOpen]);
 
-  const overviewBadge = overview.waiting.length + overview.unread.length;
+  // 参考 Kettu：总览徽标优先反映等待用户介入的阻塞数；定时任务行尾按失败 > 运行中 > 未读展示聚合状态。
+  const overviewBadge = overview.waiting.length;
   const tasksActiveCount = tasks.filter((item) => item.status === 'in_progress' || item.status === 'review').length;
+  const scheduleRunningCount = schedules.filter((r) => r.lastStatus === 'running').length;
+  const scheduleHasFailedUnread = schedules.some((r) => r.runs.some((run) => run.unread && run.status === 'failed'));
+  const scheduleHasUnread = schedules.some((r) => r.runs.some((run) => run.unread));
 
   const activeBackendId = backends.active;
   const activeBackendName = backends.items.find((b) => b.id === activeBackendId)?.name ?? activeBackendId;
@@ -165,29 +293,15 @@ export function WorkbenchSidebar({
     ];
   }, [sessionGroups, sessions, activeBackendId, activeBackendName, t]);
 
-  const flatSessions = useMemo<readonly FlatSessionEntry[]>(() => {
-    const activeBranch = sourceControl?.available ? sourceControl.branch : undefined;
-    const list: FlatSessionEntry[] = [];
-    for (const group of effectiveGroups) {
-      for (const item of group.sessions) {
-        const branch = item.branch ?? (group.isCurrent ? activeBranch : undefined);
-        list.push({
-          session: item,
-          projectName: group.projectName,
-          isCurrentProject: group.isCurrent,
-          isFallback: Boolean(group.isFallback),
-          ...(branch ? { branch } : {}),
-        });
-      }
-    }
-    list.sort((a, b) => b.session.updatedAt - a.session.updatedAt);
-    return list;
-  }, [effectiveGroups, sourceControl]);
-
-  const totalSessions = flatSessions.length;
+  const totalSessions = useMemo(
+    () => effectiveGroups.reduce((sum, group) => sum + group.sessions.length, 0),
+    [effectiveGroups],
+  );
   const q = query.trim().toLowerCase();
+  const isFiltering = q.length > 0 || sessionFilter !== 'all';
 
-  const visibleSessions = useMemo(() => {
+  const visibleGroups = useMemo<readonly VisibleProjectGroup[]>(() => {
+    const activeBranch = sourceControl?.available ? sourceControl.branch : undefined;
     const matchesFilter = (item: GroupedSessionItem) => {
       if (sessionFilter === 'running') return item.running;
       if (sessionFilter === 'attention') return Boolean(item.needsAttention);
@@ -195,20 +309,44 @@ export function WorkbenchSidebar({
       return true;
     };
 
-    return flatSessions.filter((entry) => {
-      const { session: item, projectName, branch } = entry;
-      if (!matchesFilter(item)) return false;
-      if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        projectName.toLowerCase().includes(q) ||
-        (branch?.toLowerCase().includes(q) ?? false) ||
-        item.backendName.toLowerCase().includes(q) ||
-        (item.agentName?.toLowerCase().includes(q) ?? false) ||
-        (item.model?.toLowerCase().includes(q) ?? false)
-      );
+    const sortedGroups = [...effectiveGroups].sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      const aLatest = a.sessions.reduce((max, s) => Math.max(max, s.updatedAt), 0);
+      const bLatest = b.sessions.reduce((max, s) => Math.max(max, s.updatedAt), 0);
+      return bLatest - aLatest;
     });
-  }, [flatSessions, q, sessionFilter]);
+
+    const result: VisibleProjectGroup[] = [];
+    for (const group of sortedGroups) {
+      const groupBranch = group.isCurrent ? activeBranch : undefined;
+      const filteredSessions = [...group.sessions]
+        .filter((item) => {
+          if (!matchesFilter(item)) return false;
+          if (!q) return true;
+          const branch = item.branch ?? groupBranch;
+          return (
+            item.title.toLowerCase().includes(q) ||
+            group.projectName.toLowerCase().includes(q) ||
+            (branch?.toLowerCase().includes(q) ?? false) ||
+            item.backendName.toLowerCase().includes(q) ||
+            (item.agentName?.toLowerCase().includes(q) ?? false) ||
+            (item.model?.toLowerCase().includes(q) ?? false)
+          );
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+
+      if (isFiltering && filteredSessions.length === 0) continue;
+      if (!isFiltering && filteredSessions.length === 0 && group.isFallback) continue;
+
+      result.push({
+        key: group.projectPath || `__project__:${group.projectName}`,
+        group,
+        sessions: filteredSessions,
+        ...(groupBranch ? { activeBranch: groupBranch } : {}),
+      });
+    }
+    return result;
+  }, [effectiveGroups, sourceControl, q, sessionFilter, isFiltering]);
 
   const toggleProjectsSection = () => {
     setProjectsExpanded((prev) => {
@@ -216,6 +354,18 @@ export function WorkbenchSidebar({
       saveState({ projectsExpanded: next });
       return next;
     });
+  };
+
+  const toggleProjectFolder = (groupKey: string) => {
+    setCollapsedProjects((prev) => {
+      const next = { ...prev, [groupKey]: !prev[groupKey] };
+      saveState({ collapsedProjectPaths: next });
+      return next;
+    });
+  };
+
+  const toggleShowAllForGroup = (groupKey: string) => {
+    setAllRowsShown((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
   };
 
   const onNavKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -237,6 +387,8 @@ export function WorkbenchSidebar({
     switch (mod) {
       case 'overview':
         return <LayoutDashboardIcon className="size-4 shrink-0" />;
+      case 'schedules':
+        return <CalendarIcon className="size-4 shrink-0" />;
       case 'agents':
         return <UsersIcon className="size-4 shrink-0" />;
       case 'tasks':
@@ -255,7 +407,7 @@ export function WorkbenchSidebar({
 
   const renderSidebarInner = (onPicked?: () => void) => (
     <div className="flex h-full min-h-0 flex-1 flex-col">
-      {/* 顶部工作台模块导航（总览 / 定时 / 智能体 / 任务 / 项目） */}
+      {/* 顶部工作台模块导航（总览 / 任务 / 智能体 / 会话） */}
       <div
         role="tablist"
         aria-orientation="vertical"
@@ -312,14 +464,39 @@ export function WorkbenchSidebar({
                 {mod === 'overview' && overviewBadge > 0 ? (
                   <span
                     data-testid="overview-badge"
-                    className={cn(
-                      'ml-auto inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 py-0.5 text-caption leading-none font-semibold tabular-nums',
-                      overview.waiting.length > 0
-                        ? 'bg-orange-tint text-orange ring-1 ring-inset ring-orange/35'
-                        : 'bg-accent-tint text-accent-ink ring-1 ring-inset ring-accent/30',
-                    )}
+                    className="ml-auto inline-flex min-w-[18px] items-center justify-center rounded-full bg-orange-tint px-1.5 py-0.5 text-caption leading-none font-semibold text-orange tabular-nums ring-1 ring-inset ring-orange/35"
                   >
-                    {overviewBadge}
+                    {overviewBadge > 99 ? '99+' : overviewBadge}
+                  </span>
+                ) : null}
+
+                {mod === 'schedules' && (scheduleHasFailedUnread || scheduleRunningCount > 0 || scheduleHasUnread) ? (
+                  <span
+                    data-testid="schedules-signal"
+                    className="ml-auto inline-flex shrink-0 items-center gap-1.5"
+                  >
+                    {scheduleHasFailedUnread ? (
+                      <span
+                        data-status="failed"
+                        className="size-2 rounded-full bg-err"
+                        aria-label={t('wb.schedules.statusFailed')}
+                      />
+                    ) : null}
+                    {scheduleRunningCount > 0 ? (
+                      <span
+                        data-status="running"
+                        className="inline-flex size-4 items-center justify-center"
+                        aria-label={t('wb.schedules.statusRunning')}
+                      >
+                        <LoaderGrid variant="Chase" size="sm" dotClassName="bg-orange" />
+                      </span>
+                    ) : !scheduleHasFailedUnread && scheduleHasUnread ? (
+                      <span
+                        data-status="unread"
+                        className="session-status-dot-unread"
+                        aria-label={t('wb.sessions.statusUnread')}
+                      />
+                    ) : null}
                   </span>
                 ) : null}
 
@@ -331,6 +508,26 @@ export function WorkbenchSidebar({
                   <span className="text-caption leading-4 font-normal text-ink-3 tabular-nums">{totalSessions}</span>
                 ) : null}
               </button>
+
+              {mod === 'schedules' && !remoteReadOnly ? (
+                <div className="flex shrink-0 items-center pr-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    data-testid="sidebar-new-schedule-btn"
+                    aria-label={t('wb.schedules.new')}
+                    title={t('wb.schedules.new')}
+                    className="text-ink-2 opacity-0 transition-opacity duration-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 group-focus-within/nav-row:opacity-100 group-hover/nav-row:opacity-100 [@media(hover:none)]:opacity-100"
+                    onClick={() => {
+                      requestCreateSchedule();
+                      onPicked?.();
+                    }}
+                  >
+                    <PlusIcon className="size-3.5" />
+                  </Button>
+                </div>
+              ) : null}
 
               {mod === 'tasks' ? (
                 <div className="flex shrink-0 items-center pr-1.5">
@@ -354,8 +551,6 @@ export function WorkbenchSidebar({
 
               {mod === 'sessions' ? (
                 <div className="flex shrink-0 items-center gap-1 pr-1.5">
-                  {/* 低频操作（搜索 / 筛选）仅在行 hover、行内聚焦、菜单展开、触屏无 hover 或自身有激活态时显现，
-                      避免常驻 4 个 24px 图标把 36px 行挤满；「新建」与「折叠」始终可见。 */}
                   <Button
                     type="button"
                     variant={searchOpen || query ? 'secondary' : 'ghost'}
@@ -410,6 +605,19 @@ export function WorkbenchSidebar({
                           className="gap-2 text-body-sm"
                           onSelect={() => setSessionFilter(filter)}
                         >
+                          {filter === 'running' ? (
+                            <span className="inline-flex size-4 shrink-0 items-center justify-center">
+                              <LoaderGrid variant="Chase" size="sm" dotClassName="bg-orange" />
+                            </span>
+                          ) : filter === 'attention' ? (
+                            <span className="inline-flex size-4 shrink-0 items-center justify-center">
+                              <span className="session-status-dot-waiting" aria-hidden="true" />
+                            </span>
+                          ) : filter === 'unread' ? (
+                            <span className="inline-flex size-4 shrink-0 items-center justify-center">
+                              <span className="session-status-dot-unread" aria-hidden="true" />
+                            </span>
+                          ) : null}
                           <span className="flex-1">{t(filterLabelKey[filter])}</span>
                           {sessionFilter === filter ? <CheckIcon className="size-3.5 text-accent-ink" /> : null}
                         </DropdownMenuItem>
@@ -482,7 +690,7 @@ export function WorkbenchSidebar({
                     variant="ghost"
                     size="icon-xs"
                     data-testid="sidebar-projects-toggle"
-                    aria-expanded={projectsExpanded || q.length > 0 || sessionFilter !== 'all'}
+                    aria-expanded={projectsExpanded || isFiltering}
                     aria-label={t('wb.sessions.toggleProjects')}
                     title={t('wb.sessions.toggleProjects')}
                     className="text-ink-2 hover:bg-hover-2 hover:text-ink"
@@ -492,7 +700,7 @@ export function WorkbenchSidebar({
                       data-testid="sidebar-projects-chevron"
                       className={cn(
                         'size-3.5 transition-transform duration-150',
-                        (projectsExpanded || q.length > 0 || sessionFilter !== 'all') && 'rotate-90',
+                        (projectsExpanded || isFiltering) && 'rotate-90',
                       )}
                     />
                   </Button>
@@ -557,37 +765,163 @@ export function WorkbenchSidebar({
         </div>
       ) : null}
 
-      {/* 扁平会话列表：直接承接在「会话」大菜单下方，受展开/收起控制，不再按项目折叠分组 */}
-      <SidebarContent className="gap-1 px-2.5 pt-0.5 pb-3">
-        {projectsExpanded || q.length > 0 || sessionFilter !== 'all' ? (
-          flatSessions.length === 0 ? (
+      {/* Kettu 风格按项目文件夹分组的会话列表 */}
+      <SidebarContent className="gap-2.5 px-2.5 pt-1 pb-3">
+        {projectsExpanded || isFiltering ? (
+          totalSessions === 0 && effectiveGroups.length === 0 ? (
             <div className="px-2.5 py-4 text-body-sm text-ink-3">{t('wb.sessions.noSessions')}</div>
-          ) : visibleSessions.length === 0 ? (
+          ) : visibleGroups.length === 0 ? (
             <div className="px-2.5 py-6 text-center text-body-sm text-ink-3">{t('header.noMatch')}</div>
           ) : (
-            <SidebarMenu className="gap-1.5">
-              {visibleSessions.map((entry) => {
-                const { session: sess, projectName, isCurrentProject, isFallback, branch } = entry;
-                const isActiveRow =
-                  activeModule === 'sessions' &&
-                  !settingsOpen &&
-                  isCurrentProject &&
-                  sess.id === currentSessionId &&
-                  sess.backendId === activeBackendId;
+            <div className="flex flex-col gap-2.5" data-testid="kettu-session-groups">
+              {visibleGroups.map(({ key, group, sessions: groupSessions, activeBranch }) => {
+                const folderOpen = isFiltering ? true : !collapsedProjects[key];
+                const showingAll = isFiltering || Boolean(allRowsShown[key]);
+
+                // 参考 Kettu `limitRows`：默认展示前 5 条，当前激活/运行中/待确认/未读的会话始终保持可见。
+                const keepInSight = (sess: GroupedSessionItem) => {
+                  const isActive =
+                    activeModule === 'sessions' &&
+                    !settingsOpen &&
+                    group.isCurrent &&
+                    sess.id === currentSessionId &&
+                    sess.backendId === activeBackendId;
+                  return isActive || sess.running || Boolean(sess.needsAttention) || Boolean(sess.unread);
+                };
+
+                const displayedSessions = showingAll
+                  ? groupSessions
+                  : groupSessions.filter((sess, idx) => idx < PROJECT_ROWS_SHOWN || keepInSight(sess));
+                const hiddenCount = Math.max(0, groupSessions.length - displayedSessions.length);
+                const canCollapseBack =
+                  !isFiltering &&
+                  showingAll &&
+                  groupSessions.filter((sess, idx) => idx >= PROJECT_ROWS_SHOWN && !keepInSight(sess)).length > 0;
+                const canStartInProject = !remoteReadOnly && !group.isFallback && Boolean(group.projectPath);
+
                 return (
-                  <SessionListItemRow
-                    key={`${sess.backendId}:${sess.id}`}
-                    session={sess}
-                    projectName={projectName}
-                    {...(branch ? { branch } : {})}
-                    isFallback={isFallback}
-                    isActiveRow={isActiveRow}
-                    onRequestDelete={setPendingDelete}
-                    {...(onPicked ? { onPicked } : {})}
-                  />
+                  <section
+                    key={key}
+                    aria-label={group.projectName}
+                    data-testid={`project-group-${group.projectName}`}
+                    className="flex flex-col gap-0.5"
+                  >
+                    {/* 项目文件夹标题行（参考 Kettu：文件夹图标 + 项目名 + 悬停箭头/新建 + 折叠态聚合状态点） */}
+                    <div className="group/folder relative flex items-center rounded-control hover:bg-hover/70">
+                      <button
+                        type="button"
+                        data-testid={`project-group-toggle-${group.projectName}`}
+                        aria-expanded={folderOpen}
+                        title={group.projectPath || group.projectName}
+                        onClick={() => toggleProjectFolder(key)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1 text-left text-caption font-medium text-ink-3 transition-colors group-hover/folder:text-ink-2"
+                      >
+                        {folderOpen ? (
+                          <FolderOpenIcon className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+                        ) : (
+                          <FolderIcon className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+                        )}
+                        <span className="truncate">{group.projectName}</span>
+                        <ChevronRightIcon
+                          aria-hidden="true"
+                          className={cn(
+                            'size-3 shrink-0 text-ink-4 opacity-0 transition-[transform,opacity] duration-150 group-focus-within/folder:opacity-100 group-hover/folder:opacity-100',
+                            folderOpen && 'rotate-90',
+                          )}
+                        />
+                        {!folderOpen ? (
+                          <span
+                            className={cn(
+                              'ml-auto inline-flex shrink-0 items-center transition-opacity duration-100',
+                              canStartInProject && 'group-focus-within/folder:opacity-0 group-hover/folder:opacity-0',
+                            )}
+                          >
+                            <CollapsedFolderStatusMark sessions={groupSessions} projectName={group.projectName} />
+                          </span>
+                        ) : null}
+                      </button>
+
+                      {canStartInProject ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          data-testid={`project-new-session-${group.projectName}`}
+                          aria-label={`${t('wb.sessions.newInProject')} ${group.projectName}`}
+                          title={t('wb.sessions.newInProject')}
+                          className="absolute right-0.5 text-ink-3 opacity-0 transition-opacity duration-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 group-focus-within/folder:opacity-100 group-hover/folder:opacity-100 [@media(hover:none)]:opacity-100"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActiveModule('sessions');
+                            postToHost({
+                              type: 'startProjectSession',
+                              payload: { projectPath: group.projectPath },
+                            });
+                            onPicked?.();
+                          }}
+                        >
+                          <PlusIcon className="size-3.5" />
+                        </Button>
+                      ) : null}
+                    </div>
+
+                    {/* 该项目下的会话列表（单行高可读：左智能体图标 + 中标题 + 右 Kettu 状态指示） */}
+                    {folderOpen ? (
+                      displayedSessions.length === 0 ? (
+                        <div className="px-3 py-1 text-caption text-ink-4">{t('wb.sessions.noSessions')}</div>
+                      ) : (
+                        <SidebarMenu className="gap-0.5">
+                          {displayedSessions.map((sess) => {
+                            const branch = sess.branch ?? activeBranch;
+                            const isActiveRow =
+                              activeModule === 'sessions' &&
+                              !settingsOpen &&
+                              group.isCurrent &&
+                              sess.id === currentSessionId &&
+                              sess.backendId === activeBackendId;
+                            return (
+                              <SessionListItemRow
+                                key={`${sess.backendId}:${sess.id}`}
+                                session={sess}
+                                projectName={group.projectName}
+                                {...(branch ? { branch } : {})}
+                                isFallback={Boolean(group.isFallback)}
+                                isActiveRow={isActiveRow}
+                                onRequestDelete={setPendingDelete}
+                                {...(onPicked ? { onPicked } : {})}
+                              />
+                            );
+                          })}
+                          {hiddenCount > 0 ? (
+                            <SidebarMenuItem>
+                              <button
+                                type="button"
+                                data-testid={`project-show-more-${group.projectName}`}
+                                onClick={() => toggleShowAllForGroup(key)}
+                                className="w-full rounded-control px-2.5 py-1 text-left text-caption text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
+                              >
+                                {t('wb.sessions.showMore', hiddenCount)}
+                              </button>
+                            </SidebarMenuItem>
+                          ) : canCollapseBack ? (
+                            <SidebarMenuItem>
+                              <button
+                                type="button"
+                                data-testid={`project-show-less-${group.projectName}`}
+                                onClick={() => toggleShowAllForGroup(key)}
+                                className="w-full rounded-control px-2.5 py-1 text-left text-caption text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
+                              >
+                                {t('wb.sessions.showLess')}
+                              </button>
+                            </SidebarMenuItem>
+                          ) : null}
+                        </SidebarMenu>
+                      )
+                    ) : null}
+                  </section>
                 );
               })}
-            </SidebarMenu>
+            </div>
           )
         ) : null}
       </SidebarContent>
@@ -763,22 +1097,23 @@ function SessionListItemRow({
   const t = useT();
   const canDelete = !session.running && !isFallback;
   const deleteTitle = session.running ? t('wb.sessions.deleteRunning') : t('wb.sessions.deleteSession');
-  const projectBranchLabel = branch ? `${projectName}/${branch}` : projectName;
-  const statusKind = session.needsAttention
-    ? 'attention'
-    : session.running
-      ? 'running'
-      : session.unread
-        ? 'unread'
-        : undefined;
+  const statusKind = getSessionStatusKind(session);
   const statusLabel =
     statusKind === 'attention'
       ? t('wb.sessions.statusWaiting')
       : statusKind === 'running'
         ? t('wb.sessions.statusRunning')
         : statusKind === 'unread'
-          ? t('wb.sessions.filterUnread')
+          ? t('wb.sessions.statusUnread')
           : undefined;
+
+  const projectBranchLabel = branch ? `${projectName}/${branch}` : projectName;
+  const tooltipParts = [
+    session.title,
+    projectBranchLabel,
+    session.agentName ? `${session.backendName} · ${session.agentName}` : session.backendName,
+    session.updatedAt > 0 ? relativeTime(session.updatedAt, t) : undefined,
+  ].filter(Boolean);
 
   const openSession = () => {
     setActiveModule('sessions');
@@ -802,76 +1137,47 @@ function SessionListItemRow({
       type="button"
       isActive={isActiveRow}
       data-testid={`grouped-session-${session.id}`}
-      title={session.title}
+      title={tooltipParts.join(' · ')}
       className={cn(
-        'h-auto items-start rounded-control px-2.5 py-2 transition-colors duration-100 group-has-data-[sidebar=menu-action]/menu-item:pr-2.5',
+        'items-center gap-2 rounded-control px-2 py-1.5 transition-colors duration-100 group-has-data-[sidebar=menu-action]/menu-item:pr-2 [&>span:last-child]:overflow-visible',
         isActiveRow
           ? 'bg-surface text-ink shadow-hairline hover:bg-surface data-[active=true]:bg-surface data-[active=true]:text-ink dark:bg-white/[0.07] dark:hover:bg-white/[0.08] dark:data-[active=true]:bg-white/[0.07]'
           : 'text-ink-2 hover:bg-hover hover:text-ink',
       )}
       onClick={openSession}
     >
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        {/* 第一行：状态标识 + 会话标题（左）+ 相对时间（右，悬停可删除时淡出让位给删除按钮） */}
-        <div className="flex w-full min-w-0 items-center gap-1.5">
-          {statusKind ? (
-            <span
-              className="inline-flex shrink-0 items-center justify-center"
-              data-testid={`session-status-${session.id}`}
-              data-status={statusKind}
-              title={statusLabel}
-              aria-label={statusLabel}
-            >
-              {statusKind === 'attention' ? (
-                <ErrorIcon className="size-3.5 text-orange" aria-hidden="true" />
-              ) : statusKind === 'running' ? (
-                <SpinnerIcon className="size-3.5 text-accent-ink" aria-hidden="true" />
-              ) : (
-                <span className="size-1.5 rounded-full bg-accent-ink" aria-hidden="true" />
-              )}
-            </span>
-          ) : null}
-          <span
-            className={cn(
-              'min-w-0 flex-1 truncate text-body leading-snug',
-              isActiveRow ? 'font-medium text-ink' : 'font-normal text-ink/90',
-            )}
-          >
-            {session.title}
-          </span>
+      {/* 左侧：底层 / 智能体品牌图标（参考 Kettu 会话行左侧 AgentMark） */}
+      <span
+        className="inline-flex size-4 shrink-0 items-center justify-center"
+        data-testid={`session-model-icon-${session.id}`}
+        title={session.agentName ? `${session.backendName} · ${session.agentName}` : session.backendName}
+      >
+        <BackendLogo backend={{ id: session.backendId, name: session.backendName }} size="sm" />
+        <span className="sr-only">{session.backendName}</span>
+      </span>
 
-          {session.updatedAt > 0 ? (
-            <span
-              className={cn(
-                'shrink-0 text-caption leading-snug text-ink-3 tabular-nums transition-opacity duration-100',
-                canDelete && 'group-focus-within/menu-item:opacity-0 group-hover/menu-item:opacity-0',
-              )}
-            >
-              {relativeTime(session.updatedAt, t)}
-            </span>
-          ) : null}
-        </div>
+      {/* 中间：单行截断会话标题 */}
+      <span
+        className={cn(
+          'min-w-0 flex-1 truncate text-body leading-5',
+          isActiveRow ? 'font-medium text-ink' : 'font-normal text-ink/90',
+        )}
+      >
+        {session.title}
+      </span>
 
-        {/* 第二行：项目/分支（左）+ 模型/底层图标（右，不展示具体模型名） */}
-        <div className="flex w-full min-w-0 items-center justify-between gap-2 text-caption leading-snug text-ink-3">
-          <span
-            className="min-w-0 flex-1 truncate"
-            title={projectBranchLabel}
-            data-testid={`session-project-branch-${session.id}`}
-          >
-            {projectBranchLabel}
-          </span>
-
-          <span
-            className="inline-flex size-4 shrink-0 items-center justify-center"
-            data-testid={`session-model-icon-${session.id}`}
-            title={session.agentName ? `${session.backendName} · ${session.agentName}` : session.backendName}
-          >
-            <BackendLogo backend={{ id: session.backendId, name: session.backendName }} size="sm" />
-            <span className="sr-only">{session.backendName}</span>
-          </span>
-        </div>
-      </div>
+      {/* 右侧：Kettu 三态状态槽（九点运行中 / 橙点柔光等你 / 蓝点已完成未读）；悬停可删除时让位给删除按钮 */}
+      {statusKind && statusLabel ? (
+        <SessionStatusMark
+          kind={statusKind}
+          label={statusLabel}
+          testId={`session-status-${session.id}`}
+          className={cn(
+            'transition-opacity duration-100',
+            canDelete && 'group-focus-within/menu-item:opacity-0 group-hover/menu-item:opacity-0',
+          )}
+        />
+      ) : null}
     </SidebarMenuButton>
   );
 
@@ -898,7 +1204,7 @@ function SessionListItemRow({
           aria-label={deleteTitle}
           data-testid={`delete-session-${session.id}`}
           className={cn(
-            'top-2 right-1.5 text-ink-3 hover:bg-hover-2 hover:text-ink',
+            'top-1.5 right-1 text-ink-3 hover:bg-hover-2 hover:text-ink',
             canDelete
               ? 'opacity-0 focus-visible:opacity-100 group-focus-within/menu-item:opacity-100 group-hover/menu-item:opacity-100'
               : 'hidden',

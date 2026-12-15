@@ -44,6 +44,17 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
   let browserBridge: BrowserBridge | undefined;
   let generation = 0;
   let latestPrepared: PreparedBackendLaunch | undefined;
+  const pendingCleanups = new Set<() => Promise<void>>();
+  const trackCleanup = (cleanup?: () => Promise<void>): (() => Promise<void>) | undefined => {
+    if (!cleanup) return undefined;
+    pendingCleanups.add(cleanup);
+    return cleanup;
+  };
+  const releaseCleanup = async (cleanup?: () => Promise<void>): Promise<void> => {
+    if (!cleanup) return;
+    pendingCleanups.delete(cleanup);
+    await cleanup().catch(() => undefined);
+  };
   const opener = createAcpBrowserOpener(profile.name, host);
   const fallbackSkillMode: AcpSkillInjectionMode = (() => {
     const kind = detectAcpSkillMode(profile);
@@ -153,7 +164,8 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     const boundProvider = host.boundProvider?.(profile.id);
     if (boundProvider && host.ensureProviderProxy) {
       try {
-        const proxy = await host.ensureProviderProxy();
+        const proxyScope = buildProviderProxyScope(profile.id);
+        const proxy = await host.ensureProviderProxy(proxyScope);
         if (current !== generation) return;
         const adapted = await prepareAcpProviderRuntime({
           profile,
@@ -163,7 +175,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
           storageDir: host.storageRoot,
           baseEnv: env,
           protocolGatewayEnabled: host.isProtocolGatewayEnabled?.() ?? false,
-          proxyScope: buildProviderProxyScope(profile.id),
+          proxyScope,
         });
         if (current !== generation) return;
         if (adapted) {
@@ -186,10 +198,15 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       }
     }
 
+    let launchCleanup: (() => Promise<void>) | undefined;
     if (host.prepareBackendLaunch) {
       try {
         latestPrepared = await host.prepareBackendLaunch(profile);
-        if (current !== generation) return;
+        launchCleanup = trackCleanup(latestPrepared.cleanup);
+        if (current !== generation) {
+          await releaseCleanup(launchCleanup);
+          return;
+        }
         if (latestPrepared.extraArgs.length > 0) {
           launchArgs = [...launchArgs, ...latestPrepared.extraArgs];
         }
@@ -247,6 +264,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       },
       onRequest: (method, params) => controller.onAgentRequest(method, params),
       onExit: (code, signal, stderr) => {
+        void releaseCleanup(launchCleanup);
         if (current !== generation) return;
         host.log(`${profile.name} 退出（${signal ?? code}）`);
         connection = undefined;
@@ -264,7 +282,10 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: 'harness-deck', title: 'Halo', version: host.extensionVersion },
       }, INITIALIZE_TIMEOUT_MS);
-      if (current !== generation) return;
+      if (current !== generation) {
+        await releaseCleanup(launchCleanup);
+        return;
+      }
       const agent = init.agentInfo;
       host.log(`${profile.name} 就绪：${agent?.title ?? agent?.name ?? ''} ${agent?.version ?? ''}（ACP v${init.protocolVersion ?? '?'}）`);
       if (agent?.version) {
@@ -277,6 +298,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       setStatus({ kind: 'connected', version: agent?.version ?? '', newerThanTested: false });
       controller.setLink(conn, init);
     } catch (error) {
+      await releaseCleanup(launchCleanup);
       if (current !== generation) return;
       const message = error instanceof AcpTimeoutError ? t('acp.initTimeout', profile.command, INITIALIZE_TIMEOUT_MS / 1000) : error instanceof Error ? error.message : String(error);
       host.log(`启动 ${profile.name} 失败：${message}`);
@@ -292,6 +314,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     connection = undefined;
     controller.setLink(undefined);
     await conn?.dispose();
+    await Promise.all([...pendingCleanups].map((cleanup) => releaseCleanup(cleanup)));
   };
 
   const restart = async (): Promise<void> => {
