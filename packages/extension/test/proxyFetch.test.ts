@@ -219,13 +219,21 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
     });
     expect(await exchangeEcho(fallbackDirect, `ws://127.0.0.1:${wsPort}`, 'hello-direct')).toBe('echo:hello-direct');
 
-    // 3. WSL2 NAT：回环代理失败后自动改试 Windows 宿主机网关 IP（此处用 localhost -> 127.0.0.1 模拟切换）
+    // 3. WSL2 NAT：回环代理首次建连失败后自动改试宿主机网关 IP（用 0177.0.0.1 让 URL 归一化回 127.0.0.1，
+    // 这样无需依赖 macOS/Windows 上不可绑定的 127.0.0.2 环回别名即可验证回退分支）
     const wslProxy = http.createServer((_req, res) => {
       res.writeHead(405);
       res.end();
     });
+    let wslProxyAttempts = 0;
     let wslProxyHits = 0;
     wslProxy.on('connect', (req, clientSocket, head) => {
+      wslProxyAttempts += 1;
+      if (wslProxyAttempts === 1) {
+        // 第一次通过原回环代理地址建连失败，触发 WSL2 宿主机网关 IP 回退
+        clientSocket.destroy();
+        return;
+      }
       wslProxyHits += 1;
       const [host, portStr] = (req.url ?? '').split(':');
       const upstream = net.connect(Number(portStr), host, () => {
@@ -238,17 +246,15 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
       clientSocket.on('error', () => upstream.destroy());
     });
     servers.push(wslProxy);
-    const wslProxyPort = await new Promise<number>((resolve, reject) => {
-      wslProxy.once('error', reject);
-      wslProxy.listen(0, '127.0.0.2', () => resolve((wslProxy.address() as AddressInfo).port));
-    });
+    const wslProxyPort = await listenServer(wslProxy);
     const viaWslHost = createProxyAwareWebSocket(() => `http://127.0.0.1:${wslProxyPort}`, {
       isWsl: true,
-      wslHostIp: () => '127.0.0.2',
+      wslHostIp: () => '0177.0.0.1',
       bypassLoopback: false,
       proxyConnectTimeoutMs: 1_000,
     });
     expect(await exchangeEcho(viaWslHost, `ws://127.0.0.1:${wsPort}`, 'hello-wsl-host')).toBe('echo:hello-wsl-host');
+    expect(wslProxyAttempts).toBe(2);
     expect(wslProxyHits).toBe(1);
 
     await new Promise<void>((resolve) => wss.close(() => resolve()));
@@ -301,29 +307,34 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
   });
 
   it('WSL2 未显式配置代理时自动使用探测到的 Windows 系统代理，支持 NAT 网关切换并在双失败时给出清晰诊断', async () => {
+    let proxyAttempts = 0;
     let proxyHits = 0;
     const wslProxy = http.createServer((req, res) => {
+      proxyAttempts += 1;
+      if (proxyAttempts === 1) {
+        // 第一次通过原回环代理地址建连失败，触发 WSL2 宿主机网关 IP 回退
+        req.socket.destroy();
+        return;
+      }
       proxyHits += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ via: 'wsl-windows-proxy', url: req.url }));
     });
     servers.push(wslProxy);
-    const wslProxyPort = await new Promise<number>((resolve, reject) => {
-      wslProxy.once('error', reject);
-      wslProxy.listen(0, '127.0.0.2', () => resolve((wslProxy.address() as AddressInfo).port));
-    });
+    const wslProxyPort = await listenServer(wslProxy);
 
-    // 1. 127.0.0.1:<port> 不可达，自动切换到 WSL2 Windows 宿主机网关 IP（127.0.0.2）成功
+    // 1. 原回环代理首次失败，自动切换到 WSL2 宿主机网关 IP（0177.0.0.1 归一化为 127.0.0.1，避免绑定 127.0.0.2）成功
     const autoWslFetch = createProxyAwareFetch(() => undefined, {
       isElectron: false,
       isWsl: true,
-      wslHostIp: () => '127.0.0.2',
+      wslHostIp: () => '0177.0.0.1',
       detectWslProxy: async () => new URL(`http://127.0.0.1:${wslProxyPort}`),
       proxyConnectTimeoutMs: 1_000,
     });
     const okRes = await autoWslFetch('http://oauth2.googleapis.test/token');
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toEqual({ via: 'wsl-windows-proxy', url: 'http://oauth2.googleapis.test/token' });
+    expect(proxyAttempts).toBe(2);
     expect(proxyHits).toBe(1);
 
     // 2. 自动探测到的 Windows 代理和直连全部失败时，报错同时包含尝试过的 WSL2 代理地址与直连错误
@@ -338,7 +349,7 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
     const dualFailFetch = createProxyAwareFetch(() => undefined, {
       isElectron: false,
       isWsl: true,
-      wslHostIp: () => '127.0.0.2',
+      wslHostIp: () => '0177.0.0.1',
       detectWslProxy: async () => new URL(`http://127.0.0.1:${deadPort}`),
       proxyConnectTimeoutMs: 500,
       baseFetch: async () => {
@@ -353,7 +364,7 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
     const dualFailNonLoopback = createProxyAwareFetch(() => undefined, {
       isElectron: false,
       isWsl: true,
-      wslHostIp: () => '127.0.0.2',
+      wslHostIp: () => '0177.0.0.1',
       bypassLoopback: false,
       detectWslProxy: async () => new URL(`http://127.0.0.1:${deadPort}`),
       proxyConnectTimeoutMs: 500,
@@ -364,7 +375,7 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
       },
     });
     await expect(dualFailNonLoopback(`http://127.0.0.1:${deadPort}/token`)).rejects.toThrow(
-      /WSL2 Windows proxy \(127\.0\.0\.1:\d+ -> 127\.0\.0\.2:\d+\) failed/u,
+      /WSL2 Windows proxy \(127\.0\.0\.1:\d+ -> 127\.0\.0\.1:\d+\) failed/u,
     );
   });
 
