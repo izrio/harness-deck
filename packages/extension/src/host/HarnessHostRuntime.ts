@@ -7852,15 +7852,12 @@ export function createHarnessHostRuntime(
     if (message.type === 'browserInspectAt') {
       if (!platform.isWorkspaceTrusted()) return;
       void (async () => {
-        const element = await browserManager.inspectAt(
-          message.payload.x,
-          message.payload.y,
-          Boolean(message.payload.select),
-        );
+        const isSelect = Boolean(message.payload.select);
+        const element = await browserManager.inspectAt(message.payload.x, message.payload.y, isSelect);
         post({
           type: 'browserInspectResult',
           payload: {
-            mode: message.payload.select ? 'select' : 'hover',
+            mode: isSelect ? (message.payload.intent === 'annotate' ? 'annotate' : 'select') : 'hover',
             ...(element ? { element } : {}),
           },
         });
@@ -7870,15 +7867,26 @@ export function createHarnessHostRuntime(
     if (message.type === 'browserSelectElement') {
       if (!platform.isWorkspaceTrusted()) return;
       void (async () => {
-        const element = await browserManager.selectElement(message.payload.selector, message.payload.scrollIntoView);
+        const implicit = Boolean(message.payload.implicit);
+        const element = await browserManager.selectElement(
+          message.payload.selector,
+          message.payload.scrollIntoView,
+          implicit,
+        );
         post({
           type: 'browserInspectResult',
           payload: {
             mode: 'select',
             ...(element ? { element } : {}),
+            ...(implicit ? { implicit: true } : {}),
           },
         });
       })();
+      return;
+    }
+    if (message.type === 'browserClearSelection') {
+      if (!platform.isWorkspaceTrusted()) return;
+      browserManager.clearSelectedElement();
       return;
     }
     if (message.type === 'browserEditElementStyle') {

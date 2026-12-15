@@ -44,6 +44,7 @@ describe('ChatViewProvider', () => {
     expect(html).toContain("default-src 'none'");
     expect(html).toContain(`style-src 'nonce-${nonce}' vscode-webview://csp`);
     expect(html).toContain(`script-src 'nonce-${nonce}' vscode-webview://csp`);
+    expect(html).toContain('frame-src http://127.0.0.1:* http://localhost:*');
     expect(html).toContain(`<script type="module" nonce="${nonce}" src="vscode-resource:/ext/dist/webview/index.js">`);
     expect(html).not.toContain('unsafe-inline');
     expect(html).not.toContain('unsafe-eval');

@@ -307,17 +307,14 @@ export class AcpSessionProjection {
       }
       case 'tool_call_update': {
         const call = withName(update as unknown as AcpToolCall);
-        const todos = todosOf(call);
+        const previous = this.tools.get(call.toolCallId);
+        const todos = todosOf(!call.name && previous?.name ? { ...call, name: previous.name } : call);
         if (todos) this.todos = todos;
         this.mergeTool(call);
         break;
       }
       case 'plan': {
-        const entries = Array.isArray(update.entries) ? (update.entries as { content?: unknown; status?: unknown }[]) : [];
-        this.todos = entries.map((e) => ({
-          content: typeof e.content === 'string' ? e.content : '',
-          status: e.status === 'completed' || e.status === 'in_progress' ? e.status : 'pending',
-        }));
+        this.todos = normalizeTodoEntries(update.entries) ?? [];
         break;
       }
       case 'usage_update': {
@@ -610,24 +607,36 @@ function isTodoTool(call: AcpToolCall): boolean {
   return call.name !== undefined && canonicalTool(call.name) === 'todo_write';
 }
 
+function normalizeTodoEntries(raw: unknown): Todo[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list: Todo[] = [];
+  for (const e of raw as { content?: unknown; subject?: unknown; title?: unknown; status?: unknown }[]) {
+    if (!e || typeof e !== 'object') continue;
+    if (e.status === 'cancelled' || e.status === 'canceled') continue;
+    list.push({
+      content: typeof e.content === 'string' ? e.content : typeof e.subject === 'string' ? e.subject : typeof e.title === 'string' ? e.title : '',
+      status:
+        e.status === 'completed' || e.status === 'done'
+          ? 'completed'
+          : e.status === 'in_progress' || e.status === 'running'
+            ? 'in_progress'
+            : 'pending',
+    });
+  }
+  return list;
+}
+
 /** 待办工具携带的整张待办表（CodeBuddy：`_meta['codebuddy.ai/rawResponse'].todos`；OpenCode：`rawInput.todos`）。 */
 function todosOf(call: AcpToolCall): Todo[] | undefined {
-  const toTodoList = (raw: unknown): Todo[] | undefined => {
-    if (!Array.isArray(raw)) return undefined;
-    return (raw as { content?: unknown; subject?: unknown; status?: unknown }[]).map((e) => ({
-      content: typeof e.content === 'string' ? e.content : typeof e.subject === 'string' ? e.subject : '',
-      status: e.status === 'completed' || e.status === 'in_progress' ? e.status : 'pending',
-    }));
-  };
   if (call._meta) {
     for (const [key, value] of Object.entries(call._meta)) {
       if (!key.endsWith('rawResponse') || !value || typeof value !== 'object') continue;
-      const list = toTodoList((value as { todos?: unknown }).todos);
+      const list = normalizeTodoEntries((value as { todos?: unknown }).todos);
       if (list) return list;
     }
   }
   if (isTodoTool(call) && call.rawInput && typeof call.rawInput === 'object') {
-    const list = toTodoList((call.rawInput as { todos?: unknown }).todos);
+    const list = normalizeTodoEntries((call.rawInput as { todos?: unknown }).todos);
     if (list) return list;
   }
   return undefined;

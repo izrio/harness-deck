@@ -411,12 +411,13 @@ export class CodexSessionProjection {
       case 'turn/plan/updated': {
         const plan = Array.isArray(params.plan) ? (params.plan as Record<string, unknown>[]) : [];
         this.todos = plan
+          .filter((entry) => entry?.status !== 'cancelled' && entry?.status !== 'canceled')
           .map((entry): Todo => ({
             content: typeof entry.step === 'string' ? entry.step : '',
             status:
-              entry.status === 'completed'
+              entry.status === 'completed' || entry.status === 'done'
                 ? 'completed'
-                : entry.status === 'inProgress' || entry.status === 'in_progress'
+                : entry.status === 'inProgress' || entry.status === 'in_progress' || entry.status === 'running'
                   ? 'in_progress'
                   : 'pending',
           }))

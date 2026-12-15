@@ -16,8 +16,9 @@ export const BUILTIN_BROWSER_MCP_NAME = 'halo-browser';
 export const BUILTIN_BROWSER_MCP_INSTRUCTIONS =
   'Controls the Halo built-in live browser visible in the IDE sidebar. ' +
   'Whenever the user asks to view, inspect, test, screenshot, click, debug, or verify a web page or local dev server (such as localhost / 127.0.0.1), ' +
-  'prefer these halo-browser tools (browser_status, browser_navigate, browser_snapshot, browser_screenshot, browser_console, browser_evaluate, browser_click, browser_type) ' +
-  'over curl, headless browser scripts, or other browser tooling.';
+  'prefer these halo-browser tools (browser_status, browser_selected_element, browser_navigate, browser_snapshot, browser_screenshot, browser_console, browser_evaluate, browser_click, browser_type) ' +
+  'over curl, headless browser scripts, or other browser tooling. ' +
+  'When the user refers to a selected/highlighted section or element in the browser, call browser_selected_element (or read selectedElement from browser_status/browser_snapshot, or reference $0 in browser_evaluate).';
 
 interface JsonRpcRequest {
   readonly jsonrpc?: string;
@@ -35,7 +36,14 @@ interface McpToolDefinition {
 const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'browser_status',
-    description: 'Get the current state of the Halo built-in browser (status, URL, title, viewport, console error count).',
+    description:
+      'Get the current state of the Halo built-in browser (status, URL, title, viewport, console error count, and currently user-selected element summary if any).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_selected_element',
+    description:
+      'Get detailed information about the DOM element or section currently selected/highlighted by the user in the Halo built-in browser (stable CSS selector, visible text, outerHTML, attributes, bounding rect, and matched CSS rules).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -126,7 +134,8 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'browser_evaluate',
-    description: 'Evaluate a JavaScript expression in the built-in browser page context and return its JSON result.',
+    description:
+      'Evaluate a JavaScript expression in the built-in browser page context and return its JSON result. Supports $0 referencing the user-selected DOM element if any.',
     inputSchema: {
       type: 'object',
       required: ['expression'],
@@ -492,6 +501,7 @@ export class BrowserMcpServer {
       switch (name) {
         case 'browser_status': {
           const st = this.browser.getState();
+          const selectedElement = this.browser.getSelectedElementSummary();
           return {
             content: [
               {
@@ -504,12 +514,19 @@ export class BrowserMcpServer {
                     viewport: { width: st.viewportWidth, height: st.viewportHeight, preset: st.viewportPreset },
                     consoleErrors: st.consoleLogs.filter((l) => l.level === 'error').length,
                     cdpUrl: st.cdpUrl,
+                    ...(selectedElement ? { selectedElement } : {}),
                   },
                   null,
                   2,
                 ),
               },
             ],
+          };
+        }
+        case 'browser_selected_element': {
+          const detail = await this.browser.aiGetSelectedElement();
+          return {
+            content: [{ type: 'text', text: JSON.stringify(detail, null, 2) }],
           };
         }
         case 'browser_navigate': {

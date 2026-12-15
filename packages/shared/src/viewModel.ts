@@ -2070,12 +2070,46 @@ export interface BrowserCssRule {
   readonly declarations: readonly BrowserCssDeclaration[];
 }
 
+export interface BrowserElementAttributes {
+  readonly href?: string;
+  readonly alt?: string;
+  readonly placeholder?: string;
+  readonly title?: string;
+  readonly type?: string;
+  readonly value?: string;
+}
+
+/** 供对话输入框与已发送气泡引用的结构化页面元素快照（参考 Kettu BrowserElementAnnotation）。 */
+export interface BrowserElementAnnotation {
+  readonly id: string;
+  readonly url: string;
+  readonly pageTitle?: string;
+  readonly selector: string;
+  readonly tag: string;
+  readonly domId?: string;
+  readonly classes?: readonly string[];
+  readonly label?: string;
+  readonly role?: string;
+  readonly accessibleName?: string;
+  /** 经敏感表单与密码后代脱敏后的可见渲染文本。 */
+  readonly text?: string;
+  readonly attributes?: BrowserElementAttributes;
+  /** 命中的非 UA 来源 CSS（如 `Overview.vue:110 (.quality-overview__body)`）。 */
+  readonly sourceCss?: string;
+  readonly rect: BrowserDomBox;
+  readonly viewport: { readonly width: number; readonly height: number };
+}
+
 export interface BrowserDomElement {
   readonly tag: string;
   readonly id?: string;
   readonly classes: readonly string[];
   readonly selector: string;
+  /** 优先 `#id` / `data-testid` / 唯一语义属性 / 稳定非哈希类名的可读定位选择器。 */
+  readonly stableSelector?: string;
   readonly label: string;
+  readonly role?: string;
+  readonly accessibleName?: string;
   readonly rect: BrowserDomBox;
   readonly boxModel?: {
     readonly margin: readonly [number, number, number, number];
@@ -2083,12 +2117,19 @@ export interface BrowserDomElement {
     readonly padding: readonly [number, number, number, number];
   };
   readonly attributes: readonly { readonly name: string; readonly value: string }[];
+  /** 经敏感字段脱敏后的关键交互属性（href / alt / placeholder / title / type / value）。 */
+  readonly safeAttributes?: BrowserElementAttributes;
   readonly inlineStyle: string;
   readonly computedStyles: Readonly<Record<string, string>>;
   readonly allComputedStyles?: Readonly<Record<string, string>>;
   readonly matchedRules?: readonly BrowserCssRule[];
+  /** 直接文本子节点短预览（供 Elements DOM 树展示）。 */
   readonly textPreview?: string;
+  /** 元素及后代经脱敏后的可见渲染文本（innerText 截断，供 AI 与引用芯片读取）。 */
+  readonly visibleText?: string;
   readonly outerHtml: string;
+  /** 若元素位于同源 iframe 内，记录该 iframe 文档地址。 */
+  readonly frameUrl?: string;
   readonly ancestors: readonly BrowserDomBreadcrumb[];
   readonly children: readonly BrowserDomChildSummary[];
   readonly domTree?: BrowserDomTreeNode;
@@ -2132,6 +2173,8 @@ export interface BrowserState {
   readonly mcpUrl?: string;
   /** 本地 CDP 调试地址（如 http://127.0.0.1:9222），支持外部工具直连。 */
   readonly cdpUrl?: string;
+  /** 本地 Chromium 原生 DevTools 前端地址（`http://127.0.0.1:<port>/devtools/inspector.html?ws=...`）。 */
+  readonly devtoolsUrl?: string;
   /** 当前运行中的浏览器可执行路径或附着的远程地址。 */
   readonly executablePath?: string;
   /** 本机自动检测到的浏览器路径。 */

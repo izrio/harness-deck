@@ -9,6 +9,7 @@ import {
   EmbeddedBrowserManager,
   type BrowserFramePayload,
   Utf8LineChunkDecoder,
+  buildLocalDevtoolsFrontendUrl,
   discoverBrowserExecutable,
   formatChromiumEarlyExitError,
   normalizeBrowserUrl,
@@ -30,7 +31,14 @@ import {
   buildBuiltinBrowserMcpConfig,
   ensureBrowserMcpBridgeScript,
 } from '../src/browser/BrowserMcpServer.ts';
-import { isInheritedCssProperty, parseCdpMatchedStyles } from '../src/browser/domInspect.ts';
+import {
+  buildStableSelector,
+  isInheritedCssProperty,
+  isSensitiveInputDescriptor,
+  isStableClassName,
+  parseCdpMatchedStyles,
+  type StableSelectorElementLike,
+} from '../src/browser/domInspect.ts';
 
 class FakeSocket extends EventEmitter implements CdpSocketLike {
   readyState = 1; // OPEN
@@ -1104,5 +1112,284 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     expect(isInheritedCssProperty('color')).toBe(true);
     expect(isInheritedCssProperty('--theme-bg')).toBe(true);
     expect(isInheritedCssProperty('margin')).toBe(false);
+  });
+
+  it('domInspect 稳定选择器保留 BEM 语义类并过滤哈希类，同时脱敏敏感输入字段', () => {
+    expect(isStableClassName('quality-overview__body')).toBe(true);
+    expect(isStableClassName('yun-page-container__content')).toBe(true);
+    expect(isStableClassName('css-1a2b3c4')).toBe(false);
+    expect(isStableClassName('Card__a9x2k1')).toBe(false);
+    expect(isStableClassName('item-12345')).toBe(false);
+
+    expect(isSensitiveInputDescriptor({ tag: 'input', type: 'password' })).toBe(true);
+    expect(isSensitiveInputDescriptor({ tag: 'input', type: 'text', autocomplete: 'one-time-code' })).toBe(true);
+    expect(isSensitiveInputDescriptor({ tag: 'input', type: 'text', name: 'api_key' })).toBe(true);
+    expect(isSensitiveInputDescriptor({ tag: 'input', type: 'text', name: 'searchQuery' })).toBe(false);
+
+    const body: StableSelectorElementLike = {
+      tagName: 'BODY',
+      parentElement: null,
+      getAttribute: () => null,
+    };
+    const panel: StableSelectorElementLike = {
+      tagName: 'DIV',
+      classList: ['quality-overview__body', 'css-9f8e7d6'],
+      parentElement: body,
+      getAttribute: () => null,
+    };
+    const selector = buildStableSelector(panel, {
+      querySelectorAll: (sel) => (sel === 'div.quality-overview__body' ? [panel] : []),
+    });
+    expect(selector).toBe('div.quality-overview__body');
+  });
+
+  it('BrowserMcpServer 暴露 browser_selected_element、在 browser_status/snapshot 返回选中区块并支持 browser_evaluate $0', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'hd-browser-sel-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    let socket!: FakeSocket;
+    let lastEvalExpr = '';
+    const sampleElement = {
+      tag: 'div',
+      classes: ['quality-overview__body'],
+      selector: '#app-adminsubweb > div > div:nth-of-type(3)',
+      stableSelector: 'div.quality-overview__body',
+      label: 'div.quality-overview__body',
+      role: 'region',
+      accessibleName: '质量门禁概览',
+      visibleText: '质量门禁状态 错误 新代码 1 失败 39 新代码问题',
+      safeAttributes: { title: '质量门禁' },
+      rect: { x: 490, y: 149, width: 743, height: 1262 },
+      attributes: [{ name: 'class', value: 'quality-overview__body' }],
+      inlineStyle: '',
+      computedStyles: { display: 'block', 'max-width': '1200px' },
+      outerHtml: '<div class="quality-overview__body">质量门禁状态 错误</div>',
+      ancestors: [{ label: 'body', selector: 'body' }],
+      children: [],
+    };
+
+    const origConnect = CdpClient.connect.bind(CdpClient);
+    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation(async (wsUrl) => {
+      return origConnect(wsUrl, {
+        socketFactory: () => {
+          socket = new FakeSocket();
+          const origSend = socket.send.bind(socket);
+          socket.send = (raw: string) => {
+            origSend(raw);
+            const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
+            queueMicrotask(() => {
+              if (msg.method === 'Page.getNavigationHistory') {
+                socket.emit(
+                  'message',
+                  JSON.stringify({
+                    id: msg.id,
+                    result: {
+                      currentIndex: 0,
+                      entries: [{ id: 1, url: 'http://localhost:5005/quality/dashboard', title: '质量总览' }],
+                    },
+                  }),
+                );
+                return;
+              }
+              if (msg.method === 'Page.captureScreenshot') {
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { data: 'ZnJhbWU=' } }));
+                return;
+              }
+              if (msg.method === 'Runtime.evaluate') {
+                const expr = String(msg.params?.expression ?? '');
+                lastEvalExpr = expr;
+                if (expr.includes('serializeElement')) {
+                  socket.emit('message', JSON.stringify({ id: msg.id, result: { result: { value: sampleElement } } }));
+                  return;
+                }
+                if (expr.includes('data-hd-ref')) {
+                  socket.emit(
+                    'message',
+                    JSON.stringify({
+                      id: msg.id,
+                      result: {
+                        result: {
+                          value: {
+                            url: 'http://localhost:5005/quality/dashboard',
+                            title: '质量总览',
+                            viewport: { width: 1280, height: 800 },
+                            text: '质量门禁状态 错误',
+                            elements: [],
+                          },
+                        },
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (expr.includes('$0.className')) {
+                  socket.emit(
+                    'message',
+                    JSON.stringify({ id: msg.id, result: { result: { value: 'quality-overview__body' } } }),
+                  );
+                  return;
+                }
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { result: { value: null } } }));
+                return;
+              }
+              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+            });
+          };
+          queueMicrotask(() => socket.emit('open'));
+          return socket;
+        },
+      });
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    const manager = new EmbeddedBrowserManager({
+      storageRoot: tmpRoot,
+      onStateChange: () => undefined,
+      onFrame: () => undefined,
+    });
+    const server = new BrowserMcpServer(manager, { version: '0.27.0' });
+    cleanups.push(async () => {
+      await server.stop();
+      await manager.dispose();
+    });
+
+    const mcpUrl = await server.ensureStarted();
+    await manager.launch({ cdpUrl: 'ws://127.0.0.1:9222/devtools/page/1' });
+
+    const rpc = async (body: Record<string, unknown>) => {
+      const res = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.token}`,
+        },
+        body: JSON.stringify(body),
+      });
+      return (await res.json()) as Record<string, unknown>;
+    };
+
+    // 1. 隐式加载 body（DevTools 树初始化）不应被记为用户选中元素
+    await manager.selectElement('body', false, true);
+    expect(manager.getSelectedElement()).toBeUndefined();
+
+    // 2. 用户点选页面区块后，browser_status / browser_snapshot / browser_selected_element 均返回该区块
+    const inspected = await manager.inspectAt(600, 300, true);
+    expect(inspected?.stableSelector).toBe('div.quality-overview__body');
+
+    const statusRes = await rpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'browser_status', arguments: {} },
+    });
+    const statusJson = JSON.parse((statusRes.result as { content: { text: string }[] }).content[0]!.text);
+    expect(statusJson.selectedElement).toMatchObject({
+      selector: 'div.quality-overview__body',
+      text: '质量门禁状态 错误 新代码 1 失败 39 新代码问题',
+    });
+
+    const selectedRes = await rpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'browser_selected_element', arguments: {} },
+    });
+    const selectedJson = JSON.parse((selectedRes.result as { content: { text: string }[] }).content[0]!.text);
+    expect(selectedJson).toMatchObject({
+      selected: true,
+      selector: 'div.quality-overview__body',
+      domPath: '#app-adminsubweb > div > div:nth-of-type(3)',
+      text: '质量门禁状态 错误 新代码 1 失败 39 新代码问题',
+      outerHtml: '<div class="quality-overview__body">质量门禁状态 错误</div>',
+    });
+
+    const snapRes = await rpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_snapshot', arguments: {} },
+    });
+    const snapJson = JSON.parse((snapRes.result as { content: { text: string }[] }).content[0]!.text);
+    expect(snapJson.selectedElement?.selector).toBe('div.quality-overview__body');
+
+    // 3. browser_evaluate 支持 $0 自动绑定到当前选中元素
+    const evalRes = await rpc({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'browser_evaluate', arguments: { expression: '$0.className' } },
+    });
+    expect(lastEvalExpr).toContain('__haloSelectedElement');
+    expect(JSON.parse((evalRes.result as { content: { text: string }[] }).content[0]!.text)).toBe(
+      'quality-overview__body',
+    );
+
+    // 4. 清除选中后 browser_selected_element 返回 selected: false
+    manager.clearSelectedElement();
+    const afterClearRes = await rpc({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'browser_selected_element', arguments: {} },
+    });
+    expect(JSON.parse((afterClearRes.result as { content: { text: string }[] }).content[0]!.text).selected).toBe(
+      false,
+    );
+  });
+
+  it('buildLocalDevtoolsFrontendUrl 正确构造回环原生 DevTools 地址并拒绝非回环/非法地址，launch/stop 同步维护 state.devtoolsUrl', async () => {
+    expect(buildLocalDevtoolsFrontendUrl('ws://127.0.0.1:9222/devtools/page/ABC123')).toBe(
+      'http://127.0.0.1:9222/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/ABC123',
+    );
+    expect(buildLocalDevtoolsFrontendUrl('ws://localhost:9333/devtools/page/TARGET')).toBe(
+      'http://localhost:9333/devtools/inspector.html?ws=localhost:9333/devtools/page/TARGET',
+    );
+    expect(buildLocalDevtoolsFrontendUrl('wss://127.0.0.1:9444/devtools/page/TLS1')).toBe(
+      'https://127.0.0.1:9444/devtools/inspector.html?wss=127.0.0.1:9444/devtools/page/TLS1',
+    );
+    // 非回环主机、非法协议或缺失 target 路径一律拒绝
+    expect(buildLocalDevtoolsFrontendUrl('ws://192.168.1.20:9222/devtools/page/1')).toBeUndefined();
+    expect(buildLocalDevtoolsFrontendUrl('ws://evil.example/devtools/page/1')).toBeUndefined();
+    expect(buildLocalDevtoolsFrontendUrl('http://127.0.0.1:9222/devtools/page/1')).toBeUndefined();
+    expect(buildLocalDevtoolsFrontendUrl('ws://127.0.0.1:9222/')).toBeUndefined();
+    expect(buildLocalDevtoolsFrontendUrl('not-a-url')).toBeUndefined();
+
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'hd-browser-devtools-url-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const origConnect = CdpClient.connect.bind(CdpClient);
+    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation(async (wsUrl) => {
+      return origConnect(wsUrl, {
+        socketFactory: () => {
+          const socket = new FakeSocket();
+          const origSend = socket.send.bind(socket);
+          socket.send = (raw: string) => {
+            origSend(raw);
+            const msg = JSON.parse(raw) as { id: number };
+            queueMicrotask(() => {
+              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+            });
+          };
+          queueMicrotask(() => socket.emit('open'));
+          return socket;
+        },
+      });
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    const manager = new EmbeddedBrowserManager({
+      storageRoot: tmpRoot,
+      onStateChange: () => undefined,
+      onFrame: () => undefined,
+    });
+    cleanups.push(() => manager.dispose());
+
+    const launched = await manager.launch({ cdpUrl: 'ws://127.0.0.1:9555/devtools/page/PAGE-42' });
+    expect(launched.devtoolsUrl).toBe(
+      'http://127.0.0.1:9555/devtools/inspector.html?ws=127.0.0.1:9555/devtools/page/PAGE-42',
+    );
+
+    await manager.stop();
+    expect(manager.getState().devtoolsUrl).toBeUndefined();
   });
 });

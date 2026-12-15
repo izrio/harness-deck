@@ -31,9 +31,17 @@ import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
 import { useT } from '../../i18n.ts';
+import {
+  browserElementToAnnotation,
+  isAnnotatableBrowserUrl,
+  MAX_BROWSER_ANNOTATIONS,
+} from '../../lib/browserAnnotations.ts';
 import { cn } from '../../lib/utils.ts';
 import {
+  addBrowserAnnotation,
   getLastBrowserFrame,
+  pushLocalToast,
+  setActiveBrowserSelection,
   subscribeBrowserClipboard,
   subscribeBrowserConsoleObject,
   subscribeBrowserFrame,
@@ -51,22 +59,25 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CodeIcon,
   ColumnsIcon,
   CopyIcon,
   ExternalLinkIcon,
   InspectIcon,
+  MessageSquarePlusIcon,
   MonitorIcon,
   PlayIcon,
   PlugIcon,
+  PlusIcon,
   RefreshIcon,
   SmartphoneIcon,
   SparklesIcon,
   StopIcon,
-  TerminalIcon,
 } from '../icons.tsx';
 import {
   BrowserDevTools,
   type BrowserDevToolsDock,
+  type BrowserDevToolsMode,
   type BrowserDevToolsTab,
 } from './BrowserDevTools.tsx';
 import { ElementAnnotatePopover } from './ElementAnnotatePopover.tsx';
@@ -101,10 +112,39 @@ function frameToDataUri(frame: BrowserFrameEvent): string {
   return `data:image/${frame.format === 'png' ? 'png' : 'jpeg'};base64,${frame.data}`;
 }
 
+/** 计算元素高亮框在当前视口内的可见百分比区域，防止超高/跨屏元素溢出容器或裁掉顶部标签。 */
+function computeOverlayBox(
+  rect: BrowserDomElement['rect'],
+  viewportWidth: number,
+  viewportHeight: number,
+): {
+  readonly leftPct: number;
+  readonly topPct: number;
+  readonly widthPct: number;
+  readonly heightPct: number;
+  readonly badgeInside: boolean;
+} | undefined {
+  const vw = Math.max(1, viewportWidth);
+  const vh = Math.max(1, viewportHeight);
+  const left = Math.max(0, Math.min(vw, rect.x));
+  const top = Math.max(0, Math.min(vh, rect.y));
+  const right = Math.max(left, Math.min(vw, rect.x + rect.width));
+  const bottom = Math.max(top, Math.min(vh, rect.y + rect.height));
+  if (right - left <= 0 || bottom - top <= 0) return undefined;
+  const leftPct = (left / vw) * 100;
+  const topPct = (top / vh) * 100;
+  const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((right - left) / vw) * 100));
+  const heightPct = Math.max(0.5, Math.min(100 - topPct, ((bottom - top) / vh) * 100));
+  return { leftPct, topPct, widthPct, heightPct, badgeInside: topPct < 5 };
+}
+
 export default function BrowserView() {
   const t = useT();
   const browser = useView((s) => s.browser);
+  const clientSurface = useView((s) => s.clientSurface);
+  const activeBrowserSelection = useView((s) => s.activeBrowserSelection);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
+  const prevActiveBrowserSelectionRef = useRef(activeBrowserSelection);
 
   const [urlInput, setUrlInput] = useState(browser.url === 'about:blank' ? '' : browser.url);
   const latestFrameRef = useRef<BrowserFrameEvent | undefined>(getLastBrowserFrame());
@@ -112,14 +152,23 @@ export default function BrowserView() {
   const lastAppliedSrcRef = useRef<string>('');
   const frameDecodeSeqRef = useRef(0);
   const [devtoolsOpen, setDevtoolsOpen] = useState(false);
+  const [devtoolsMode, setDevtoolsMode] = useState<BrowserDevToolsMode>('native');
   const [devtoolsTab, setDevtoolsTab] = useState<BrowserDevToolsTab>('console');
   const [devtoolsDock, setDevtoolsDock] = useState<BrowserDevToolsDock>('bottom');
-  const [devtoolsBottomHeight, setDevtoolsBottomHeight] = useState(260);
-  const [devtoolsSideWidth, setDevtoolsSideWidth] = useState(320);
+  const [devtoolsBottomHeight, setDevtoolsBottomHeight] = useState(320);
+  const [devtoolsSideWidth, setDevtoolsSideWidth] = useState(360);
+  const [resizingDevtools, setResizingDevtools] = useState(false);
   const [inspectMode, setInspectMode] = useState(false);
+  const [annotateMode, setAnnotateMode] = useState(false);
   const [hoveredElement, setHoveredElement] = useState<BrowserDomElement | undefined>();
   const [selectedElement, setSelectedElement] = useState<BrowserDomElement | undefined>();
+  const [pickedFlashEl, setPickedFlashEl] = useState<BrowserDomElement | undefined>();
   const [highlightSelected, setHighlightSelected] = useState(true);
+  const browserRef = useRef(browser);
+  browserRef.current = browser;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [networkBodies, setNetworkBodies] = useState<Record<string, BrowserNetworkBodyEvent>>({});
   const [consoleObjects, setConsoleObjects] = useState<Record<string, BrowserConsoleObjectEvent>>({});
   const consoleObjectReqSeqRef = useRef(0);
@@ -200,13 +249,51 @@ export default function BrowserView() {
     const unsubInspect = subscribeBrowserInspect((event) => {
       if (event.mode === 'hover') {
         setHoveredElement(event.element);
-      } else {
-        setSelectedElement(event.element);
+        return;
+      }
+      const curBrowser = browserRef.current;
+      if (event.mode === 'annotate') {
         setHoveredElement(undefined);
         if (event.element) {
-          setHighlightSelected(true);
-          setDevtoolsOpen(true);
-          setDevtoolsTab('elements');
+          const annotation = browserElementToAnnotation({
+            element: event.element,
+            pageUrl: curBrowser.url,
+            pageTitle: curBrowser.title,
+            viewport: { width: curBrowser.viewportWidth, height: curBrowser.viewportHeight },
+          });
+          const res = addBrowserAnnotation(annotation, {
+            focusComposer: true,
+            switchToSessions: true,
+          });
+          if (res.limitReached) {
+            pushLocalToast('info', tRef.current('browserAnnotations.limit', MAX_BROWSER_ANNOTATIONS));
+          } else {
+            setPickedFlashEl(event.element);
+            if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+            flashTimerRef.current = setTimeout(() => {
+              flashTimerRef.current = undefined;
+              setPickedFlashEl(undefined);
+            }, 520);
+          }
+        }
+        return;
+      }
+      setSelectedElement(event.element);
+      setHoveredElement(undefined);
+      if (event.element) {
+        setHighlightSelected(true);
+        setDevtoolsOpen(true);
+        setDevtoolsMode('builtin');
+        setDevtoolsTab('elements');
+        if (!event.implicit) {
+          setActiveBrowserSelection(
+            browserElementToAnnotation({
+              element: event.element,
+              pageUrl: curBrowser.url,
+              pageTitle: curBrowser.title,
+              viewport: { width: curBrowser.viewportWidth, height: curBrowser.viewportHeight },
+            }),
+          );
         }
       }
     });
@@ -231,6 +318,10 @@ export default function BrowserView() {
         cancelAnimationFrame(wheelRafRef.current);
         wheelRafRef.current = undefined;
       }
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = undefined;
+      }
       wheelPendingRef.current = undefined;
     };
   }, [applyFrameToImg]);
@@ -239,7 +330,9 @@ export default function BrowserView() {
   useEffect(() => {
     if (browser.status !== 'running') {
       setInspectMode(false);
+      setAnnotateMode(false);
       setHoveredElement(undefined);
+      setPickedFlashEl(undefined);
       setConsoleObjects({});
       requestedConsoleObjectsRef.current.clear();
       if (browser.status === 'stopped' || browser.status === 'error') {
@@ -257,20 +350,50 @@ export default function BrowserView() {
     }
   }, [browser.consoleLogs.length]);
 
-  // 切换到 Elements 标签（非拾取态）且尚无选中元素时自动拉取 body DOM 树，对标 Chrome DevTools 打开即见 DOM 树
+  const isLoopbackClient =
+    typeof window === 'undefined' ||
+    window.location.hostname === '' ||
+    window.location.hostname === '127.0.0.1' ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '::1';
+  const nativeDevtoolsSupported = clientSurface !== 'mobile-web' || isLoopbackClient;
+  const showingNativeDevtools =
+    Boolean(browser.devtoolsUrl) && nativeDevtoolsSupported && browser.status === 'running' && devtoolsMode === 'native';
+
+  // 切换到内置 Elements 标签（非拾取态）且尚无选中元素时自动拉取 body DOM 树
   useEffect(() => {
     if (
       browser.status === 'running' &&
       !browser.loading &&
       !remoteReadOnly &&
       devtoolsOpen &&
+      !showingNativeDevtools &&
       devtoolsTab === 'elements' &&
       !inspectMode &&
+      !annotateMode &&
       !selectedElement
     ) {
-      postToHost({ type: 'browserSelectElement', payload: { selector: 'body' } });
+      postToHost({ type: 'browserSelectElement', payload: { selector: 'body', implicit: true } });
     }
-  }, [browser.status, browser.loading, remoteReadOnly, devtoolsOpen, devtoolsTab, inspectMode, selectedElement]);
+  }, [
+    browser.status,
+    browser.loading,
+    remoteReadOnly,
+    devtoolsOpen,
+    showingNativeDevtools,
+    devtoolsTab,
+    inspectMode,
+    annotateMode,
+    selectedElement,
+  ]);
+
+  // 用户在输入框主动清除当前浏览器选中区块芯片时，同步收起视口高亮
+  useEffect(() => {
+    if (prevActiveBrowserSelectionRef.current !== undefined && activeBrowserSelection === undefined) {
+      setHighlightSelected(false);
+    }
+    prevActiveBrowserSelectionRef.current = activeBrowserSelection;
+  }, [activeBrowserSelection]);
 
   // 浏览器停止或异常退出时清空旧元素快照
   useEffect(() => {
@@ -286,25 +409,30 @@ export default function BrowserView() {
     postToHost({ type: 'browserGetConsoleObject', payload: { requestId, objectId } });
   };
 
-  // 拾取模式下按 Escape 立即退出拾取
+  const pickingMode = inspectMode || annotateMode;
+
+  // 拾取或标注模式下按 Escape 立即退出
   useEffect(() => {
-    if (!inspectMode) return;
+    if (!pickingMode) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
         setInspectMode(false);
+        setAnnotateMode(false);
         setHoveredElement(undefined);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inspectMode]);
+  }, [pickingMode]);
 
   const toggleInspectMode = () => {
     if (remoteReadOnly || browser.status !== 'running') return;
+    setAnnotateMode(false);
     setInspectMode((prev) => {
       const next = !prev;
       if (next) {
         setDevtoolsOpen(true);
+        setDevtoolsMode('builtin');
         setDevtoolsTab('elements');
       } else {
         setHoveredElement(undefined);
@@ -313,9 +441,42 @@ export default function BrowserView() {
     });
   };
 
+  const canAnnotate =
+    !remoteReadOnly && browser.status === 'running' && isAnnotatableBrowserUrl(browser.url);
+
+  const toggleAnnotateMode = () => {
+    if (!canAnnotate && !annotateMode) return;
+    setInspectMode(false);
+    setAnnotateMode((prev) => {
+      const next = !prev;
+      if (!next) {
+        setHoveredElement(undefined);
+      }
+      return next;
+    });
+  };
+
+  const pinSelectedElementToComposer = () => {
+    if (!selectedElement || remoteReadOnly) return;
+    const annotation = browserElementToAnnotation({
+      element: selectedElement,
+      pageUrl: browser.url,
+      pageTitle: browser.title,
+      viewport: { width: browser.viewportWidth, height: browser.viewportHeight },
+    });
+    const res = addBrowserAnnotation(annotation, {
+      focusComposer: true,
+      switchToSessions: true,
+    });
+    if (res.limitReached) {
+      pushLocalToast('info', t('browserAnnotations.limit', MAX_BROWSER_ANNOTATIONS));
+    }
+  };
+
   const startDevtoolsResize = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    setResizingDevtools(true);
     const startX = event.clientX;
     const startY = event.clientY;
     const isSide = devtoolsDock === 'left' || devtoolsDock === 'right';
@@ -338,6 +499,7 @@ export default function BrowserView() {
       }
     };
     const onUp = () => {
+      setResizingDevtools(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
@@ -469,7 +631,7 @@ export default function BrowserView() {
     const coords = mapPointerCoords(event.clientX, event.clientY);
     if (!coords) return;
     const now = Date.now();
-    if (inspectMode) {
+    if (pickingMode) {
       if (now - lastInspectSentRef.current < 55) return;
       lastInspectSentRef.current = now;
       postToHost({
@@ -504,6 +666,13 @@ export default function BrowserView() {
     event.preventDefault();
     const coords = mapPointerCoords(event.clientX, event.clientY);
     if (!coords) return;
+    if (annotateMode) {
+      postToHost({
+        type: 'browserInspectAt',
+        payload: { x: coords.x, y: coords.y, select: true, intent: 'annotate' },
+      });
+      return;
+    }
     if (inspectMode) {
       setInspectMode(false);
       setHoveredElement(undefined);
@@ -529,7 +698,7 @@ export default function BrowserView() {
   };
 
   const handleMouseUp = (event: MouseEvent<HTMLImageElement>) => {
-    if (remoteReadOnly || browser.status !== 'running' || inspectMode) return;
+    if (remoteReadOnly || browser.status !== 'running' || pickingMode) return;
     if (event.button === 2) return;
     event.preventDefault();
     const coords = mapPointerCoords(event.clientX, event.clientY);
@@ -640,6 +809,14 @@ export default function BrowserView() {
     if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta') return;
     const isAccel = (event.ctrlKey || event.metaKey) && !event.altKey;
     const lowerKey = event.key.toLowerCase();
+    if (
+      event.key === 'F12' ||
+      (lowerKey === 'i' && ((event.metaKey && event.altKey) || (event.ctrlKey && event.shiftKey)))
+    ) {
+      event.preventDefault();
+      setDevtoolsOpen((v) => !v);
+      return;
+    }
     if (isAccel && !event.shiftKey) {
       if (lowerKey === 'c') {
         event.preventDefault();
@@ -963,6 +1140,30 @@ export default function BrowserView() {
             type="button"
             variant="ghost"
             size="icon-xs"
+            data-testid="browser-annotate-btn"
+            aria-label={annotateMode ? t('wb.browser.annotateExit') : t('wb.browser.annotateMode')}
+            title={
+              annotateMode
+                ? t('wb.browser.annotateExit')
+                : canAnnotate
+                  ? t('wb.browser.annotateModeHint')
+                  : t('wb.browser.annotateModeDisabled')
+            }
+            aria-pressed={annotateMode}
+            disabled={!canAnnotate && !annotateMode}
+            onClick={toggleAnnotateMode}
+            className={cn(
+              'text-ink-2 hover:bg-hover hover:text-ink',
+              annotateMode && 'bg-accent-tint text-accent-ink hover:bg-accent-tint',
+            )}
+          >
+            <MessageSquarePlusIcon className="size-3.5" />
+          </Button>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
             data-testid="browser-inspect-btn"
             aria-label={t('wb.browser.inspect')}
             title={t('wb.browser.inspect')}
@@ -988,10 +1189,10 @@ export default function BrowserView() {
             onClick={() => setDevtoolsOpen((v) => !v)}
             className={cn(
               'relative text-ink-2 hover:bg-hover hover:text-ink',
-              devtoolsOpen && 'bg-hover text-ink',
+              devtoolsOpen && 'bg-accent-tint text-accent-ink hover:bg-accent-tint',
             )}
           >
-            <TerminalIcon className="size-3.5" />
+            <CodeIcon className="size-3.5" />
             {errorCount > 0 ? (
               <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-red" aria-hidden="true" />
             ) : null}
@@ -1052,6 +1253,32 @@ export default function BrowserView() {
         </div>
       ) : null}
 
+      {/* 标注引用模式提示条（参考 Kettu：点选页面区块直接加入当前对话输入框） */}
+      {isRunning && annotateMode ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-brand/25 bg-accent-tint/55 px-2.5 py-1 text-caption text-accent-ink"
+          data-testid="browser-annotate-banner"
+        >
+          <span className="flex min-w-0 items-center gap-1.5 truncate">
+            <MessageSquarePlusIcon className="size-3 shrink-0" />
+            <span className="truncate">{t('wb.browser.annotateActiveHint')}</span>
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid="browser-annotate-done-btn"
+            onClick={() => {
+              setAnnotateMode(false);
+              setHoveredElement(undefined);
+            }}
+            className="shrink-0 text-accent-ink hover:bg-accent/15 hover:text-accent-ink"
+          >
+            <span>{t('wb.browser.annotateDone')}</span>
+          </Button>
+        </div>
+      ) : null}
+
       {/* AI 操作实时反馈条 */}
       {isRunning && browser.lastAiAction ? (
         <div
@@ -1070,11 +1297,17 @@ export default function BrowserView() {
 
       {/* 主内容区：浏览器视口 + 可停靠在左/底/右的开发者工具（Elements / Console / Network） */}
       {(() => {
-        const activeOverlayEl = inspectMode
+        const activeOverlayEl = pickingMode
           ? hoveredElement
           : devtoolsOpen && devtoolsTab === 'elements'
             ? (hoveredElement ?? (highlightSelected ? selectedElement : undefined))
             : undefined;
+        const overlayBox = activeOverlayEl
+          ? computeOverlayBox(activeOverlayEl.rect, browser.viewportWidth, browser.viewportHeight)
+          : undefined;
+        const flashBox = pickedFlashEl
+          ? computeOverlayBox(pickedFlashEl.rect, browser.viewportWidth, browser.viewportHeight)
+          : undefined;
         const isSideDock = devtoolsDock === 'left' || devtoolsDock === 'right';
         const devtoolsNode = devtoolsOpen ? (
           <BrowserDevTools
@@ -1082,6 +1315,14 @@ export default function BrowserView() {
             onTabChange={setDevtoolsTab}
             dock={devtoolsDock}
             onDockChange={setDevtoolsDock}
+            mode={devtoolsMode}
+            onModeChange={setDevtoolsMode}
+            {...(browser.devtoolsUrl ? { devtoolsUrl: browser.devtoolsUrl } : {})}
+            nativeSupported={nativeDevtoolsSupported}
+            resizing={resizingDevtools}
+            {...(browser.devtoolsUrl
+              ? { onPopOut: () => postToHost({ type: 'openExternal', payload: { url: browser.devtoolsUrl! } }) }
+              : {})}
             onClose={() => {
               setDevtoolsOpen(false);
               setInspectMode(false);
@@ -1094,6 +1335,8 @@ export default function BrowserView() {
             onToggleInspect={toggleInspectMode}
             selectedElement={selectedElement}
             pageUrl={browser.url}
+            pageTitle={browser.title}
+            viewport={{ width: browser.viewportWidth, height: browser.viewportHeight }}
             highlightVisible={highlightSelected}
             onToggleHighlight={() => setHighlightSelected((v) => !v)}
             consoleLogs={browser.consoleLogs}
@@ -1119,6 +1362,7 @@ export default function BrowserView() {
         ) : null;
 
         const viewportNode = (
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <div
             ref={viewportBoxRef}
             tabIndex={isRunning ? 0 : -1}
@@ -1142,7 +1386,7 @@ export default function BrowserView() {
                         draggable={false}
                         onMouseMove={handleMouseMove}
                         onMouseLeave={() => {
-                          if (inspectMode) setHoveredElement(undefined);
+                          if (pickingMode) setHoveredElement(undefined);
                         }}
                         onMouseDown={handleMouseDown}
                         onMouseUp={handleMouseUp}
@@ -1156,45 +1400,46 @@ export default function BrowserView() {
                         }}
                         className={cn(
                           'block h-auto w-auto select-none bg-surface shadow-card',
-                          inspectMode && 'cursor-crosshair',
+                          pickingMode && 'cursor-crosshair',
                         )}
                       />
-                      {activeOverlayEl && activeOverlayEl.rect.width > 0 && activeOverlayEl.rect.height > 0 ? (
+                      {activeOverlayEl && overlayBox ? (
                         <div
                           aria-hidden="true"
                           data-testid="browser-dom-highlight"
                           style={{
-                            left: `${Math.max(0, Math.min(100, (activeOverlayEl.rect.x / Math.max(1, browser.viewportWidth)) * 100))}%`,
-                            top: `${Math.max(0, Math.min(100, (activeOverlayEl.rect.y / Math.max(1, browser.viewportHeight)) * 100))}%`,
-                            width: `${Math.max(0.5, Math.min(100, (activeOverlayEl.rect.width / Math.max(1, browser.viewportWidth)) * 100))}%`,
-                            height: `${Math.max(0.5, Math.min(100, (activeOverlayEl.rect.height / Math.max(1, browser.viewportHeight)) * 100))}%`,
+                            left: `${overlayBox.leftPct}%`,
+                            top: `${overlayBox.topPct}%`,
+                            width: `${overlayBox.widthPct}%`,
+                            height: `${overlayBox.heightPct}%`,
                           }}
-                          className="pointer-events-none absolute border border-brand bg-brand/15 shadow-[inset_0_0_0_1px_rgb(255_255_255/25%)]"
+                          className="pointer-events-none absolute rounded-[3px] border-2 border-brand bg-brand/12 shadow-[0_0_0_1px_rgb(255_255_255/55%)]"
                         >
-                          <span className="absolute -top-5 left-0 max-w-64 truncate rounded bg-brand px-1.5 py-0.5 font-mono text-micro leading-none font-medium text-brand-foreground shadow-xs">
-                            {activeOverlayEl.label} · {activeOverlayEl.rect.width}×{activeOverlayEl.rect.height}
+                          <span
+                            className={cn(
+                              'absolute left-0 inline-flex max-w-72 items-center gap-1.5 truncate rounded bg-ink px-1.5 py-0.5 font-mono text-micro leading-snug font-medium text-canvas shadow-card',
+                              overlayBox.badgeInside ? 'top-1 left-1' : '-top-6',
+                            )}
+                          >
+                            <span className="truncate">{activeOverlayEl.stableSelector || activeOverlayEl.label}</span>
+                            <span className="shrink-0 font-normal opacity-75 tabular-nums">
+                              {activeOverlayEl.rect.width} × {activeOverlayEl.rect.height}
+                            </span>
                           </span>
                         </div>
                       ) : null}
-                      {selectedElement && !inspectMode && !remoteReadOnly ? (
-                        <div className="absolute right-2 bottom-2 z-10">
-                          <ElementAnnotatePopover
-                            element={selectedElement}
-                            pageUrl={browser.url}
-                            running={isRunning}
-                            trigger={
-                              <Button
-                                type="button"
-                                size="xs"
-                                variant="secondary"
-                                data-testid="browser-viewport-annotate-btn"
-                                className="border border-line/80 bg-surface/90 shadow-xs backdrop-blur-md"
-                              >
-                                <span className="max-w-44 truncate">{t('wb.browser.annotateElement')}</span>
-                              </Button>
-                            }
-                          />
-                        </div>
+                      {pickedFlashEl && flashBox ? (
+                        <div
+                          aria-hidden="true"
+                          data-testid="browser-annotate-flash"
+                          style={{
+                            left: `${flashBox.leftPct}%`,
+                            top: `${flashBox.topPct}%`,
+                            width: `${flashBox.widthPct}%`,
+                            height: `${flashBox.heightPct}%`,
+                          }}
+                          className="pointer-events-none absolute rounded-sm border-2 border-accent bg-accent/20 shadow-[0_0_0_1px_rgb(255_255_255/55%)]"
+                        />
                       ) : null}
                       {pulseVisible && browser.lastAiAction?.x !== undefined && browser.lastAiAction?.y !== undefined ? (
                         <span
@@ -1232,6 +1477,21 @@ export default function BrowserView() {
                     </ContextMenuItem>
                     <ContextMenuSeparator />
                     <ContextMenuItem
+                      disabled={remoteReadOnly || !isRunning || !canAnnotate}
+                      onSelect={() => {
+                        const coords = contextCoordsRef.current ?? {
+                          x: Math.round(browser.viewportWidth / 2),
+                          y: Math.round(browser.viewportHeight / 2),
+                        };
+                        postToHost({
+                          type: 'browserInspectAt',
+                          payload: { x: coords.x, y: coords.y, select: true, intent: 'annotate' },
+                        });
+                      }}
+                    >
+                      {t('wb.browser.ctx.annotate')}
+                    </ContextMenuItem>
+                    <ContextMenuItem
                       disabled={remoteReadOnly || !isRunning}
                       onSelect={() => {
                         const coords = contextCoordsRef.current ?? {
@@ -1239,6 +1499,7 @@ export default function BrowserView() {
                           y: Math.round(browser.viewportHeight / 2),
                         };
                         setInspectMode(false);
+                        setAnnotateMode(false);
                         postToHost({ type: 'browserInspectAt', payload: { x: coords.x, y: coords.y, select: true } });
                       }}
                     >
@@ -1322,6 +1583,40 @@ export default function BrowserView() {
                 ) : null}
               </div>
             )}
+          </div>
+          {isRunning && hasFrame && selectedElement && !pickingMode && !remoteReadOnly ? (
+            <div className="absolute right-2 bottom-2 z-10 flex items-center gap-1">
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                data-testid="browser-viewport-pin-btn"
+                onClick={pinSelectedElementToComposer}
+                className="border border-line/80 bg-surface/90 shadow-xs backdrop-blur-md"
+              >
+                <PlusIcon className="size-3" />
+                <span className="max-w-36 truncate">{t('wb.browser.referenceElement')}</span>
+              </Button>
+              <ElementAnnotatePopover
+                element={selectedElement}
+                pageUrl={browser.url}
+                pageTitle={browser.title}
+                viewport={{ width: browser.viewportWidth, height: browser.viewportHeight }}
+                running={isRunning}
+                trigger={
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    data-testid="browser-viewport-annotate-btn"
+                    className="border border-line/80 bg-surface/90 shadow-xs backdrop-blur-md"
+                  >
+                    <span className="max-w-44 truncate">{t('wb.browser.annotateElement')}</span>
+                  </Button>
+                }
+              />
+            </div>
+          ) : null}
           </div>
         );
 

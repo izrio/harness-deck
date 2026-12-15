@@ -458,6 +458,7 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
       x: z.number().min(0).max(10_000),
       y: z.number().min(0).max(10_000),
       select: z.boolean().optional(),
+      intent: z.enum(['inspect', 'annotate']).optional(),
     }),
   }),
   z.object({
@@ -465,7 +466,12 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
     payload: z.object({
       selector: z.string().min(1).max(2_048),
       scrollIntoView: z.boolean().optional(),
+      implicit: z.boolean().optional(),
     }),
+  }),
+  z.object({
+    type: z.literal('browserClearSelection'),
+    payload: z.object({}),
   }),
   z.object({
     type: z.literal('browserEditElementStyle'),
@@ -1799,8 +1805,9 @@ export type HostToWebview =
   | {
       readonly type: 'browserInspectResult';
       readonly payload: {
-        readonly mode: 'hover' | 'select';
+        readonly mode: 'hover' | 'select' | 'annotate';
         readonly element?: BrowserDomElement;
+        readonly implicit?: boolean;
       };
     }
   | {

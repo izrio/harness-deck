@@ -12,6 +12,7 @@ import {
   importE2eeRawKey,
   isE2eeEnvelope,
   type BackendView,
+  type BrowserElementAnnotation,
   type E2eeCryptoKey,
   type HostToWebview,
   type WebviewToHost,
@@ -72,6 +73,8 @@ export interface PersistedState {
   readonly rightPanelTab?: 'files' | 'git' | 'terminal' | 'browser';
   /** 右侧面板桌面端拖动设定的宽度（px）。 */
   readonly rightPanelWidth?: number;
+  /** 按标签页 key 缓存的内置浏览器页面元素引用芯片列表。 */
+  readonly browserAnnotationsByTab?: Readonly<Record<string, readonly BrowserElementAnnotation[]>>;
   /** 上次选中的智能体，用于在冷启动收到 Host 快照前立即显示正确的智能体名称而不回退到 DeepSeek。 */
   readonly activeBackend?: { readonly id: string; readonly name: string; readonly kind?: BackendView['kind'] };
 }

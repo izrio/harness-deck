@@ -782,22 +782,24 @@ function extractReplayUserInput(content: unknown): { readonly text: string; read
 
 function extractTodoArray(raw: unknown): Todo[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  return (raw as Record<string, unknown>[]).map((e) => ({
-    content:
-      typeof e?.content === 'string'
-        ? e.content
-        : typeof e?.subject === 'string'
-          ? e.subject
-          : typeof e?.title === 'string'
-            ? e.title
-            : '',
-    status:
-      e?.status === 'completed' || e?.status === 'done'
-        ? 'completed'
-        : e?.status === 'in_progress' || e?.status === 'running'
-          ? 'in_progress'
-          : 'pending',
-  }));
+  return (raw as Record<string, unknown>[])
+    .filter((e) => e?.status !== 'cancelled' && e?.status !== 'canceled')
+    .map((e) => ({
+      content:
+        typeof e?.content === 'string'
+          ? e.content
+          : typeof e?.subject === 'string'
+            ? e.subject
+            : typeof e?.title === 'string'
+              ? e.title
+              : '',
+      status:
+        e?.status === 'completed' || e?.status === 'done'
+          ? 'completed'
+          : e?.status === 'in_progress' || e?.status === 'running'
+            ? 'in_progress'
+            : 'pending',
+    }));
 }
 
 function extractTodosFromTool(call: ClaudeToolState): Todo[] | undefined {

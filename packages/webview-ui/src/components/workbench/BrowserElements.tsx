@@ -266,6 +266,8 @@ function formatAttrValue(val: string): string {
 export interface BrowserElementsProps {
   readonly element?: BrowserDomElement;
   readonly pageUrl?: string;
+  readonly pageTitle?: string;
+  readonly viewport?: { readonly width: number; readonly height: number };
   readonly dock: BrowserDevToolsDock;
   readonly running: boolean;
   readonly readOnly: boolean;
@@ -278,6 +280,8 @@ export interface BrowserElementsProps {
 export function BrowserElements({
   element,
   pageUrl,
+  pageTitle,
+  viewport,
   dock,
   running,
   readOnly,
@@ -687,6 +691,8 @@ export function BrowserElements({
               <ElementAnnotatePopover
                 element={element}
                 pageUrl={pageUrl}
+                pageTitle={pageTitle}
+                viewport={viewport}
                 running={running}
                 disabled={readOnly}
               />

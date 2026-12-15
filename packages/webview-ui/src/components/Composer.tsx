@@ -5,13 +5,27 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { CommandView, PromptImage } from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
-import { useView } from '../store.ts';
+import {
+  addBrowserAnnotation,
+  clearActiveBrowserSelection,
+  clearBrowserAnnotations,
+  hydrateBrowserAnnotations,
+  removeBrowserAnnotation,
+  toggleActiveBrowserSelectionExcluded,
+  useView,
+} from '../store.ts';
+import {
+  browserAnnotationKey,
+  dedupeBrowserAnnotations,
+  formatBrowserAnnotationsPrompt,
+} from '../lib/browserAnnotations.ts';
 import { extractImageFiles, extractPastedImages, preparePromptImages } from '../lib/imageInput.ts';
 import { ImageThumb } from './Images.tsx';
 import { collectSkillNames, extractFileTrigger, formatFileMention, splitMentions, type ActiveAtToken } from '../mentions.ts';
 import { loadState, MAX_PERSISTED_DRAFT_CHARS, postToHost, saveState } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
 import { AttachMenuButton } from './AttachMenuButton.tsx';
+import { BrowserAnnotationChips } from './BrowserAnnotationChips.tsx';
 import { Completion, type CompletionItem } from './Completion.tsx';
 import { ContextChips } from './ContextChips.tsx';
 import { ContextRing } from './ContextRing.tsx';
@@ -154,6 +168,25 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     return [...backendCommands, ...custom];
   }, [backendCommands, chatCommands]);
   const tabKey = useView((s) => s.tabs.active);
+  const browserAnnotationsByTab = useView((s) => s.browserAnnotationsByTab);
+  const activeBrowserSelection = useView((s) => s.activeBrowserSelection);
+  const activeBrowserSelectionExcludedKey = useView((s) => s.activeBrowserSelectionExcludedKey);
+  const draftAnnotationKey = tabKey || '__default__';
+  const pinnedBrowserAnnotations = browserAnnotationsByTab[draftAnnotationKey] ?? [];
+  const activeBrowserIncluded =
+    activeBrowserSelection !== undefined &&
+    activeBrowserSelectionExcludedKey !== browserAnnotationKey(activeBrowserSelection);
+  const effectiveBrowserAnnotations = useMemo(
+    () =>
+      dedupeBrowserAnnotations([
+        ...pinnedBrowserAnnotations,
+        ...(activeBrowserIncluded && activeBrowserSelection ? [activeBrowserSelection] : []),
+      ]),
+    [pinnedBrowserAnnotations, activeBrowserIncluded, activeBrowserSelection],
+  );
+  useEffect(() => {
+    hydrateBrowserAnnotations();
+  }, []);
   const [images, setImages] = useState<PromptImage[]>([]);
   const imageStash = useRef(new Map<string, PromptImage[]>());
   const [pastedTexts, setPastedTexts] = useState<PastedTextAttachment[]>([]);
@@ -473,18 +506,23 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
   const readOnly = session.subagentOf !== undefined || remoteReadOnly;
   const hasText = text.length > 0 && /\S/u.test(text);
-  const canSend = connected && !readOnly && (hasText || pastedTexts.length > 0 || images.length > 0);
+  const canSend =
+    connected &&
+    !readOnly &&
+    (hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0);
   const send = () => {
     if (!canSend) return;
     const trimmed = hasText ? text.trim() : '';
     const outgoingParts = [...pastedTexts.map((p) => p.text), ...(trimmed ? [trimmed] : [])];
-    const outgoingText = outgoingParts.join('\n\n');
+    const baseText = outgoingParts.join('\n\n');
+    const outgoingText = formatBrowserAnnotationsPrompt(baseText, effectiveBrowserAnnotations);
     postToHost({ type: 'sendMessage', payload: { text: outgoingText, includeActive, ...(images.length ? { images } : {}) } });
     setText('');
     setPastedTexts([]);
     setCaret(0);
     setImages([]);
     setToggledKey(undefined);
+    clearBrowserAnnotations(draftAnnotationKey);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -521,7 +559,8 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
 
   const syncCaret = () => setCaret(ref.current?.selectionStart ?? 0);
   const showStop = session.running && !readOnly;
-  const showSend = !showStop || hasText || pastedTexts.length > 0 || images.length > 0;
+  const showSend =
+    !showStop || hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0;
 
   const isMobileRemote = useView((s) => s.clientSurface === 'mobile-web');
 
@@ -584,6 +623,15 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           data-testid="composer-resize"
         />
         <ContextChips active={active} included={includeActive} onToggle={() => active && setToggledKey(toggledKey === active.key ? undefined : active.key)} pinned={context.pinned} />
+        <BrowserAnnotationChips
+          pinned={pinnedBrowserAnnotations}
+          {...(activeBrowserSelection ? { active: activeBrowserSelection } : {})}
+          activeIncluded={activeBrowserIncluded}
+          onRemovePinned={(id) => removeBrowserAnnotation(id, draftAnnotationKey)}
+          onToggleActive={toggleActiveBrowserSelectionExcluded}
+          onPinActive={(annotation) => addBrowserAnnotation(annotation, { tabKey: draftAnnotationKey })}
+          onClearActive={() => clearActiveBrowserSelection(true)}
+        />
         {pastedTexts.length ? (
           <div className="composer__pasted flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="composer-pasted-texts">
             {pastedTexts.map((item) => {

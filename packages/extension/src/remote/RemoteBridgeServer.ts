@@ -186,6 +186,7 @@ function renderMobileHtml(hostKind: HostIdeKind, locale: 'zh' | 'en'): string {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
+    "frame-src 'self' http://127.0.0.1:* http://localhost:*",
     "connect-src 'self' ws: wss: http: https:",
     "worker-src 'self'",
     "manifest-src 'self'",

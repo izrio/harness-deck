@@ -126,12 +126,27 @@ export interface BrowserSnapshotElement {
   readonly height: number;
 }
 
+export interface BrowserSelectedElementSummary {
+  readonly label: string;
+  readonly tag: string;
+  readonly id?: string;
+  readonly selector: string;
+  readonly domPath?: string;
+  readonly role?: string;
+  readonly accessibleName?: string;
+  readonly text?: string;
+  readonly attributes?: BrowserDomElement['safeAttributes'];
+  readonly frameUrl?: string;
+  readonly rect: BrowserDomElement['rect'];
+}
+
 export interface BrowserPageSnapshot {
   readonly url: string;
   readonly title: string;
   readonly viewport: { readonly width: number; readonly height: number };
   readonly text: string;
   readonly elements: readonly BrowserSnapshotElement[];
+  readonly selectedElement?: BrowserSelectedElementSummary;
 }
 
 const KEY_CODE_MAP: Readonly<Record<string, { readonly keyCode: number; readonly code: string; readonly text?: string }>> = {
@@ -150,6 +165,26 @@ const KEY_CODE_MAP: Readonly<Record<string, { readonly keyCode: number; readonly
   PageDown: { keyCode: 34, code: 'PageDown' },
   ' ': { keyCode: 32, code: 'Space', text: ' ' },
 };
+
+/** 从本地回环 CDP Page WebSocket 地址推导离线可用的原生 Chromium DevTools 前端地址。 */
+export function buildLocalDevtoolsFrontendUrl(pageWsUrl: string): string | undefined {
+  const trimmed = pageWsUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return undefined;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+      return undefined;
+    }
+    if (!parsed.pathname || parsed.pathname === '/') return undefined;
+    const httpProto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+    const wsParamKey = parsed.protocol === 'wss:' ? 'wss' : 'ws';
+    return `${httpProto}//${parsed.host}/devtools/inspector.html?${wsParamKey}=${parsed.host}${parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
 
 /** 规范化用户或 AI 输入的网址；禁止危险协议（javascript:/file:/chrome: 等）。 */
 export function normalizeBrowserUrl(raw: string): string {
@@ -701,6 +736,7 @@ export class Utf8LineChunkDecoder {
  */
 export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
   readyState = 0; // CONNECTING
+  resolvedWsUrl?: string;
   private readonly proc: ChildProcess;
   private readonly lineDecoder = new Utf8LineChunkDecoder();
   private stderrBuf = '';
@@ -733,8 +769,11 @@ export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
         if (!line) continue;
         if (this.readyState === 0) {
           try {
-            const parsed = JSON.parse(line) as { __halo_ready?: boolean };
+            const parsed = JSON.parse(line) as { __halo_ready?: boolean; wsUrl?: unknown };
             if (parsed.__halo_ready) {
+              if (typeof parsed.wsUrl === 'string' && parsed.wsUrl.trim()) {
+                this.resolvedWsUrl = parsed.wsUrl.trim();
+              }
               this.readyState = 1; // OPEN
               this.emit('open');
               continue;
@@ -944,6 +983,7 @@ export class EmbeddedBrowserManager {
   private aiEnabled: boolean;
   private mcpUrl?: string;
   private cdpUrl?: string;
+  private devtoolsUrl?: string;
   private executablePath?: string;
   private detectedExecutable?: string;
   private lastAiAction?: BrowserAiActionView;
@@ -952,6 +992,8 @@ export class EmbeddedBrowserManager {
   private consoleGroupStack: number[] = [];
   private preserveConsoleLog = false;
   private lastSelectedSelector?: string;
+  private lastSelectedElement?: BrowserDomElement;
+  private lastSelectedUrl?: string;
   private styleSheetUrls = new Map<string, string>();
   private domCssEnabled = false;
   private domDocumentReady = false;
@@ -1013,6 +1055,7 @@ export class EmbeddedBrowserManager {
       aiEnabled: this.aiEnabled,
       ...(this.mcpUrl ? { mcpUrl: this.mcpUrl } : {}),
       ...(this.cdpUrl ? { cdpUrl: this.cdpUrl } : {}),
+      ...(this.devtoolsUrl ? { devtoolsUrl: this.devtoolsUrl } : {}),
       ...(this.executablePath ? { executablePath: this.executablePath } : {}),
       ...(this.detectedExecutable ? { detectedExecutable: this.detectedExecutable } : {}),
       ...(this.lastAiAction ? { lastAiAction: this.lastAiAction } : {}),
@@ -1186,19 +1229,109 @@ export class EmbeddedBrowserManager {
     return matchedRules ? { ...element, matchedRules } : element;
   }
 
+  private recordSelectedElement(element: BrowserDomElement): void {
+    this.lastSelectedElement = element;
+    this.lastSelectedUrl = this.url;
+    if (element.selector) {
+      this.lastSelectedSelector = element.selector;
+    }
+  }
+
+  clearSelectedElement(): void {
+    this.lastSelectedElement = undefined;
+    this.lastSelectedSelector = undefined;
+    this.lastSelectedUrl = undefined;
+    if (this.client?.connected) {
+      void this.client
+        .send(
+          'Runtime.evaluate',
+          {
+            expression: 'try { delete globalThis.__haloSelectedElement; } catch { globalThis.__haloSelectedElement = undefined; }',
+            returnByValue: true,
+            awaitPromise: false,
+          },
+          1_500,
+        )
+        .catch(() => undefined);
+    }
+  }
+
+  getSelectedElement(): BrowserDomElement | undefined {
+    return this.lastSelectedElement;
+  }
+
+  getSelectedElementSummary(): BrowserSelectedElementSummary | undefined {
+    const el = this.lastSelectedElement;
+    if (!el) return undefined;
+    const text = el.visibleText || el.textPreview;
+    const primarySelector = el.stableSelector || el.selector;
+    return {
+      label: el.label,
+      tag: el.tag,
+      ...(el.id ? { id: el.id } : {}),
+      selector: primarySelector,
+      ...(el.stableSelector && el.stableSelector !== el.selector ? { domPath: el.selector } : {}),
+      ...(el.role ? { role: el.role } : {}),
+      ...(el.accessibleName ? { accessibleName: el.accessibleName } : {}),
+      ...(text ? { text } : {}),
+      ...(el.safeAttributes ? { attributes: el.safeAttributes } : {}),
+      ...(el.frameUrl ? { frameUrl: el.frameUrl } : {}),
+      rect: el.rect,
+    };
+  }
+
+  private buildDollarZeroPrelude(selector?: string): string {
+    const fallback = selector ? `document.querySelector(${JSON.stringify(selector)})` : 'null';
+    return (
+      `var $0 = (globalThis.__haloSelectedElement && typeof globalThis.__haloSelectedElement.deref === 'function')` +
+      ` ? globalThis.__haloSelectedElement.deref() : null;\n` +
+      `if (!$0 || !$0.isConnected) $0 = ${fallback};\n`
+    );
+  }
+
   async inspectAt(x: number, y: number, includeDetail = true): Promise<BrowserDomElement | undefined> {
     const client = this.client;
     if (!client?.connected) return undefined;
     const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x)));
     const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y)));
     const pointLookupExpr = `(() => {
-      let el = document.elementFromPoint(${clampedX}, ${clampedY});
-      while (el && el.shadowRoot) {
-        const inner = el.shadowRoot.elementFromPoint(${clampedX}, ${clampedY});
-        if (!inner || inner === el) break;
-        el = inner;
+      let curDoc = document;
+      let curX = ${clampedX};
+      let curY = ${clampedY};
+      let offsetX = 0;
+      let offsetY = 0;
+      let el = curDoc.elementFromPoint(curX, curY);
+      for (let guard = 0; guard < 12 && el; guard += 1) {
+        if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+          const inner = el.shadowRoot.elementFromPoint(curX, curY);
+          if (inner && inner !== el) {
+            el = inner;
+            continue;
+          }
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            const frameDoc = el.contentDocument;
+            if (frameDoc && typeof frameDoc.elementFromPoint === 'function') {
+              const r = el.getBoundingClientRect();
+              const nextX = curX - r.left;
+              const nextY = curY - r.top;
+              const inner = frameDoc.elementFromPoint(nextX, nextY);
+              if (inner) {
+                offsetX += r.left;
+                offsetY += r.top;
+                curX = nextX;
+                curY = nextY;
+                curDoc = frameDoc;
+                el = inner;
+                continue;
+              }
+            }
+          } catch {}
+        }
+        break;
       }
-      return el;
+      return { el, offsetX, offsetY };
     })()`;
     try {
       const res = await client.send<{ result?: { value?: BrowserDomElement | null } }>(
@@ -1206,8 +1339,25 @@ export class EmbeddedBrowserManager {
         {
           expression: `(() => {
             ${DOM_INSPECT_SERIALIZER}
-            const el = ${pointLookupExpr};
-            return serializeElement(el, { includeDetail: ${includeDetail ? 'true' : 'false'} });
+            const hit = ${pointLookupExpr};
+            const el = hit && hit.el;
+            if (!el) return null;
+            if (${includeDetail ? 'true' : 'false'}) {
+              try {
+                if (typeof WeakRef === 'function') {
+                  Object.defineProperty(globalThis, '__haloSelectedElement', {
+                    value: new WeakRef(el),
+                    configurable: true,
+                    writable: true,
+                    enumerable: false,
+                  });
+                }
+              } catch {}
+            }
+            return serializeElement(el, {
+              includeDetail: ${includeDetail ? 'true' : 'false'},
+              viewportOffset: { x: hit.offsetX || 0, y: hit.offsetY || 0 },
+            });
           })()`,
           returnByValue: true,
           awaitPromise: false,
@@ -1217,16 +1367,19 @@ export class EmbeddedBrowserManager {
       const el = res.result?.value ?? undefined;
       if (!el) return undefined;
       if (!includeDetail) return el;
-      if (el.selector) {
-        this.lastSelectedSelector = el.selector;
-      }
-      return this.enrichElementWithStyles(client, el, pointLookupExpr);
+      const enriched = await this.enrichElementWithStyles(client, el, `(${pointLookupExpr}).el`);
+      this.recordSelectedElement(enriched);
+      return enriched;
     } catch {
       return undefined;
     }
   }
 
-  async selectElement(selector: string, scrollIntoView = false): Promise<BrowserDomElement | undefined> {
+  async selectElement(
+    selector: string,
+    scrollIntoView = false,
+    implicit = false,
+  ): Promise<BrowserDomElement | undefined> {
     const client = this.client;
     if (!client?.connected) return undefined;
     try {
@@ -1240,6 +1393,18 @@ export class EmbeddedBrowserManager {
             if (${scrollIntoView ? 'true' : 'false'}) {
               el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
             }
+            if (${implicit ? 'false' : 'true'}) {
+              try {
+                if (typeof WeakRef === 'function') {
+                  Object.defineProperty(globalThis, '__haloSelectedElement', {
+                    value: new WeakRef(el),
+                    configurable: true,
+                    writable: true,
+                    enumerable: false,
+                  });
+                }
+              } catch {}
+            }
             return serializeElement(el, { includeDetail: true });
           })()`,
           returnByValue: true,
@@ -1252,10 +1417,11 @@ export class EmbeddedBrowserManager {
       }
       const el = res.result?.value ?? undefined;
       if (!el) return undefined;
-      if (el.selector) {
-        this.lastSelectedSelector = el.selector;
+      const enriched = await this.enrichElementWithStyles(client, el);
+      if (!implicit) {
+        this.recordSelectedElement(enriched);
       }
-      return this.enrichElementWithStyles(client, el);
+      return enriched;
     } catch {
       return undefined;
     }
@@ -1333,10 +1499,9 @@ export class EmbeddedBrowserManager {
       const el = res.result?.value ?? undefined;
       if (!el) return undefined;
       await this.captureQuickFrame('png');
-      if (el.selector) {
-        this.lastSelectedSelector = el.selector;
-      }
-      return this.enrichElementWithStyles(client, el);
+      const enriched = await this.enrichElementWithStyles(client, el);
+      this.recordSelectedElement(enriched);
+      return enriched;
     } catch {
       return undefined;
     }
@@ -1394,7 +1559,9 @@ export class EmbeddedBrowserManager {
       const el = res.result?.value ?? undefined;
       if (!el) return undefined;
       await this.captureQuickFrame('png');
-      return this.enrichElementWithStyles(client, el);
+      const enriched = await this.enrichElementWithStyles(client, el);
+      this.recordSelectedElement(enriched);
+      return enriched;
     } catch {
       return undefined;
     }
@@ -1419,7 +1586,9 @@ export class EmbeddedBrowserManager {
       !/\b(?:return|const|let|var|if|for|while|function|class|try|throw)\b/u.test(trimmed);
     const bodyExpr = isBareObjectLiteral ? `(${trimmed})` : trimmed;
     const evalExpr =
-      usesDollarZero && selector ? `var $0 = document.querySelector(${JSON.stringify(selector)});\n${bodyExpr}` : bodyExpr;
+      usesDollarZero && (selector || this.lastSelectedElement)
+        ? `${this.buildDollarZeroPrelude(selector)}${bodyExpr}`
+        : bodyExpr;
 
     try {
       const res = await client.send<{
@@ -1708,9 +1877,10 @@ export class EmbeddedBrowserManager {
         cdpHttpOrigin = await this.spawnChromium(execPath);
       }
 
-      const client = await this.connectCdpClient(cdpHttpOrigin, launchedWslWinExe);
+      const { client, pageWsUrl } = await this.connectCdpClient(cdpHttpOrigin, launchedWslWinExe);
       this.client = client;
       this.cdpUrl = cdpHttpOrigin;
+      this.devtoolsUrl = pageWsUrl ? buildLocalDevtoolsFrontendUrl(pageWsUrl) : undefined;
 
       client.onClose(() => {
         if (this.client !== client) return;
@@ -1719,6 +1889,7 @@ export class EmbeddedBrowserManager {
           this.status = 'stopped';
           this.loading = false;
           this.cdpUrl = undefined;
+          this.devtoolsUrl = undefined;
           this.emitState();
         }
       });
@@ -1814,6 +1985,9 @@ export class EmbeddedBrowserManager {
     this.styleSheetUrls.clear();
     this.domCssEnabled = false;
     this.domDocumentReady = false;
+    this.lastSelectedElement = undefined;
+    this.lastSelectedSelector = undefined;
+    this.lastSelectedUrl = undefined;
 
     const client = this.client;
     this.client = undefined;
@@ -1843,6 +2017,7 @@ export class EmbeddedBrowserManager {
     this.status = 'stopped';
     this.loading = false;
     this.cdpUrl = undefined;
+    this.devtoolsUrl = undefined;
     this.lastFrame = undefined;
     if (emit && !this.disposed) {
       this.emitState();
@@ -2303,7 +2478,103 @@ export class EmbeddedBrowserManager {
     this.url = snap.url || this.url;
     this.title = snap.title || this.title;
     this.emitState();
-    return snap;
+    const selectedElement = this.getSelectedElementSummary();
+    return selectedElement ? { ...snap, selectedElement } : snap;
+  }
+
+  /** 读取用户在内置浏览器中当前选中/高亮的 DOM 区块详情（实时刷新页面状态，断连/移除时回退缓存）。 */
+  async aiGetSelectedElement(): Promise<Record<string, unknown>> {
+    this.recordAiAction('browser_selected_element', '读取当前选中的页面元素');
+    const cached = this.lastSelectedElement;
+    if (!cached) {
+      return {
+        selected: false,
+        url: this.url,
+        title: this.title,
+        message: 'No element is currently selected in the Halo built-in browser.',
+      };
+    }
+
+    let live: BrowserDomElement | undefined;
+    let stale = false;
+    const client = this.client;
+    if (client?.connected) {
+      try {
+        const fallbackLookup = this.lastSelectedSelector
+          ? `document.querySelector(${JSON.stringify(this.lastSelectedSelector)})`
+          : 'null';
+        const res = await client.send<{ result?: { value?: BrowserDomElement | null } }>(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              ${DOM_INSPECT_SERIALIZER}
+              let el = (globalThis.__haloSelectedElement && typeof globalThis.__haloSelectedElement.deref === 'function')
+                ? globalThis.__haloSelectedElement.deref()
+                : null;
+              if (!el || !el.isConnected) el = ${fallbackLookup};
+              if (!el || !el.isConnected) return null;
+              return serializeElement(el, { includeDetail: true });
+            })()`,
+            returnByValue: true,
+            awaitPromise: false,
+          },
+          4_000,
+        );
+        if (res.result?.value) {
+          live = await this.enrichElementWithStyles(
+            client,
+            res.result.value,
+            `(() => { const w = globalThis.__haloSelectedElement?.deref?.(); return (w && w.isConnected) ? w : ${fallbackLookup}; })()`,
+          );
+          this.recordSelectedElement(live);
+        } else {
+          stale = true;
+        }
+      } catch {
+        stale = true;
+      }
+    } else {
+      stale = true;
+    }
+
+    const target = live ?? cached;
+    const text = target.visibleText || target.textPreview;
+    const matchedRules = target.matchedRules
+      ?.filter((r) => r.origin !== 'user-agent' && r.declarations.length > 0)
+      .slice(0, 6)
+      .map((r) => ({
+        selector: r.selector,
+        ...(r.source ? { source: r.source } : {}),
+        origin: r.origin,
+        ...(r.inheritedFrom ? { inheritedFrom: r.inheritedFrom } : {}),
+        declarations: r.declarations
+          .filter((d) => !d.disabled && !d.overridden)
+          .slice(0, 12)
+          .map((d) => `${d.name}: ${d.value}${d.important ? ' !important' : ''}`),
+      }));
+
+    return {
+      selected: true,
+      ...(stale ? { stale: true } : {}),
+      url: this.lastSelectedUrl || this.url,
+      title: this.title,
+      viewport: { width: this.viewportWidth, height: this.viewportHeight },
+      label: target.label,
+      tag: target.tag,
+      ...(target.id ? { id: target.id } : {}),
+      classes: target.classes,
+      selector: target.stableSelector || target.selector,
+      ...(target.stableSelector && target.stableSelector !== target.selector ? { domPath: target.selector } : {}),
+      ...(target.role ? { role: target.role } : {}),
+      ...(target.accessibleName ? { accessibleName: target.accessibleName } : {}),
+      ...(text ? { text } : {}),
+      ...(target.safeAttributes ? { attributes: target.safeAttributes } : {}),
+      ...(target.frameUrl ? { frameUrl: target.frameUrl } : {}),
+      rect: target.rect,
+      computedStyles: target.computedStyles,
+      ...(matchedRules && matchedRules.length > 0 ? { matchedRules } : {}),
+      outerHtml: target.outerHtml,
+    };
   }
 
   async aiClick(args: {
@@ -2495,11 +2766,16 @@ export class EmbeddedBrowserManager {
     await this.ensureRunning();
     this.recordAiAction('browser_evaluate', '执行页面脚本');
     const client = this.requireClient();
+    const usesDollarZero = /(?:^|[^.\w$])\$0(?![\w$])/u.test(expression);
+    const evalExpression =
+      usesDollarZero && (this.lastSelectedSelector || this.lastSelectedElement)
+        ? `${this.buildDollarZeroPrelude(this.lastSelectedSelector)}${expression}`
+        : expression;
     const res = await client.send<{
       result?: { value?: unknown; description?: string; type?: string };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>('Runtime.evaluate', {
-      expression,
+      expression: evalExpression,
       awaitPromise: true,
       returnByValue: true,
     });
@@ -2628,6 +2904,7 @@ export class EmbeddedBrowserManager {
       '--headless=new',
       '--remote-debugging-port=0',
       '--remote-debugging-address=127.0.0.1',
+      '--remote-allow-origins=*',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-crash-reporter',
@@ -2701,11 +2978,15 @@ export class EmbeddedBrowserManager {
     return cdpOrigin;
   }
 
-  private async connectCdpClient(cdpHttpOrigin: string, preferWslBridgeFallback: boolean): Promise<CdpClient> {
+  private async connectCdpClient(
+    cdpHttpOrigin: string,
+    preferWslBridgeFallback: boolean,
+  ): Promise<{ readonly client: CdpClient; readonly pageWsUrl?: string }> {
     try {
       const pageWsUrl = await this.resolvePageTargetWsUrl(cdpHttpOrigin, preferWslBridgeFallback ? 1_500 : undefined);
       this.usingWslBridge = false;
-      return await CdpClient.connect(pageWsUrl);
+      const client = await CdpClient.connect(pageWsUrl);
+      return { client, pageWsUrl };
     } catch (directError) {
       if (!preferWslBridgeFallback) throw directError;
       const psPath = findWslPowerShell();
@@ -2713,12 +2994,16 @@ export class EmbeddedBrowserManager {
       this.options.log?.(
         `WSL2 direct CDP fetch to ${cdpHttpOrigin} failed (${directError instanceof Error ? directError.message : String(directError)}); falling back to Windows stdio CDP bridge`,
       );
+      let bridgeSocket: WslCdpBridgeSocket | undefined;
       const client = await CdpClient.connect(cdpHttpOrigin, {
         timeoutMs: 15_000,
-        socketFactory: (origin) => new WslCdpBridgeSocket(origin, psPath),
+        socketFactory: (origin) => {
+          bridgeSocket = new WslCdpBridgeSocket(origin, psPath);
+          return bridgeSocket;
+        },
       });
       this.usingWslBridge = true;
-      return client;
+      return { client, ...(bridgeSocket?.resolvedWsUrl ? { pageWsUrl: bridgeSocket.resolvedWsUrl } : {}) };
     }
   }
 
@@ -2788,6 +3073,11 @@ export class EmbeddedBrowserManager {
               .send('Runtime.releaseObjectGroup', { objectGroup: CONSOLE_OBJECT_GROUP })
               .catch(() => undefined);
           }
+        }
+        if (frame.url !== this.lastCommittedFrameUrl) {
+          this.lastSelectedElement = undefined;
+          this.lastSelectedSelector = undefined;
+          this.lastSelectedUrl = undefined;
         }
         this.lastCommittedFrameUrl = frame.url;
         this.emitState();

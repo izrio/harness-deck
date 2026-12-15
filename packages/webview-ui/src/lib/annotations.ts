@@ -21,14 +21,14 @@ export function formatBrowserElementAnnotation(input: BrowserElementAnnotationIn
     lines.push(`- Page: ${pageUrl.trim()}`);
   }
   lines.push(`- Element: \`${element.label || element.tag}\``);
-  lines.push(`- Selector: \`${element.selector}\``);
+  lines.push(`- Selector: \`${element.stableSelector || element.selector}\``);
   lines.push(
     `- Rect: ${Math.round(element.rect.width)}×${Math.round(element.rect.height)} @ (${Math.round(element.rect.x)}, ${Math.round(element.rect.y)})`,
   );
 
-  const text = element.textPreview?.trim();
+  const text = (element.visibleText || element.textPreview)?.trim();
   if (text) {
-    const clipped = text.length > 120 ? `${text.slice(0, 120)}…` : text;
+    const clipped = text.length > 240 ? `${text.slice(0, 240)}…` : text;
     lines.push(`- Text: "${clipped.replace(/"/gu, '\\"')}"`);
   }
 

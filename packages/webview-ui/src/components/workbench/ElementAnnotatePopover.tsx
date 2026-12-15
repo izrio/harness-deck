@@ -10,7 +10,7 @@ import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Textarea } from '@/components/ui/textarea';
 import { useT } from '../../i18n.ts';
-import { formatBrowserElementAnnotation } from '../../lib/annotations.ts';
+import { browserElementToAnnotation } from '../../lib/browserAnnotations.ts';
 import { injectAnnotationToComposer, subscribeBrowserElementScreenshot } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { ValuePill } from '../beautifului/index.ts';
@@ -56,6 +56,8 @@ function requestElementScreenshot(rect: BrowserDomElement['rect']): Promise<Prom
 export interface ElementAnnotatePopoverProps {
   readonly element: BrowserDomElement;
   readonly pageUrl?: string;
+  readonly pageTitle?: string;
+  readonly viewport?: { readonly width: number; readonly height: number };
   readonly running: boolean;
   readonly disabled?: boolean;
   readonly open?: boolean;
@@ -66,6 +68,8 @@ export interface ElementAnnotatePopoverProps {
 export function ElementAnnotatePopover({
   element,
   pageUrl,
+  pageTitle,
+  viewport,
   running,
   disabled,
   open: controlledOpen,
@@ -88,9 +92,14 @@ export function ElementAnnotatePopover({
     if (submitting) return;
     setSubmitting(true);
     try {
-      const text = formatBrowserElementAnnotation({ element, pageUrl, note });
+      const annotation = browserElementToAnnotation({
+        element,
+        pageUrl: pageUrl || '',
+        ...(pageTitle ? { pageTitle } : {}),
+        viewport: viewport ?? { width: 1280, height: 800 },
+      });
       const image = includeScreenshot && running ? await requestElementScreenshot(element.rect) : undefined;
-      injectAnnotationToComposer({ text, image });
+      injectAnnotationToComposer({ text: note.trim(), image, annotation });
       setNote('');
       setOpen(false);
     } finally {
@@ -122,8 +131,8 @@ export function ElementAnnotatePopover({
             <span className="text-caption font-semibold text-ink">{t('wb.browser.annotateTitle')}</span>
             <ValuePill className="max-w-40 truncate font-mono text-micro">{element.label || element.tag}</ValuePill>
           </div>
-          <p className="truncate font-mono text-micro text-ink-3" title={element.selector}>
-            {element.selector}
+          <p className="truncate font-mono text-micro text-ink-3" title={element.stableSelector || element.selector}>
+            {element.stableSelector || element.selector}
           </p>
         </div>
 

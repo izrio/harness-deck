@@ -1,5 +1,19 @@
 # 更新记录 / Changelog
 
+## 0.28.0
+
+### 中文
+
+- **内置浏览器页面元素标注与对话引用闭环**：新增页面元素标注拾取模式（`annotateMode`）、浏览器右键「引用此元素到对话」以及已选元素的自动/固定附加机制；输入框上方通过紧凑胶囊芯片（`BrowserAnnotationChips`）展示引用元素详情（定位选择器、CSS 来源、无障碍名称、可见文本与脱敏属性），发送时以防 Prompt 注入的结构化数据块随消息传给代理并在用户气泡与全底层（dsh / Claude / CodeBuddy / Codex / Pi / ZCode / ACP）会话历史中无损还原，`browser_snapshot` MCP 工具同步返回当前选中元素摘要。
+- **原生 Chromium DevTools 内嵌、独立弹窗与 Console 报错一键发给 Agent**：内置浏览器调试面板（`BrowserDevTools`）新增本机回环原生 Chromium DevTools `inspector` 嵌入，支持在原生与 Halo 内置 Elements / Console / Network 面板间一键切换、左/下/右三向停靠及桌面端独立 DevTools 窗口弹出；顶栏新增可折叠 Console 报错聚合条（去重计数与源码定位），支持一键「发给 Agent」以安全围栏代码块带入输入框。
+- **远程访问作用域简化**：`ScopeGuard` 收敛为仅限制 `read-only` 客户端，`operate` / `owner` 放行全部宿主与配置写操作（仅对 `read-only` 移动端快照剥离配对码）；移动端 `operate` 客户端支持按路径添加项目目录、移除最近项目及管理云端环境与远程存储。
+
+### English
+
+- **Built-in Browser Element Annotation & Chat Reference Flow**: Added page element annotation picking mode (`annotateMode`), context menu "Reference element in chat", and automatic/pinned attachment of selected elements; the composer displays compact reference chips (`BrowserAnnotationChips`) with selector, CSS source, accessible name, visible text, and sanitized attributes, serializes them as prompt-injection-safe structured data blocks on send, and restores them cleanly in user bubbles and across all backend session projections (dsh, Claude, CodeBuddy, Codex, Pi, ZCode, and ACP), while `browser_snapshot` MCP now exposes the currently selected element summary.
+- **Native Chromium DevTools Embedding, Detached Window & Console Error Send-to-Agent**: Enhanced `BrowserDevTools` with embedded local loopback native Chromium DevTools (`inspector.html`), one-click switching between native and Halo built-in Elements/Console/Network panels, left/bottom/right docking, and detached DevTools windows on desktop Electron; added a collapsible Console error summary bar with deduplication, source locations, and one-click "Send to Agent" injection into the composer.
+- **Simplified Remote Access Scopes**: Streamlined `ScopeGuard` so only `read-only` clients are restricted while `operate` / `owner` allow host and config write actions (stripping pairing codes only for `read-only` mobile snapshots); enabled mobile `operate` clients to add project directories by path, remove recent projects, and manage cloud environments and remote storage.
+
 ## 0.27.0
 
 ### 中文

@@ -544,6 +544,38 @@ describe('输入框上方的状态栏', () => {
     expect(screen.getByTestId('session-changes')).toBeTruthy();
   });
 
+  it('待办全部完成后自动关闭横栏并收起已展开浮层，新增未完成待办时重新出现', () => {
+    render(createElement(Composer));
+    host({ type: 'snapshot', payload: snapshot({ session: { ...running, todos, changes } }) });
+
+    // 先展开待办浮层
+    fireEvent.click(screen.getByTestId('status-strip'));
+    expect(screen.getByTestId('dock').querySelectorAll('.todo')).toHaveLength(3);
+
+    // 全部标记为 completed 后：待办横栏与浮层均自动关闭，保留文件改动行
+    const allCompleted = todos.map((todo) => ({ ...todo, status: 'completed' as const }));
+    host({ type: 'session', payload: { ...running, running: false, todos: allCompleted, changes } });
+    expect(screen.queryByTestId('status-strip')).toBeNull();
+    expect(screen.getByTestId('dock').querySelector('#dock-panel')).toBeNull();
+    expect(screen.getByTestId('session-changes')).toBeTruthy();
+
+    // 只有已完成的待办且无其他状态项时，整个 dock 隐藏
+    host({ type: 'session', payload: { ...running, running: false, todos: allCompleted } });
+    expect(screen.queryByTestId('dock')).toBeNull();
+
+    // 后续出现新的未完成待办时重新显示，且保持收起状态不意外弹出浮层
+    host({
+      type: 'session',
+      payload: {
+        ...running,
+        todos: [...allCompleted, { content: '补充回归验证', status: 'in_progress' as const }],
+      },
+    });
+    expect(screen.getByTestId('status-strip').textContent).toContain('3/4');
+    expect(screen.getByTestId('status-strip').textContent).toContain('补充回归验证');
+    expect(screen.getByTestId('dock').querySelector('#dock-panel')).toBeNull();
+  });
+
   it('输入框下方左侧提供项目与分支切换，右侧展示双圆环用量标识', () => {
     render(createElement(Composer));
     host({

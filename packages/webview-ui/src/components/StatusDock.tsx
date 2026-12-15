@@ -28,13 +28,22 @@ export function StatusDock() {
 
   const signature = changes?.files.length ? `${sessionKey}|${changes.files.length}|${changes.additions}|${changes.deletions}` : undefined;
   const shownChanges = changes && signature && dismissed !== signature ? changes : undefined;
-  const hasTodos = Boolean(todos?.length);
+  const done = todos?.filter((todo) => todo.status === 'completed').length ?? 0;
+  const allTodosCompleted = Boolean(todos?.length && done === todos.length);
+  const shownTodos = todos?.length && !allTodosCompleted ? todos : undefined;
+  const hasTodos = Boolean(shownTodos);
   const panel = open === 'todos' && hasTodos ? 'todos' : open === 'changes' && shownChanges ? 'changes' : undefined;
 
   const close = useCallback(() => {
     setOpen(undefined);
     saveState({ dockOpen: undefined });
   }, []);
+
+  useEffect(() => {
+    if (allTodosCompleted && open === 'todos') {
+      close();
+    }
+  }, [allTodosCompleted, open, close]);
 
   useEffect(() => {
     if (!panel) return;
@@ -63,8 +72,7 @@ export function StatusDock() {
     setDismissed(signature);
     saveState({ changesDismissed: signature });
   };
-  const done = todos?.filter((todo) => todo.status === 'completed').length ?? 0;
-  const current = todos?.find((todo) => todo.status === 'in_progress') ?? todos?.find((todo) => todo.status === 'pending');
+  const current = shownTodos?.find((todo) => todo.status === 'in_progress') ?? shownTodos?.find((todo) => todo.status === 'pending');
 
   return (
     <section
@@ -73,7 +81,7 @@ export function StatusDock() {
       aria-label={t('dock.label')}
       data-testid="dock"
     >
-      {panel === 'todos' && todos ? (
+      {panel === 'todos' && shownTodos ? (
         <div
           id="dock-panel"
           className="dock__panel dropdown-glass animate-pop-in absolute inset-x-0 bottom-[calc(100%+6px)] z-15 overflow-hidden rounded-xl border p-0 text-ink"
@@ -82,7 +90,7 @@ export function StatusDock() {
           <ScrollArea className="max-h-[min(40vh,260px)]">
             <div className="p-1.5">
               <TaskRows
-                items={todos}
+                items={shownTodos}
                 active={running}
                 labels={{
                   completed: t('todo.completed'),
@@ -141,7 +149,7 @@ export function StatusDock() {
 
         {hasTodos || shownChanges || dirtyFiles > 0 ? (
           <div className="dock__bar flex flex-col items-stretch divide-y divide-line">
-            {todos?.length ? (
+            {shownTodos ? (
               <div className="p-1">
                 <button
                   type="button"
@@ -165,8 +173,8 @@ export function StatusDock() {
                   ) : (
                     <span className="dock__spacer flex-1" />
                   )}
-                  <ValuePill tone={done === todos.length ? 'green' : 'neutral'} className="todo-card__count text-caption tabular-nums">
-                    {done}/{todos.length}
+                  <ValuePill tone="neutral" className="todo-card__count text-caption tabular-nums">
+                    {done}/{shownTodos.length}
                   </ValuePill>
                 </button>
               </div>

@@ -64,6 +64,8 @@ export type {
   BrowserDomChildSummary,
   BrowserDomElement,
   BrowserDomTreeNode,
+  BrowserElementAnnotation,
+  BrowserElementAttributes,
   BrowserCssDeclaration,
   BrowserCssRule,
   BrowserNetworkEntry,

@@ -116,6 +116,8 @@ function renderHtml(webview: vscode.Webview, root: vscode.Uri, locale: 'zh' | 'e
     `style-src 'nonce-${nonce}' ${webview.cspSource}`,
     `img-src ${webview.cspSource} data:`,
     `font-src ${webview.cspSource}`,
+    // 允许内嵌本机回环 Chromium 原生 DevTools（http://127.0.0.1:<port>/devtools/inspector.html）
+    'frame-src http://127.0.0.1:* http://localhost:*',
     // 入口脚本带 nonce；代码高亮的语言包按需从插件目录加载
     `script-src 'nonce-${nonce}' ${webview.cspSource}`,
   ].join('; ');

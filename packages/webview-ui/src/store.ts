@@ -5,12 +5,19 @@
 import { useSyncExternalStore } from 'react';
 import { loadState, postToHost, saveState } from './vscode.ts';
 import {
+  browserAnnotationKey,
+  canonicalBrowserUrl,
+  dedupeBrowserAnnotations,
+  MAX_BROWSER_ANNOTATIONS,
+} from './lib/browserAnnotations.ts';
+import {
   DEFAULT_SESSION_EXPIRATION_DAYS,
   type AccountsState,
   type AppearanceState,
   type BrowserConsoleProperty,
   type BrowserDomElement,
   type BrowserDomTreeNode,
+  type BrowserElementAnnotation,
   type BrowserState,
   type ClientSurface,
   type CommandView,
@@ -106,8 +113,9 @@ export interface BrowserFrameEvent {
 }
 
 export interface BrowserInspectEvent {
-  readonly mode: 'hover' | 'select';
+  readonly mode: 'hover' | 'select' | 'annotate';
   readonly element?: BrowserDomElement;
+  readonly implicit?: boolean;
 }
 
 export interface BrowserDomChildrenEvent {
@@ -273,6 +281,12 @@ export interface ViewState {
   readonly remote?: RemoteState;
   readonly terminal: TerminalState;
   readonly browser: BrowserState;
+  /** 按会话标签页 key 保存的已固定浏览器元素引用芯片（参考 Kettu）。 */
+  readonly browserAnnotationsByTab: Readonly<Record<string, readonly BrowserElementAnnotation[]>>;
+  /** 当前在内置浏览器中显式选中/高亮的区块快照（供 Composer 与 AI 自动读取）。 */
+  readonly activeBrowserSelection?: BrowserElementAnnotation;
+  /** 用户在 Composer 中主动临时排除的当前浏览器选中区块键（切换到新元素时自动恢复）。 */
+  readonly activeBrowserSelectionExcludedKey?: string;
   readonly fileSavedResult?: { readonly path: string; readonly ok: boolean; readonly error?: string; readonly n: number };
   readonly draftGeneratedResult?: {
     readonly requestId: number;
@@ -451,6 +465,7 @@ const initialState: ViewState = {
   settingsTab: 'appearance',
   terminal: { sessions: [] },
   browser: emptyBrowser,
+  browserAnnotationsByTab: {},
   images: {},
   markdownImages: {},
 };
@@ -1039,16 +1054,185 @@ export function closeSplitPane(slotIndex: number): void {
   postToHost({ type: 'setSplitTabs', payload: { tabKeys: nextLayout === 'single' ? [] : next } });
 }
 
-export function requestPrefill(text: string, mode: 'replace' | 'restore' | 'append' = 'replace'): void {
+function activeDraftTabKey(): string {
+  return state.tabs.active || '__default__';
+}
+
+function persistBrowserAnnotations(byTab: Readonly<Record<string, readonly BrowserElementAnnotation[]>>): void {
+  try {
+    saveState({ browserAnnotationsByTab: byTab });
+  } catch {
+    // 忽略测试或受限环境下的本地状态持久化失败
+  }
+}
+
+export function hydrateBrowserAnnotations(): void {
+  if (Object.keys(state.browserAnnotationsByTab).length > 0) return;
+  try {
+    const saved = loadState().browserAnnotationsByTab;
+    if (saved && typeof saved === 'object' && Object.keys(saved).length > 0) {
+      set({ browserAnnotationsByTab: saved });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function addBrowserAnnotation(
+  annotation: BrowserElementAnnotation,
+  options?: {
+    readonly tabKey?: string;
+    readonly focusComposer?: boolean;
+    readonly switchToSessions?: boolean;
+    readonly image?: PromptImage;
+  },
+): { readonly added: boolean; readonly updated: boolean; readonly limitReached: boolean } {
+  const key = options?.tabKey || activeDraftTabKey();
+  const current = state.browserAnnotationsByTab[key] ?? [];
+  const targetKey = browserAnnotationKey(annotation);
+  const existingIndex = current.findIndex((item) => browserAnnotationKey(item) === targetKey);
+  let nextList: readonly BrowserElementAnnotation[];
+  let result: { readonly added: boolean; readonly updated: boolean; readonly limitReached: boolean };
+  if (existingIndex >= 0) {
+    const copy = [...current];
+    copy[existingIndex] = { ...annotation, id: current[existingIndex]!.id };
+    nextList = copy;
+    result = { added: false, updated: true, limitReached: false };
+  } else if (current.length >= MAX_BROWSER_ANNOTATIONS) {
+    return { added: false, updated: false, limitReached: true };
+  } else {
+    nextList = [...current, annotation];
+    result = { added: true, updated: false, limitReached: false };
+  }
+  const byTab = { ...state.browserAnnotationsByTab, [key]: nextList };
+  persistBrowserAnnotations(byTab);
+  const nextImages = options?.image
+    ? {
+        ...state.images,
+        [`local:${options.image.localId}`]: `data:${options.image.mediaType};base64,${options.image.data}`,
+      }
+    : state.images;
+  set({
+    browserAnnotationsByTab: byTab,
+    ...(options?.switchToSessions
+      ? { activeModule: 'sessions', moduleExplicit: true, settingsOpen: false }
+      : {}),
+    ...(options?.image
+      ? {
+          images: nextImages,
+          pendingImages: { images: [options.image], n: state.pendingImages.n + 1 },
+        }
+      : {}),
+    ...(options?.focusComposer ? { focusRequests: state.focusRequests + 1 } : {}),
+  });
+  return result;
+}
+
+export function removeBrowserAnnotation(annotationId: string, tabKey?: string): void {
+  const key = tabKey || activeDraftTabKey();
+  const current = state.browserAnnotationsByTab[key] ?? [];
+  const next = current.filter((item) => item.id !== annotationId);
+  if (next.length === current.length) return;
+  const byTab = { ...state.browserAnnotationsByTab };
+  if (next.length > 0) byTab[key] = next;
+  else delete byTab[key];
+  persistBrowserAnnotations(byTab);
+  set({ browserAnnotationsByTab: byTab });
+}
+
+export function clearBrowserAnnotations(tabKey?: string): void {
+  const key = tabKey || activeDraftTabKey();
+  if (!(key in state.browserAnnotationsByTab)) return;
+  const byTab = { ...state.browserAnnotationsByTab };
+  delete byTab[key];
+  persistBrowserAnnotations(byTab);
+  set({ browserAnnotationsByTab: byTab });
+}
+
+export function restoreBrowserAnnotations(
+  annotations: readonly BrowserElementAnnotation[],
+  tabKey?: string,
+): void {
+  if (annotations.length === 0) return;
+  const key = tabKey || activeDraftTabKey();
+  const current = state.browserAnnotationsByTab[key] ?? [];
+  const merged = dedupeBrowserAnnotations([...annotations, ...current]);
+  const byTab = { ...state.browserAnnotationsByTab, [key]: merged };
+  persistBrowserAnnotations(byTab);
+  set({ browserAnnotationsByTab: byTab });
+}
+
+export function setActiveBrowserSelection(annotation: BrowserElementAnnotation | undefined): void {
+  const nextKey = annotation ? browserAnnotationKey(annotation) : undefined;
+  set({
+    activeBrowserSelection: annotation,
+    activeBrowserSelectionExcludedKey:
+      nextKey && state.activeBrowserSelectionExcludedKey === nextKey
+        ? state.activeBrowserSelectionExcludedKey
+        : undefined,
+  });
+}
+
+export function toggleActiveBrowserSelectionExcluded(): void {
+  const active = state.activeBrowserSelection;
+  if (!active) return;
+  const key = browserAnnotationKey(active);
+  set({
+    activeBrowserSelectionExcludedKey:
+      state.activeBrowserSelectionExcludedKey === key ? undefined : key,
+  });
+}
+
+export function clearActiveBrowserSelection(notifyHost = false): void {
+  set({
+    activeBrowserSelection: undefined,
+    activeBrowserSelectionExcludedKey: undefined,
+  });
+  if (notifyHost) {
+    postToHost({ type: 'browserClearSelection', payload: {} });
+  }
+}
+
+export function requestPrefill(
+  text: string,
+  mode: 'replace' | 'restore' | 'append' = 'replace',
+  annotations?: readonly BrowserElementAnnotation[],
+): void {
+  if (annotations && annotations.length > 0) {
+    restoreBrowserAnnotations(annotations);
+  }
   set({ prefill: { text, n: state.prefill.n + 1, mode } });
+}
+
+export function pushLocalToast(level: 'info' | 'error', text: string): void {
+  const toast = { id: ++toastId, level, text };
+  set({ toasts: [...state.toasts, toast].slice(-3) });
+  if (level !== 'error') setTimeout(() => dismissToast(toast.id), 4_000);
 }
 
 /** 将浏览器元素或 Markdown 选区批注追加到对话输入框，可选附带裁剪截图并切回对话面板。 */
 export function injectAnnotationToComposer(input: {
   readonly text: string;
   readonly image?: PromptImage;
+  readonly annotation?: BrowserElementAnnotation;
   readonly closePreview?: boolean;
 }): void {
+  if (input.annotation) {
+    addBrowserAnnotation(input.annotation, {
+      focusComposer: true,
+      switchToSessions: true,
+      ...(input.image ? { image: input.image } : {}),
+    });
+    if (input.text.trim()) {
+      set({
+        ...(input.closePreview ? { markdownPreview: undefined } : {}),
+        prefill: { text: input.text, n: state.prefill.n + 1, mode: 'append' },
+      });
+    } else if (input.closePreview) {
+      set({ markdownPreview: undefined });
+    }
+    return;
+  }
   const nextImages = input.image
     ? {
         ...state.images,
@@ -1505,9 +1689,26 @@ export function applyHostMessage(message: HostToWebview): void {
       for (const listener of terminalOutputListeners) listener(message.payload);
       return;
     }
-    case 'browserState':
-      set({ browser: message.payload });
+    case 'browserState': {
+      const nextBrowser = message.payload;
+      const prevUrl = state.browser.url;
+      const urlChanged =
+        Boolean(prevUrl) &&
+        prevUrl !== 'about:blank' &&
+        Boolean(nextBrowser.url) &&
+        nextBrowser.url !== 'about:blank' &&
+        canonicalBrowserUrl(nextBrowser.url) !== canonicalBrowserUrl(prevUrl);
+      const shouldClearActive =
+        state.activeBrowserSelection !== undefined &&
+        (nextBrowser.status === 'stopped' || nextBrowser.status === 'error' || urlChanged);
+      set({
+        browser: nextBrowser,
+        ...(shouldClearActive
+          ? { activeBrowserSelection: undefined, activeBrowserSelectionExcludedKey: undefined }
+          : {}),
+      });
       return;
+    }
     case 'browserFrame':
       lastBrowserFrame = message.payload;
       for (const listener of browserFrameListeners) listener(message.payload);

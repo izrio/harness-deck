@@ -160,7 +160,11 @@ async function createMainWindow(url: string): Promise<void> {
 
   win.webContents.setWindowOpenHandler(({ url: target }) => {
     if (target.startsWith('https://') || target.startsWith('http://')) {
-      void shell.openExternal(target);
+      if (isLocalDevToolsUrl(target)) {
+        openDetachedDevToolsWindow(target);
+      } else {
+        void shell.openExternal(target);
+      }
     }
     return { action: 'deny' };
   });
@@ -175,6 +179,37 @@ async function createMainWindow(url: string): Promise<void> {
 
   mainWindow = win;
   await win.loadURL(url);
+}
+
+function isLocalDevToolsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      parsed.pathname.startsWith('/devtools/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function openDetachedDevToolsWindow(url: string): void {
+  const popup = new BrowserWindow({
+    width: 960,
+    height: 680,
+    minWidth: 480,
+    minHeight: 360,
+    title: 'DevTools — Halo',
+    icon: resolveAppIcon(),
+    backgroundColor: '#1b1d24',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  void popup.loadURL(url);
 }
 
 function setupTray(): void {
@@ -219,6 +254,10 @@ if (!app.requestSingleInstanceLock()) {
 
   ipcMain.handle('hd:open-external', (_event, url: unknown) => {
     if (typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'))) {
+      if (isLocalDevToolsUrl(url)) {
+        openDetachedDevToolsWindow(url);
+        return true;
+      }
       return shell.openExternal(url);
     }
     return undefined;

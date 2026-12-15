@@ -182,4 +182,53 @@ describe('OpenCode 内置 ACP 底层', () => {
 
     controller.dispose();
   });
+
+  it('流式 todowrite 更新省略工具名时仍能同步完成状态，并过滤 cancelled 条目', () => {
+    const p = new AcpSessionProjection('/repo');
+    p.startTurn(1000);
+
+    p.apply({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc_todo_stream',
+      name: 'todowrite',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: {
+        todos: [
+          { content: '步骤一', status: 'in_progress' },
+          { content: '步骤二', status: 'pending' },
+        ],
+      },
+    });
+    expect(p.todos).toEqual([
+      { content: '步骤一', status: 'in_progress' },
+      { content: '步骤二', status: 'pending' },
+    ]);
+
+    // 后续 tool_call_update 省略 name，仅携带更新后的 rawInput.todos
+    p.apply({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_todo_stream',
+      status: 'completed',
+      rawInput: {
+        todos: [
+          { content: '步骤一', status: 'done' },
+          { content: '步骤二', status: 'cancelled' },
+        ],
+      },
+    });
+    expect(p.todos).toEqual([{ content: '步骤一', status: 'completed' }]);
+
+    // 若后续仅回传状态更新（不含 rawInput），不应覆盖更新后的 plan
+    p.apply({
+      sessionUpdate: 'plan',
+      entries: [{ content: '新计划', status: 'in_progress' }],
+    });
+    p.apply({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_todo_stream',
+      status: 'completed',
+    });
+    expect(p.todos).toEqual([{ content: '新计划', status: 'in_progress' }]);
+  });
 });

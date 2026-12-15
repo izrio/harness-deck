@@ -1,4 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { BrowserElementAnnotation } from '@harness-deck/shared';
+import {
+  formatBrowserAnnotationsPrompt,
+  splitBrowserAnnotationsPrompt,
+} from '../../lib/browserAnnotations.ts';
 import { collectSkillNames, splitMentions } from '../../mentions.ts';
 import { requestMarkdownPreview, requestPrefill, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
@@ -6,6 +11,7 @@ import { cn } from '../../lib/utils.ts';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Textarea } from '@/components/ui/textarea';
+import { SentBrowserAnnotationChips } from '../BrowserAnnotationChips.tsx';
 import { attachmentLabel, openAttachment } from '../ContextChips.tsx';
 import { isMarkdownPath } from '../MarkdownPreviewModal.tsx';
 import { IconAction } from '../RunStatus.tsx';
@@ -16,9 +22,12 @@ import type { Of } from './types.ts';
 
 export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: number }) {
   const t = useT();
+  const parsedBrowser = useMemo(() => splitBrowserAnnotationsPrompt(item.text), [item.text]);
+  const displayText = parsedBrowser ? parsedBrowser.text : item.text;
+  const browserAnnotations = parsedBrowser?.annotations ?? [];
   const [editing, setEditing] = useState(false);
   const [forkEditing, setForkEditing] = useState(false);
-  const [forkText, setForkText] = useState(item.text);
+  const [forkText, setForkText] = useState(displayText);
   const [rollbackFiles, setRollbackFiles] = useState(false);
   const checkpoints = useView((s) => s.session.checkpoints);
   const running = useView((s) => s.session.running);
@@ -49,13 +58,17 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
             <Button
               type="button"
               size="xs"
-              disabled={!forkText.trim()}
+              disabled={!forkText.trim() && browserAnnotations.length === 0}
               data-testid="user-fork-submit"
               onClick={() => {
                 setForkEditing(false);
                 postToHost({
                   type: 'editAndResendTurn',
-                  payload: { turnSeq, text: forkText.trim(), ...(rollbackFiles ? { rollbackFiles: true } : {}) },
+                  payload: {
+                    turnSeq,
+                    text: formatBrowserAnnotationsPrompt(forkText.trim(), browserAnnotations),
+                    ...(rollbackFiles ? { rollbackFiles: true } : {}),
+                  },
                 });
               }}
             >
@@ -64,7 +77,7 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
             </Button>
           </div>
         </div>
-      ) : item.text ? (
+      ) : displayText ? (
         <div
           className={cn(
             'user__bubble max-w-full rounded-2xl border border-black/[0.04] bg-field px-3.5 py-2.5 font-[family-name:var(--prose-font-family)] text-[length:var(--prose-font-size)] leading-[1.55] text-ink whitespace-pre-wrap [overflow-wrap:anywhere] dark:border-white/[0.05]',
@@ -72,9 +85,10 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
             item.pending === 'failed' && 'border-red/60 shadow-[0_0_0_1px_var(--red)]',
           )}
         >
-          <UserText text={item.text} />
+          <UserText text={displayText} />
         </div>
       ) : null}
+      {browserAnnotations.length > 0 ? <SentBrowserAnnotationChips annotations={browserAnnotations} /> : null}
       {item.images?.length ? (
         <div className="user__images mt-1.5 flex max-w-full flex-wrap justify-end gap-1.5">
           {item.images.map((image, index) => (
@@ -107,11 +121,13 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
       {item.pending === 'queued' ? <QueuedMeta item={item} onEdit={() => setEditing(true)} /> : null}
       {!item.pending && item.text && !forkEditing ? (
         <UserActions
-          text={item.text}
+          text={displayText}
+          rawText={item.text}
+          annotations={browserAnnotations}
           {...(turnSeq !== undefined && !running && !remoteReadOnly
             ? {
                 onEditFork: () => {
-                  setForkText(item.text);
+                  setForkText(displayText);
                   setRollbackFiles(false);
                   setForkEditing(true);
                 },
@@ -144,7 +160,17 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
   );
 }
 
-export function UserActions({ text, onEditFork }: { text: string; onEditFork?: () => void }) {
+export function UserActions({
+  text,
+  rawText,
+  annotations,
+  onEditFork,
+}: {
+  text: string;
+  rawText?: string;
+  annotations?: readonly BrowserElementAnnotation[];
+  onEditFork?: () => void;
+}) {
   const t = useT();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -155,7 +181,7 @@ export function UserActions({ text, onEditFork }: { text: string; onEditFork?: (
         label={copied ? t('user.copied') : t('user.copy')}
         onClick={() =>
           void navigator.clipboard
-            .writeText(text)
+            .writeText(rawText ?? text)
             .then(() => {
               setCopied(true);
               clearTimeout(timerRef.current);
@@ -166,7 +192,11 @@ export function UserActions({ text, onEditFork }: { text: string; onEditFork?: (
       >
         {copied ? <CheckIcon className="size-3.5 text-green" /> : <CopyIcon className="size-3.5" />}
       </IconAction>
-      <IconAction label={t('user.editResend')} title={t('user.editResendTitle')} onClick={() => requestPrefill(text)}>
+      <IconAction
+        label={t('user.editResend')}
+        title={t('user.editResendTitle')}
+        onClick={() => requestPrefill(text, 'replace', annotations)}
+      >
         <PencilIcon className="size-3.5" />
       </IconAction>
       {onEditFork ? (
