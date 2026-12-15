@@ -1,5 +1,15 @@
 # 更新记录 / Changelog
 
+## 0.29.1
+
+### 中文
+
+- **修复内置浏览器空白首页输入网址偶发不提交**：地址栏同步 `browser.url` 的 effect 此前在首次挂载时也会重置输入值，存在竞态覆盖用户刚输入的网址，导致按 Enter 不触发 `browserLaunch` / `browserNavigate`；现仅在 URL 实际发生变化时同步，彻底消除该竞态。
+
+### English
+
+- **Fix intermittent failure to submit URL on the embedded browser blank home page**: The `browser.url` sync effect previously reset the input value on initial mount too, racing with user input and causing Enter not to trigger `browserLaunch` / `browserNavigate`; it now syncs only when the URL actually changes, eliminating the race.
+
 ## 0.29.0
 
 ### 中文

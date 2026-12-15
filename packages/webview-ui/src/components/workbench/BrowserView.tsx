@@ -248,7 +248,10 @@ export default function BrowserView() {
     [applyFrameToImg],
   );
 
+  const prevSyncedBrowserUrlRef = useRef(browser.url);
   useEffect(() => {
+    if (prevSyncedBrowserUrlRef.current === browser.url) return;
+    prevSyncedBrowserUrlRef.current = browser.url;
     if (!urlFocusedRef.current) {
       setUrlInput(browser.url === 'about:blank' ? '' : browser.url);
     }
