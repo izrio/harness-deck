@@ -423,18 +423,9 @@ describe('生产级多智能体会话底层隔离（对标 Kettu）', () => {
     controller.dispose();
   });
 
-  it('WorkbenchHub：定时看板任务绝不抢占前台繁忙会话，且隐藏会话按 backendId 作用域隔离', async () => {
+  it('WorkbenchHub：定时任务隐藏会话按 backendId 作用域隔离', async () => {
     const store = createMemoryStore();
-    let resolveStarted!: () => void;
-    const startedPromise = new Promise<void>((resolve) => {
-      resolveStarted = resolve;
-    });
-    const startProgrammaticSession = vi.fn(async () => {
-      resolveStarted();
-      return 'task-sess-1';
-    });
     const switchProjectAndBackend = vi.fn(async () => undefined);
-    let foregroundRunning = true;
 
     const fakeRunner = {
       run: vi.fn(async (req) => {
@@ -443,7 +434,7 @@ describe('生产级多智能体会话底层隔离（对标 Kettu）', () => {
       }),
     } as unknown as UnattendedRunner;
 
-    let fakeNow = 1_700_000_000_000;
+    const fakeNow = 1_700_000_000_000;
     const hub = new WorkbenchHub({
       globalState: store,
       runner: fakeRunner,
@@ -467,7 +458,7 @@ describe('生产级多智能体会话底层隔离（对标 Kettu）', () => {
           connection: 'connected',
           sessions: [],
           tabs: { items: [], active: '' },
-          session: { id: 'fg-1', title: 'FG', running: foregroundRunning, hasOlder: false, loadingOlder: false, sync: 'live' },
+          session: { id: 'fg-1', title: 'FG', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
           items: [],
           models: { options: [] },
           interactions: [],
@@ -485,7 +476,7 @@ describe('生产级多智能体会话底层隔离（对标 Kettu）', () => {
       liveContexts: () => [],
       backendContext: () => undefined,
       switchProjectAndBackend,
-      startProgrammaticSession,
+      startProgrammaticSession: async () => undefined,
       switchSessionInActive: async () => undefined,
       openNewSessionInActive: async () => undefined,
       post: (_m: HostToWebview) => undefined,
@@ -494,32 +485,7 @@ describe('生产级多智能体会话底层隔离（对标 Kettu）', () => {
       log: () => undefined,
     });
 
-    // 1. 创建定时看板任务（立刻到期）
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: 'Scheduled Kanban',
-        prompt: 'run check',
-        projectPath: '/repo/main',
-        backendId: 'claude',
-        autoStart: false,
-        schedule: { kind: 'once', runAt: fakeNow + 1_000 },
-      },
-    });
-
-    // 推进时钟至任务到期：前台会话运行中时，tickSchedules 不得抢占前台
-    fakeNow += 2_000;
-    await hub.tickSchedules();
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-    expect(startProgrammaticSession).not.toHaveBeenCalled();
-
-    // 前台空闲后，tickSchedules 正常派发任务
-    foregroundRunning = false;
-    await hub.tickSchedules();
-    await startedPromise;
-    expect(startProgrammaticSession).toHaveBeenCalledTimes(1);
-
-    // 2. 创建并执行定时规则（backendId = claude），验证隐藏标记仅隔离 claude:shared-sid-1，不误伤 codebuddy:shared-sid-1
+    // 创建并执行定时规则（backendId = claude），验证隐藏标记仅隔离 claude:shared-sid-1，不误伤 codebuddy:shared-sid-1
     await hub.handleMessage({
       type: 'upsertSchedule',
       payload: {

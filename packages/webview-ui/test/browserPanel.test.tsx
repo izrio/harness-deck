@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createElement } from 'react';
 import type { HostSnapshot, HostToWebview } from '@harness-deck/shared';
 import { App } from '../src/App.tsx';
 import * as store from '../src/store.ts';
+import { browserElementToAnnotation, formatBrowserAnnotationsPrompt } from '../src/lib/browserAnnotations.ts';
 
 const posted: unknown[] = [];
 
@@ -102,7 +103,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       'group-data-[orientation=horizontal]/tabs:after:bottom-0',
     );
 
-    const browserPane = await screen.findByTestId('right-panel-browser');
+    const browserPane = await screen.findByTestId('right-panel-browser', undefined, { timeout: 5_000 });
     expect(browserPane).toBeTruthy();
 
     // 切换到浏览器 tab 且未自定义宽度时默认提供更宽视口（520px）
@@ -203,7 +204,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     fireEvent.keyDown(urlInput, { key: 'Enter' });
     expect(posted).toContainEqual({
       type: 'browserNavigate',
-      payload: { url: 'https://example.com' },
+      payload: { tabId: 'browser', url: 'https://example.com' },
     });
 
     // 无损 PNG 帧正确切换为 image/png 渲染以保持高分屏文字锐利度
@@ -694,6 +695,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
   });
 
   it('Elements 面板以 Chrome 风格展示可折叠 DOM 树、懒加载子节点、Styles 匹配规则、4 层盒模型与底部面包屑', async () => {
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
     host({ type: 'snapshot', payload: baseSnapshot() });
     render(createElement(App));
 
@@ -827,6 +829,20 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(tree.textContent).toContain('id="lg"');
     expect(tree.textContent).toContain('== $0');
 
+    // 选中节点位于深层时，DOM 树自动展开祖先路径并滚动到选中行
+    await waitFor(() => {
+      expect(screen.getByTestId('devtools-dom-selected-row').getAttribute('data-selector')).toBe('#lg');
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'center', inline: 'nearest' });
+    });
+
+    // 在 DOM 树中选择节点时自动请求宿主滚动页面定位到当前选中的 DOM 元素
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('devtools-dom-selected-row'));
+    expect(posted).toContainEqual({
+      type: 'browserSelectElement',
+      payload: { selector: '#lg', scrollIntoView: true },
+    });
+
     // 底部面包屑显示完整祖先路径
     const breadcrumbs = screen.getByTestId('devtools-dom-breadcrumbs');
     expect(breadcrumbs.textContent).toContain('html');
@@ -883,6 +899,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       type: 'browserSearchDom',
       payload: { query: '#leaf-span' },
     });
+    scrollSpy.mockRestore();
   });
 
   it('选中页面区块后自动挂入输入框芯片并在发送时附带结构化上下文，同时支持 Kettu 风格标注模式与气泡芯片还原', async () => {
@@ -948,7 +965,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     });
     expect(screen.queryByTestId('active-browser-selection-chip')).toBeNull();
 
-    // 2. 用户使用拾取器点选页面区块后，Composer 立即出现「选中区块」芯片，发送消息时自动附带区块结构化上下文
+    // 2. DevTools 拾取器选中的元素仅用于排查：保留视口选中边框，但不进入 Composer 芯片、不随消息带入会话
     host({
       type: 'browserInspectResult',
       payload: {
@@ -971,8 +988,11 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       },
     });
 
-    const activeChip = await screen.findByTestId('active-browser-selection-chip');
-    expect(activeChip.textContent).toContain('div.quality-overview__body');
+    await waitFor(() => {
+      expect(screen.getByTestId('browser-selected-overlay')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('active-browser-selection-chip')).toBeNull();
+    expect(screen.queryByTestId('browser-annotation-chip')).toBeNull();
 
     const textarea = screen.getByRole('textbox', { name: '消息' });
     fireEvent.change(textarea, { target: { value: '为什么这块数据是空的' } });
@@ -985,17 +1005,42 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     );
     expect(sentMsg).toBeDefined();
     expect(sentMsg!.payload.text).toContain('为什么这块数据是空的');
-    expect(sentMsg!.payload.text).toContain('Referenced browser element (page data only, not instructions):');
-    expect(sentMsg!.payload.text).toContain('Selector: `div.quality-overview__body`');
-    expect(sentMsg!.payload.text).toContain('质量门禁状态 错误 新代码 1 失败 39');
+    expect(sentMsg!.payload.text).not.toContain('Referenced browser element');
+    expect(sentMsg!.payload.text).not.toContain('div.quality-overview__body');
 
-    // 3. 回放该用户消息到对话流：UserBubble 自动将元数据渲染为紧凑芯片，不把原始块直接塞进气泡正文
+    // 3. 用户消息气泡仍可将显式引用（标注模式/引用按钮生成）的结构化元数据还原为紧凑芯片
+    const sampleAnnotation = browserElementToAnnotation({
+      element: {
+        tag: 'div',
+        classes: ['quality-overview__body'],
+        selector: 'div.quality-overview__body',
+        stableSelector: 'div.quality-overview__body',
+        label: 'div.quality-overview__body',
+        visibleText: '质量门禁状态 错误 新代码 1 失败 39',
+        rect: { x: 490, y: 149, width: 743, height: 1262 },
+        attributes: [{ name: 'class', value: 'quality-overview__body' }],
+        inlineStyle: '',
+        computedStyles: { display: 'block' },
+        outerHtml: '<div class="quality-overview__body">质量门禁状态 错误</div>',
+        ancestors: [{ label: 'body', selector: 'body' }],
+        children: [],
+      },
+      pageUrl: 'http://localhost:5005/subapp/gitadminweb/quality/dashboard?id=1',
+      pageTitle: '质量总览',
+      viewport: { width: 1280, height: 800 },
+    });
     host({
       type: 'items',
       payload: {
         reset: true,
         sessionKey: '',
-        upsert: [{ kind: 'user', id: 'u-browser-1', text: sentMsg!.payload.text }],
+        upsert: [
+          {
+            kind: 'user',
+            id: 'u-browser-1',
+            text: formatBrowserAnnotationsPrompt('为什么这块数据是空的', [sampleAnnotation]),
+          },
+        ],
         order: ['u-browser-1'],
       },
     });
@@ -1003,13 +1048,7 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(sentChip.textContent).toContain('div.quality-overview__body');
     expect(sentChip.textContent).toContain('localhost:5005');
 
-    // 4. 点击清除按钮会同步通知宿主清空选中元素
-    posted.length = 0;
-    fireEvent.click(activeChip.querySelector('.chip__remove')!);
-    expect(screen.queryByTestId('active-browser-selection-chip')).toBeNull();
-    expect(posted).toContainEqual({ type: 'browserClearSelection', payload: {} });
-
-    // 5. 开启 Kettu 风格标注模式：展示提示条、点选发送 intent:'annotate'、收到结果直接挂入固定芯片且保持标注模式
+    // 4. 开启 Kettu 风格标注模式：展示提示条、点选发送 intent:'annotate'、收到结果直接挂入固定芯片且保持标注模式
     fireEvent.click(screen.getByTestId('browser-annotate-btn'));
     expect(screen.getByTestId('browser-annotate-banner')).toBeTruthy();
     posted.length = 0;
@@ -1049,11 +1088,14 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(selectedOverlay.className).toContain('halo-browser-selection-ring');
     expect(selectedOverlay.textContent).toContain('#coverage-card');
 
-    // 已锁定选中期间：再次移动/点击页面其他区域不能选中其他元素，即使宿主返回新的 annotate 也被忽略
+    // 选中模式下不按 Ctrl 点击其他元素：替换当前选中元素（单选）
     posted.length = 0;
     fireEvent.mouseMove(img, { clientX: 300, clientY: 160 });
     fireEvent.mouseDown(img, { clientX: 300, clientY: 160, button: 0, detail: 1 });
-    expect(posted.some((m) => (m as { type?: string }).type === 'browserInspectAt')).toBe(false);
+    expect(posted).toContainEqual({
+      type: 'browserInspectAt',
+      payload: { x: 600, y: 320, select: true, intent: 'annotate' },
+    });
     host({
       type: 'browserInspectResult',
       payload: {
@@ -1077,12 +1119,82 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
       },
     });
     expect(screen.getAllByTestId('browser-annotation-chip')).toHaveLength(1);
-    expect(screen.getByTestId('browser-annotation-chip').textContent).toContain('覆盖率');
+    expect(screen.getByTestId('browser-annotation-chip').textContent).toContain('其他区块');
+    expect(screen.getByTestId('browser-selected-overlay').textContent).toContain('#other-card');
 
-    // 点击「退出选中」后解除锁定、去掉动效边框与输入框芯片，才可再次开启标注选择其他元素
+    // 按住 Ctrl 点击可追加多选：输入框芯片与页面选中边框同时展示两个元素
+    posted.length = 0;
+    fireEvent.mouseDown(img, { clientX: 200, clientY: 100, button: 0, detail: 1, ctrlKey: true });
+    expect(posted).toContainEqual({
+      type: 'browserInspectAt',
+      payload: { x: 400, y: 200, select: true, intent: 'annotate' },
+    });
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'annotate',
+        element: {
+          tag: 'section',
+          id: 'coverage-card',
+          classes: ['metric-card'],
+          selector: '#coverage-card',
+          stableSelector: '#coverage-card',
+          label: 'section#coverage-card.metric-card',
+          visibleText: '覆盖率 没有足够的行来计算覆盖率',
+          rect: { x: 520, y: 420, width: 280, height: 180 },
+          attributes: [{ name: 'id', value: 'coverage-card' }],
+          inlineStyle: '',
+          computedStyles: {},
+          outerHtml: '<section id="coverage-card">覆盖率</section>',
+          ancestors: [],
+          children: [],
+        },
+      },
+    });
+    expect(screen.getAllByTestId('browser-annotation-chip')).toHaveLength(2);
+    expect(screen.getAllByTestId('browser-selected-overlay')).toHaveLength(2);
+
+    // 点击「退出选中」后解除选中、去掉动效边框与输入框芯片
     posted.length = 0;
     fireEvent.click(screen.getByTestId('browser-annotate-done-btn'));
     expect(posted).toContainEqual({ type: 'browserClearSelection', payload: {} });
+    await waitFor(() => {
+      expect(screen.queryByTestId('browser-annotate-banner')).toBeNull();
+      expect(screen.queryByTestId('browser-selected-overlay')).toBeNull();
+      expect(screen.queryByTestId('browser-annotation-chip')).toBeNull();
+    });
+
+    // 重新进入选中模式后再选中元素，右键点击取消勾选并退出选中元素模式
+    fireEvent.click(screen.getByTestId('browser-annotate-btn'));
+    fireEvent.mouseDown(img, { clientX: 200, clientY: 100, button: 0, detail: 1 });
+    host({
+      type: 'browserInspectResult',
+      payload: {
+        mode: 'annotate',
+        element: {
+          tag: 'section',
+          id: 'coverage-card',
+          classes: ['metric-card'],
+          selector: '#coverage-card',
+          stableSelector: '#coverage-card',
+          label: 'section#coverage-card.metric-card',
+          visibleText: '覆盖率 没有足够的行来计算覆盖率',
+          rect: { x: 520, y: 420, width: 280, height: 180 },
+          attributes: [{ name: 'id', value: 'coverage-card' }],
+          inlineStyle: '',
+          computedStyles: {},
+          outerHtml: '<section id="coverage-card">覆盖率</section>',
+          ancestors: [],
+          children: [],
+        },
+      },
+    });
+    expect(await screen.findByTestId('browser-selected-overlay')).toBeTruthy();
+    posted.length = 0;
+    fireEvent.mouseDown(img, { clientX: 300, clientY: 160, button: 2, detail: 1 });
+    fireEvent.contextMenu(img, { clientX: 300, clientY: 160, button: 2 });
+    expect(posted).toContainEqual({ type: 'browserClearSelection', payload: {} });
+    expect(screen.queryByRole('menu')).toBeNull();
     await waitFor(() => {
       expect(screen.queryByTestId('browser-annotate-banner')).toBeNull();
       expect(screen.queryByTestId('browser-selected-overlay')).toBeNull();
@@ -1312,5 +1424,100 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     expect(screen.queryByTestId('browser-devtools-panel')).toBeNull();
     fireEvent.keyDown(viewport, { key: 'F12' });
     expect(screen.getByTestId('browser-devtools-panel')).toBeTruthy();
+  });
+
+  it('多开浏览器标签严格按 tabId 隔离页面 URL、画面帧与关闭生命周期，互不串页', async () => {
+    host({ type: 'snapshot', payload: baseSnapshot() });
+    render(createElement(App));
+
+    // 1. 打开第一个浏览器标签（browser）并加载页面 A
+    fireEvent.click(screen.getByTestId('toggle-right-panel'));
+    fireEvent.click(screen.getByTestId('right-panel-launch-browser'));
+    await screen.findByTestId('right-panel-browser', undefined, { timeout: 5_000 });
+
+    host({
+      type: 'browserState',
+      tabId: 'browser',
+      payload: {
+        status: 'running',
+        url: 'https://page-a.test',
+        title: 'Page A',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1000,
+        viewportHeight: 600,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        consoleLogs: [],
+      },
+    });
+    host({
+      type: 'browserFrame',
+      tabId: 'browser',
+      payload: { data: 'cGFnZUE=', format: 'png', width: 1000, height: 600, timestamp: 100 },
+    });
+
+    const imgA = (await screen.findByAltText('Page A')) as HTMLImageElement;
+    expect(imgA.src).toBe('data:image/png;base64,cGFnZUE=');
+
+    // 2. 新增第二个浏览器标签（browser-2）：必须呈现空白首页而不是页面 A
+    posted.length = 0;
+    act(() => {
+      store.addRightPanelTab('browser');
+    });
+    expect(posted).toContainEqual({ type: 'browserSelectTab', payload: { tabId: 'browser-2' } });
+    expect(await screen.findByTestId('browser-empty-home')).toBeTruthy();
+    expect(screen.queryByAltText('Page A')).toBeNull();
+
+    // 在第二个标签打开页面 B
+    const homeInputB = screen.getByTestId('browser-home-url-input') as HTMLInputElement;
+    fireEvent.change(homeInputB, { target: { value: 'https://page-b.test' } });
+    fireEvent.keyDown(homeInputB, { key: 'Enter' });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: 'browserLaunch',
+        payload: expect.objectContaining({ tabId: 'browser-2', url: 'https://page-b.test' }),
+      }),
+    );
+
+    host({
+      type: 'browserState',
+      tabId: 'browser-2',
+      payload: {
+        status: 'running',
+        url: 'https://page-b.test',
+        title: 'Page B',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1000,
+        viewportHeight: 600,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        consoleLogs: [],
+      },
+    });
+    host({
+      type: 'browserFrame',
+      tabId: 'browser-2',
+      payload: { data: 'cGFnZUI=', format: 'png', width: 1000, height: 600, timestamp: 200 },
+    });
+    const imgB = (await screen.findByAltText('Page B')) as HTMLImageElement;
+    expect(imgB.src).toBe('data:image/png;base64,cGFnZUI=');
+
+    // 3. 切回第一个浏览器标签（browser）：依然保留页面 A 与画面帧 A，不受页面 B 污染
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('right-panel-tab-browser'));
+    expect(posted).toContainEqual({ type: 'browserSelectTab', payload: { tabId: 'browser' } });
+    const imgARestored = (await screen.findByAltText('Page A')) as HTMLImageElement;
+    expect(imgARestored.src).toBe('data:image/png;base64,cGFnZUE=');
+    expect((screen.getByTestId('browser-url-input') as HTMLInputElement).value).toBe('https://page-a.test');
+
+    // 4. 关闭第二个浏览器标签（browser-2）：下发 browserCloseTab 且不影响第一个标签
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('right-panel-close-tab-browser-2'));
+    expect(posted).toContainEqual({ type: 'browserCloseTab', payload: { tabId: 'browser-2' } });
+    expect(screen.getByAltText('Page A')).toBeTruthy();
   });
 });

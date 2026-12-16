@@ -56,7 +56,7 @@ export interface PersistedState {
   /** 会话改动栏是否展开（旧版本保存的；现在用 dockOpen）。 */
   readonly changesOpen?: boolean;
   /** 输入框上方状态栏里展开的那一项。 */
-  readonly dockOpen?: 'todos' | 'changes' | undefined;
+  readonly dockOpen?: 'todos' | 'changes' | 'subSessions' | undefined;
   /** 被隐藏时的会话改动签名；改动变化后重新显示。 */
   readonly changesDismissed?: string;
   /** 工作台当前选中的顶层模块。 */

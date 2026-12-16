@@ -260,7 +260,9 @@ export function TabBar() {
                       type="button"
                       className={cn(
                         'tab__close inline-flex size-4.5 shrink-0 items-center justify-center rounded-tight text-ink-3 transition-[opacity,background-color,color] duration-100 hover:bg-hover-2 hover:text-ink',
-                        active ? 'opacity-80 hover:opacity-100' : 'opacity-0 group-hover/tab:opacity-100 group-focus-visible/tab:opacity-100',
+                        active
+                          ? 'opacity-80 hover:opacity-100 [@media(hover:none)]:opacity-95'
+                          : 'opacity-0 group-hover/tab:opacity-100 group-focus-visible/tab:opacity-100 [@media(hover:none)]:opacity-60',
                       )}
                       tabIndex={-1}
                       draggable={false}

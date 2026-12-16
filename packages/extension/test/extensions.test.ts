@@ -16,6 +16,7 @@ import {
   buildDshRuntimePatchYaml,
   deleteMcpServerSetting,
   importMcpServersSetting,
+  mcpServersForBackend,
   parseMcpServersSetting,
   prepareBackendLaunch,
   toAcpMcpServers,
@@ -968,7 +969,7 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
     expect(pageFallbackDetail.markdown).toContain('Loaded directly from skills.sh page.');
   });
 
-  it('在线 MCP 市场优先对接 mcpmarket.com/zh 榜单，并支持按需拉取服务器详情与 GitHub README', async () => {
+  it('在线 MCP 市场对齐 Kettu 主数据源（官方 MCP Registry v0.1 精选 + 搜索），并支持详情页与 GitHub README 拉取', async () => {
     clearMarketCacheForTests();
     const rscListPayload =
       '59:["$","$L56","6457",{"tool":{"id":6457,"name":"Context7","slug":"context7-1","description":"Up-to-date docs for LLMs","category":"Learning & Documentation","categorySlug":"learning-documentation","github_stars":65791,"npm_package":"@upstash/context7-mcp","owner":{"name":"upstash"}},"rank":1}]\n' +
@@ -988,12 +989,6 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
       stars: 65791,
       author: 'upstash',
       npmPackage: '@upstash/context7-mcp',
-    });
-    expect(parsedHtml.items[1]).toMatchObject({
-      id: 'firecrawl',
-      slug: 'firecrawl',
-      category: 'web',
-      needsConfig: true,
     });
 
     const detailRsc =
@@ -1015,8 +1010,31 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
 
     const mockFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === 'https://mcpmarket.com/zh/leaderboards') {
-        return new Response(leaderboardHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (url.includes('/v0.1/servers/io.github.github%2Fgithub-mcp-server/versions/latest')) {
+        return new Response(
+          JSON.stringify({
+            server: {
+              name: 'io.github.github/github-mcp-server',
+              description: 'Official GitHub MCP server',
+              version: '1.0.0',
+              remotes: [{ type: 'streamable-http', url: 'https://api.githubcopilot.com/mcp/' }],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v0.1/servers/com.figma.mcp%2Fmcp/versions/latest')) {
+        return new Response(
+          JSON.stringify({
+            server: {
+              name: 'com.figma.mcp/mcp',
+              description: 'Figma remote',
+              version: '1.0.0',
+              remotes: [{ type: 'streamable-http', url: 'https://mcp.figma.com/mcp' }],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
       }
       if (url === 'https://mcpmarket.com/zh/server/firecrawl') {
         return new Response(detailHtml, { status: 200, headers: { 'content-type': 'text/html' } });
@@ -1029,8 +1047,20 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
 
     const online = await fetchOnlineMcpMarket({ force: true, fetchImpl: mockFetch });
     expect(online.source).toBe('online');
-    expect(online.items[0]?.slug).toBe('context7-1');
-    expect(online.items[0]?.marketUrl).toBe('https://mcpmarket.com/zh/server/context7-1');
+    expect(online.items[0]).toMatchObject({
+      id: 'io.github.github/github-mcp-server',
+      name: 'GitHub',
+      brand: 'github',
+      isOfficial: true,
+      url: 'https://api.githubcopilot.com/mcp/',
+    });
+    const figma = online.items.find((it) => it.id === 'com.figma.mcp/mcp');
+    expect(figma).toMatchObject({
+      name: 'Figma',
+      brand: 'figma',
+      isOfficial: true,
+      url: 'http://127.0.0.1:3845/mcp',
+    });
 
     const detail = await fetchMcpMarketDetail({
       id: 'firecrawl',
@@ -1049,5 +1079,68 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
     expect(detail.args).toEqual(['-y', 'firecrawl-mcp']);
     expect(detail.installCommand).toBe('npx -y firecrawl-mcp');
     expect(detail.markdown).toContain('# Firecrawl MCP');
+  });
+
+  it('在线技能市场默认对齐 Kettu 12 仓库清单并遵守 read/skip 过滤规则与发布者元信息', async () => {
+    clearMarketCacheForTests();
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/repos/openai/skills/git/trees/main')) {
+        return new Response(
+          JSON.stringify({
+            tree: [
+              { type: 'blob', path: 'skills/.curated/gh-fix-ci/SKILL.md' },
+              { type: 'blob', path: 'skills/.curated/figma-implement/SKILL.md' },
+              { type: 'blob', path: 'skills/.system/hidden-sys/SKILL.md' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/repos/trailofbits/skills/git/trees/main')) {
+        return new Response(
+          JSON.stringify({
+            tree: [{ type: 'blob', path: 'plugins/security/skills/audit-deps/SKILL.md' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('raw.githubusercontent.com/openai/skills/main/skills/.curated/gh-fix-ci/SKILL.md')) {
+        return new Response('---\nname: gh-fix-ci\ndescription: Fix failing GitHub Actions CI\n---\n', { status: 200 });
+      }
+      if (url.includes('raw.githubusercontent.com/trailofbits/skills/main/plugins/security/skills/audit-deps/SKILL.md')) {
+        return new Response('---\nname: audit-deps\ndescription: Security audit dependencies\n---\n', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const res = await fetchOnlineSkillMarket({ force: true, fetchImpl: mockFetch });
+    expect(res.source).toBe('online');
+    const names = res.items.map((it) => it.name);
+    expect(names).toContain('gh-fix-ci');
+    expect(names).toContain('audit-deps');
+    // skip 规则排除 figma*，点目录排除 .system
+    expect(names).not.toContain('figma-implement');
+    expect(names).not.toContain('hidden-sys');
+    expect(res.items.find((it) => it.name === 'gh-fix-ci')).toMatchObject({
+      repo: 'openai/skills',
+      publisher: 'OpenAI',
+      isOfficial: true,
+    });
+    expect(res.items.find((it) => it.name === 'audit-deps')).toMatchObject({
+      repo: 'trailofbits/skills',
+      publisher: 'Trail of Bits',
+      isOfficial: true,
+    });
+  });
+
+  it('mcpServersForBackend 在 agents 为空数组时默认对所有智能体（含自定义底层）生效', () => {
+    const servers = parseMcpServersSetting([
+      { id: 'context7', name: 'Context7', transport: 'http', url: 'https://mcp.context7.com/mcp', enabled: true, agents: [] },
+      { id: 'disabled-one', name: 'Disabled', transport: 'http', url: 'https://mcp.example.com/mcp', enabled: false, agents: [] },
+    ]);
+    expect(mcpServersForBackend(servers, 'dsh').map((s) => s.id)).toEqual(['context7']);
+    expect(mcpServersForBackend(servers, 'claude').map((s) => s.id)).toEqual(['context7']);
+    expect(mcpServersForBackend(servers, 'custom-acp').map((s) => s.id)).toEqual(['context7']);
   });
 });

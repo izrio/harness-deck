@@ -6,11 +6,9 @@
  * - 支持 `extension_ui_request`（`confirm` -> 审批卡片，`select`/`input`/`editor` -> 提问卡片，`notify` -> Toast）；
  * - 支持多标签页、历史 `.jsonl` 会话扫描与切换、文件改动统计与 Diff、以及工作台无人值守/编程式会话启动。
  */
-import { isAbsolute, resolve } from 'node:path';
 import { deriveTurns } from '@harness-deck/shared';
 import type {
   BackendsState,
-  ChangedFileView,
   CommandView,
   ConnectionState,
   DiffRef,
@@ -29,7 +27,24 @@ import type {
   TabsState,
   WebviewToHost,
 } from '@harness-deck/shared';
-import { wholeFile, type StoredSession } from '../acp/AcpController.ts';
+import type { StoredSession } from '../acp/AcpController.ts';
+import {
+  askAboutActiveSelection,
+  buildSessionChanges,
+  buildTabsState,
+  describeAuthOrError as formatAuthOrError,
+  discoverWorkspaceSkillCommands,
+  enrichPromptWithSkillCatalog,
+  findLatestAssistantMarkdown,
+  formatErrorMessage,
+  openProjectionDiff,
+  pinActiveEditorAttachment,
+  postToast,
+  rememberStoredSession,
+  resolveWorkspacePath,
+  tryHandleCommonWebviewMessage,
+  waitUntil,
+} from '../backend/controllerHelpers.ts';
 import { isPathInsideProject } from '../projects/ProjectService.ts';
 import {
   renderDelay,
@@ -38,12 +53,7 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
-import {
-  discoverWorkspaceSkillsForBackend,
-  formatSkillsPromptCatalog,
-  mergeCommandSkills,
-  skillsForBackend,
-} from '../extensions/skillService.ts';
+import { mergeCommandSkills, skillsForBackend } from '../extensions/skillService.ts';
 import { getLocale, t } from '../i18n.ts';
 import {
   CONTEXT_OPEN,
@@ -56,11 +66,8 @@ import {
   type ContextAttachment,
   type TemplateName,
 } from '../vm/context.ts';
-import { reverseToolDiffs } from '../vm/diffs.ts';
 import { nextGlobalDraftId } from '../vm/draftId.ts';
 import { EditorContext, type GatherOptions } from '../vm/EditorContext.ts';
-import { displayPath } from '../vm/paths.ts';
-import { attachPickedPaths } from '../vm/pickedFiles.ts';
 import { TabsModel } from '../vm/TabsModel.ts';
 import { ViewPublisher, type ControllerView } from '../vm/ViewPublisher.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
@@ -556,12 +563,7 @@ export class PiController implements ChatBackendController {
   }
 
   latestAssistantText(sessionId: string): string | undefined {
-    const items = this.projections.get(sessionId)?.snapshotItems() ?? [];
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (item?.kind === 'assistant' && item.markdown.trim()) return item.markdown.trim();
-    }
-    return undefined;
+    return findLatestAssistantMarkdown(this.projections.get(sessionId)?.snapshotItems() ?? []);
   }
 
   workspaceChanged(): void {
@@ -651,25 +653,11 @@ export class PiController implements ChatBackendController {
   }
 
   async askAboutSelection(template: TemplateName): Promise<void> {
-    const attachment = this.editorContext.active();
-    if (!attachment) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    await this.send(templatePrompt(template, ''), {
-      includeActive: false,
-      extra: [attachment],
-      diagnostics: template === 'fix',
-    });
+    await askAboutActiveSelection(template, this.editorContext, this.options.post, (text, opts) => this.send(text, opts));
   }
 
   pinActiveEditor(): void {
-    if (!this.editorContext.pinActive()) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    this.scheduleRender();
-    this.options.post({ type: 'focusComposer', payload: {} });
+    pinActiveEditorAttachment(this.editorContext, this.options.post, () => this.scheduleRender());
   }
 
   async renameSession(explicitTitle?: string): Promise<void> {
@@ -697,71 +685,31 @@ export class PiController implements ChatBackendController {
   }
 
   async handle(message: WebviewToHost): Promise<void> {
+    const common = tryHandleCommonWebviewMessage(message, {
+      options: this.options,
+      workbench: this.workbench,
+      editorContext: this.editorContext,
+      tabs: this.tabs,
+      workspacePath: () => this.workspacePath,
+      snapshot: () => this.snapshot(),
+      send: (text, opts) => this.send(text, opts),
+      queueAction: (action) => this.queueAction(action),
+      renameSession: (title) => this.renameSession(title),
+      compactSession: (instructions) => this.compactSession(instructions),
+      configureApiKey: () => this.configureApiKey(),
+      interrupt: (sessionId) => this.interrupt(sessionId),
+      restartRuntime: () => this.options.restartRuntime(),
+      openDiff: (ref) => this.openDiff(ref),
+      appearanceChanged: () => this.appearanceChanged(),
+      preferencesChanged: () => this.preferencesChanged(),
+      scheduleRender: () => this.scheduleRender(),
+      toast: (level, text) => this.toast(level, text),
+    });
+    if (common) return common;
+
     switch (message.type) {
-      case 'ready':
-        this.options.post({ type: 'snapshot', payload: this.snapshot() });
-        return;
-      case 'sendMessage': {
-        const accepted = await this.send(message.payload.text, {
-          includeActive: message.payload.includeActive ?? true,
-          images: message.payload.images ?? [],
-        });
-        if (!accepted) this.options.post({ type: 'restoreDraft', payload: { text: message.payload.text } });
-        return;
-      }
-      case 'searchFiles': {
-        let items: { path: string; kind: 'file' | 'directory' }[] = [];
-        try {
-          items = await this.workbench.findFiles(message.payload.query);
-        } catch (error) {
-          this.options.log(`文件搜索失败：${describe(error)}`);
-        }
-        this.options.post({
-          type: 'fileCandidates',
-          payload: { requestId: message.payload.requestId, items: items.slice(0, 50) },
-        });
-        return;
-      }
-      case 'removeAttachment':
-        this.editorContext.unpin(message.payload.id);
-        this.scheduleRender();
-        return;
-      case 'queueAction':
-        await this.queueAction(message.payload);
-        return;
-      case 'renameSession':
-        return this.renameSession(message.payload.title);
-      case 'configureApiKey':
-        return this.configureApiKey();
-      case 'selectFolder':
-        this.options.selectFolder?.();
-        return;
-      case 'interrupt':
-        await this.interrupt(message.payload.sessionId);
-        return;
-      case 'newSession':
-        this.tabs.openNew();
-        return;
-      case 'switchSession':
-        this.tabs.open(message.payload.sessionId);
-        return;
-      case 'activateTab':
-        this.tabs.activate(message.payload.key);
-        return;
-      case 'closeTab':
-        this.tabs.close(message.payload.key);
-        return;
       case 'selectModel':
         return this.selectModel(message.payload.provider, message.payload.model, message.payload.reasoningEffort);
-      case 'openExternal':
-        this.options.openExternal(message.payload.url);
-        return;
-      case 'restartRuntime':
-        this.options.restartRuntime();
-        return;
-      case 'showLogs':
-        this.options.showLogs();
-        return;
       case 'openWebUI':
         this.toast('info', t('acp.noWebUI', 'Pi'));
         return;
@@ -778,22 +726,6 @@ export class PiController implements ChatBackendController {
         }
         return;
       }
-      case 'openDiff':
-        try {
-          await this.openDiff(message.payload.ref);
-        } finally {
-          if (message.payload.token !== undefined) {
-            this.options.post({ type: 'diffOpened', payload: { token: message.payload.token } });
-          }
-        }
-        return;
-      case 'openFile': {
-        const { path, startLine, endLine } = message.payload;
-        return this.workbench.openFile(
-          this.absolute(path),
-          startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined,
-        );
-      }
       case 'selectPermission': {
         const nextPreset = message.payload.preset;
         if (nextPreset === this.draftMode) return;
@@ -806,39 +738,9 @@ export class PiController implements ChatBackendController {
         this.scheduleRender();
         return;
       }
-      case 'saveAll':
-        return this.workbench.saveAll();
-      case 'openSettings':
-        this.options.openSettings?.();
-        return;
-      case 'setAppearance':
-        try {
-          await this.options.setAppearance?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('appearance.failed', describe(error)));
-          this.appearanceChanged();
-        }
-        return;
-      case 'setPreferences':
-        try {
-          await this.options.setPreferences?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('preferences.failed', describe(error)));
-          this.preferencesChanged();
-        }
-        return;
       case 'loadImage':
         this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
         return;
-      case 'pickFiles': {
-        const picked = await this.options.pickFiles?.(message.payload.kind);
-        attachPickedPaths(picked, this.editorContext, {
-          post: (msg) => this.options.post(msg),
-          toast: (level, text) => this.toast(level, text),
-          scheduleRender: () => this.scheduleRender(),
-        });
-        return;
-      }
       default:
         return;
     }
@@ -1081,13 +983,9 @@ export class PiController implements ChatBackendController {
   private async refreshWorkspaceSkills(): Promise<void> {
     const seq = ++this.workspaceSkillsSeq;
     const cwd = this.workspacePath;
-    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'pi').catch(() => []);
+    const commands = await discoverWorkspaceSkillCommands(cwd, 'pi');
     if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
-    this.workspaceSkills = discovered.map((s) => ({
-      name: s.name,
-      description: s.description,
-      source: 'skill' as const,
-    }));
+    this.workspaceSkills = commands;
     this.scheduleRender();
   }
 
@@ -1126,6 +1024,58 @@ export class PiController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  /** 调用 Pi 原生 RPC `compact` 压缩当前会话上下文（支持可选 customInstructions）。 */
+  private async compactSession(instructions?: string): Promise<void> {
+    const sessionId = this.activeId;
+    if (!sessionId) {
+      this.toast('info', t('compact.noSession'));
+      return;
+    }
+    const projection = this.projectionFor(sessionId);
+    if (projection.running) {
+      this.toast('info', t('compact.running'));
+      return;
+    }
+    if (projection.compacting) {
+      this.toast('info', t('compact.inProgress'));
+      return;
+    }
+
+    let link = this.linkForSession(sessionId);
+    if (!link && this.spawner) {
+      const ensured = await this.ensureSessionLink(sessionId, this.sessionCwds.get(sessionId) ?? this.workspacePath);
+      link = ensured?.link;
+    }
+    if (!link) {
+      this.toast('error', t('notConnected'));
+      return;
+    }
+    if (!this.spawner) {
+      await this.ensureRpcOnSession(link, sessionId);
+    }
+
+    const focus = instructions?.trim();
+    projection.setCompacting(true);
+    this.scheduleRender();
+    this.toast('info', t('compact.started'));
+    try {
+      const res = await link.request<{ readonly tokensBefore?: number }>(
+        'compact',
+        focus ? { customInstructions: focus } : {},
+        120_000,
+      );
+      projection.setCompacting(false);
+      projection.addCompactionNotice(res?.tokensBefore);
+      this.toast('info', t('compact.done'));
+      this.scheduleRender();
+    } catch (error) {
+      projection.setCompacting(false);
+      this.scheduleRender();
+      this.options.log(`Pi compact 失败：${describe(error)}`);
+      this.toast('error', t('compact.failed', describe(error)));
+    }
+  }
+
   // ---------------------------------------------------------------- 消息发送、插队与中断
 
   async send(text: string, options: GatherOptions & { images?: readonly PromptImage[] } = {}): Promise<boolean> {
@@ -1140,6 +1090,10 @@ export class PiController implements ChatBackendController {
       this.draftMode = nextMode;
       this.scheduleRender();
       return slash.args.trim() && slash.args.trim() !== 'off' ? this.send(slash.args, options) : true;
+    }
+    if (slash?.name === 'compact') {
+      await this.compactSession(slash.args);
+      return true;
     }
 
     let prompt = text;
@@ -1524,93 +1478,27 @@ export class PiController implements ChatBackendController {
   // ---------------------------------------------------------------- Diff 与视图计算
 
   private async openDiff(ref: DiffRef): Promise<void> {
-    if (ref.kind === 'session') return this.openSessionDiff(ref.path);
-    if (ref.kind !== 'tool' || !this.activeId) return;
-    const diffs = this.projections.get(this.activeId)?.diffsOf(ref.callId) ?? [];
-    const diff = diffs[0];
-    if (!diff) {
-      this.toast('info', t('diff.noRecord'));
-      return;
-    }
-    const path = this.absolute(diff.path);
-    const current = await this.workbench.readFile(path);
-    const created = diff.oldText === null;
-    if (diffs.length > 1 && current !== undefined) {
-      const samePathDiffs = diffs.filter((d) => this.absolute(d.path) === path);
-      const reversed = reverseToolDiffs(current, samePathDiffs);
-      if (reversed !== undefined) {
-        await this.workbench.openDiff({
-          kind: 'contents',
-          path,
-          before: created ? '' : reversed,
-          created,
-          scope: 'turn',
-        });
-        return;
-      }
-    }
-    const whole = wholeFile(diff, current);
-    await this.workbench.openDiff({
-      kind: 'contents',
-      path,
-      before: whole ?? diff.oldText ?? '',
-      ...(whole !== undefined || current === diff.newText ? {} : { after: diff.newText }),
-      created,
-      scope: 'turn',
+    await openProjectionDiff({
+      ref,
+      projection: this.activeId ? this.projections.get(this.activeId) : undefined,
+      workspacePath: this.workspacePath,
+      workbench: this.workbench,
+      toast: (level, text) => this.toast(level, text),
     });
-  }
-
-  private async openSessionDiff(path: string): Promise<void> {
-    const change = (this.activeId ? this.projections.get(this.activeId) : undefined)
-      ?.fileChanges()
-      .find((f) => this.absolute(f.path) === path);
-    if (!change || change.diffs.length === 0) return this.workbench.openFile(path);
-    const current = await this.workbench.readFile(path);
-    const before = current === undefined ? undefined : reverseToolDiffs(current, change.diffs);
-    if (before !== undefined) {
-      await this.workbench.openDiff({
-        kind: 'contents',
-        path,
-        before: change.created ? '' : before,
-        created: change.created,
-        scope: 'session',
-      });
-      return;
-    }
-    const last = change.calls.at(-1);
-    if (last) return this.openDiff({ kind: 'tool', callId: last });
-    return this.workbench.openFile(path);
   }
 
   private sessionChanges(projection: PiSessionProjection | undefined): SessionChangesView | undefined {
-    const files = projection?.fileChanges() ?? [];
-    if (files.length === 0) return undefined;
-    const views: ChangedFileView[] = files.map((f) => {
-      const path = this.absolute(f.path);
-      return {
-        path: displayPath(path, this.workspacePath),
-        ref: { kind: 'session', path },
-        additions: f.additions,
-        deletions: f.deletions,
-        ...(f.created ? { created: true } : {}),
-      };
-    });
-    return {
-      files: views,
-      additions: files.reduce((n, f) => n + f.additions, 0),
-      deletions: files.reduce((n, f) => n + f.deletions, 0),
-    };
+    return buildSessionChanges(projection, this.workspacePath);
   }
 
   private tabsState(current: SessionHeader): TabsState {
-    const waiting = this.interactions.sessionsWaiting();
-    const flag = (sid: string | undefined) => (sid && waiting.has(sid) ? { needsAttention: true } : {});
-    const items = this.tabs.view(
-      { title: current.title, running: current.running, ...flag(this.tabs.current?.sessionId) },
-      (sid) => ({ title: this.titleOf(sid), running: this.projections.get(sid)?.running ?? false, ...flag(sid) }),
-      t('session.new'),
-    );
-    return { items, active: this.tabs.activeTabKey };
+    return buildTabsState({
+      tabs: this.tabs,
+      current,
+      waitingSessions: this.interactions.sessionsWaiting(),
+      titleOf: (sid) => this.titleOf(sid),
+      isRunning: (sid) => this.projections.get(sid)?.running ?? false,
+    });
   }
 
   private scheduleRender(): void {
@@ -1677,6 +1565,7 @@ export class PiController implements ChatBackendController {
       ...(sessionId ? { id: sessionId } : {}),
       title: this.titleOf(sessionId),
       running,
+      ...(projection?.compacting ? { compacting: true } : {}),
       hasOlder: false,
       loadingOlder: false,
       sync: !sessionId ? 'idle' : this.loading.has(sessionId) || (!this.link && !this.spawner) ? 'opening' : 'live',
@@ -1726,8 +1615,10 @@ export class PiController implements ChatBackendController {
       labels: Object.fromEntries(PI_MODES.map((m) => [m.id, { name: locale === 'zh' ? m.zh : m.en }])),
     };
 
+    const hasCompact = this.agentCommands.some((c) => c.name === 'compact');
     const baseCommands: CommandView[] = [
       ...pluginCommands().map((c) => ({ ...c, source: 'plugin' as const })),
+      ...(!hasCompact ? [{ name: 'compact', description: t('compact.commandDesc'), source: 'agent' as const }] : []),
       ...this.agentCommands,
     ];
     const extraSkills: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'pi')
@@ -1755,13 +1646,13 @@ export class PiController implements ChatBackendController {
     // 若 get_commands 已原生发现该技能，Pi 已通过 `--skill` 挂载，无需注入 XML 目录
     const nativeSkillNames = new Set(this.agentCommands.filter((c) => c.source === 'skill').map((c) => c.name));
     const missing = activeSkills.filter((s) => !nativeSkillNames.has(s.name) && !nativeSkillNames.has(`skill:${s.name}`));
-    if (missing.length === 0) return text;
-    if (!this.skillCatalogInjected.has(sessionId)) {
-      this.skillCatalogInjected.add(sessionId);
-      const catalog = formatSkillsPromptCatalog(missing);
-      if (catalog) return `${catalog}\n\n${text}`;
-    }
-    return text;
+    return enrichPromptWithSkillCatalog({
+      sessionId,
+      text,
+      skills: missing,
+      injectedSessions: this.skillCatalogInjected,
+      expandSlashSkill: false,
+    });
   }
 
   private projectionFor(sessionId: string): PiSessionProjection {
@@ -1774,13 +1665,7 @@ export class PiController implements ChatBackendController {
   }
 
   private remember(sessionId: string, title: string, force = false): void {
-    const existing = this.stored.find((s) => s.id === sessionId);
-    if (existing && !force && existing.title) {
-      this.stored = this.stored.map((s) => (s.id === sessionId ? { ...s, updatedAt: Date.now() } : s));
-    } else {
-      const clean = title.replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE);
-      this.stored = [{ id: sessionId, title: clean, updatedAt: Date.now() }, ...this.stored.filter((s) => s.id !== sessionId)];
-    }
+    this.stored = rememberStoredSession(this.stored, sessionId, title, MAX_TITLE, force);
     this.options.saveSessions(this.stored.slice(0, 200));
   }
 
@@ -1795,24 +1680,15 @@ export class PiController implements ChatBackendController {
   }
 
   private describeAuthOrError(error: unknown): string {
-    const msg = describe(error);
-    if (/auth|credential|api[-_ ]?key|unauthoriz|not logged|login|no model/iu.test(msg)) {
-      return this.options.signInHint ? `${msg}（${this.options.signInHint}）` : msg;
-    }
-    return msg;
+    return formatAuthOrError(error, this.options.signInHint, /auth|credential|api[-_ ]?key|unauthoriz|not logged|login|no model/iu);
   }
 
   private async waitForLink(timeoutMs: number): Promise<PiLink | undefined> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (this.link) return this.link;
-      await new Promise((r) => setTimeout(r, 60));
-    }
-    return this.link;
+    return waitUntil(() => this.link, timeoutMs, 60);
   }
 
   private absolute(path: string): string {
-    return isAbsolute(path) ? path : resolve(this.workspacePath, path);
+    return resolveWorkspacePath(this.workspacePath, path);
   }
 
   private backends(): BackendsState {
@@ -1820,7 +1696,7 @@ export class PiController implements ChatBackendController {
   }
 
   private toast(level: 'info' | 'error', text: string): void {
-    this.options.post({ type: 'toast', payload: { level, text } });
+    postToast(this.options.post, level, text);
   }
 }
 
@@ -1878,6 +1754,4 @@ function parsePiCommands(raw: unknown): CommandView[] {
   return out;
 }
 
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+const describe = formatErrorMessage;

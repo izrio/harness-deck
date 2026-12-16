@@ -27,8 +27,6 @@ import {
   FolderIcon,
   KeyIcon,
   PaletteIcon,
-  PlugIcon,
-  PuzzleIcon,
   ServerIcon,
   SlashIcon,
   SmartphoneIcon,
@@ -39,13 +37,11 @@ import { AccountSettings } from './settings/AccountSettings.tsx';
 import { AgentSettings } from './settings/AgentSettings.tsx';
 import { AppearanceSettings } from './settings/AppearanceSettings.tsx';
 import { ChatCommandSettings } from './settings/ChatCommandSettings.tsx';
-import { McpSettings } from './settings/McpSettings.tsx';
 import { NotificationSettings } from './settings/NotificationSettings.tsx';
 import { AdvancedSettings, GeneralSettings } from './settings/OtherSettings.tsx';
 import { ProjectSettings } from './settings/ProjectSettings.tsx';
 import { ProviderSettings } from './settings/ProviderSettings.tsx';
 import { RemoteSettings } from './settings/RemoteSettings.tsx';
-import { SkillSettings } from './settings/SkillSettings.tsx';
 
 interface SettingsNavGroup {
   readonly id: string;
@@ -89,14 +85,6 @@ export function SettingsPage() {
         { id: 'agents', label: t('settings.nav.agents'), icon: <AgentIcon className="size-3.5" /> },
         { id: 'accounts', label: t('settings.nav.accounts'), icon: <UsersIcon className="size-3.5" /> },
         { id: 'providers', label: t('settings.nav.providers'), icon: <KeyIcon className="size-3.5" /> },
-      ],
-    },
-    {
-      id: 'extensions',
-      label: t('settings.nav.extensions'),
-      items: [
-        { id: 'skills', label: t('settings.nav.skills'), icon: <PuzzleIcon className="size-3.5" /> },
-        { id: 'mcp', label: t('settings.nav.mcp'), icon: <PlugIcon className="size-3.5" /> },
       ],
     },
     {
@@ -290,9 +278,7 @@ export function SettingsPage() {
               className={
                 activeTab === 'agents' ||
                 activeTab === 'accounts' ||
-                activeTab === 'providers' ||
-                activeTab === 'skills' ||
-                activeTab === 'mcp'
+                activeTab === 'providers'
                   ? 'mx-auto flex w-full max-w-[820px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
                   : 'mx-auto flex w-full max-w-[680px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
               }
@@ -318,10 +304,6 @@ function renderActiveTab(tab: SettingsTab): ReactNode {
       return <AccountSettings />;
     case 'providers':
       return <ProviderSettings />;
-    case 'skills':
-      return <SkillSettings />;
-    case 'mcp':
-      return <McpSettings />;
     case 'session':
       return <GeneralSettings />;
     case 'commands':

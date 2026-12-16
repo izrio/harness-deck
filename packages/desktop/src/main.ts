@@ -26,6 +26,7 @@ import {
   sanitizeWindowBounds,
   type WindowBounds,
 } from './config.js';
+import { NativeBrowserController, sanitizeNativeBrowserBounds } from './nativeBrowser.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -43,6 +44,7 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let serverProc: ChildProcess | null = null;
 let quitting = false;
+const nativeBrowser = new NativeBrowserController(() => mainWindow);
 
 async function loadWindowBounds(): Promise<WindowBounds> {
   try {
@@ -173,6 +175,13 @@ async function createMainWindow(url: string): Promise<void> {
     }
   });
 
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+      void nativeBrowser.destroy();
+    }
+  });
+
   mainWindow = win;
   await win.loadURL(url);
 }
@@ -224,6 +233,26 @@ if (!app.requestSingleInstanceLock()) {
     return undefined;
   });
 
+  ipcMain.handle('hd:browser:state', (_event, tabId: unknown) =>
+    nativeBrowser.getState(typeof tabId === 'string' ? tabId : undefined),
+  );
+  ipcMain.handle('hd:browser:ensure', (_event, rawBounds: unknown, tabId: unknown) =>
+    nativeBrowser.ensure(sanitizeNativeBrowserBounds(rawBounds), typeof tabId === 'string' ? tabId : undefined),
+  );
+  ipcMain.on('hd:browser:bounds', (_event, rawBounds: unknown, tabId: unknown) => {
+    const bounds = sanitizeNativeBrowserBounds(rawBounds);
+    if (bounds) nativeBrowser.setBounds(bounds, typeof tabId === 'string' ? tabId : undefined);
+  });
+  ipcMain.on('hd:browser:visible', (_event, visible: unknown, tabId: unknown) => {
+    nativeBrowser.setVisible(visible === true, typeof tabId === 'string' ? tabId : undefined);
+  });
+  ipcMain.handle('hd:browser:still', (_event, tabId: unknown) =>
+    nativeBrowser.captureStill(typeof tabId === 'string' ? tabId : undefined),
+  );
+  ipcMain.handle('hd:browser:destroy', (_event, tabId: unknown) =>
+    nativeBrowser.destroy(typeof tabId === 'string' ? tabId : undefined),
+  );
+
   void app.whenReady().then(async () => {
     setupTray();
     globalShortcut.register(config.globalShortcut, () => toggleMainWindow());
@@ -235,6 +264,7 @@ if (!app.requestSingleInstanceLock()) {
     quitting = true;
     globalShortcut.unregisterAll();
     tray?.destroy();
+    void nativeBrowser.destroy();
     if (serverProc && !serverProc.killed) {
       try {
         serverProc.kill('SIGTERM');

@@ -7,6 +7,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { cn } from '../lib/utils.ts';
 import { useT } from '../i18n.ts';
 import { CodeBlock } from './CodeBlock.tsx';
@@ -141,14 +142,12 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
   }, [trimmed, theme]);
 
   const copySource = () => {
-    void navigator.clipboard
-      .writeText(code)
-      .then(() => {
-        setCopied(true);
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => setCopied(false), 1_200);
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(code).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1_200);
+    });
   };
 
   const openExpanded = () => {

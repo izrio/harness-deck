@@ -9,7 +9,7 @@
  * 用法：`pnpm check:i18n`；加 `--strict` 让未使用 key 也返回非零。
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import ts from 'typescript';
 
 const ROOT = process.cwd();
@@ -24,6 +24,7 @@ const CATALOGS = [
   {
     name: 'webview-ui',
     file: 'packages/webview-ui/src/i18n.ts',
+    dir: 'packages/webview-ui/src/i18n',
     roots: ['packages/webview-ui/src'],
   },
 ];
@@ -46,23 +47,32 @@ function propertyName(name) {
   return undefined;
 }
 
-function readObject(node) {
+function readObject(node, file) {
   const entries = [];
   for (const prop of node.properties) {
     if (!ts.isPropertyAssignment(prop)) {
-      entries.push({ key: undefined, value: undefined, line: 0 });
+      entries.push({ key: undefined, value: undefined, line: 0, file });
       continue;
     }
     entries.push({
       key: propertyName(prop.name),
       value: foldString(prop.initializer),
       line: prop.getStart(),
+      file,
     });
   }
   return entries;
 }
 
-function parseCatalog(file) {
+function unwrapObjectLiteral(node) {
+  let current = node;
+  while (current && (ts.isAsExpression(current) || ts.isSatisfiesExpression(current) || ts.isParenthesizedExpression(current))) {
+    current = current.expression;
+  }
+  return current && ts.isObjectLiteralExpression(current) ? current : undefined;
+}
+
+function parseCatalogFile(file) {
   const absolute = join(ROOT, file);
   const text = readFileSync(absolute, 'utf8');
   const source = ts.createSourceFile(absolute, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -70,13 +80,9 @@ function parseCatalog(file) {
   const visit = (node) => {
     if (ts.isVariableStatement(node)) {
       for (const decl of node.declarationList.declarations) {
-        if (
-          ts.isIdentifier(decl.name) &&
-          (decl.name.text === 'zh' || decl.name.text === 'en') &&
-          decl.initializer &&
-          ts.isObjectLiteralExpression(decl.initializer)
-        ) {
-          objects[decl.name.text] = readObject(decl.initializer);
+        if (ts.isIdentifier(decl.name) && (decl.name.text === 'zh' || decl.name.text === 'en')) {
+          const obj = unwrapObjectLiteral(decl.initializer);
+          if (obj) objects[decl.name.text] = readObject(obj, file);
         }
       }
     }
@@ -84,6 +90,21 @@ function parseCatalog(file) {
   };
   visit(source);
   return objects;
+}
+
+function parseCatalog(catalog) {
+  if (!catalog.dir) return parseCatalogFile(catalog.file);
+  const zh = [];
+  const en = [];
+  const files = readdirSync(join(ROOT, catalog.dir))
+    .filter((entry) => entry.endsWith('.ts'))
+    .sort();
+  for (const entry of files) {
+    const objects = parseCatalogFile(join(catalog.dir, entry));
+    if (objects.zh) zh.push(...objects.zh);
+    if (objects.en) en.push(...objects.en);
+  }
+  return { zh, en };
 }
 
 function placeholders(value) {
@@ -112,12 +133,15 @@ function listSourceFiles(dir) {
 }
 
 /** 收集代码里的字符串字面量与模板前缀，用来判断 key 是否被用到。 */
-function collectUsages(catalogFile, roots) {
+function collectUsages(catalog) {
   const literals = new Set();
   const prefixes = new Set();
-  for (const root of roots) {
+  const excludedFile = join(ROOT, catalog.file);
+  const excludedDirPrefix = catalog.dir ? `${join(ROOT, catalog.dir)}${sep}` : undefined;
+  for (const root of catalog.roots) {
     for (const file of listSourceFiles(root)) {
-      if (join(ROOT, catalogFile) === file) continue;
+      if (file === excludedFile) continue;
+      if (excludedDirPrefix && file.startsWith(excludedDirPrefix)) continue;
       const text = readFileSync(file, 'utf8');
       const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
       const visit = (node) => {
@@ -139,10 +163,10 @@ let failed = false;
 let warned = false;
 
 for (const catalog of CATALOGS) {
-  const objects = parseCatalog(catalog.file);
+  const objects = parseCatalog(catalog);
   const zh = objects.zh ?? [];
   const en = objects.en ?? [];
-  const label = relative(ROOT, join(ROOT, catalog.file));
+  const label = relative(ROOT, join(ROOT, catalog.dir ?? catalog.file));
   const errors = [];
   const warnings = [];
 
@@ -157,9 +181,10 @@ for (const catalog of CATALOGS) {
       continue;
     }
     if (seen.has(entry.key)) {
-      errors.push(`zh 重复 key: ${entry.key}（偏移 ${seen.get(entry.key)} 与 ${entry.line}）`);
+      const prev = seen.get(entry.key);
+      errors.push(`zh 重复 key: ${entry.key}（${prev.file}:${prev.line} 与 ${entry.file}:${entry.line}）`);
     } else {
-      seen.set(entry.key, entry.line);
+      seen.set(entry.key, { file: entry.file, line: entry.line });
     }
   }
 
@@ -195,7 +220,7 @@ for (const catalog of CATALOGS) {
     if (!zhMap.has(key)) errors.push(`en 多出的 key: ${key}`);
   }
 
-  const { literals, prefixes } = collectUsages(catalog.file, catalog.roots);
+  const { literals, prefixes } = collectUsages(catalog);
   for (const entry of zh) {
     if (!entry.key) continue;
     if (literals.has(entry.key)) continue;

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { TerminalState } from '@harness-deck/shared';
 import { EmbeddedTerminalManager, parseProcStat } from '../src/terminal/EmbeddedTerminalManager.ts';
+import { PipeLineEditor, resolveDefaultShell } from '../src/terminal/ptyTransport.ts';
+import { TerminalDsrResponder } from '../src/terminal/terminalDsr.ts';
 import {
   findLocalDevUrl,
   formatCommandTitle,
@@ -66,9 +68,93 @@ describe('TerminalReplayBuffer & TerminalOutputScanner (Kettu-inspired)', () => 
     const parsed = parseProcStat('1234 (my (app) proc) S 100 1234 100 34816 5678 4194304');
     expect(parsed).toEqual({ state: 'S', pgrp: 1234, tpgid: 5678 });
   });
+
+  it('TerminalDsrResponder 跨 chunk 追踪光标并应答 \\x1b[6n / \\x1b[?6n / \\x1b[5n', () => {
+    const dsr = new TerminalDsrResponder();
+    expect(dsr.scan('\x1b[10;25H\x1b[6', 24, 80)).toEqual([]);
+    expect(dsr.scan('n', 24, 80)).toEqual(['\x1b[10;25R']);
+    expect(dsr.scan('\x1b7\x1b[999;999f\x1b[6n\x1b8\x1b[?6n\x1b[5n', 24, 80)).toEqual([
+      '\x1b[24;80R',
+      '\x1b[?10;25R',
+      '\x1b[0n',
+    ]);
+  });
+
+  it('PipeLineEditor 在纯管道兜底模式下正确支持中英文退格、Ctrl+W、Ctrl+U 与回车提交', () => {
+    const editor = new PipeLineEditor();
+    const echoed: string[] = [];
+    const lines: string[] = [];
+    let interrupts = 0;
+    const cb = {
+      emitEcho: (t: string) => echoed.push(t),
+      sendLine: (l: string) => lines.push(l),
+      sendInterrupt: () => {
+        interrupts += 1;
+      },
+      sendEof: () => {},
+    };
+
+    // 输入 ASCII + Backspace (\x7f) + 中文 + Backspace (\x08) + 回车
+    editor.processInput('echo abx\x7f你\x08\r', cb);
+    expect(lines).toEqual(['echo ab\n']);
+    // 英文擦除 1 列，中文宽字符擦除 2 列
+    expect(echoed.join('')).toContain('\b \b');
+    expect(echoed.join('')).toContain('\b\b  \b\b');
+
+    // Ctrl+W 删词、Ctrl+U 清行、Ctrl+C 中断
+    echoed.length = 0;
+    lines.length = 0;
+    editor.processInput('git commit\x17status\r', cb);
+    expect(lines).toEqual(['git status\n']);
+
+    lines.length = 0;
+    editor.processInput('discard me\x15kept\r', cb);
+    expect(lines).toEqual(['kept\n']);
+
+    editor.processInput('running\x03', cb);
+    expect(interrupts).toBe(1);
+
+    // 验证平台默认 Shell 解析
+    expect(resolveDefaultShell('darwin', { SHELL: '/bin/zsh' })).toEqual({ file: '/bin/zsh', args: ['-l'] });
+    expect(resolveDefaultShell('linux', { SHELL: '/bin/bash' })).toEqual({ file: '/bin/bash', args: ['-i'] });
+  });
 });
 
 describe('EmbeddedTerminalManager (P1-4 + Kettu upgrades)', () => {
+  it('真 PTY 与管道兜底两种模式下均支持退格键（\\x7f）删除已输入字符后再执行命令', async () => {
+    for (const forceProvider of [undefined, 'pipe-fallback'] as const) {
+      let buffer = '';
+      let resolveMarker: (() => void) | undefined;
+      const markerSeen = new Promise<void>((resolve) => {
+        resolveMarker = resolve;
+      });
+      const manager = new EmbeddedTerminalManager({
+        onStateChange: () => {},
+        onOutput: (ev) => {
+          if (ev.reset) {
+            buffer = ev.data;
+            return;
+          }
+          buffer += ev.data;
+          if (buffer.includes('BS_OK_CLEAN')) {
+            resolveMarker?.();
+          }
+        },
+        ...(forceProvider ? { forceProvider } : {}),
+      });
+      try {
+        const session = manager.create({ cwd: process.cwd(), title: 'bs-test', cols: 80, rows: 24 });
+        // 输入多敲了两个 X，紧接着按两次 Backspace (\x7f) 删除后回车
+        manager.write(session.id, 'echo BS_OK_CLEANXX\x7f\x7f\r');
+        await markerSeen;
+        const plain = buffer.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/gu, '');
+        expect(plain).toContain('BS_OK_CLEAN');
+        expect(plain).not.toContain('\nBS_OK_CLEANXX');
+      } finally {
+        manager.dispose();
+      }
+    }
+  });
   it('支持创建、写入、重命名、探测本地 URL、缩放、清屏、单关与全关', async () => {
     let latestState: TerminalState = { sessions: [] };
     let buffer = '';

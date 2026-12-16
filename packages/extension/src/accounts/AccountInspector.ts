@@ -26,9 +26,12 @@ import {
   accountIsolationDir,
   antigravityFallbackTokenPath,
   antigravityPrimaryTokenPath,
+  antigravityQuotaEnvForAccount,
   antigravityTokensSameAccount,
   codebuddyInternetEnvForRegion,
+  ensureAntigravityIsolatedTokenHydrated,
   readAntigravityDiskTokenRaw,
+  readAntigravityPrimaryTokenRaw,
   readCodebuddyDiskAuthSnapshot,
   resolveUserHome,
   resolveZcodeCredentialsPath,
@@ -443,8 +446,9 @@ async function fetchGoogleUserEmail(params: {
 }
 
 async function inspectAntigravity(params: {
+  readonly backendId: string;
   readonly accountId: string;
-  readonly isActiveSlot?: boolean;
+  readonly storageRoot: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly secrets: SecretStore;
   readonly now: number;
@@ -454,33 +458,32 @@ async function inspectAntigravity(params: {
   readonly cliCommand?: string;
   readonly runCliUsage?: QuotaServiceOptions['runCliUsage'];
 }): Promise<AccountInspectionResult> {
-  const { accountId, isActiveSlot, env, secrets, now, includeQuota, getHttpProxy, fetchImpl, cliCommand, runCliUsage } = params;
+  const { backendId, accountId, storageRoot, env, secrets, now, includeQuota, getHttpProxy, fetchImpl, cliCommand, runCliUsage } = params;
+  const isSystem = isSystemAccountId(accountId);
+  const accountEnv = isSystem ? env : antigravityQuotaEnvForAccount(env, storageRoot, backendId, accountId);
   const slotKey = accountSlotSecretKey(accountId);
+  const hydratedRaw = isSystem
+    ? undefined
+    : await ensureAntigravityIsolatedTokenHydrated({ storageRoot, backendId, accountId, secrets });
   const storedRaw = (await secrets.get(slotKey))?.trim();
-  let raw = storedRaw;
+  let raw = hydratedRaw?.trim() || storedRaw;
 
-  // 严格按槽位隔离磁盘凭据读取：
-  // - 非激活槽位（isActiveSlot === false，含本机默认账号）绝不读取磁盘文件，避免把当前激活账号的 token 与用量串给其他账号；
-  // - 尚未登录过的新增独立账号（!storedRaw）即使已设为当前渠道，也绝不窃取磁盘上原账号的 token；
-  // - 当前激活槽位（已有快照，或激活的本机默认账号）读取磁盘被 CLI 自动续期的新 token 时，仅在同一账号时回写同步。
-  const canReadDisk = isSystemAccountId(accountId)
-    ? isActiveSlot !== false
-    : isActiveSlot === true && Boolean(storedRaw);
-  if (canReadDisk) {
-    const diskRaw = (await readAntigravityDiskTokenRaw(env, now))?.trim();
-    if (diskRaw && (!storedRaw || antigravityTokensSameAccount(storedRaw, diskRaw))) {
-      raw = diskRaw;
-      if (isActiveSlot === true && diskRaw !== storedRaw) {
-        await secrets.store(slotKey, diskRaw).catch(() => undefined);
-      }
+  // L1 目录隔离后每个独立账号拥有互不覆盖的凭据目录，始终独立探测且互不串号
+  const diskRaw = isSystem
+    ? (await readAntigravityDiskTokenRaw(accountEnv, now))?.trim()
+    : (await readAntigravityPrimaryTokenRaw(accountEnv))?.trim();
+  if (diskRaw && (!storedRaw || antigravityTokensSameAccount(storedRaw, diskRaw))) {
+    raw = diskRaw;
+    if (diskRaw !== storedRaw) {
+      await secrets.store(slotKey, diskRaw).catch(() => undefined);
     }
   }
-  const activeCliCommand = isActiveSlot !== false ? cliCommand : undefined;
+  const activeCliCommand = cliCommand;
   if (!raw) {
-    if (isSystemAccountId(accountId) && isActiveSlot !== false) {
+    if (isSystem) {
       if (includeQuota === true && activeCliCommand) {
         const cliQuota = await queryAntigravitySlotQuota({
-          env,
+          env: accountEnv,
           cliCommand: activeCliCommand,
           ...(runCliUsage ? { runCliUsage } : {}),
         }).catch(() => undefined);
@@ -493,8 +496,8 @@ async function inspectAntigravity(params: {
           };
         }
       }
-      const hasPrimary = await pathExists(antigravityPrimaryTokenPath(env));
-      const hasFallback = await pathExists(antigravityFallbackTokenPath(env));
+      const hasPrimary = await pathExists(antigravityPrimaryTokenPath(accountEnv));
+      const hasFallback = await pathExists(antigravityFallbackTokenPath(accountEnv));
       if (hasPrimary || hasFallback) {
         return { status: 'unknown' };
       }
@@ -529,9 +532,9 @@ async function inspectAntigravity(params: {
         (typeof json?.project_id === 'string' && json.project_id.trim()) ||
         (typeof json?.user_tier === 'string' && json.user_tier.trim()),
     );
-    if (isSystemAccountId(accountId) && isActiveSlot !== false && includeQuota === true && activeCliCommand) {
+    if (isSystem && includeQuota === true && activeCliCommand) {
       const cliQuota = await queryAntigravitySlotQuota({
-        env,
+        env: accountEnv,
         cliCommand: activeCliCommand,
         ...(runCliUsage ? { runCliUsage } : {}),
       }).catch(() => undefined);
@@ -545,7 +548,7 @@ async function inspectAntigravity(params: {
         };
       }
     }
-    if (isSystemAccountId(accountId) && isActiveSlot !== false && hasMetadata) {
+    if (isSystem && hasMetadata) {
       return {
         status: 'unknown',
         ...(email ? { identity: email } : {}),
@@ -573,7 +576,7 @@ async function inspectAntigravity(params: {
     shouldQueryQuota
       ? queryAntigravitySlotQuota({
           rawTokenJson: raw,
-          env,
+          env: accountEnv,
           ...(activeCliCommand ? { cliCommand: activeCliCommand } : {}),
           ...(runCliUsage ? { runCliUsage } : {}),
         }).catch(() => undefined)
@@ -809,8 +812,9 @@ export async function inspectOfficialAccount(params: {
 
   if (normalized === 'antigravity') {
     return inspectAntigravity({
+      backendId,
       accountId,
-      ...(isActiveSlot !== undefined ? { isActiveSlot } : {}),
+      storageRoot,
       env: baseEnv,
       secrets,
       now,

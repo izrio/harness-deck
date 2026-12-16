@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 0.30.0
+
+### 中文
+
+- **跨底层原生上下文压缩与高水位提醒**：通过能力描述符（`compact: 'native' | 'dynamic' | 'none'`）统一适配 dsh、Claude Code、Codex（`thread/compact/start`）、Pi（原生 `compact` RPC）、CodeBuddy、ZCode 与支持 `/compact` 的 ACP 代理；支持从上下文占比浮层（含可选「保留重点」输入）、`/compact` 斜杠命令、应用内命令面板与 VS Code 命令触发；上下文达到 85% 时在输入框上方自动弹出可收起的高水位一键压缩提醒条，并实时展示压缩中状态与压缩完成通知。
+- **跨平台真 PTY 内置终端全面重构**：按优先级自动接入原生 `node-pty`（含 VS Code 自带预编译模块）、Windows 零外部依赖原生 ConPTY 桥接（`CreatePseudoConsole` / `ResizePseudoConsole`）、增强版 Unix Python3 PTY（开启 `IUTF8` 与 `VERASE=\x7f`）及带本地行编辑缓冲的管道兜底，彻底修复 Windows / 非 PTY 下退格键无法删除字符的问题；接入 DSR 光标查询自动应答、活体 `xtermRegistry` 实例池（`convertEol: false`，切标签不销毁重放）与终端键盘/防重复粘贴协调器。
+- **桌面端原生 `WebContentsView` 内置浏览器、清晰度优化与多标签隔离**：Electron 桌面端接入原生 `WebContentsView` 与本地令牌化 CDP 桥接（100% 原生清晰度，弹层/拾取自动无损垫底切换）；全端 CDP 推流升级为静止无损 PNG 补帧、88 实时画质、WSL2 2x 与最高 3x HiDPI 原生对齐；右侧栏多开浏览器标签按 `tabId` 实现宿主实例、状态与画面帧完全隔离。
+- **工作台「市场」「总览 v2」「产物」与子智能体编排**：新增工作台一级「市场」模块（直连官方 MCP Registry 25 个精选服务与 12 个官方/社区 GitHub 技能仓库，内置全离线品牌与技能图标块，技能/MCP 默认对全部智能体生效）并移除设置页中的「扩展」分组；总览重构为「待评审 / 全景 / 已处理」三视角与按需系统提醒条；侧边栏顶部新增「新建会话」按钮；集成「产物」模块与内置 `halo-agents` 多智能体编排与子会话看板。
+- **移动端操作全面增强与核心体验修复**：全站 25+ 复制入口统一支持非 HTTPS 局域网 `execCommand('copy')` 降级；触屏设备放行系统原生选字复制长按菜单，并新增移动端选区浮动操作条（一键复制选中 / 引用回复）；手机端软键盘回车默认换行避免误发、附件快捷菜单支持一键插入 `@` / `/` / 图片 / 委派、触屏下默认显示常用操作按钮；同步修复连续点击新建会话持续新增空标签，以及插件底部项目始终跟随当前 VS Code 工作区目录。
+
+### English
+
+- **Native Cross-Backend Context Compaction & High-Watermark Reminder**: Unified native compaction via `capabilities.compact` (`'native' | 'dynamic' | 'none'`) across dsh, Claude Code, Codex (`thread/compact/start`), Pi (native `compact` RPC), CodeBuddy, ZCode, and ACP agents advertising `/compact`; triggerable from the `ContextRing` popover (with optional focus instructions), `/compact`, the in-app Command Palette, and VS Code commands; automatically displays a dismissible high-watermark reminder banner at ≥ 85% context usage with one-click compact and live compacting feedback.
+- **Cross-Platform Real PTY Terminal Overhaul**: Introduced a 4-tier PTY transport (`node-pty` including VS Code's bundled prebuild, zero-dependency Windows ConPTY `CreatePseudoConsole` bridge, hardened Unix Python3 PTY with `IUTF8` and `VERASE=\x7f`, and a local line-editing pipe fallback), fixing broken Backspace deletion on Windows; added `TerminalDsrResponder`, live `xtermRegistry` pooling (`convertEol: false`, preserving scroll/buffer across tab switches), and a terminal key/paste controller.
+- **Desktop Native `WebContentsView` Browser, Clarity Upgrades & Multi-Tab Isolation**: Electron desktop now renders embedded browsers via native `WebContentsView` with a local tokenized CDP bridge; CDP screencast across all surfaces upgraded to lossless PNG crisp frames, quality 88 streaming, WSL2 2x and up to 3x HiDPI alignment; multiple right-panel browser tabs are now isolated per `tabId` across host instances, state, and frames.
+- **Marketplace, Overview v2, Artifacts & Agent Orchestration**: Added the top-level Marketplace module backed by the official MCP Registry and 12 official/curated GitHub skill repositories with offline brand/skill tiles and all-agent defaults (removing Settings → Extensions); rebuilt Overview into Open / Panorama / Resolved views with an on-demand system alert strip; added a sidebar top New Session button, the Artifacts module, and `halo-agents` sub-session orchestration.
+- **Mobile Operations & Core Fixes**: Added non-HTTPS LAN clipboard fallback (`execCommand('copy')`) across 25+ copy actions, restored native touch long-press selection menus, and added a floating `MobileSelectionBar` (one-tap Copy & Quote reply); mobile soft-keyboard Enter now inserts newlines, mobile attach popover provides quick `@` / `/` / Image / Delegate actions, and touch devices show hover-only controls; fixed repeated New Session tab creation and VS Code active workspace folder auto-follow.
+
 ## 0.29.2
 
 ### 中文

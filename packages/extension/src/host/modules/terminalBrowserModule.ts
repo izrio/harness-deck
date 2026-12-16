@@ -1,0 +1,579 @@
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import type { HostToWebview, RecentProject, WebviewToHost } from '@harness-deck/shared';
+import { processEnvWithProxy } from '../../backend/host.ts';
+import { BrowserMcpServer, ensureBrowserMcpBridgeScript } from '../../browser/BrowserMcpServer.ts';
+import { EmbeddedBrowserManager } from '../../browser/EmbeddedBrowserManager.ts';
+import { t } from '../../i18n.ts';
+import { normalizeProjectPath } from '../../projects/ProjectService.ts';
+import { EmbeddedTerminalManager } from '../../terminal/EmbeddedTerminalManager.ts';
+import type { HostPlatform } from '../HostPlatform.ts';
+
+const BROWSER_AI_ENABLED_KEY = 'harnessDeck.browserAiEnabled';
+const DEFAULT_BROWSER_TAB_ID = 'browser';
+
+function sanitizeBrowserTabDir(tabId: string): string {
+  return tabId.replace(/[^a-zA-Z0-9._-]+/gu, '_').slice(0, 64) || DEFAULT_BROWSER_TAB_ID;
+}
+
+export interface TerminalBrowserModuleDeps {
+  readonly platform: HostPlatform;
+  readonly post: (message: HostToWebview) => void;
+  readonly log: (line: string) => void;
+  readonly getWorkspacePath: () => string;
+  readonly getActiveWorkspacePath: () => string | undefined;
+  readonly readRecentProjects: () => readonly RecentProject[];
+  readonly onBrowserAiToggled: () => void;
+}
+
+export interface TerminalBrowserModule {
+  readonly terminalManager: EmbeddedTerminalManager;
+  readonly browserManager: EmbeddedBrowserManager;
+  readonly browserMcpServer: BrowserMcpServer;
+  readonly getBrowserMcpBridgePath: () => string | undefined;
+  readonly ensureBrowserMcpReady: () => Promise<void>;
+  readonly handleMessage: (message: WebviewToHost) => boolean;
+  readonly dispose: () => Promise<void>;
+}
+
+export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): TerminalBrowserModule {
+  const { platform, post, log } = deps;
+
+  const terminalManager = new EmbeddedTerminalManager({
+    onStateChange: (state) => post({ type: 'terminalState', payload: state }),
+    onOutput: (event) => post({ type: 'terminalOutput', payload: event }),
+    getEnv: () => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      processEnvWithProxy(env, platform.settings.getHttpProxy());
+      return env;
+    },
+    storageRoot: platform.storageRoot,
+    ...(platform.appRoot ? { appRoot: platform.appRoot } : {}),
+    log,
+  });
+
+  let browserMcpBridgePath: string | undefined;
+  let browserAiEnabled = platform.globalState.get<boolean>(BROWSER_AI_ENABLED_KEY) ?? true;
+  let activeBrowserTabId = DEFAULT_BROWSER_TAB_ID;
+  const browserManagers = new Map<string, EmbeddedBrowserManager>();
+
+  const getOrCreateBrowser = (rawTabId?: string): EmbeddedBrowserManager => {
+    const tabId = rawTabId?.trim() || activeBrowserTabId || DEFAULT_BROWSER_TAB_ID;
+    const existing = browserManagers.get(tabId);
+    if (existing) return existing;
+    const managerStorageRoot =
+      tabId === DEFAULT_BROWSER_TAB_ID
+        ? platform.storageRoot
+        : join(platform.storageRoot, 'browser-tabs', sanitizeBrowserTabDir(tabId));
+    const created = new EmbeddedBrowserManager({
+      storageRoot: managerStorageRoot,
+      initialAiEnabled: browserAiEnabled,
+      configuredExecutablePath: () => platform.settings.get<string>('browser.executablePath', '') || undefined,
+      onStateChange: (state) => {
+        if (tabId === activeBrowserTabId) {
+          post({ type: 'browserState', tabId, payload: state });
+        }
+      },
+      onFrame: (frame) => {
+        if (tabId === activeBrowserTabId) {
+          post({ type: 'browserFrame', tabId, payload: frame });
+        }
+      },
+      onAiEnabledChange: (enabled) => {
+        browserAiEnabled = enabled;
+        void platform.globalState.update(BROWSER_AI_ENABLED_KEY, enabled);
+      },
+      log,
+    });
+    browserManagers.set(tabId, created);
+    return created;
+  };
+
+  const activeBrowser = (): EmbeddedBrowserManager => getOrCreateBrowser(activeBrowserTabId);
+  // 预创建默认浏览器实例，确保首次快照与历史兼容路径立即可用
+  getOrCreateBrowser(DEFAULT_BROWSER_TAB_ID);
+
+  const browserMcpServer = new BrowserMcpServer(activeBrowser, {
+    version: platform.extensionVersion,
+    log,
+  });
+
+  const ensureBrowserMcpReady = async (): Promise<void> => {
+    if (!browserAiEnabled) return;
+    try {
+      await browserMcpServer.ensureStarted();
+      if (!browserMcpBridgePath) {
+        browserMcpBridgePath = await ensureBrowserMcpBridgeScript(platform.storageRoot);
+      }
+    } catch (error) {
+      log(`启动内置浏览器 MCP 服务失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const handleMessage = (message: WebviewToHost): boolean => {
+    if (message.type === 'terminalCreate') {
+      if (!platform.isWorkspaceTrusted()) {
+        post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+        return true;
+      }
+      const workspacePath = deps.getWorkspacePath();
+      const fallbackCwd = deps.getActiveWorkspacePath() || workspacePath;
+      let resolvedCwd = fallbackCwd;
+      if (message.payload.cwd?.trim()) {
+        const requested = normalizeProjectPath(message.payload.cwd.trim()) || resolve(message.payload.cwd.trim());
+        const allowedRoots = [
+          normalizeProjectPath(fallbackCwd) || fallbackCwd,
+          normalizeProjectPath(workspacePath) || workspacePath,
+          ...deps.readRecentProjects().map((p) => p.path),
+        ];
+        const insideAllowed = allowedRoots.some((root) => {
+          const rel = relative(root, requested);
+          return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+        });
+        if (insideAllowed) resolvedCwd = requested;
+      }
+      terminalManager.create({
+        cwd: resolvedCwd,
+        ...(message.payload.title ? { title: message.payload.title } : {}),
+        ...(message.payload.cols !== undefined ? { cols: message.payload.cols } : {}),
+        ...(message.payload.rows !== undefined ? { rows: message.payload.rows } : {}),
+      });
+      return true;
+    }
+
+    if (message.type === 'terminalInput') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      terminalManager.write(message.payload.id, message.payload.data);
+      return true;
+    }
+
+    if (message.type === 'terminalResize') {
+      terminalManager.resize(message.payload.id, message.payload.cols, message.payload.rows);
+      return true;
+    }
+
+    if (message.type === 'terminalClose') {
+      terminalManager.close(message.payload.id);
+      return true;
+    }
+
+    if (message.type === 'terminalCloseAll') {
+      terminalManager.closeAll();
+      return true;
+    }
+
+    if (message.type === 'terminalRename') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      terminalManager.rename(message.payload.id, message.payload.title);
+      return true;
+    }
+
+    if (message.type === 'terminalRestart') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      terminalManager.restart(message.payload.id);
+      return true;
+    }
+
+    if (message.type === 'terminalClear') {
+      terminalManager.clear(message.payload.id);
+      return true;
+    }
+
+    if (message.type === 'terminalSelect') {
+      terminalManager.select(message.payload.id);
+      const scrollback = terminalManager.getScrollback(message.payload.id);
+      if (scrollback) {
+        post({ type: 'terminalOutput', payload: { id: message.payload.id, data: scrollback, reset: true } });
+      }
+      return true;
+    }
+
+    if (message.type === 'browserSelectTab') {
+      const nextTabId = message.payload.tabId.trim() || DEFAULT_BROWSER_TAB_ID;
+      activeBrowserTabId = nextTabId;
+      const target = getOrCreateBrowser(nextTabId);
+      post({ type: 'browserState', tabId: nextTabId, payload: target.getState() });
+      const frame = target.getLastFrame();
+      if (frame) {
+        post({ type: 'browserFrame', tabId: nextTabId, payload: frame });
+      }
+      return true;
+    }
+
+    if (message.type === 'browserCloseTab') {
+      const targetId = message.payload.tabId.trim();
+      const target = browserManagers.get(targetId);
+      if (target) {
+        browserManagers.delete(targetId);
+        void target.dispose().catch(() => undefined);
+      }
+      if (activeBrowserTabId === targetId) {
+        const remaining = [...browserManagers.keys()];
+        activeBrowserTabId = remaining[remaining.length - 1] ?? DEFAULT_BROWSER_TAB_ID;
+        const fallback = getOrCreateBrowser(activeBrowserTabId);
+        post({ type: 'browserState', tabId: activeBrowserTabId, payload: fallback.getState() });
+        const frame = fallback.getLastFrame();
+        if (frame) {
+          post({ type: 'browserFrame', tabId: activeBrowserTabId, payload: frame });
+        }
+      }
+      return true;
+    }
+
+    if (message.type === 'browserLaunch') {
+      if (!platform.isWorkspaceTrusted()) {
+        post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+        return true;
+      }
+      if (message.payload.tabId) {
+        activeBrowserTabId = message.payload.tabId;
+      }
+      const target = getOrCreateBrowser(message.payload.tabId);
+      void (async () => {
+        await ensureBrowserMcpReady();
+        await target.launch(message.payload);
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserStop') {
+      const target = getOrCreateBrowser(message.payload.tabId);
+      void target.stop();
+      return true;
+    }
+
+    if (message.type === 'browserNavigate') {
+      if (!platform.isWorkspaceTrusted()) {
+        post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+        return true;
+      }
+      if (message.payload.tabId) {
+        activeBrowserTabId = message.payload.tabId;
+      }
+      const target = getOrCreateBrowser(message.payload.tabId);
+      void (async () => {
+        try {
+          await ensureBrowserMcpReady();
+          await target.navigate(message.payload.url);
+        } catch (error) {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: error instanceof Error ? error.message : String(error) },
+          });
+        }
+      })();
+      return true;
+    }
+
+    const browserManager = activeBrowser();
+
+    if (message.type === 'browserBack') {
+      void browserManager.goBack().catch(() => undefined);
+      return true;
+    }
+
+    if (message.type === 'browserForward') {
+      void browserManager.goForward().catch(() => undefined);
+      return true;
+    }
+
+    if (message.type === 'browserReload') {
+      void browserManager.reload().catch(() => undefined);
+      return true;
+    }
+
+    if (message.type === 'browserResize') {
+      void browserManager.resize(
+        message.payload.width,
+        message.payload.height,
+        message.payload.preset,
+        message.payload.deviceScaleFactor,
+      );
+      return true;
+    }
+
+    if (message.type === 'browserMouse') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void browserManager.dispatchMouse(message.payload).catch(() => undefined);
+      return true;
+    }
+
+    if (message.type === 'browserKey') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void browserManager.dispatchKey(message.payload).catch(() => undefined);
+      return true;
+    }
+
+    if (message.type === 'browserSetAiEnabled') {
+      browserAiEnabled = message.payload.enabled;
+      for (const mgr of browserManagers.values()) {
+        mgr.setAiEnabled(message.payload.enabled);
+      }
+      if (message.payload.enabled) {
+        void ensureBrowserMcpReady().then(() => {
+          deps.onBrowserAiToggled();
+        });
+      } else {
+        deps.onBrowserAiToggled();
+      }
+      return true;
+    }
+
+    if (message.type === 'browserClearConsole') {
+      browserManager.clearConsole();
+      return true;
+    }
+
+    if (message.type === 'browserClearNetwork') {
+      browserManager.clearNetwork();
+      return true;
+    }
+
+    if (message.type === 'browserGetNetworkBody') {
+      void (async () => {
+        const res = await browserManager.getNetworkBody(message.payload.requestId);
+        post({ type: 'browserNetworkBody', payload: res });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserInspectAt') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const isSelect = Boolean(message.payload.select);
+        const element = await browserManager.inspectAt(message.payload.x, message.payload.y, isSelect);
+        post({
+          type: 'browserInspectResult',
+          payload: {
+            mode: isSelect ? (message.payload.intent === 'annotate' ? 'annotate' : 'select') : 'hover',
+            ...(element ? { element } : {}),
+          },
+        });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserSelectElement') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const implicit = Boolean(message.payload.implicit);
+        const element = await browserManager.selectElement(
+          message.payload.selector,
+          message.payload.scrollIntoView,
+          implicit,
+        );
+        post({
+          type: 'browserInspectResult',
+          payload: {
+            mode: 'select',
+            ...(element ? { element } : {}),
+            ...(implicit ? { implicit: true } : {}),
+          },
+        });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserClearSelection') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      browserManager.clearSelectedElement();
+      return true;
+    }
+
+    if (message.type === 'browserEditElementStyle') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const element = await browserManager.editElementStyle(
+          message.payload.selector,
+          message.payload.property,
+          message.payload.value,
+        );
+        if (element) {
+          post({ type: 'browserInspectResult', payload: { mode: 'select', element } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserGetDomChildren') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const res = await browserManager.getDomChildren(message.payload.selector);
+        post({
+          type: 'browserDomChildren',
+          payload: {
+            selector: message.payload.selector,
+            children: res.children,
+            ...(res.hasMore ? { hasMore: true } : {}),
+          },
+        });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserHoverElement') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const element = await browserManager.hoverElement(message.payload.selector);
+        post({
+          type: 'browserInspectResult',
+          payload: { mode: 'hover', ...(element ? { element } : {}) },
+        });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserDeleteElement') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const element = await browserManager.deleteElement(message.payload.selector);
+        if (element) {
+          post({ type: 'browserInspectResult', payload: { mode: 'select', element } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserSearchDom') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const element = await browserManager.searchDom(message.payload.query);
+        if (element) {
+          post({ type: 'browserInspectResult', payload: { mode: 'select', element } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserFindInPage') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const res = await browserManager.findInPage(message.payload);
+        post({ type: 'browserFindInPageResult', payload: res });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserCaptureElementScreenshot') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        try {
+          const captured = await browserManager.captureElementScreenshot(message.payload.rect);
+          post({
+            type: 'browserElementScreenshot',
+            payload: captured
+              ? { requestId: message.payload.requestId, data: captured.data, mediaType: captured.mediaType }
+              : { requestId: message.payload.requestId, error: 'capture_unavailable' },
+          });
+        } catch (error) {
+          post({
+            type: 'browserElementScreenshot',
+            payload: {
+              requestId: message.payload.requestId,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserEvalConsole') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void browserManager.evalConsole(message.payload.expression, message.payload.selectedSelector);
+      return true;
+    }
+
+    if (message.type === 'browserGetConsoleObject') {
+      void (async () => {
+        const res = await browserManager.getConsoleObject(message.payload.objectId);
+        post({
+          type: 'browserConsoleObject',
+          payload: { requestId: message.payload.requestId, ...res },
+        });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserConsoleComplete') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const res = await browserManager.completeConsole(message.payload.expression, message.payload.selectedSelector);
+        post({
+          type: 'browserConsoleCompletions',
+          payload: { requestId: message.payload.requestId, ...res },
+        });
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserSetConsoleOptions') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      browserManager.setConsoleOptions({ preserveLog: message.payload.preserveLog });
+      return true;
+    }
+
+    if (message.type === 'browserClipboard') {
+      if (!platform.isWorkspaceTrusted()) return true;
+      void (async () => {
+        const { action, text } = message.payload;
+        if (action === 'copy' || action === 'cut') {
+          const copied = await browserManager.copySelection(action === 'cut');
+          if (copied) {
+            await platform.writeClipboard(copied).catch(() => undefined);
+            post({ type: 'browserClipboardData', payload: { text: copied } });
+          }
+        } else if (action === 'paste') {
+          const toInsert = text !== undefined ? text : ((await platform.readClipboard?.().catch(() => '')) ?? '');
+          if (toInsert) {
+            await browserManager.pasteText(toInsert);
+          }
+        } else if (action === 'selectAll') {
+          await browserManager.selectAll();
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'browserRequestFrame') {
+      if (message.payload.tabId) {
+        activeBrowserTabId = message.payload.tabId;
+      }
+      const targetTabId = message.payload.tabId ?? activeBrowserTabId;
+      const target = getOrCreateBrowser(targetTabId);
+      if (target.isAiEnabled() && !browserMcpServer.url) {
+        void ensureBrowserMcpReady();
+      }
+      post({ type: 'browserState', tabId: targetTabId, payload: target.getState() });
+      const frame = target.getLastFrame();
+      if (frame) {
+        post({ type: 'browserFrame', tabId: targetTabId, payload: frame });
+      }
+      return true;
+    }
+
+    if (message.type === 'browserFrameAck') {
+      browserManager.ackFrame(message.payload.timestamp);
+      return true;
+    }
+
+    return false;
+  };
+
+  return {
+    terminalManager,
+    get browserManager() {
+      return activeBrowser();
+    },
+    browserMcpServer,
+    getBrowserMcpBridgePath: () => browserMcpBridgePath,
+    ensureBrowserMcpReady,
+    handleMessage,
+    dispose: async () => {
+      terminalManager.dispose();
+      await browserMcpServer.stop();
+      const all = [...browserManagers.values()];
+      browserManagers.clear();
+      await Promise.all(all.map((mgr) => mgr.dispose().catch(() => undefined)));
+    },
+  };
+}

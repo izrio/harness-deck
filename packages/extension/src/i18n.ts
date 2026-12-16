@@ -49,6 +49,15 @@ const zh = {
   'rollback.action': '恢复文件',
   'rollback.ok': '已恢复 {0} 个文件（对话未回退）',
   'rollback.failed': '恢复失败：{0}',
+  'compact.unsupported': '当前底层暂不支持原生上下文压缩',
+  'compact.noSession': '当前没有可压缩的会话内容',
+  'compact.running': '正在回复，请等待本轮结束或先停止后再压缩',
+  'compact.inProgress': '正在压缩上下文…',
+  'compact.started': '已发起上下文压缩',
+  'compact.done': '已压缩会话上下文',
+  'compact.doneWithTokens': '已压缩会话上下文（压缩前约 {0} tokens）',
+  'compact.failed': '压缩上下文失败：{0}',
+  'compact.commandDesc': '压缩当前会话上下文，释放上下文窗口空间',
   'sourceControl.committed': '已提交',
   'sourceControl.commitFailed': '提交失败：{0}',
   'sourceControl.pushed': '已推送',
@@ -388,6 +397,9 @@ const zh = {
   'storage.authBucketMissing': '请先填写要连接的 GCS Bucket 名称',
   'storage.authSucceeded': '已授权并连接远端存储：{0}',
   'storage.authFailed': '授权登录失败：{0}',
+  'subsession.reported': '已将「{0}」的子会话结果发回主会话',
+  'subsession.reportUnavailable': '当前无法将结果写回父会话（父会话未处于可发送状态）',
+  'subsession.startFailed': '启动协同子会话失败：{0}',
 };
 
 export type HostMessageKey = keyof typeof zh;
@@ -436,6 +448,15 @@ const en: Record<HostMessageKey, string> = {
   'rollback.action': 'Restore files',
   'rollback.ok': 'Restored {0} files (conversation unchanged)',
   'rollback.failed': 'Restore failed: {0}',
+  'compact.unsupported': 'Native context compaction is not supported by this backend',
+  'compact.noSession': 'No active conversation to compact',
+  'compact.running': 'Wait for the current reply to finish or stop it before compacting',
+  'compact.inProgress': 'Compacting context…',
+  'compact.started': 'Context compaction started',
+  'compact.done': 'Conversation context compacted',
+  'compact.doneWithTokens': 'Conversation context compacted (before: ~{0} tokens)',
+  'compact.failed': 'Context compaction failed: {0}',
+  'compact.commandDesc': 'Compact conversation context to free up context window space',
   'sourceControl.committed': 'Committed',
   'sourceControl.commitFailed': 'Commit failed: {0}',
   'sourceControl.pushed': 'Pushed',
@@ -776,6 +797,9 @@ const en: Record<HostMessageKey, string> = {
   'storage.authBucketMissing': 'Please enter the GCS bucket name to connect',
   'storage.authSucceeded': 'Authorized and connected remote storage: {0}',
   'storage.authFailed': 'Authorization failed: {0}',
+  'subsession.reported': 'Sent result from "{0}" to the main session',
+  'subsession.reportUnavailable': 'Could not send result back to parent session (parent session is not active)',
+  'subsession.startFailed': 'Failed to start collaborative sub-session: {0}',
 };
 
 const catalogs: Record<Locale, Record<HostMessageKey, string>> = { zh, en };

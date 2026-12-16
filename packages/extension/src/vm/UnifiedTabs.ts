@@ -7,7 +7,7 @@
  * 规则：
  * - 每个标签归属一个智能体（`backendId`），可选关联一个会话（`sessionId`；`undefined` 表示新对话）；
  * - 同一 `(backendId, sessionId)` 不同时出现在两个标签里；
- * - 最多保留一个空的新对话标签：再点「新建」时切过去并更新为当前智能体；
+ * - 允许连续新建多个空的新对话标签，每次点击「新建」都在最右侧追加一个新标签并激活；
  * - 新开的标签一律追加到最右侧，已有标签的顺序只受拖动影响；
  * - 空的新对话标签上切换智能体时，就地更新该标签的 `backendId`，保留其他所有标签；
  * - 关掉最后一个标签时换成同智能体的新对话标签。
@@ -274,7 +274,7 @@ export class UnifiedTabsModel {
     return { restoredFromPersisted: false };
   }
 
-  /** 新建对话标签：若指定 worktree 则始终新开独立标签以支持多 worktree 并行；否则仅复用同项目的空标签。 */
+  /** 新建对话标签：始终在最右侧新开一个空白对话标签，支持连续点击新增多个空标签及多 worktree 并行。 */
   openNew(
     backendId: string,
     options?: {
@@ -284,15 +284,6 @@ export class UnifiedTabsModel {
   ): UnifiedTab {
     const worktree = options?.worktree;
     const projectPath = (worktree?.path ?? options?.projectPath)?.trim() || undefined;
-    if (!worktree) {
-      const blank = this.tabs.find((tab) => !tab.sessionId && !tab.worktreePath && tab.projectPath === projectPath);
-      if (blank) {
-        blank.backendId = backendId;
-        this.activeKey = blank.key;
-        this.persist();
-        return blank;
-      }
-    }
     const created: UnifiedTab = {
       key: this.nextKey(),
       backendId,

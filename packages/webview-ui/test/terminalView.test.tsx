@@ -58,14 +58,17 @@ vi.mock('@xterm/addon-fit', () => ({
 const {
   default: TerminalView,
   createNonceDocumentOverride,
+  resetXtermRegistryForTests,
   resolveCssColorForXterm,
 } = await import('../src/components/workbench/TerminalView.tsx');
+const { createTerminalKeyController } = await import('../src/components/workbench/terminal/terminalKeys.ts');
 
 const vscode = mockVsCodeApi();
 
 beforeEach(() => {
   vscode.reset();
   resetStoreForTests();
+  resetXtermRegistryForTests();
   terminalOptionsCalls.length = 0;
   focusMock.mockClear();
   openMock.mockClear();
@@ -76,6 +79,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetXtermRegistryForTests();
   document.querySelectorAll('script[nonce]').forEach((el) => el.remove());
 });
 
@@ -114,6 +118,7 @@ describe('TerminalView 闪烁竖线光标与严格 CSP 兼容', () => {
     expect(opts.cursorStyle).toBe('bar');
     expect(opts.cursorWidth).toBe(2);
     expect(opts.cursorInactiveStyle).toBe('bar');
+    expect(opts.convertEol).toBe(false);
     expect(opts.documentOverride).toBeInstanceOf(Document);
 
     const styleEl = (opts.documentOverride as Document).createElement('style');
@@ -311,5 +316,108 @@ describe('TerminalView Kettu 风格增强（查找、分屏、重命名、URL �
       selectRightPanelTabId(tab1Id);
     });
     expect(vscode.posted).toContainEqual({ type: 'terminalSelect', payload: { id: 'term-1' } });
+  });
+
+  it('createTerminalKeyController 完整放行 Backspace/Delete/shell 控制键并处理选区智能复制与重复粘贴防抖', () => {
+    let nowMs = 1_000;
+    let selection = '';
+    const copied = vi.fn();
+    const pasted = vi.fn();
+    const sent: string[] = [];
+    const cleared = vi.fn();
+    const openedSearch = vi.fn();
+
+    const winKeys = createTerminalKeyController({
+      isMac: false,
+      readOnly: () => false,
+      hasSelection: () => selection.length > 0,
+      getSelection: () => selection,
+      clearSelection: cleared,
+      copy: copied,
+      paste: pasted,
+      sendInput: (d) => sent.push(d),
+      askSelection: vi.fn(),
+      openSearch: openedSearch,
+      now: () => nowMs,
+    });
+
+    const mkKey = (overrides: Partial<Parameters<typeof winKeys.handleKey>[0]> = {}) => ({
+      type: 'keydown',
+      key: 'Backspace',
+      code: 'Backspace',
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      preventDefault: vi.fn(),
+      ...overrides,
+    });
+
+    // Backspace / Delete / Ctrl+W / Ctrl+U / Ctrl+K 必须全部放行给 xterm
+    expect(winKeys.handleKey(mkKey())).toBe(true);
+    expect(winKeys.handleKey(mkKey({ key: 'Delete', code: 'Delete' }))).toBe(true);
+    expect(winKeys.handleKey(mkKey({ key: 'w', code: 'KeyW', ctrlKey: true }))).toBe(true);
+    expect(winKeys.handleKey(mkKey({ key: 'u', code: 'KeyU', ctrlKey: true }))).toBe(true);
+    expect(winKeys.handleKey(mkKey({ key: 'k', code: 'KeyK', ctrlKey: true }))).toBe(true);
+
+    // 无选区时 Ctrl+C 放行（SIGINT），有选区时复制并清除选区
+    expect(winKeys.handleKey(mkKey({ key: 'c', code: 'KeyC', ctrlKey: true }))).toBe(true);
+    selection = 'hello';
+    expect(winKeys.handleKey(mkKey({ key: 'c', code: 'KeyC', ctrlKey: true }))).toBe(false);
+    expect(copied).toHaveBeenCalledTimes(1);
+    expect(cleared).toHaveBeenCalledTimes(1);
+
+    // Ctrl+Shift+V 触发粘贴并在 100ms 窗口内抑制紧随其后的原生 DOM paste 事件
+    expect(winKeys.handleKey(mkKey({ key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true }))).toBe(false);
+    expect(pasted).toHaveBeenCalledTimes(1);
+    const pasteEv = { preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() };
+    expect(winKeys.handlePaste(pasteEv)).toBe(true);
+    expect(pasteEv.preventDefault).toHaveBeenCalledTimes(1);
+
+    // macOS Cmd+Backspace 发送 \x15（删至行首）
+    const macKeys = createTerminalKeyController({
+      isMac: true,
+      readOnly: () => false,
+      hasSelection: () => false,
+      getSelection: () => '',
+      clearSelection: vi.fn(),
+      copy: vi.fn(),
+      paste: vi.fn(),
+      sendInput: (d) => sent.push(d),
+      askSelection: vi.fn(),
+      openSearch: vi.fn(),
+      now: () => nowMs,
+    });
+    expect(macKeys.handleKey(mkKey({ key: 'Backspace', metaKey: true }))).toBe(false);
+    expect(sent).toEqual(['\x15']);
+    nowMs += 200;
+    expect(macKeys.handlePaste({ preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() })).toBe(false);
+  });
+
+  it('切走再切回终端视图时复用活体 xterm 实例而非销毁重建', () => {
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          terminal: {
+            activeId: 'term-1',
+            sessions: [
+              { id: 'term-1', title: 'shell #1', cwd: '/workspace', running: true, cols: 80, rows: 24, createdAt: 1 },
+            ],
+          },
+        }),
+      });
+    });
+
+    const first = render(<TerminalView />);
+    expect(terminalOptionsCalls).toHaveLength(1);
+    expect(openMock).toHaveBeenCalledTimes(1);
+    first.unmount();
+    expect(disposeMock).toHaveBeenCalledTimes(0);
+
+    render(<TerminalView />);
+    expect(terminalOptionsCalls).toHaveLength(1);
+    expect(openMock).toHaveBeenCalledTimes(1);
   });
 });

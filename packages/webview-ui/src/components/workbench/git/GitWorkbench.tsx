@@ -1158,7 +1158,7 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
                 setBusy(true);
                 post({
                   type: 'sourceControlSettlePr',
-                  payload: { completeLinkedTask: true, removeWorktree: settleRemoveWorktree },
+                  payload: { removeWorktree: settleRemoveWorktree },
                 });
               }}
             >

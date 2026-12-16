@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'vitest';
@@ -19,7 +19,9 @@ import {
   upsertAccountSetting,
 } from '../src/accounts/AccountStore.ts';
 import {
+  antigravityAccountIsolationPaths,
   antigravityPrimaryTokenPath,
+  antigravityQuotaEnvForAccount,
   antigravityTokensSameAccount,
   clearAccountCredentials,
   codebuddyAuthDir,
@@ -391,9 +393,9 @@ describe('AccountIsolation & AccountInspector', () => {
       });
       assert.equal(agyExpired.status, 'expired');
 
-      // 3. Antigravity 当前激活槽位优先读取磁盘上已被 CLI 刷新的最新 token，并同步回 SecretStorage
-      const tokenPath = antigravityPrimaryTokenPath(env);
-      await mkdir(join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      // 3. Antigravity 非系统账号优先读取各自 L1 隔离目录中已被 CLI 刷新的最新 token，并同步回 SecretStorage
+      const { tokenPath } = antigravityAccountIsolationPaths(storageRoot, 'antigravity', 'agy-refreshable');
+      await mkdir(join(tokenPath, '..'), { recursive: true });
       const freshDiskToken = JSON.stringify({
         email: 'user@gmail.com',
         token: {
@@ -525,9 +527,19 @@ describe('AccountIsolation & AccountInspector', () => {
       const env = { HOME: fakeHome };
       const nowMs = 1_800_000_000_000;
 
-      // 磁盘上当前是账号 B 的 token
-      const tokenPath = antigravityPrimaryTokenPath(env);
+      // 系统全局目录是系统账号 sys@gmail.com；账号 B 位于各自独立目录
+      const sysTokenPath = antigravityPrimaryTokenPath(env);
       await mkdir(join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      const sysToken = JSON.stringify({
+        email: 'sys@gmail.com',
+        token: {
+          access_token: 'access-sys',
+          refresh_token: 'refresh-sys',
+          expiry: new Date(nowMs + 3600_000).toISOString(),
+        },
+      });
+      await writeFile(sysTokenPath, sysToken, 'utf8');
+
       const accountBToken = JSON.stringify({
         email: 'b@gmail.com',
         token: {
@@ -536,10 +548,12 @@ describe('AccountIsolation & AccountInspector', () => {
           expiry: new Date(nowMs + 3600_000).toISOString(),
         },
       });
-      await writeFile(tokenPath, accountBToken, 'utf8');
+      const bPaths = antigravityAccountIsolationPaths(storageRoot, 'antigravity', 'agy-b');
+      await mkdir(bPaths.appDataDir, { recursive: true });
+      await writeFile(bPaths.tokenPath, accountBToken, 'utf8');
       await secrets.store(accountSlotSecretKey('agy-b'), accountBToken);
 
-      // 1. 本机默认账号处于非激活态且无自身快照时，绝不能去读磁盘上属于 agy-b 的 token
+      // 1. 本机系统默认账号仅读 ~/.gemini 中的系统账号凭据，绝不会读取 agy-b 的目录凭据
       const inactiveSys = await inspectOfficialAccount({
         backendId: 'antigravity',
         accountId: systemAccountId('antigravity'),
@@ -549,10 +563,10 @@ describe('AccountIsolation & AccountInspector', () => {
         secrets,
         now: () => nowMs,
       });
-      assert.equal(inactiveSys.status, 'unauthenticated');
-      assert.equal(inactiveSys.identity, undefined);
+      assert.equal(inactiveSys.status, 'authenticated');
+      assert.equal(inactiveSys.identity, 'sys@gmail.com');
 
-      // 2. 尚未登录过的新增独立账号即使设为激活态，也绝不能窃取磁盘上其他账号的 token
+      // 2. 尚未登录过的新增独立账号即使设为激活态，也绝不能窃取 ~/.gemini 或其他账号的 token
       const brandNew = await inspectOfficialAccount({
         backendId: 'antigravity',
         accountId: 'agy-brand-new',
@@ -565,7 +579,7 @@ describe('AccountIsolation & AccountInspector', () => {
       assert.equal(brandNew.status, 'unauthenticated');
       assert.equal(secrets.map.get(accountSlotSecretKey('agy-brand-new')), undefined);
 
-      // 3. 已登录的槽位 A 如果磁盘上是不同 refresh_token/email 的账号 B，不应被磁盘 token 覆盖串号
+      // 3. 已登录账号 A 拥有独立目录与 SecretStorage，不被 ~/.gemini 或 agy-b 串号覆盖
       const accountAToken = JSON.stringify({
         email: 'a@gmail.com',
         token: {
@@ -979,6 +993,93 @@ describe('AccountIsolation & AccountInspector', () => {
       });
       assert.equal(afterLogout.status, 'unauthenticated');
       assert.equal(await readFile(secretPath!, 'utf8'), firstSecret);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates Antigravity via L1 --gemini-dir and --app-data-dir without overriding HOME, hydrates SecretStorage, and clears only isolated tokens', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-accounts-agy-l1-'));
+    try {
+      const fakeHome = join(root, 'home');
+      const storageRoot = join(root, 'storage');
+      const secrets = memorySecrets();
+      const env = { HOME: fakeHome, USERPROFILE: fakeHome };
+
+      // 构造全局 ~/.gemini 下的系统凭据与共享配置目录
+      const sysGemini = join(fakeHome, '.gemini');
+      const sysAppData = join(sysGemini, 'antigravity-cli');
+      await mkdir(join(sysAppData, 'conversations'), { recursive: true });
+      await mkdir(join(sysAppData, 'brain'), { recursive: true });
+      await mkdir(join(sysAppData, 'skills'), { recursive: true });
+      await writeFile(join(sysAppData, 'settings.json'), '{"theme":"dark"}', 'utf8');
+      await writeFile(antigravityPrimaryTokenPath(env), '{"email":"sys@gmail.com","token":{"access_token":"sys"}}', 'utf8');
+
+      // 预存历史 L2 SecretStorage token：启用 L1 后应自动回水到独立 appDataDir
+      const legacyToken = JSON.stringify({
+        email: 'shared@gmail.com',
+        token: { access_token: 'shared-tok', refresh_token: 'r-shared' },
+      });
+      await secrets.store(accountSlotSecretKey('agy-shared'), legacyToken);
+
+      const sharedPatch = await prepareAccountLaunchPatch({
+        backendId: 'antigravity',
+        accountId: 'agy-shared',
+        account: { id: 'agy-shared', backendId: 'antigravity', label: '共享会话号', createdAt: 1 },
+        storageRoot,
+        baseEnv: env,
+        secrets,
+      });
+      const sharedPaths = antigravityAccountIsolationPaths(storageRoot, 'antigravity', 'agy-shared');
+      assert.deepEqual(sharedPatch.extraArgs, ['--gemini-dir', sharedPaths.geminiDir, '--app-data-dir', 'antigravity-cli']);
+      assert.equal(sharedPatch.env.HOME, fakeHome);
+      assert.equal(sharedPatch.env.USERPROFILE, fakeHome);
+      assert.notEqual(sharedPatch.env.HOME, sharedPaths.accountHome);
+      assert.equal(await readFile(sharedPaths.tokenPath, 'utf8'), legacyToken);
+      assert.equal((await lstat(join(sharedPaths.appDataDir, 'settings.json'))).isSymbolicLink(), true);
+      assert.equal((await lstat(join(sharedPaths.appDataDir, 'skills'))).isSymbolicLink(), true);
+      assert.equal((await lstat(join(sharedPaths.appDataDir, 'conversations'))).isSymbolicLink(), true);
+      assert.equal(await readlink(join(sharedPaths.appDataDir, 'conversations')), join(sysAppData, 'conversations'));
+
+      // isolateSessions: true 时仅共享 settings.json / skills，不共享 conversations / brain
+      const isolatedPatch = await prepareAccountLaunchPatch({
+        backendId: 'antigravity',
+        accountId: 'agy-isolated',
+        account: {
+          id: 'agy-isolated',
+          backendId: 'antigravity',
+          label: '隔离会话号',
+          isolateSessions: true,
+          createdAt: 2,
+        },
+        storageRoot,
+        baseEnv: env,
+        secrets,
+      });
+      const isolatedPaths = antigravityAccountIsolationPaths(storageRoot, 'antigravity', 'agy-isolated');
+      assert.deepEqual(isolatedPatch.extraArgs, ['--gemini-dir', isolatedPaths.geminiDir, '--app-data-dir', 'antigravity-cli']);
+      assert.equal((await lstat(join(isolatedPaths.appDataDir, 'settings.json'))).isSymbolicLink(), true);
+      await assert.rejects(() => lstat(join(isolatedPaths.appDataDir, 'conversations')));
+      await assert.rejects(() => lstat(join(isolatedPaths.appDataDir, 'brain')));
+
+      // antigravityQuotaEnvForAccount 为短生命周期 /usage 额度查询注入独立 HOME
+      const quotaEnv = antigravityQuotaEnvForAccount(env, storageRoot, 'antigravity', 'agy-shared');
+      assert.equal(quotaEnv.HOME, sharedPaths.accountHome);
+      assert.equal(quotaEnv.USERPROFILE, sharedPaths.accountHome);
+
+      // clearAccountCredentials 只清理该独立账号的目录 token，不影响全局系统凭据
+      await clearAccountCredentials({
+        backendId: 'antigravity',
+        accountId: 'agy-shared',
+        storageRoot,
+        baseEnv: env,
+        secrets,
+      });
+      await assert.rejects(() => stat(sharedPaths.tokenPath));
+      assert.equal(
+        await readFile(antigravityPrimaryTokenPath(env), 'utf8'),
+        '{"email":"sys@gmail.com","token":{"access_token":"sys"}}',
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

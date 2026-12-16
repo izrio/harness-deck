@@ -306,7 +306,7 @@ function createFakeBackendFactory() {
       handle: async (message) => {
         if (message.type === 'switchSession') {
           instance.switchedSessions.push(message.payload.sessionId);
-        } else if (message.type === 'newSession' && instance.runningSessions.size > 0) {
+        } else if (message.type === 'newSession') {
           currentSnapshot = {
             ...currentSnapshot,
             session: { title: '新会话', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
@@ -1719,7 +1719,7 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     ]);
   });
 
-  it('Antigravity（ACP）窗口 1 用账号 A 运行时，新增窗口 2 切换账号 B 必须拦截并保护窗口 1 会话不被停止', async () => {
+  it('Antigravity（ACP）窗口 1 用账号 A 运行时，新增窗口 2 切换账号 B 隔离拉起热池进程而不停止窗口 1；切回与关闭分别复用和回收', async () => {
     const env = createFakePlatform({
       initialSettings: {
         defaultBackend: 'antigravity',
@@ -1734,12 +1734,17 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
     runtimes.push(runtime);
     await flushAsync();
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
 
     // 窗口 1 在账号 A 下开始运行会话 sess-1
     const inst1 = factory.byId.get('antigravity')![0]!;
     inst1.runningSessions.add('sess-1');
     inst1.observe({ sessionId: 'sess-1', title: '窗口 1', running: true });
     await flushAsync();
+    const tab1Msg = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    const tab1Key = tab1Msg?.type === 'tabs' ? tab1Msg.payload.active : '';
+    expect(tab1Key).toBeTruthy();
 
     // 新增窗口 2（空白新对话，此时活动标签的 peekSnapshot().session.running 为 false，但窗口 1 仍在运行）
     runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
@@ -1751,7 +1756,7 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     const blankTabsMsg = [...env.posted].reverse().find((m) => m.type === 'tabs');
     const blankTabKey = blankTabsMsg?.type === 'tabs' ? blankTabsMsg.payload.active : undefined;
 
-    // 在窗口 2 尝试切换账号 B（scope: 'session'）
+    // 在窗口 2 切换账号 B（scope: 'session'）：L1 目录隔离 + --process-per-session 下不阻断也不停止窗口 1，直接拉起隔离并行热进程
     env.posted.length = 0;
     runtime.handleWebviewMessage({
       type: 'setBackendChannel',
@@ -1765,39 +1770,85 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     });
     await flushAsync();
 
-    // 必须拦截：绝不停止/重建 Antigravity 进程，也不修改当前渠道，并弹出错误提示
     expect(inst1.stopCount).toBe(0);
-    expect(factory.byId.get('antigravity')).toHaveLength(1);
-    expect(env.settings.get<Record<string, unknown>>('backendChannels', {})).toEqual({
-      antigravity: { mode: 'official', accountId: 'agy-a' },
-    });
-    expect(env.posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(true);
+    expect(env.posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(false);
+    expect(factory.byId.get('antigravity')).toHaveLength(2);
+    const inst2 = factory.byId.get('antigravity')![1]!;
+    expect(inst2.stopCount).toBe(0);
+
+    // 窗口 2 开始新会话 sess-2 后在两个账号标签间反复切换：两个进程均常驻保活、零重启
+    inst2.observe({ sessionId: 'sess-2', title: '窗口 2', running: false });
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: tab1Key } });
+    await flushAsync();
+    if (blankTabKey) {
+      runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: blankTabKey } });
+      await flushAsync();
+    }
+    expect(factory.byId.get('antigravity')).toHaveLength(2);
+    expect(inst1.stopCount).toBe(0);
+    expect(inst2.stopCount).toBe(0);
 
     // 即使外部配置变更（例如另一 IDE 窗口修改 backendChannels），也不得打断仍在后台运行的窗口 1
     env.posted.length = 0;
     await env.settings.update('backendChannels', { antigravity: { mode: 'official', accountId: 'agy-b' } });
     await flushAsync();
     expect(inst1.stopCount).toBe(0);
-    expect(factory.byId.get('antigravity')).toHaveLength(1);
+    expect(factory.byId.get('antigravity')).toHaveLength(2);
 
-    // 窗口 1 运行结束后，再切换账号 B 才能正常停止旧进程并启动新账号进程
+    // 窗口 1 运行结束并切回窗口 1 后关闭窗口 2：空闲的并行池进程 inst2 应被回收，窗口 1 继续保持常驻
     inst1.runningSessions.delete('sess-1');
     inst1.observe({ sessionId: 'sess-1', title: '窗口 1', running: false });
     await flushAsync();
-    runtime.handleWebviewMessage({
-      type: 'setBackendChannel',
-      payload: {
-        backendId: 'antigravity',
-        mode: 'official',
-        accountId: 'agy-b',
-        scope: 'session',
-        ...(blankTabKey ? { tabKey: blankTabKey } : {}),
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: tab1Key } });
+    await flushAsync();
+    if (blankTabKey) {
+      runtime.handleWebviewMessage({ type: 'closeTab', payload: { key: blankTabKey } });
+      await flushAsync();
+    }
+
+    expect(inst1.stopCount).toBe(0);
+    expect(inst2.stopCount).toBe(1);
+    expect(factory.byId.get('antigravity')).toHaveLength(2);
+  });
+
+  it('同账号下切换多个 Antigravity 会话时直接复用单个常驻底层进程而零重启', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'antigravity',
+        accounts: [{ id: 'agy-a', backendId: 'antigravity', label: '账号 A', createdAt: 1 }],
+        backendChannels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
       },
     });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
     await flushAsync();
 
-    expect(inst1.stopCount).toBe(1);
-    expect(factory.byId.get('antigravity')).toHaveLength(2);
+    const inst1 = factory.byId.get('antigravity')![0]!;
+    inst1.observe({ sessionId: 'same-acc-1', title: '会话 1', running: false });
+    await flushAsync();
+    const t1 = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    const tab1Key = t1?.type === 'tabs' ? t1.payload.active : '';
+
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    inst1.observe({ sessionId: 'same-acc-2', title: '会话 2', running: false });
+    await flushAsync();
+    const t2 = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    const tab2Key = t2?.type === 'tabs' ? t2.payload.active : '';
+
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: tab1Key } });
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: tab2Key } });
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'switchSession', payload: { sessionId: 'same-acc-1' } });
+    await flushAsync();
+
+    expect(factory.byId.get('antigravity')).toHaveLength(1);
+    expect(inst1.stopCount).toBe(0);
   });
 
   it('后台会话结束后即使当前停留在空闲标签，也必须推送 running: false 解除运行中指示', async () => {
@@ -2050,5 +2101,161 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     await flushAsync(40);
     expect(sentByBackend).toHaveLength(1);
     expect(env.posted.some((m) => m.type === 'toast' && m.payload.level === 'error')).toBe(true);
+  });
+
+  it('连续点击新建会话持续在右侧新增空标签，并在空标签间切换时刷新对应草稿渠道', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'claude',
+        accounts: [{ id: 'claude-acc-2', backendId: 'claude', label: '账号 2', createdAt: 2 }],
+        backendChannels: { claude: { mode: 'official', accountId: systemAccountId('claude') } },
+      },
+    });
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    const latestTabs = () => {
+      const msg = [...env.posted].reverse().find((m) => m.type === 'tabs');
+      return msg?.type === 'tabs' ? msg.payload : undefined;
+    };
+
+    const inst = factory.created[0]!;
+    inst.observe({ sessionId: 'sess-1', title: '已有会话', running: false });
+    await flushAsync();
+
+    // 连续点击三次新建会话：应当新增三个独立空标签，每次都激活最新标签
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    const blank1Key = latestTabs()!.active;
+    expect(latestTabs()?.items).toHaveLength(2);
+
+    // 给第一个空标签单独绑定账号 2（同时更新默认渠道为账号 2，再切回系统账号验证按 tabKey 隔离）
+    runtime.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: { backendId: 'claude', mode: 'official', accountId: 'claude-acc-2', scope: 'session', tabKey: blank1Key },
+    });
+    await flushAsync();
+
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    const blank2Key = latestTabs()!.active;
+    expect(blank2Key).not.toBe(blank1Key);
+    expect(latestTabs()?.items).toHaveLength(3);
+
+    runtime.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: 'claude',
+        mode: 'official',
+        accountId: systemAccountId('claude'),
+        scope: 'session',
+        tabKey: blank2Key,
+      },
+    });
+    await flushAsync();
+
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    const blank3Key = latestTabs()!.active;
+    expect(blank3Key).not.toBe(blank2Key);
+    expect(latestTabs()?.items).toHaveLength(4);
+    expect(latestTabs()?.items.map((t) => t.sessionId)).toEqual(['sess-1', undefined, undefined, undefined]);
+
+    // 从空标签 blank3 切回空标签 blank1：应推送 session 更新，显示 blank1 独立的草稿渠道（账号 2）
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: blank1Key } });
+    await flushAsync();
+    expect(latestTabs()?.active).toBe(blank1Key);
+    const blank1Session = [...env.posted].reverse().find((m) => m.type === 'session');
+    expect(blank1Session?.type).toBe('session');
+    if (blank1Session?.type === 'session') {
+      expect(blank1Session.payload.channel).toEqual({ mode: 'official', accountId: 'claude-acc-2' });
+    }
+
+    // 切回空标签 blank2：应刷新为 blank2 的系统账号渠道
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: blank2Key } });
+    await flushAsync();
+    const blank2Session = [...env.posted].reverse().find((m) => m.type === 'session');
+    expect(blank2Session?.type).toBe('session');
+    if (blank2Session?.type === 'session') {
+      expect(blank2Session.payload.channel).toEqual({ mode: 'official', accountId: systemAccountId('claude') });
+    }
+
+    // 关闭空标签 blank2：切到右侧 blank3，剩余 3 个标签
+    runtime.handleWebviewMessage({ type: 'closeTab', payload: { key: blank2Key } });
+    await flushAsync();
+    expect(latestTabs()?.items).toHaveLength(3);
+    expect(latestTabs()?.active).toBe(blank3Key);
+  });
+
+  it('VS Code 打开项目时底部项目始终跟随当前 VS Code 工作区，且监听 onDidChangeWorkspaceFolders 实时切换', async () => {
+    let currentFolders = [{ name: 'current', path: '/repo/current' }];
+    const folderListeners = new Set<() => void>();
+    const env = createFakePlatform({
+      initialSettings: { defaultBackend: 'dsh' },
+      initialGlobalState: {
+        'harnessDeck.recentProjects': [
+          { path: '/repo/stale', name: 'stale', lastOpenedAt: 10 },
+          { path: '/repo/current', name: 'current', lastOpenedAt: 20 },
+        ],
+      },
+      initialWorkspaceState: {
+        'harnessDeck.activeFolder': '/repo/stale',
+        'harnessDeck.unifiedTabs': {
+          items: [{ backendId: 'dsh', sessionId: 'stale-s1', projectPath: '/repo/stale', title: '旧项目会话' }],
+          active: { backendId: 'dsh', sessionId: 'stale-s1', projectPath: '/repo/stale' },
+        },
+      },
+    });
+    env.platform.workspaceFolders = () => currentFolders;
+    env.platform.onDidChangeWorkspaceFolders = (listener) => {
+      folderListeners.add(listener);
+      return () => folderListeners.delete(listener);
+    };
+
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    const latestProjects = () => {
+      for (let i = env.posted.length - 1; i >= 0; i--) {
+        const msg = env.posted[i]!;
+        if (msg.type === 'projects') return msg.payload;
+        if (msg.type === 'snapshot' && msg.payload.projects) return msg.payload.projects;
+      }
+      return undefined;
+    };
+    const latestTabs = () => {
+      for (let i = env.posted.length - 1; i >= 0; i--) {
+        const msg = env.posted[i]!;
+        if (msg.type === 'tabs') return msg.payload;
+        if (msg.type === 'snapshot') return msg.payload.tabs;
+      }
+      return undefined;
+    };
+
+    // 1. 启动时即便 workspaceState 残留了旧项目 /repo/stale，仍必须跟随当前 VS Code 打开的 /repo/current
+    expect(latestProjects()?.currentPath).toBe('/repo/current');
+    const activeTabAfterStart = latestTabs()?.items.find((t) => t.key === latestTabs()?.active);
+    expect(activeTabAfterStart?.projectPath).toBe('/repo/current');
+    // 旧项目标签仍保留在标签栏中，不丢历史
+    expect(latestTabs()?.items.some((t) => t.sessionId === 'stale-s1' && t.projectPath === '/repo/stale')).toBe(true);
+
+    // 2. VS Code 切换工作区目录到 /repo/next：立即跟随更新底部项目与活动标签
+    currentFolders = [{ name: 'next', path: '/repo/next' }];
+    for (const fn of folderListeners) fn();
+    await flushAsync();
+
+    expect(latestProjects()?.currentPath).toBe('/repo/next');
+    const activeTabAfterSwitch = latestTabs()?.items.find((t) => t.key === latestTabs()?.active);
+    expect(activeTabAfterSwitch?.projectPath).toBe('/repo/next');
   });
 });

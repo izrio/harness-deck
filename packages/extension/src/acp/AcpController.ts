@@ -30,11 +30,26 @@ import type {
   SessionHeader,
   SessionListItem,
   SessionChangesView,
-  ChangedFileView,
   TabsState,
   WebviewToHost,
 } from '@harness-deck/shared';
-import { isAbsolute, resolve } from 'node:path';
+import {
+  askAboutActiveSelection,
+  buildSessionChanges,
+  buildTabsState,
+  discoverWorkspaceSkillCommands,
+  enrichPromptWithSkillCatalog,
+  findLatestAssistantMarkdown,
+  formatErrorMessage,
+  openProjectionDiff,
+  pinActiveEditorAttachment,
+  postToast,
+  rememberStoredSession,
+  resolveWorkspacePath,
+  tryHandleCommonWebviewMessage,
+  waitUntil,
+  wholeFileDiff,
+} from '../backend/controllerHelpers.ts';
 import {
   renderDelay,
   type ChatBackendController,
@@ -42,7 +57,7 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
-import { discoverWorkspaceSkillsForBackend, mergeCommandSkills } from '../extensions/skillService.ts';
+import { mergeCommandSkills } from '../extensions/skillService.ts';
 import { getLocale, t } from '../i18n.ts';
 import { isPathInsideProject } from '../projects/ProjectService.ts';
 import {
@@ -56,16 +71,13 @@ import {
   type ContextAttachment,
   type TemplateName,
 } from '../vm/context.ts';
-import { reverseToolDiffs } from '../vm/diffs.ts';
 import { displayPath } from '../vm/paths.ts';
 import { EditorContext, type GatherOptions } from '../vm/EditorContext.ts';
-import { attachPickedPaths } from '../vm/pickedFiles.ts';
 import { TabsModel } from '../vm/TabsModel.ts';
 import { ViewPublisher, type ControllerView } from '../vm/ViewPublisher.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
 import { AcpError } from './connection.ts';
 import { toAcpMcpServers, type AcpSkillInjectionMode } from '../extensions/mcpService.ts';
-import { formatSkillsPromptCatalog } from '../extensions/skillService.ts';
 import {
   AcpSessionProjection,
   inputFilePath,
@@ -501,23 +513,11 @@ export class AcpController implements ChatBackendController {
   }
 
   latestAssistantText(sessionId: string): string | undefined {
-    const items = this.projections.get(sessionId)?.snapshotItems() ?? [];
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (item?.kind === 'assistant' && item.markdown.trim()) {
-        return item.markdown.trim();
-      }
-    }
-    return undefined;
+    return findLatestAssistantMarkdown(this.projections.get(sessionId)?.snapshotItems() ?? []);
   }
 
   private async waitForLink(timeoutMs: number): Promise<AcpLink | undefined> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (this.link) return this.link;
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    return this.link;
+    return waitUntil(() => this.link, timeoutMs, 80);
   }
 
   workspaceChanged(): void {
@@ -606,36 +606,22 @@ export class AcpController implements ChatBackendController {
   private async refreshWorkspaceSkills(): Promise<void> {
     const seq = ++this.workspaceSkillsSeq;
     const cwd = this.workspacePath;
-    const discovered = await discoverWorkspaceSkillsForBackend(
+    const commands = await discoverWorkspaceSkillCommands(
       cwd,
       this.options.backendId ?? this.options.backendName ?? '',
       { ...(this.options.backendName ? { backendName: this.options.backendName } : {}) },
-    ).catch(() => []);
+    );
     if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
-    this.workspaceSkills = discovered.map((s) => ({
-      name: s.name,
-      description: s.description,
-      source: 'skill' as const,
-    }));
+    this.workspaceSkills = commands;
     this.scheduleRender();
   }
 
   async askAboutSelection(template: TemplateName): Promise<void> {
-    const attachment = this.editorContext.active();
-    if (!attachment) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    await this.send(templatePrompt(template, ''), { includeActive: false, extra: [attachment], diagnostics: template === 'fix' });
+    await askAboutActiveSelection(template, this.editorContext, this.options.post, (text, opts) => this.send(text, opts));
   }
 
   pinActiveEditor(): void {
-    if (!this.editorContext.pinActive()) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    this.scheduleRender();
-    this.options.post({ type: 'focusComposer', payload: {} });
+    pinActiveEditorAttachment(this.editorContext, this.options.post, () => this.scheduleRender());
   }
 
   async renameSession(explicitTitle?: string): Promise<void> {
@@ -655,69 +641,31 @@ export class AcpController implements ChatBackendController {
   }
 
   async handle(message: WebviewToHost): Promise<void> {
+    const common = tryHandleCommonWebviewMessage(message, {
+      options: this.options,
+      workbench: this.workbench,
+      editorContext: this.editorContext,
+      tabs: this.tabs,
+      workspacePath: () => this.workspacePath,
+      snapshot: () => this.snapshot(),
+      send: (text, opts) => this.send(text, opts),
+      queueAction: (action) => this.queueAction(action),
+      renameSession: (title) => this.renameSession(title),
+      compactSession: (instructions) => this.compactSession(instructions),
+      configureApiKey: () => this.configureApiKey(),
+      interrupt: (sessionId) => this.interrupt(sessionId),
+      restartRuntime: () => this.options.restartRuntime(),
+      openDiff: (ref) => this.openDiff(ref),
+      appearanceChanged: () => this.appearanceChanged(),
+      preferencesChanged: () => this.preferencesChanged(),
+      scheduleRender: () => this.scheduleRender(),
+      toast: (level, text) => this.toast(level, text),
+    });
+    if (common) return common;
+
     switch (message.type) {
-      case 'ready':
-        this.options.post({ type: 'snapshot', payload: this.snapshot() });
-        return;
-      case 'sendMessage': {
-        const accepted = await this.send(message.payload.text, { includeActive: message.payload.includeActive ?? true, images: message.payload.images ?? [] });
-        // 没发出去（没连上、代理正忙、建不了会话…）：输入框已经清空了，把文字放回去
-        if (!accepted) this.options.post({ type: 'restoreDraft', payload: { text: message.payload.text } });
-        return;
-      }
-      case 'searchFiles': {
-        let items: { path: string; kind: 'file' | 'directory' }[] = [];
-        try {
-          items = await this.workbench.findFiles(message.payload.query);
-        } catch (error) {
-          this.options.log(`文件搜索失败：${describe(error)}`);
-        }
-        this.options.post({ type: 'fileCandidates', payload: { requestId: message.payload.requestId, items: items.slice(0, 50) } });
-        return;
-      }
-      case 'removeAttachment':
-        this.editorContext.unpin(message.payload.id);
-        this.scheduleRender();
-        return;
-      case 'queueAction':
-        return this.queueAction(message.payload);
-      case 'renameSession':
-        return this.renameSession(message.payload.title);
-      case 'configureApiKey':
-        return this.configureApiKey();
-      case 'selectFolder':
-        this.options.selectFolder?.();
-        return;
-      case 'interrupt':
-        return this.interrupt(message.payload.sessionId);
-      case 'newSession':
-        this.tabs.openNew();
-        return;
-      case 'switchSession':
-        this.tabs.open(message.payload.sessionId);
-        return;
-      case 'activateTab':
-        this.tabs.activate(message.payload.key);
-        return;
-      case 'closeTab':
-        this.tabs.close(message.payload.key);
-        return;
-      case 'loadOlder':
-      case 'retryPending':
-      case 'discardPending':
-      case 'previewApproval':
-        return;
       case 'selectModel':
         return this.selectModel(message.payload.model, message.payload.reasoningEffort);
-      case 'openExternal':
-        this.options.openExternal(message.payload.url);
-        return;
-      case 'restartRuntime':
-        this.options.restartRuntime();
-        return;
-      case 'showLogs':
-        this.options.showLogs();
-        return;
       case 'openWebUI':
         this.toast('info', t('acp.noWebUI', this.agentName()));
         return;
@@ -727,127 +675,50 @@ export class AcpController implements ChatBackendController {
       case 'answerQuestion':
         this.toast('info', t('question.ended'));
         return;
-      case 'openDiff':
-        try {
-          await this.openDiff(message.payload.ref);
-        } finally {
-          if (message.payload.token !== undefined) this.options.post({ type: 'diffOpened', payload: { token: message.payload.token } });
-        }
-        return;
-      case 'openFile': {
-        const { path, startLine, endLine } = message.payload;
-        return this.workbench.openFile(this.absolute(path), startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined);
-      }
       case 'selectPermission':
         return this.setMode(message.payload.preset, message.payload.confirmed);
-      case 'saveAll':
-        return this.workbench.saveAll();
-      case 'openSettings':
-        this.options.openSettings?.();
-        return;
-      case 'setAppearance':
-        try {
-          await this.options.setAppearance?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('appearance.failed', describe(error)));
-          this.appearanceChanged();
-        }
-        return;
-      case 'setPreferences':
-        try {
-          await this.options.setPreferences?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('preferences.failed', describe(error)));
-          this.preferencesChanged();
-        }
-        return;
       case 'loadImage':
         // 历史消息里的图片：ACP 没有读取附件的方法
         this.options.post({ type: 'imageData', payload: { attachmentId: message.payload.attachmentId } });
         return;
-      case 'selectBackend':
-      case 'checkBackendEnv':
-      case 'fetchBackendVersions':
-      case 'installBackend':
-      case 'uninstallBackend':
-      case 'upsertBackendProfile':
-      case 'deleteBackendProfile':
-      case 'testNotification':
-      case 'setProjectWorktreeConfig':
-      case 'addRecentProject':
-      case 'removeRecentProject':
-      case 'openProject':
-      case 'createWorktree':
-      case 'runProjectVerify':
-      case 'previewMarkdown':
-      case 'openWorkbenchPanel':
-      case 'markUnreadRead':
-      case 'upsertSchedule':
-      case 'toggleSchedule':
-      case 'deleteSchedule':
-      case 'runScheduleNow':
-      case 'markScheduleRunRead':
-      case 'upsertAgent':
-      case 'deleteAgent':
-      case 'startAgentSession':
-      case 'delegateToAgent':
-      case 'createTask':
-      case 'updateTask':
-      case 'updateTaskStatus':
-      case 'reorderTask':
-      case 'deleteTask':
-      case 'clearDoneTasks':
-      case 'setTaskQueueAutoRun':
-      case 'runTaskNow':
-      case 'startProjectSession':
-      case 'openProjectSession':
-      case 'deleteProjectSession':
-      case 'scanGitSkills':
-      case 'installGitSkills':
-      case 'updateSkill':
-      case 'syncSkill':
-      case 'deleteSkill':
-      case 'scanAgentSkills':
-      case 'pickLocalSkillDir':
-      case 'fetchSkillMarket':
-      case 'fetchSkillMarketDetail':
-      case 'importLocalSkills':
-      case 'upsertMcpServer':
-      case 'toggleMcpServer':
-      case 'deleteMcpServer':
-      case 'scanAgentMcpConfigs':
-      case 'pickMcpConfigFile':
-      case 'fetchMcpMarket':
-      case 'fetchMcpMarketDetail':
-      case 'importMcpServers':
-      case 'upsertProvider':
-      case 'deleteProvider':
-      case 'bindProviderAgents':
-      case 'fetchProviderModels':
+      default:
         return;
-      case 'pickFiles': {
-        const picked = await this.options.pickFiles?.(message.payload.kind);
-        attachPickedPaths(picked, this.editorContext, {
-          post: (msg) => this.options.post(msg),
-          toast: (level, text) => this.toast(level, text),
-          scheduleRender: () => this.scheduleRender(),
-        });
-        return;
-      }
     }
+  }
+
+  /** 仅当当前 ACP 代理通过 `available_commands_update` 声明了原生 `compact` 命令时执行原生压缩。 */
+  private async compactSession(instructions?: string): Promise<void> {
+    const sessionId = this.activeId;
+    const projection = sessionId ? this.projections.get(sessionId) : undefined;
+    const agentCommands = projection?.commands.length ? projection.commands : this.cachedCommands;
+    if (!agentCommands.some((c) => c.name === 'compact')) {
+      this.toast('info', t('compact.unsupported'));
+      return;
+    }
+    if (!sessionId) {
+      this.toast('info', t('compact.noSession'));
+      return;
+    }
+    if (projection?.running) {
+      this.toast('info', t('compact.running'));
+      return;
+    }
+    const focus = instructions?.trim();
+    const line = focus ? `/compact ${focus}` : '/compact';
+    this.toast('info', t('compact.started'));
+    await this.send(line, { includeActive: false });
   }
 
   // ---------------------------------------------------------------- 标签
 
   private tabsState(current: SessionHeader): TabsState {
-    const waiting = new Set([...this.permissions.values()].map((p) => p.sessionId));
-    const flag = (sessionId: string | undefined) => (sessionId && waiting.has(sessionId) ? { needsAttention: true } : {});
-    const items = this.tabs.view(
-      { title: current.title, running: current.running, ...flag(this.tabs.current?.sessionId) },
-      (sessionId) => ({ title: this.titleOf(sessionId), running: this.projections.get(sessionId)?.running ?? false, ...flag(sessionId) }),
-      t('session.new'),
-    );
-    return { items, active: this.tabs.activeTabKey };
+    return buildTabsState({
+      tabs: this.tabs,
+      current,
+      waitingSessions: new Set([...this.permissions.values()].map((p) => p.sessionId)),
+      titleOf: (sessionId) => this.titleOf(sessionId),
+      isRunning: (sessionId) => this.projections.get(sessionId)?.running ?? false,
+    });
   }
 
   // ---------------------------------------------------------------- 会话
@@ -1095,13 +966,7 @@ export class AcpController implements ChatBackendController {
 
   /** 记住会话标题（第一条消息或代理给的标题）；`force` 用于手动重命名。 */
   private remember(sessionId: string, title: string, force = false): void {
-    const existing = this.stored.find((s) => s.id === sessionId);
-    if (existing && !force && existing.title) {
-      this.stored = this.stored.map((s) => (s.id === sessionId ? { ...s, updatedAt: Date.now() } : s));
-    } else {
-      const clean = title.replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE);
-      this.stored = [{ id: sessionId, title: clean, updatedAt: Date.now() }, ...this.stored.filter((s) => s.id !== sessionId)];
-    }
+    this.stored = rememberStoredSession(this.stored, sessionId, title, MAX_TITLE, force);
     this.options.saveSessions(this.stored.slice(0, 200));
   }
 
@@ -1759,79 +1624,19 @@ export class AcpController implements ChatBackendController {
   // ---------------------------------------------------------------- Diff
 
   private async openDiff(ref: DiffRef): Promise<void> {
-    if (ref.kind === 'session') return this.openSessionDiff(ref.path);
-    if (ref.kind !== 'tool') return;
-    const diffs = this.currentProjection()?.diffsOf(ref.callId) ?? [];
-    const diff = diffs[0];
-    if (!diff) {
-      this.toast('info', t('diff.noRecord'));
-      return;
-    }
-    const path = this.absolute(diff.path);
-    // 磁盘上的文件就是修改后的内容时右侧用真实文件（可以继续编辑）
-    const current = await this.workbench.readFile(path);
-    const created = diff.oldText === null;
-    if (diffs.length > 1 && current !== undefined) {
-      const samePathDiffs = diffs.filter((d) => this.absolute(d.path) === path);
-      const reversed = reverseToolDiffs(current, samePathDiffs);
-      if (reversed !== undefined) {
-        await this.workbench.openDiff({
-          kind: 'contents',
-          path,
-          before: created ? '' : reversed,
-          created,
-          scope: 'turn',
-        });
-        return;
-      }
-    }
-    const whole = wholeFile(diff, current);
-    await this.workbench.openDiff({
-      kind: 'contents',
-      path,
-      before: whole ?? diff.oldText ?? '',
-      ...(whole !== undefined || current === diff.newText ? {} : { after: diff.newText }),
-      created,
-      scope: 'turn',
+    await openProjectionDiff({
+      ref,
+      projection: this.currentProjection(),
+      workspacePath: this.workspacePath,
+      workbench: this.workbench,
+      toast: (level, text) => this.toast(level, text),
+      log: (line) => this.options.log(line),
     });
-  }
-
-  /**
-   * 本会话对一个文件的累计改动：从磁盘上的当前内容倒着撤回这个会话的每次修改，还原出会话开始前的内容。
-   * 中途被别的方式改过、撤不回去时，改为显示最后一次修改。
-   */
-  private async openSessionDiff(path: string): Promise<void> {
-    const change = this.currentProjection()
-      ?.fileChanges()
-      .find((f) => this.absolute(f.path) === path);
-    if (!change || change.diffs.length === 0) return this.workbench.openFile(path);
-    const current = await this.workbench.readFile(path);
-    const before = current === undefined ? undefined : reverseToolDiffs(current, change.diffs);
-    if (before !== undefined) {
-      await this.workbench.openDiff({ kind: 'contents', path, before: change.created ? '' : before, created: change.created, scope: 'session' });
-      return;
-    }
-    this.options.log(`无法还原 ${path} 在本会话修改前的内容，改为显示最后一次修改`);
-    const last = change.calls.at(-1);
-    if (last) return this.openDiff({ kind: 'tool', callId: last });
-    return this.workbench.openFile(path);
   }
 
   /** 输入框上方的改动栏：本会话改过的文件和增删行数。 */
   private sessionChanges(projection: AcpSessionProjection | undefined): SessionChangesView | undefined {
-    const files = projection?.fileChanges() ?? [];
-    if (files.length === 0) return undefined;
-    const views: ChangedFileView[] = files.map((f) => {
-      const path = this.absolute(f.path);
-      return {
-        path: displayPath(path, this.workspacePath),
-        ref: { kind: 'session', path },
-        additions: f.additions,
-        deletions: f.deletions,
-        ...(f.created ? { created: true } : {}),
-      };
-    });
-    return { files: views, additions: files.reduce((n, f) => n + f.additions, 0), deletions: files.reduce((n, f) => n + f.deletions, 0) };
+    return buildSessionChanges(projection, this.workspacePath);
   }
 
   // ---------------------------------------------------------------- 视图
@@ -1986,26 +1791,17 @@ export class AcpController implements ChatBackendController {
     const agentCommandNames = new Set(
       (projection?.commands.length ? projection.commands : this.cachedCommands).map((c) => c.name),
     );
-    const slash = parseSlash(text);
-    let body = text;
-    if (slash && !agentCommandNames.has(slash.name)) {
-      const matched = skillCtx.skills.find((s) => s.name === slash.name || s.id === slash.name);
-      if (matched) {
-        const taskPart = slash.args.trim() ? `\n\nTask: ${slash.args.trim()}` : '';
-        body = `Use the Agent Skill "${matched.name}" by reading its instructions at "${matched.skillMdPath}".${taskPart}`;
-      }
-    }
-
-    if (!this.skillCatalogInjected.has(sessionId)) {
-      this.skillCatalogInjected.add(sessionId);
-      const catalog = formatSkillsPromptCatalog(skillCtx.skills);
-      if (catalog) return `${catalog}\n\n${body}`;
-    }
-    return body;
+    return enrichPromptWithSkillCatalog({
+      sessionId,
+      text,
+      skills: skillCtx.skills,
+      injectedSessions: this.skillCatalogInjected,
+      knownCommandNames: agentCommandNames,
+    });
   }
 
   private absolute(path: string): string {
-    return isAbsolute(path) ? path : resolve(this.workspacePath, path);
+    return resolveWorkspacePath(this.workspacePath, path);
   }
 
   private backends(): BackendsState {
@@ -2019,23 +1815,18 @@ export class AcpController implements ChatBackendController {
   }
 
   private toast(level: 'info' | 'error', text: string): void {
-    this.options.post({ type: 'toast', payload: { level, text } });
+    postToast(this.options.post, level, text);
   }
 }
 
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+const describe = formatErrorMessage;
 
 /**
  * 代理只给了替换的片段（CodeBuddy 的 Edit：old_string → new_string）时，用磁盘上的文件还原整个文件的修改前内容，
  * 这样 Diff 显示整个文件、右侧是真实文件。片段在文件里不是正好出现一次（之后又改过）时返回 undefined，只显示片段。
  */
 export function wholeFile(diff: AcpDiff, current: string | undefined): string | undefined {
-  if (current === undefined || diff.oldText === null || current === diff.newText || !diff.newText) return undefined;
-  const at = current.indexOf(diff.newText);
-  if (at < 0 || current.indexOf(diff.newText, at + 1) >= 0) return undefined;
-  return current.slice(0, at) + diff.oldText + current.slice(at + diff.newText.length);
+  return wholeFileDiff(diff, current);
 }
 
 /** 模式的 id 或名称表明它不再逐项询问（bypassPermissions、yolo、full access、dontAsk…）。 */

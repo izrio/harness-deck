@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../../i18n.ts';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import { computeMarkdownFence } from '../../lib/terminalSearch.ts';
 import { cn } from '../../lib/utils.ts';
 import {
@@ -219,27 +220,23 @@ export function FileStageView({ tab }: { readonly tab: OpenFileTab }) {
   };
 
   const copyRelativePath = () => {
-    void navigator.clipboard
-      ?.writeText(normPath)
-      .then(() => {
-        setCopiedPath(true);
-        pushLocalToast('info', t('wb.rightPanel.filesPathCopied'));
-        clearTimeout(copyPathTimerRef.current);
-        copyPathTimerRef.current = setTimeout(() => setCopiedPath(false), 1_200);
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(normPath).then((ok) => {
+      if (!ok) return;
+      setCopiedPath(true);
+      pushLocalToast('info', t('wb.rightPanel.filesPathCopied'));
+      clearTimeout(copyPathTimerRef.current);
+      copyPathTimerRef.current = setTimeout(() => setCopiedPath(false), 1_200);
+    });
   };
 
   const copyFileContent = () => {
     if (!draftContent) return;
-    void navigator.clipboard
-      ?.writeText(draftContent)
-      .then(() => {
-        setCopiedContent(true);
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => setCopiedContent(false), 1_200);
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(draftContent).then((ok) => {
+      if (!ok) return;
+      setCopiedContent(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedContent(false), 1_200);
+    });
   };
 
   const openAddFileNote = () => {

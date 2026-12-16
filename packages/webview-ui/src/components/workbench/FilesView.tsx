@@ -8,6 +8,7 @@
  * - 图标体系采用 Kettu 同源 Material Icon Theme（`@iconify-icons/material-icon-theme`，离线静态打包，支持语义彩色目录闭合/展开图标）；
  * - 支持本地懒加载目录树 + 实时监听刷新、文件名模糊搜索 + `?` 内容全文检索、本轮改动过滤、内联新建/重命名与远端存储（GCS / Drive / WebDAV）。
  */
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import {
   useEffect,
   useMemo,
@@ -15,9 +16,7 @@ import {
   useState,
   type ChangeEvent,
   type FormEvent,
-  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
-  type ReactNode,
 } from 'react';
 import { splitLabel } from '@harness-deck/shared/labels';
 import type {
@@ -26,32 +25,12 @@ import type {
   SourceControlFileView,
   WorkspaceContentMatch,
 } from '@harness-deck/shared';
-import { Button } from '@/components/ui/button';
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from '@/components/ui/context-menu';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useIsMobile } from '../../hooks/use-mobile.ts';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import {
-  closeAllFileTabs,
   closeFileTab,
-  closeOtherFileTabs,
   fileTabKeyFor,
   pinFileTab,
   pushLocalToast,
@@ -61,129 +40,31 @@ import {
   requestPrefill,
   requestRemoteFiles,
   resetPanelFiles,
-  selectFileTab,
   setActiveModule,
   setRightPanelTab,
   useView,
   type OpenFileTab,
-  type PanelDirState,
 } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
-import {
-  AtSignIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  CloseIcon,
-  CollapseAllIcon,
-  CopyIcon,
-  DownloadIcon,
-  ExternalLinkIcon,
-  EyeIcon,
-  EyeOffIcon,
-  FilePlusIcon,
-  FileSearchIcon,
-  FileTypeIcon,
-  FolderPlusIcon,
-  FolderTreeIcon,
-  GitCompareIcon,
-  HardDriveIcon,
-  PencilIcon,
-  PlusIcon,
-  RefreshIcon,
-  SearchIcon,
-  TerminalIcon,
-  TextSearchIcon,
-  TrashIcon,
-  UploadIcon,
-} from '../icons.tsx';
-import { StorageVendorLogo } from '../StorageVendorLogo.tsx';
 import { FileStageView } from './FileStageView.tsx';
 import { RemoteStorageDialog } from './RemoteStorageDialog.tsx';
-
-/** 达到该宽度时右侧文件列表与文件阅读区并排停靠；低于该宽度时切换为右侧抽屉（参考 Kettu）。 */
-const WIDE_WORKSPACE_PX = 600;
-const MIN_RAIL_WIDTH = 180;
-const DEFAULT_RAIL_WIDTH = 236;
-const MAX_RAIL_WIDTH = 380;
-
-function clampRailWidth(raw: number): number {
-  return Math.max(MIN_RAIL_WIDTH, Math.min(MAX_RAIL_WIDTH, Math.round(raw)));
-}
-
-function normalizeRelPath(raw: string): string {
-  return raw.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
-}
-
-function entryBaseName(normalizedPath: string): string {
-  const slash = normalizedPath.lastIndexOf('/');
-  return slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
-}
-
-function entryParentDir(normalizedPath: string): string {
-  const slash = normalizedPath.lastIndexOf('/');
-  return slash >= 0 ? normalizedPath.slice(0, slash) : '';
-}
-
-function formatFileSize(bytes: number | undefined): string {
-  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
-
-async function readBrowserFileBase64(file: File): Promise<string> {
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function isValidEntryName(name: string): boolean {
-  const trimmed = name.trim();
-  if (!trimmed) return false;
-  if (trimmed === '.' || trimmed === '..' || trimmed === '.git') return false;
-  return !/[\\/]/u.test(trimmed);
-}
-
-function renderHighlightedText(text: string, query: string): ReactNode {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return text;
-  const lower = text.toLowerCase();
-  const idx = lower.indexOf(needle);
-  if (idx >= 0) {
-    return (
-      <>
-        {text.slice(0, idx)}
-        <mark className="rounded-xs bg-accent-tint px-0.5 text-ink">{text.slice(idx, idx + needle.length)}</mark>
-        {text.slice(idx + needle.length)}
-      </>
-    );
-  }
-  return text;
-}
-
-const STATUS_BADGE_MAP: Record<SourceControlFileView['status'], { readonly letter: string; readonly cls: string }> = {
-  modified: { letter: 'M', cls: 'text-orange' },
-  added: { letter: 'A', cls: 'text-green' },
-  deleted: { letter: 'D', cls: 'text-red' },
-  renamed: { letter: 'R', cls: 'text-accent-ink' },
-  untracked: { letter: 'U', cls: 'text-green' },
-  conflicted: { letter: '!', cls: 'text-red' },
-};
-
-type PendingDeleteTarget =
-  | { readonly source: 'local'; readonly path: string; readonly name: string; readonly kind: 'file' | 'directory' }
-  | { readonly source: 'remote'; readonly storageId: string; readonly entry: RemoteFileEntry };
-
-type InlineEditState =
-  | { readonly kind: 'create-file'; readonly dirPath: string }
-  | { readonly kind: 'create-folder'; readonly dirPath: string }
-  | { readonly kind: 'rename'; readonly path: string; readonly entryKind: 'file' | 'directory' };
+import { FilesDialogs } from './files/FilesDialogs.tsx';
+import { FilesExplorerToolbar } from './files/FilesExplorerToolbar.tsx';
+import {
+  clampRailWidth,
+  DEFAULT_RAIL_WIDTH,
+  entryParentDir,
+  isValidEntryName,
+  MIN_RAIL_WIDTH,
+  normalizeRelPath,
+  readBrowserFileBase64,
+  WIDE_WORKSPACE_PX,
+  type InlineEditState,
+  type PendingDeleteTarget,
+} from './files/filesHelpers.tsx';
+import { LocalWorkspaceExplorer } from './files/LocalWorkspaceExplorer.tsx';
+import { OpenFilesTabBar } from './files/OpenFilesTabBar.tsx';
+import { RemoteStorageExplorer } from './files/RemoteStorageExplorer.tsx';
 
 export function FilesView() {
   const t = useT();
@@ -215,7 +96,7 @@ export function FilesView() {
   const activePreviewPath = activeFileTab ? normalizeRelPath(activeFileTab.data.path) : undefined;
   const hasOpenFiles = openFileTabs.length > 0;
 
-  // 响应式宽度观测：宽屏双栏并排（左舞台 + 右文件栏），窄屏全幅舞台 + 右侧滑出抽屉
+  // 响应式宽度观测：宽屏双栏并排（左文件栏 + 右舞台），窄屏全幅舞台 + 左侧滑出抽屉
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(false);
   const [railPref, setRailPref] = useState<boolean>(true);
@@ -351,13 +232,14 @@ export function FilesView() {
     };
     let lastUserIdx = -1;
     for (let i = sessionItems.length - 1; i >= 0; i -= 1) {
-      if (sessionItems[i]!.kind === 'user') {
+      if (sessionItems[i]?.kind === 'user') {
         lastUserIdx = i;
         break;
       }
     }
     for (let i = Math.max(0, lastUserIdx + 1); i < sessionItems.length; i += 1) {
-      const item = sessionItems[i]!;
+      const item = sessionItems[i];
+      if (!item) continue;
       if (item.kind === 'changes') {
         for (const f of item.files) {
           const rel = toRel(f.path);
@@ -626,12 +508,9 @@ export function FilesView() {
   };
 
   const copyRelativePath = (path: string) => {
-    void navigator.clipboard
-      ?.writeText(path)
-      .then(() => {
-        pushLocalToast('info', t('wb.rightPanel.filesPathCopied'));
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(path).then((ok) => {
+      if (ok) pushLocalToast('info', t('wb.rightPanel.filesPathCopied'));
+    });
   };
 
   const startInlineCreate = (kind: 'create-file' | 'create-folder', dirPath: string) => {
@@ -826,667 +705,105 @@ export function FilesView() {
   };
 
   const trimmedQuery = query.trim();
-  const rootDirState = panelFiles.dirs[''];
-  const searchState = panelFiles.search;
-  const contentSearchState = panelFiles.contentSearch;
   const hasExpandedDirs = Object.values(expandedDirs).some(Boolean);
 
   // 文件树 Explorer 内容（宽屏停靠在左侧，窄屏未开文件时铺满 / 开文件时从左侧抽屉滑出）
   const explorerContent = (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-sidebar" data-testid="files-explorer-rail">
-      {/* 来源切换栏：本地工作区 / Google Cloud Storage / Google Drive / WebDAV */}
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-sidebar-border px-2.5 py-2">
-        <Select
-          value={effectiveSource}
-          onValueChange={(next) => {
-            setSelectedSource(next);
-            setRemoteDirPath('');
-            setQuery('');
-            setSearchMode('file');
-            setInlineEdit(null);
-          }}
-        >
-          <SelectTrigger
-            size="sm"
-            data-testid="right-panel-files-source"
-            className="min-w-0 flex-1 bg-surface/90 text-body-sm"
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="local">
-              <span className="inline-flex items-center gap-1.5">
-                <HardDriveIcon className="size-3.5 text-ink-3" />
-                <span>{t('wb.rightPanel.filesSourceLocal')}</span>
-              </span>
-            </SelectItem>
-            {remoteStorages.map((storage) => (
-              <SelectItem key={storage.id} value={storage.id}>
-                <span className="inline-flex items-center gap-1.5">
-                  <StorageVendorLogo kind={storage.kind} size="sm" />
-                  <span className="truncate">{storage.name}</span>
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        {activeStorage && canManageStorages ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            data-testid="right-panel-files-edit-storage"
-            aria-label={t('wb.rightPanel.filesEditStorage')}
-            title={t('wb.rightPanel.filesEditStorage')}
-            onClick={() => {
-              setEditingStorage(activeStorage);
-              setStorageDialogOpen(true);
-            }}
-            className="shrink-0 text-ink-2 hover:text-ink"
-          >
-            <PencilIcon className="size-3.5" />
-          </Button>
-        ) : null}
-
-        {canManageStorages ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="icon-sm"
-            data-testid="right-panel-files-add-storage"
-            aria-label={t('wb.rightPanel.filesAddStorage')}
-            title={t('wb.rightPanel.filesAddStorage')}
-            onClick={() => {
-              setEditingStorage(null);
-              setStorageDialogOpen(true);
-            }}
-            className="shrink-0"
-          >
-            <PlusIcon className="size-3.5" />
-          </Button>
-        ) : null}
-      </div>
-
-      {/* 搜索与模式切换 + 常用文件操作工具栏 */}
-      <div className="flex shrink-0 flex-col gap-1.5 border-b border-sidebar-border px-2.5 py-2">
-        <div className="flex items-center gap-1.5">
-          <div className="relative min-w-0 flex-1">
-            <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
-            <Input
-              size="sm"
-              value={query}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              placeholder={
-                effectiveSource === 'local' && searchMode === 'content'
-                  ? t('wb.rightPanel.filesContentSearch')
-                  : t('wb.rightPanel.filesSearch')
-              }
-              aria-label={
-                effectiveSource === 'local' && searchMode === 'content'
-                  ? t('wb.rightPanel.filesContentSearch')
-                  : t('wb.rightPanel.filesSearch')
-              }
-              data-testid="right-panel-files-search"
-              className={cn(
-                'bg-surface/90 pl-8 text-body-sm',
-                effectiveSource === 'local' ? 'pr-16' : 'pr-7',
-              )}
-            />
-            <div className="absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5">
-              {query ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={t('common.close')}
-                  onClick={() => setQuery('')}
-                  className="text-ink-3 hover:bg-hover hover:text-ink"
-                >
-                  <CloseIcon className="size-3" />
-                </Button>
-              ) : null}
-              {effectiveSource === 'local' ? (
-                <>
-                  <Button
-                    type="button"
-                    variant={searchMode === 'file' ? 'secondary' : 'ghost'}
-                    size="icon-xs"
-                    aria-label={t('wb.rightPanel.filesModeFile')}
-                    title={t('wb.rightPanel.filesModeFile')}
-                    aria-pressed={searchMode === 'file'}
-                    data-testid="right-panel-files-mode-file"
-                    onClick={() => setSearchMode('file')}
-                  >
-                    <FileSearchIcon className="size-3" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant={searchMode === 'content' ? 'secondary' : 'ghost'}
-                    size="icon-xs"
-                    aria-label={t('wb.rightPanel.filesModeContent')}
-                    title={t('wb.rightPanel.filesModeContent')}
-                    aria-pressed={searchMode === 'content'}
-                    data-testid="right-panel-files-mode-content"
-                    onClick={() => setSearchMode('content')}
-                  >
-                    <TextSearchIcon className="size-3" />
-                  </Button>
-                </>
-              ) : null}
-            </div>
-          </div>
-          {!readOnly ? (
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                size="icon-sm"
-                data-testid="right-panel-files-upload"
-                aria-label={t('wb.rightPanel.filesUpload')}
-                title={t('wb.rightPanel.filesUpload')}
-                onClick={triggerUpload}
-              >
-                <UploadIcon className="size-3.5" />
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="icon-sm"
-                data-testid="right-panel-files-mkdir"
-                aria-label={t('wb.rightPanel.filesNewFolder')}
-                title={t('wb.rightPanel.filesNewFolder')}
-                onClick={() => {
-                  setMkdirName('');
-                  setMkdirOpen(true);
-                }}
-              >
-                <FolderPlusIcon className="size-3.5" />
-              </Button>
-            </>
-          ) : null}
-          <Button
-            type="button"
-            variant="outline"
-            size="icon-sm"
-            data-testid="right-panel-files-refresh"
-            aria-label={t('wb.rightPanel.filesRefresh')}
-            title={t('wb.rightPanel.filesRefresh')}
-            onClick={refreshCurrent}
-          >
-            <RefreshIcon className="size-3.5" />
-          </Button>
-        </div>
-
-        {/* 本地模式次级操作条 */}
-        {effectiveSource === 'local' ? (
-          <div className="flex items-center justify-between gap-1">
-            {turnTouchedPaths.length > 0 ? (
-              <div className="inline-flex items-center rounded-lg bg-field/80 p-0.5 text-caption" data-testid="right-panel-files-scope">
-                <button
-                  type="button"
-                  data-testid="right-panel-files-scope-all"
-                  onClick={() => setScope('all')}
-                  className={cn(
-                    'rounded-md px-2 py-0.5 transition-colors',
-                    scope === 'all' ? 'bg-surface font-medium text-ink shadow-hairline' : 'text-ink-3 hover:text-ink',
-                  )}
-                >
-                  {t('wb.rightPanel.filesScopeAll')}
-                </button>
-                <button
-                  type="button"
-                  data-testid="right-panel-files-scope-turn"
-                  onClick={() => setScope('turn')}
-                  className={cn(
-                    'rounded-md px-2 py-0.5 transition-colors tabular-nums',
-                    scope === 'turn' ? 'bg-surface font-medium text-ink shadow-hairline' : 'text-ink-3 hover:text-ink',
-                  )}
-                >
-                  {t('wb.rightPanel.filesScopeTurn', turnTouchedPaths.length)}
-                </button>
-              </div>
-            ) : (
-              <span className="truncate text-caption text-ink-3">{t('wb.rightPanel.files')}</span>
-            )}
-
-            <div className="flex shrink-0 items-center gap-0.5">
-              {!readOnly ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  data-testid="right-panel-files-new-file"
-                  aria-label={t('wb.rightPanel.filesNewFile')}
-                  title={t('wb.rightPanel.filesNewFile')}
-                  onClick={() => startInlineCreate('create-file', '')}
-                  className="text-ink-3 hover:text-ink"
-                >
-                  <FilePlusIcon className="size-3.5" />
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                disabled={!hasExpandedDirs}
-                data-testid="right-panel-files-collapse-all"
-                aria-label={t('wb.rightPanel.filesCollapseAll')}
-                title={t('wb.rightPanel.filesCollapseAll')}
-                onClick={collapseAllDirs}
-                className="text-ink-3 hover:text-ink"
-              >
-                <CollapseAllIcon className="size-3.5" />
-              </Button>
-              <Button
-                type="button"
-                variant={!showHidden ? 'secondary' : 'ghost'}
-                size="icon-xs"
-                data-testid="right-panel-files-toggle-hidden"
-                aria-label={showHidden ? t('wb.rightPanel.filesHideHidden') : t('wb.rightPanel.filesShowHidden')}
-                title={showHidden ? t('wb.rightPanel.filesHideHidden') : t('wb.rightPanel.filesShowHidden')}
-                aria-pressed={!showHidden}
-                onClick={toggleShowHidden}
-                className="text-ink-3 hover:text-ink"
-              >
-                {showHidden ? <EyeIcon className="size-3.5" /> : <EyeOffIcon className="size-3.5" />}
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </div>
-
-      {/* 远端面包屑导航 */}
-      {effectiveSource !== 'local' && remoteFiles.breadcrumbs.length > 0 ? (
-        <div
-          className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-sidebar-border px-2.5 py-1.5 text-caption text-ink-3"
-          data-testid="right-panel-remote-breadcrumbs"
-        >
-          {remoteFiles.breadcrumbs.map((crumb, idx) => {
-            const isLast = idx === remoteFiles.breadcrumbs.length - 1;
-            return (
-              <span key={`${crumb.id}:${idx}`} className="inline-flex min-w-0 items-center gap-0.5">
-                {idx > 0 ? <ChevronRightIcon className="size-3 shrink-0 text-ink-3/70" /> : null}
-                <button
-                  type="button"
-                  disabled={isLast}
-                  onClick={() => setRemoteDirPath(crumb.id)}
-                  className={cn(
-                    'max-w-[120px] truncate rounded px-1 py-0.5 transition-colors',
-                    isLast ? 'font-medium text-ink' : 'hover:bg-hover hover:text-ink',
-                  )}
-                >
-                  {crumb.label}
-                </button>
-              </span>
-            );
-          })}
-        </div>
-      ) : null}
+      <FilesExplorerToolbar
+        effectiveSource={effectiveSource}
+        activeStorage={activeStorage}
+        remoteStorages={remoteStorages}
+        remoteBreadcrumbs={remoteFiles.breadcrumbs}
+        canManageStorages={canManageStorages}
+        readOnly={readOnly}
+        query={query}
+        searchMode={searchMode}
+        scope={scope}
+        turnTouchedCount={turnTouchedPaths.length}
+        hasExpandedDirs={hasExpandedDirs}
+        showHidden={showHidden}
+        onSelectSource={(next) => {
+          setSelectedSource(next);
+          setRemoteDirPath('');
+          setQuery('');
+          setSearchMode('file');
+          setInlineEdit(null);
+        }}
+        onEditStorage={(storage) => {
+          setEditingStorage(storage);
+          setStorageDialogOpen(true);
+        }}
+        onAddStorage={() => {
+          setEditingStorage(null);
+          setStorageDialogOpen(true);
+        }}
+        onSearchChange={handleSearchChange}
+        onClearQuery={() => setQuery('')}
+        onSearchModeChange={setSearchMode}
+        onTriggerUpload={triggerUpload}
+        onOpenMkdir={() => {
+          setMkdirName('');
+          setMkdirOpen(true);
+        }}
+        onRefresh={refreshCurrent}
+        onScopeChange={setScope}
+        onNewRootFile={() => startInlineCreate('create-file', '')}
+        onCollapseAll={collapseAllDirs}
+        onToggleShowHidden={toggleShowHidden}
+        onSelectRemoteBreadcrumb={setRemoteDirPath}
+      />
 
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col px-2 py-2">
           {effectiveSource === 'local' ? (
-            trimmedQuery && searchMode === 'content' ? (
-              contentSearchState.loading && contentSearchState.matches.length === 0 ? (
-                <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
-              ) : contentSearchState.error && contentSearchState.matches.length === 0 ? (
-                <div className="px-3 py-6 text-center text-body-sm text-err">{contentSearchState.error}</div>
-              ) : groupedContentMatches.length === 0 ? (
-                <div className="px-2 py-6 text-center text-body-sm text-ink-3" data-testid="right-panel-content-empty">
-                  {t('wb.rightPanel.filesContentNoMatch')}
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2" data-testid="right-panel-content-results">
-                  {groupedContentMatches.map(([filePath, list]) => {
-                    const name = entryBaseName(filePath);
-                    const dir = entryParentDir(filePath);
-                    return (
-                      <div key={filePath} className="flex flex-col gap-0.5">
-                        <button
-                          type="button"
-                          title={filePath}
-                          onClick={() => previewLocalFile(filePath, list[0]?.line)}
-                          className="flex items-center gap-1.5 rounded-control px-2 py-1 text-left hover:bg-hover"
-                        >
-                          <FileTypeIcon path={filePath} className="size-3.5 shrink-0" />
-                          <span className="truncate text-body-sm font-medium text-ink">{name}</span>
-                          {dir ? (
-                            <span className="min-w-0 flex-1 truncate font-mono text-micro text-ink-3">{dir}</span>
-                          ) : (
-                            <span className="flex-1" />
-                          )}
-                          <span className="shrink-0 rounded-full bg-field px-1.5 text-micro text-ink-3 tabular-nums">
-                            {list.length}
-                          </span>
-                        </button>
-                        <div className="flex flex-col gap-0.5 pl-4">
-                          {list.map((m, idx) => (
-                            <button
-                              key={`${m.line}:${idx}`}
-                              type="button"
-                              data-testid={`right-panel-content-match-${filePath}:${m.line}`}
-                              onClick={() => previewLocalFile(filePath, m.line)}
-                              className="flex w-full items-baseline gap-2 rounded-control px-2 py-1 text-left font-mono text-caption text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-                            >
-                              <span className="w-8 shrink-0 text-right text-micro text-ink-4 tabular-nums">
-                                {m.line}
-                              </span>
-                              <span className="min-w-0 flex-1 truncate">
-                                {renderHighlightedText(m.preview.trim(), trimmedQuery)}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {contentSearchState.truncated ? (
-                    <div className="px-2 py-1.5 text-center text-caption text-ink-3">
-                      {t('wb.rightPanel.filesContentTruncated', contentSearchState.matches.length)}
-                    </div>
-                  ) : null}
-                </div>
-              )
-            ) : trimmedQuery ? (
-              searchState.loading && searchState.items.length === 0 ? (
-                <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
-              ) : searchState.error && searchState.items.length === 0 ? (
-                <div className="px-3 py-6 text-center text-body-sm text-err">{searchState.error}</div>
-              ) : searchState.items.length === 0 ? (
-                <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesNoMatch')}</div>
-              ) : (
-                <div className="flex flex-col gap-0.5" data-testid="right-panel-files-flat">
-                  {searchState.items.map((item) => {
-                    const normalized = normalizeRelPath(item.path);
-                    const name = entryBaseName(normalized);
-                    const dir = entryParentDir(normalized);
-                    const status = statusByPath.get(normalized);
-                    const badge = status ? STATUS_BADGE_MAP[status] : undefined;
-                    const reviewCount = reviewCountByPath.get(normalized) ?? 0;
-                    const isSelected = item.kind === 'file' && activePreviewPath === normalized;
-                    return (
-                      <LocalEntryContextMenu
-                        key={`${item.kind}:${normalized}`}
-                        path={normalized}
-                        name={name}
-                        kind={item.kind}
-                        readOnly={readOnly}
-                        hasGitChanges={Boolean(status)}
-                        onOpen={() =>
-                          item.kind === 'file' ? previewLocalFile(normalized) : revealDirInTree(normalized)
-                        }
-                        onOpenInEditor={() => openInIdeEditor(normalized)}
-                        onShowDiff={() => openGitDiffForFile(normalized)}
-                        onNewFile={() => startInlineCreate('create-file', item.kind === 'directory' ? normalized : dir)}
-                        onNewFolder={() => startInlineCreate('create-folder', item.kind === 'directory' ? normalized : dir)}
-                        onOpenInTerminal={() => openDirInTerminal(item.kind === 'directory' ? normalized : dir)}
-                        onMention={() => mentionInChat(normalized)}
-                        onCopyPath={() => copyRelativePath(normalized)}
-                        onRename={() => startInlineRename(normalized, item.kind)}
-                        onDelete={() => setPendingDelete({ source: 'local', path: normalized, name, kind: item.kind })}
-                      >
-                        <div
-                          className={cn(
-                            'group flex w-full items-center gap-1 rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
-                            isSelected && 'bg-hover font-medium',
-                            item.ignored && 'opacity-60',
-                          )}
-                        >
-                          <button
-                            type="button"
-                            title={normalized}
-                            data-testid={`right-panel-file-${normalized}`}
-                            className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left"
-                            onClick={() => {
-                              if (item.kind === 'file') {
-                                previewLocalFile(normalized);
-                              } else {
-                                revealDirInTree(normalized);
-                              }
-                            }}
-                            onDoubleClick={() => {
-                              if (item.kind === 'file') previewLocalFile(normalized, undefined, true);
-                            }}
-                          >
-                            <FileTypeIcon
-                              path={normalized}
-                              folder={item.kind === 'directory'}
-                              className="size-4 shrink-0"
-                            />
-                            <span className="min-w-0 flex-1 truncate text-body-sm text-ink">
-                              {renderHighlightedText(name, trimmedQuery)}
-                            </span>
-                            {dir ? (
-                              <span className="max-w-28 shrink-0 truncate font-mono text-caption text-ink-3">{dir}</span>
-                            ) : null}
-                            {reviewCount > 0 ? (
-                              <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent-tint px-1 text-micro font-medium text-accent-ink tabular-nums">
-                                {reviewCount}
-                              </span>
-                            ) : null}
-                            {badge ? (
-                              <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>
-                                {badge.letter}
-                              </span>
-                            ) : null}
-                          </button>
-                          {!readOnly ? (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-xs"
-                              aria-label={t('wb.rightPanel.filesDelete')}
-                              title={t('wb.rightPanel.filesDelete')}
-                              data-testid={`right-panel-delete-${normalized}`}
-                              onClick={() =>
-                                setPendingDelete({ source: 'local', path: normalized, name, kind: item.kind })
-                              }
-                              className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
-                            >
-                              <TrashIcon className="size-3" />
-                            </Button>
-                          ) : null}
-                        </div>
-                      </LocalEntryContextMenu>
-                    );
-                  })}
-                  {searchState.truncated ? (
-                    <div
-                      data-testid="right-panel-files-truncated"
-                      className="px-2 py-1.5 text-center text-caption text-ink-3"
-                    >
-                      {t('wb.rightPanel.filesSearchTruncated', searchState.items.length)}
-                    </div>
-                  ) : null}
-                </div>
-              )
-            ) : scope === 'turn' && turnTouchedPaths.length > 0 ? (
-              <div className="flex flex-col gap-0.5" data-testid="right-panel-files-turn-list">
-                {turnTouchedPaths.map((normalized) => {
-                  const name = entryBaseName(normalized);
-                  const dir = entryParentDir(normalized);
-                  const status = statusByPath.get(normalized);
-                  const badge = status ? STATUS_BADGE_MAP[status] : undefined;
-                  const reviewCount = reviewCountByPath.get(normalized) ?? 0;
-                  const isSelected = activePreviewPath === normalized;
-                  return (
-                    <div
-                      key={normalized}
-                      className={cn(
-                        'group flex w-full items-center gap-1 rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
-                        isSelected && 'bg-hover font-medium',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        title={normalized}
-                        onClick={() => previewLocalFile(normalized)}
-                        onDoubleClick={() => previewLocalFile(normalized, undefined, true)}
-                        className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left"
-                      >
-                        <FileTypeIcon path={normalized} className="size-4 shrink-0" />
-                        <span className="min-w-0 flex-1 truncate text-body-sm text-ink">{name}</span>
-                        {dir ? (
-                          <span className="max-w-28 shrink-0 truncate font-mono text-caption text-ink-3">{dir}</span>
-                        ) : null}
-                        {reviewCount > 0 ? (
-                          <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent-tint px-1 text-micro font-medium text-accent-ink tabular-nums">
-                            {reviewCount}
-                          </span>
-                        ) : null}
-                        {badge ? (
-                          <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>
-                            {badge.letter}
-                          </span>
-                        ) : null}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : !rootDirState || (rootDirState.loading && !rootDirState.loaded && rootDirState.items.length === 0) ? (
-              <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
-            ) : rootDirState.error && rootDirState.items.length === 0 ? (
-              <div className="px-3 py-6 text-center text-body-sm text-err" data-testid="right-panel-files-error">
-                {rootDirState.error}
-              </div>
-            ) : rootDirState.items.length === 0 && !inlineEdit ? (
-              <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesEmpty')}</div>
-            ) : (
-              <div className="flex flex-col gap-0.5" data-testid="right-panel-files-tree">
-                {inlineEdit && (inlineEdit.kind === 'create-file' || inlineEdit.kind === 'create-folder') && inlineEdit.dirPath === '' ? (
-                  <InlineNameRow
-                    depth={0}
-                    kind={inlineEdit.kind === 'create-folder' ? 'directory' : 'file'}
-                    initialValue=""
-                    placeholder={
-                      inlineEdit.kind === 'create-folder'
-                        ? t('wb.rightPanel.filesNewFolderPlaceholder')
-                        : t('wb.rightPanel.filesNewFilePlaceholder')
-                    }
-                    invalidLabel={t('wb.rightPanel.filesInvalidName')}
-                    onCommit={commitInlineEdit}
-                    onCancel={() => setInlineEdit(null)}
-                  />
-                ) : null}
-                <WorkspaceDirEntries
-                  dirPath=""
-                  depth={0}
-                  dirs={panelFiles.dirs}
-                  expandedDirs={expandedDirs}
-                  activePreviewPath={activePreviewPath}
-                  statusByPath={statusByPath}
-                  dirtyDirSet={dirtyDirSet}
-                  reviewCountByPath={reviewCountByPath}
-                  inlineEdit={inlineEdit}
-                  readOnly={readOnly}
-                  deleteLabel={t('wb.rightPanel.filesDelete')}
-                  loadingLabel={t('wb.rightPanel.filesLoading')}
-                  emptyDirLabel={t('wb.rightPanel.filesEmptyDir')}
-                  truncatedLabel={(count) => t('wb.rightPanel.filesTruncated', count)}
-                  newFilePlaceholder={t('wb.rightPanel.filesNewFilePlaceholder')}
-                  newFolderPlaceholder={t('wb.rightPanel.filesNewFolderPlaceholder')}
-                  invalidNameLabel={t('wb.rightPanel.filesInvalidName')}
-                  onToggleDir={toggleDir}
-                  onPreviewFile={(path, pin) => previewLocalFile(path, undefined, pin)}
-                  onOpenInEditor={(path) => openInIdeEditor(path)}
-                  onShowDiff={openGitDiffForFile}
-                  onOpenInTerminal={openDirInTerminal}
-                  onMention={mentionInChat}
-                  onCopyPath={copyRelativePath}
-                  onStartCreate={startInlineCreate}
-                  onStartRename={startInlineRename}
-                  onCommitInline={commitInlineEdit}
-                  onCancelInline={() => setInlineEdit(null)}
-                  onRequestDelete={(target) => setPendingDelete({ source: 'local', ...target })}
-                />
-              </div>
-            )
-          ) : remoteFiles.loading && remoteFiles.items.length === 0 ? (
-            <div className="px-2 py-6 text-center text-body-sm text-ink-3">{t('wb.rightPanel.filesLoading')}</div>
-          ) : remoteFiles.error ? (
-            <div className="px-3 py-6 text-center text-body-sm text-err" data-testid="right-panel-remote-error">
-              {remoteFiles.error}
-            </div>
-          ) : remoteFiles.items.length === 0 ? (
-            <div className="px-2 py-6 text-center text-body-sm text-ink-3" data-testid="right-panel-remote-empty">
-              {trimmedQuery ? t('wb.rightPanel.filesNoMatch') : t('wb.rightPanel.filesRemoteEmpty')}
-            </div>
+            <LocalWorkspaceExplorer
+              trimmedQuery={trimmedQuery}
+              searchMode={searchMode}
+              scope={scope}
+              turnTouchedPaths={turnTouchedPaths}
+              dirs={panelFiles.dirs}
+              expandedDirs={expandedDirs}
+              searchState={panelFiles.search}
+              contentSearchState={panelFiles.contentSearch}
+              groupedContentMatches={groupedContentMatches}
+              activePreviewPath={activePreviewPath}
+              statusByPath={statusByPath}
+              dirtyDirSet={dirtyDirSet}
+              reviewCountByPath={reviewCountByPath}
+              inlineEdit={inlineEdit}
+              readOnly={readOnly}
+              onToggleDir={toggleDir}
+              onRevealDir={revealDirInTree}
+              onPreviewFile={previewLocalFile}
+              onOpenInEditor={openInIdeEditor}
+              onShowDiff={openGitDiffForFile}
+              onOpenInTerminal={openDirInTerminal}
+              onMention={mentionInChat}
+              onCopyPath={copyRelativePath}
+              onStartCreate={startInlineCreate}
+              onStartRename={startInlineRename}
+              onCommitInline={commitInlineEdit}
+              onCancelInline={() => setInlineEdit(null)}
+              onRequestDelete={setPendingDelete}
+            />
           ) : (
-            <div className="flex flex-col gap-0.5" data-testid="right-panel-remote-list">
-              {remoteFiles.items.map((entry) => {
-                const isSelected = entry.kind === 'file' && activePreviewPath === normalizeRelPath(entry.path);
-                const sizeLabel = entry.kind === 'file' ? formatFileSize(entry.size) : '';
-                return (
-                  <div
-                    key={`${entry.kind}:${entry.id}`}
-                    className={cn(
-                      'group flex w-full items-center gap-1 rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
-                      isSelected && 'bg-hover font-medium',
-                    )}
-                  >
-                    <button
-                      type="button"
-                      title={entry.path}
-                      data-testid={`right-panel-remote-item-${entry.name}`}
-                      onClick={() => {
-                        if (entry.kind === 'directory') {
-                          setRemoteDirPath(entry.path);
-                          setQuery('');
-                        } else {
-                          previewRemoteEntry(effectiveSource, entry);
-                        }
-                      }}
-                      className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left"
-                    >
-                      <FileTypeIcon
-                        path={entry.name}
-                        folder={entry.kind === 'directory'}
-                        className="size-4 shrink-0"
-                      />
-                      <span className="min-w-0 flex-1 truncate text-body-sm text-ink">{entry.name}</span>
-                      {sizeLabel ? (
-                        <span className="shrink-0 font-mono text-micro tabular-nums text-ink-3 group-hover:hidden">
-                          {sizeLabel}
-                        </span>
-                      ) : null}
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                      {entry.kind === 'file' ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          data-testid={`right-panel-remote-download-${entry.name}`}
-                          aria-label={t('wb.rightPanel.filesDownload')}
-                          title={t('wb.rightPanel.filesDownload')}
-                          onClick={() => downloadRemoteEntry(effectiveSource, entry)}
-                          className="text-ink-3 hover:text-ink"
-                        >
-                          <DownloadIcon className="size-3" />
-                        </Button>
-                      ) : null}
-                      {!readOnly ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          data-testid={`right-panel-remote-delete-${entry.name}`}
-                          aria-label={t('wb.rightPanel.filesDelete')}
-                          title={t('wb.rightPanel.filesDelete')}
-                          onClick={() => setPendingDelete({ source: 'remote', storageId: effectiveSource, entry })}
-                          className="text-ink-3 hover:bg-red-tint hover:text-err"
-                        >
-                          <TrashIcon className="size-3" />
-                        </Button>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <RemoteStorageExplorer
+              storageId={effectiveSource}
+              items={remoteFiles.items}
+              loading={remoteFiles.loading}
+              error={remoteFiles.error}
+              trimmedQuery={trimmedQuery}
+              activePreviewPath={activePreviewPath}
+              readOnly={readOnly}
+              onEnterDir={(dir) => {
+                setRemoteDirPath(dir);
+                setQuery('');
+              }}
+              onPreviewEntry={previewRemoteEntry}
+              onDownloadEntry={downloadRemoteEntry}
+              onRequestDelete={setPendingDelete}
+            />
           )}
         </div>
       </ScrollArea>
@@ -1505,126 +822,18 @@ export function FilesView() {
 
       {/* 顶部全宽多文件标签栏：左侧文件树开关 + 多文件标签（打开文件后展示） */}
       {hasOpenFiles ? (
-        <div
-          className="flex shrink-0 items-center gap-1 border-b border-sidebar-border bg-sidebar px-2 py-1"
-          data-testid="file-viewer-tabbar"
-        >
-          <Button
-            type="button"
-            variant={railVisible ? 'secondary' : 'ghost'}
-            size="icon-xs"
-            data-testid="files-toggle-rail"
-            aria-label={railVisible ? t('wb.rightPanel.filesHideRail') : t('wb.rightPanel.filesShowRail')}
-            title={railVisible ? t('wb.rightPanel.filesHideRail') : t('wb.rightPanel.filesShowRail')}
-            onClick={toggleRail}
-            className="shrink-0 text-ink-2 hover:text-ink"
-          >
-            <FolderTreeIcon className="size-3.5" />
-          </Button>
-          <div className="h-3.5 w-px shrink-0 bg-sidebar-border" />
-          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-            {openFileTabs.map((tab) => {
-              const isTabActive = tab.key === activeFileTab?.key;
-              const tabNormPath = normalizeRelPath(tab.data.path);
-              const tabDirty =
-                tab.data.kind === 'file' &&
-                Boolean(tab.data.editable) &&
-                tab.draft !== undefined &&
-                tab.draft !== (tab.saved ?? tab.data.after ?? '');
-              const tabReviews = reviewCountByPath.get(tabNormPath) ?? 0;
-              const parentDir = duplicateTabTitles.has(tab.data.title)
-                ? entryParentDir(tabNormPath).split('/').at(-1)
-                : undefined;
-
-              return (
-                <ContextMenu key={tab.key}>
-                  <ContextMenuTrigger asChild>
-                    <div
-                      data-testid={`file-viewer-tab-${tabNormPath}`}
-                      data-preview={tab.pinned ? undefined : 'true'}
-                      onMouseDown={(e) => {
-                        if (e.button === 1) {
-                          e.preventDefault();
-                          closeFileTab(tab.key);
-                        }
-                      }}
-                      className={cn(
-                        'group flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption transition-colors',
-                        isTabActive
-                          ? 'bg-surface font-medium text-ink shadow-hairline dark:bg-field'
-                          : 'cursor-pointer text-ink-3 hover:bg-hover hover:text-ink',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        title={tabNormPath}
-                        onClick={() => {
-                          selectFileTab(tab.key);
-                          if (!wide) setDrawerOpen(false);
-                        }}
-                        onDoubleClick={() => pinFileTab(tab.key)}
-                        className="flex items-center gap-1.5"
-                      >
-                        <FileTypeIcon path={tabNormPath} className="size-3.5 shrink-0" />
-                        <span className={cn('max-w-36 truncate', !tab.pinned && 'italic')}>
-                          {tab.data.title}
-                        </span>
-                        {parentDir ? (
-                          <span className="max-w-20 truncate font-mono text-micro text-ink-3">{parentDir}</span>
-                        ) : null}
-                        {tabDirty ? (
-                          <span aria-label={t('diff.modal.unsaved')} className="size-1.5 shrink-0 rounded-full bg-orange" />
-                        ) : null}
-                        {tabReviews > 0 ? (
-                          <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent-tint px-1 text-micro font-medium text-accent-ink tabular-nums">
-                            {tabReviews}
-                          </span>
-                        ) : null}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`file-viewer-close-${tabNormPath}`}
-                        aria-label={t('diff.modal.tabClose')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          closeFileTab(tab.key);
-                        }}
-                        className="inline-flex size-4 items-center justify-center rounded text-ink-3 opacity-60 hover:bg-hover-2 hover:text-ink hover:opacity-100"
-                      >
-                        <CloseIcon className="size-2.5" />
-                      </button>
-                    </div>
-                  </ContextMenuTrigger>
-                  <ContextMenuContent className="w-48">
-                    {!tab.pinned ? (
-                      <ContextMenuItem onSelect={() => pinFileTab(tab.key)}>
-                        <span>{t('diff.modal.tabPin')}</span>
-                      </ContextMenuItem>
-                    ) : null}
-                    <ContextMenuItem onSelect={() => mentionInChat(tabNormPath)}>
-                      <AtSignIcon className="size-3.5" />
-                      <span>{t('wb.rightPanel.filesMentionChat')}</span>
-                    </ContextMenuItem>
-                    <ContextMenuItem onSelect={() => copyRelativePath(tabNormPath)}>
-                      <CopyIcon className="size-3.5" />
-                      <span>{t('wb.rightPanel.filesCopyPath')}</span>
-                    </ContextMenuItem>
-                    <ContextMenuSeparator />
-                    <ContextMenuItem onSelect={() => closeFileTab(tab.key)}>
-                      <span>{t('diff.modal.tabClose')}</span>
-                    </ContextMenuItem>
-                    <ContextMenuItem onSelect={() => closeOtherFileTabs(tab.key)}>
-                      <span>{t('diff.modal.tabCloseOthers')}</span>
-                    </ContextMenuItem>
-                    <ContextMenuItem onSelect={closeAllFileTabs}>
-                      <span>{t('diff.modal.tabCloseAll')}</span>
-                    </ContextMenuItem>
-                  </ContextMenuContent>
-                </ContextMenu>
-              );
-            })}
-          </div>
-        </div>
+        <OpenFilesTabBar
+          openFileTabs={openFileTabs}
+          activeFileTab={activeFileTab}
+          railVisible={railVisible}
+          wide={wide}
+          duplicateTabTitles={duplicateTabTitles}
+          reviewCountByPath={reviewCountByPath}
+          onToggleRail={toggleRail}
+          onCloseDrawer={() => setDrawerOpen(false)}
+          onMentionInChat={mentionInChat}
+          onCopyRelativePath={copyRelativePath}
+        />
       ) : null}
 
       {/* 主体：未开文件时直接展示文件树；打开文件后宽屏左目录+右舞台、窄屏舞台+左侧抽屉 */}
@@ -1699,580 +908,16 @@ export function FilesView() {
         }}
       />
 
-      {/* 新建文件夹弹窗 */}
-      <Dialog open={mkdirOpen} onOpenChange={setMkdirOpen}>
-        <DialogContent className="sm:max-w-[360px]" data-testid="right-panel-mkdir-dialog">
-          <form onSubmit={handleCreateFolder} className="flex flex-col gap-4">
-            <DialogHeader>
-              <DialogTitle className="text-heading-sm">{t('wb.rightPanel.filesNewFolderTitle')}</DialogTitle>
-              <DialogDescription className="sr-only">{t('wb.rightPanel.filesNewFolderTitle')}</DialogDescription>
-            </DialogHeader>
-            <Input
-              size="sm"
-              autoFocus
-              data-testid="right-panel-mkdir-input"
-              value={mkdirName}
-              onChange={(e) => setMkdirName(e.target.value)}
-              placeholder={t('wb.rightPanel.filesNewFolderPlaceholder')}
-            />
-            <DialogFooter className="gap-2">
-              <Button type="button" variant="ghost" size="sm" onClick={() => setMkdirOpen(false)}>
-                {t('common.cancel')}
-              </Button>
-              <Button type="submit" size="sm" disabled={!mkdirName.trim()} data-testid="right-panel-mkdir-confirm">
-                {t('storage.dialog.saveBtn')}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* 删除二次确认弹窗 */}
-      <Dialog open={pendingDelete !== null} onOpenChange={(next) => !next && setPendingDelete(null)}>
-        <DialogContent className="sm:max-w-[380px]" data-testid="right-panel-delete-dialog">
-          <DialogHeader>
-            <DialogTitle className="text-heading-sm">{t('wb.rightPanel.filesDeleteTitle')}</DialogTitle>
-            <DialogDescription className="text-body-sm leading-relaxed">
-              {t(
-                'wb.rightPanel.filesDeleteDesc',
-                pendingDelete?.source === 'local' ? pendingDelete.name : (pendingDelete?.entry.name ?? ''),
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="ghost" size="sm" onClick={() => setPendingDelete(null)}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              data-testid="right-panel-delete-confirm"
-              onClick={confirmDelete}
-            >
-              {t('wb.rightPanel.filesDelete')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <FilesDialogs
+        mkdirOpen={mkdirOpen}
+        mkdirName={mkdirName}
+        pendingDelete={pendingDelete}
+        onMkdirOpenChange={setMkdirOpen}
+        onMkdirNameChange={setMkdirName}
+        onCreateFolder={handleCreateFolder}
+        onCloseDelete={() => setPendingDelete(null)}
+        onConfirmDelete={confirmDelete}
+      />
     </div>
-  );
-}
-
-function InlineNameRow({
-  depth,
-  kind,
-  initialValue,
-  placeholder,
-  invalidLabel,
-  onCommit,
-  onCancel,
-}: {
-  readonly depth: number;
-  readonly kind: 'file' | 'directory';
-  readonly initialValue: string;
-  readonly placeholder: string;
-  readonly invalidLabel: string;
-  readonly onCommit: (value: string) => void;
-  readonly onCancel: () => void;
-}) {
-  const [value, setValue] = useState(initialValue);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const composingRef = useRef(false);
-
-  useEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    el.focus();
-    if (initialValue && kind === 'file') {
-      const dot = initialValue.lastIndexOf('.');
-      if (dot > 0) {
-        el.setSelectionRange(0, dot);
-        return;
-      }
-    }
-    el.select();
-  }, [initialValue, kind]);
-
-  const invalid = value.trim().length > 0 && !isValidEntryName(value);
-
-  const handleSubmit = () => {
-    if (!value.trim()) {
-      onCancel();
-      return;
-    }
-    if (!isValidEntryName(value)) return;
-    onCommit(value);
-  };
-
-  return (
-    <div className="flex flex-col gap-0.5 py-0.5" style={{ paddingLeft: `${(kind === 'directory' ? 8 : 24) + depth * 14}px` }}>
-      <div className="flex items-center gap-1.5 pr-1">
-        <FileTypeIcon
-          path={value || (kind === 'directory' ? 'folder' : 'file.txt')}
-          folder={kind === 'directory'}
-          className="size-4 shrink-0"
-        />
-        <Input
-          ref={inputRef}
-          size="xs"
-          value={value}
-          placeholder={placeholder}
-          data-testid="right-panel-inline-name-input"
-          onChange={(e) => setValue(e.target.value)}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-          }}
-          onBlur={handleSubmit}
-          onKeyDown={(e: ReactKeyboardEvent<HTMLInputElement>) => {
-            if (composingRef.current || e.nativeEvent.isComposing) return;
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              handleSubmit();
-            } else if (e.key === 'Escape') {
-              e.preventDefault();
-              onCancel();
-            }
-          }}
-          className={cn('min-w-0 flex-1 bg-surface text-caption', invalid && 'border-err')}
-        />
-      </div>
-      {invalid ? (
-        <span role="alert" className="pl-5 text-micro text-err">
-          {invalidLabel}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-function LocalEntryContextMenu({
-  path,
-  kind,
-  readOnly,
-  hasGitChanges,
-  onOpen,
-  onOpenInEditor,
-  onShowDiff,
-  onNewFile,
-  onNewFolder,
-  onOpenInTerminal,
-  onMention,
-  onCopyPath,
-  onRename,
-  onDelete,
-  children,
-}: {
-  readonly path: string;
-  readonly name: string;
-  readonly kind: 'file' | 'directory';
-  readonly readOnly: boolean;
-  readonly hasGitChanges: boolean;
-  readonly onOpen: () => void;
-  readonly onOpenInEditor: () => void;
-  readonly onShowDiff: () => void;
-  readonly onNewFile: () => void;
-  readonly onNewFolder: () => void;
-  readonly onOpenInTerminal: () => void;
-  readonly onMention: () => void;
-  readonly onCopyPath: () => void;
-  readonly onRename: () => void;
-  readonly onDelete: () => void;
-  readonly children: ReactNode;
-}) {
-  const t = useT();
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent className="w-52" data-testid={`right-panel-context-${path}`}>
-        {kind === 'file' ? (
-          <>
-            <ContextMenuItem onSelect={onOpen}>
-              <EyeIcon className="size-3.5" />
-              <span>{t('diff.modal.preview')}</span>
-            </ContextMenuItem>
-            <ContextMenuItem onSelect={onOpenInEditor}>
-              <ExternalLinkIcon className="size-3.5" />
-              <span>{t('wb.rightPanel.filesOpenInEditor')}</span>
-            </ContextMenuItem>
-            {hasGitChanges ? (
-              <ContextMenuItem onSelect={onShowDiff}>
-                <GitCompareIcon className="size-3.5 text-orange" />
-                <span>{t('wb.rightPanel.filesShowChanges')}</span>
-              </ContextMenuItem>
-            ) : null}
-            <ContextMenuSeparator />
-          </>
-        ) : (
-          <>
-            {!readOnly ? (
-              <>
-                <ContextMenuItem onSelect={onNewFile}>
-                  <FilePlusIcon className="size-3.5" />
-                  <span>{t('wb.rightPanel.filesNewFile')}</span>
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={onNewFolder}>
-                  <FolderPlusIcon className="size-3.5" />
-                  <span>{t('wb.rightPanel.filesNewFolder')}</span>
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={onOpenInTerminal}>
-                  <TerminalIcon className="size-3.5" />
-                  <span>{t('wb.rightPanel.filesOpenInTerminal')}</span>
-                </ContextMenuItem>
-              </>
-            ) : null}
-            <ContextMenuSeparator />
-          </>
-        )}
-        <ContextMenuItem onSelect={onMention}>
-          <AtSignIcon className="size-3.5" />
-          <span>{t('wb.rightPanel.filesMentionChat')}</span>
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={onCopyPath}>
-          <CopyIcon className="size-3.5" />
-          <span>{t('wb.rightPanel.filesCopyPath')}</span>
-        </ContextMenuItem>
-        {!readOnly ? (
-          <>
-            <ContextMenuSeparator />
-            <ContextMenuItem onSelect={onRename}>
-              <PencilIcon className="size-3.5" />
-              <span>{t('wb.rightPanel.filesRename')}</span>
-            </ContextMenuItem>
-            <ContextMenuItem variant="destructive" onSelect={onDelete}>
-              <TrashIcon className="size-3.5" />
-              <span>{t('wb.rightPanel.filesDelete')}</span>
-            </ContextMenuItem>
-          </>
-        ) : null}
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-function WorkspaceDirEntries({
-  dirPath,
-  depth,
-  dirs,
-  expandedDirs,
-  activePreviewPath,
-  statusByPath,
-  dirtyDirSet,
-  reviewCountByPath,
-  inlineEdit,
-  readOnly,
-  deleteLabel,
-  loadingLabel,
-  emptyDirLabel,
-  truncatedLabel,
-  newFilePlaceholder,
-  newFolderPlaceholder,
-  invalidNameLabel,
-  onToggleDir,
-  onPreviewFile,
-  onOpenInEditor,
-  onShowDiff,
-  onOpenInTerminal,
-  onMention,
-  onCopyPath,
-  onStartCreate,
-  onStartRename,
-  onCommitInline,
-  onCancelInline,
-  onRequestDelete,
-}: {
-  readonly dirPath: string;
-  readonly depth: number;
-  readonly dirs: Readonly<Record<string, PanelDirState>>;
-  readonly expandedDirs: Readonly<Record<string, boolean>>;
-  readonly activePreviewPath?: string;
-  readonly statusByPath: ReadonlyMap<string, SourceControlFileView['status']>;
-  readonly dirtyDirSet: ReadonlySet<string>;
-  readonly reviewCountByPath: ReadonlyMap<string, number>;
-  readonly inlineEdit: InlineEditState | null;
-  readonly readOnly: boolean;
-  readonly deleteLabel: string;
-  readonly loadingLabel: string;
-  readonly emptyDirLabel: string;
-  readonly truncatedLabel: (count: number) => string;
-  readonly newFilePlaceholder: string;
-  readonly newFolderPlaceholder: string;
-  readonly invalidNameLabel: string;
-  readonly onToggleDir: (path: string) => void;
-  readonly onPreviewFile: (path: string, pin?: boolean) => void;
-  readonly onOpenInEditor: (path: string) => void;
-  readonly onShowDiff: (path: string) => void;
-  readonly onOpenInTerminal: (dirPath: string) => void;
-  readonly onMention: (path: string) => void;
-  readonly onCopyPath: (path: string) => void;
-  readonly onStartCreate: (kind: 'create-file' | 'create-folder', dirPath: string) => void;
-  readonly onStartRename: (path: string, entryKind: 'file' | 'directory') => void;
-  readonly onCommitInline: (value: string) => void;
-  readonly onCancelInline: () => void;
-  readonly onRequestDelete: (target: { readonly path: string; readonly name: string; readonly kind: 'file' | 'directory' }) => void;
-}) {
-  const dirState = dirs[dirPath];
-  const entries = dirState?.items ?? [];
-
-  return (
-    <>
-      {entries.map((entry) => {
-        const normalized = normalizeRelPath(entry.path);
-        const name = entryBaseName(normalized);
-        const isRenamingThis = inlineEdit?.kind === 'rename' && inlineEdit.path === normalized;
-
-        if (isRenamingThis) {
-          return (
-            <InlineNameRow
-              key={`rename:${normalized}`}
-              depth={depth}
-              kind={entry.kind}
-              initialValue={name}
-              placeholder={name}
-              invalidLabel={invalidNameLabel}
-              onCommit={onCommitInline}
-              onCancel={onCancelInline}
-            />
-          );
-        }
-
-        if (entry.kind === 'directory') {
-          const expanded = Boolean(expandedDirs[normalized]);
-          const childState = dirs[normalized];
-          const childLoading = !childState || (childState.loading && !childState.loaded && childState.items.length === 0);
-          const hasDirtyChildren = dirtyDirSet.has(normalized);
-          const showInlineChildCreate =
-            inlineEdit &&
-            (inlineEdit.kind === 'create-file' || inlineEdit.kind === 'create-folder') &&
-            inlineEdit.dirPath === normalized;
-
-          return (
-            <div key={`dir:${normalized}`} className="flex flex-col">
-              <LocalEntryContextMenu
-                path={normalized}
-                name={name}
-                kind="directory"
-                readOnly={readOnly}
-                hasGitChanges={false}
-                onOpen={() => onToggleDir(normalized)}
-                onOpenInEditor={() => onOpenInEditor(normalized)}
-                onShowDiff={() => undefined}
-                onNewFile={() => onStartCreate('create-file', normalized)}
-                onNewFolder={() => onStartCreate('create-folder', normalized)}
-                onOpenInTerminal={() => onOpenInTerminal(normalized)}
-                onMention={() => onMention(normalized)}
-                onCopyPath={() => onCopyPath(normalized)}
-                onRename={() => onStartRename(normalized, 'directory')}
-                onDelete={() => onRequestDelete({ path: normalized, name, kind: 'directory' })}
-              >
-                <div
-                  className={cn(
-                    'group flex w-full items-center rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
-                    entry.ignored && 'opacity-60',
-                  )}
-                >
-                  <button
-                    type="button"
-                    title={normalized}
-                    data-testid={`right-panel-dir-${normalized}`}
-                    aria-expanded={expanded}
-                    style={{ paddingLeft: `${8 + depth * 14}px` }}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-body-sm text-ink-2 hover:text-ink"
-                    onClick={() => onToggleDir(normalized)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'F2' && !readOnly) {
-                        e.preventDefault();
-                        onStartRename(normalized, 'directory');
-                      }
-                    }}
-                  >
-                    {expanded ? (
-                      <ChevronDownIcon className="size-3 shrink-0 text-ink-3" />
-                    ) : (
-                      <ChevronRightIcon className="size-3 shrink-0 text-ink-3" />
-                    )}
-                    <FileTypeIcon path={normalized} folder open={expanded} className="size-4 shrink-0" />
-                    <span className="min-w-0 flex-1 truncate">{name}</span>
-                    {hasDirtyChildren ? (
-                      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-orange/80" />
-                    ) : null}
-                  </button>
-                  {!readOnly ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={deleteLabel}
-                      title={deleteLabel}
-                      data-testid={`right-panel-delete-${normalized}`}
-                      onClick={() => onRequestDelete({ path: normalized, name, kind: 'directory' })}
-                      className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
-                    >
-                      <TrashIcon className="size-3" />
-                    </Button>
-                  ) : null}
-                </div>
-              </LocalEntryContextMenu>
-              {expanded ? (
-                <>
-                  {showInlineChildCreate ? (
-                    <InlineNameRow
-                      depth={depth + 1}
-                      kind={inlineEdit.kind === 'create-folder' ? 'directory' : 'file'}
-                      initialValue=""
-                      placeholder={inlineEdit.kind === 'create-folder' ? newFolderPlaceholder : newFilePlaceholder}
-                      invalidLabel={invalidNameLabel}
-                      onCommit={onCommitInline}
-                      onCancel={onCancelInline}
-                    />
-                  ) : null}
-                  {childLoading ? (
-                    <div
-                      style={{ paddingLeft: `${24 + (depth + 1) * 14}px` }}
-                      className="py-1 pr-2 text-caption text-ink-3"
-                    >
-                      {loadingLabel}
-                    </div>
-                  ) : childState.error && childState.items.length === 0 ? (
-                    <div
-                      style={{ paddingLeft: `${24 + (depth + 1) * 14}px` }}
-                      className="py-1 pr-2 text-caption text-err"
-                    >
-                      {childState.error}
-                    </div>
-                  ) : childState.items.length === 0 && !showInlineChildCreate ? (
-                    <div
-                      data-testid={`right-panel-dir-empty-${normalized}`}
-                      style={{ paddingLeft: `${24 + (depth + 1) * 14}px` }}
-                      className="py-1 pr-2 text-caption text-ink-3"
-                    >
-                      {emptyDirLabel}
-                    </div>
-                  ) : (
-                    <WorkspaceDirEntries
-                      dirPath={normalized}
-                      depth={depth + 1}
-                      dirs={dirs}
-                      expandedDirs={expandedDirs}
-                      activePreviewPath={activePreviewPath}
-                      statusByPath={statusByPath}
-                      dirtyDirSet={dirtyDirSet}
-                      reviewCountByPath={reviewCountByPath}
-                      inlineEdit={inlineEdit}
-                      readOnly={readOnly}
-                      deleteLabel={deleteLabel}
-                      loadingLabel={loadingLabel}
-                      emptyDirLabel={emptyDirLabel}
-                      truncatedLabel={truncatedLabel}
-                      newFilePlaceholder={newFilePlaceholder}
-                      newFolderPlaceholder={newFolderPlaceholder}
-                      invalidNameLabel={invalidNameLabel}
-                      onToggleDir={onToggleDir}
-                      onPreviewFile={onPreviewFile}
-                      onOpenInEditor={onOpenInEditor}
-                      onShowDiff={onShowDiff}
-                      onOpenInTerminal={onOpenInTerminal}
-                      onMention={onMention}
-                      onCopyPath={onCopyPath}
-                      onStartCreate={onStartCreate}
-                      onStartRename={onStartRename}
-                      onCommitInline={onCommitInline}
-                      onCancelInline={onCancelInline}
-                      onRequestDelete={onRequestDelete}
-                    />
-                  )}
-                </>
-              ) : null}
-            </div>
-          );
-        }
-
-        const status = statusByPath.get(normalized);
-        const badge = status ? STATUS_BADGE_MAP[status] : undefined;
-        const reviewCount = reviewCountByPath.get(normalized) ?? 0;
-        const isSelected = activePreviewPath === normalized;
-        return (
-          <LocalEntryContextMenu
-            key={`file:${normalized}`}
-            path={normalized}
-            name={name}
-            kind="file"
-            readOnly={readOnly}
-            hasGitChanges={Boolean(status)}
-            onOpen={() => onPreviewFile(normalized, false)}
-            onOpenInEditor={() => onOpenInEditor(normalized)}
-            onShowDiff={() => onShowDiff(normalized)}
-            onNewFile={() => onStartCreate('create-file', entryParentDir(normalized))}
-            onNewFolder={() => onStartCreate('create-folder', entryParentDir(normalized))}
-            onOpenInTerminal={() => onOpenInTerminal(entryParentDir(normalized))}
-            onMention={() => onMention(normalized)}
-            onCopyPath={() => onCopyPath(normalized)}
-            onRename={() => onStartRename(normalized, 'file')}
-            onDelete={() => onRequestDelete({ path: normalized, name, kind: 'file' })}
-          >
-            <div
-              className={cn(
-                'group flex w-full items-center rounded-control pr-1 transition-colors duration-100 hover:bg-hover',
-                isSelected && 'bg-hover font-medium',
-                entry.ignored && 'opacity-60',
-              )}
-            >
-              <button
-                type="button"
-                title={normalized}
-                data-testid={`right-panel-file-${normalized}`}
-                style={{ paddingLeft: `${24 + depth * 14}px` }}
-                className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1 text-left text-body-sm text-ink"
-                onClick={() => onPreviewFile(normalized, false)}
-                onDoubleClick={() => onPreviewFile(normalized, true)}
-                onKeyDown={(e) => {
-                  if (e.key === 'F2' && !readOnly) {
-                    e.preventDefault();
-                    onStartRename(normalized, 'file');
-                  }
-                }}
-              >
-                <FileTypeIcon path={normalized} className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{name}</span>
-                {reviewCount > 0 ? (
-                  <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-accent-tint px-1 text-micro font-medium text-accent-ink tabular-nums">
-                    {reviewCount}
-                  </span>
-                ) : null}
-                {badge ? (
-                  <span className={cn('shrink-0 font-mono text-caption font-semibold', badge.cls)}>{badge.letter}</span>
-                ) : null}
-              </button>
-              {!readOnly ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={deleteLabel}
-                  title={deleteLabel}
-                  data-testid={`right-panel-delete-${normalized}`}
-                  onClick={() => onRequestDelete({ path: normalized, name, kind: 'file' })}
-                  className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:bg-red-tint hover:text-err group-hover:opacity-100 focus-visible:opacity-100"
-                >
-                  <TrashIcon className="size-3" />
-                </Button>
-              ) : null}
-            </div>
-          </LocalEntryContextMenu>
-        );
-      })}
-      {dirState?.truncated ? (
-        <div
-          data-testid="right-panel-files-truncated"
-          style={{ paddingLeft: `${24 + depth * 14}px` }}
-          className="py-1 pr-2 text-caption text-ink-3"
-        >
-          {truncatedLabel(entries.length)}
-        </div>
-      ) : null}
-    </>
   );
 }

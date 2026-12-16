@@ -124,9 +124,10 @@ describe('keyboard navigation, Escape precedence, and sidebar shortcut cleanup',
         payload: makeSnapshot({
           workbench: {
             overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+            artifacts: [],
+            deletedArtifacts: [],
             schedules: [],
             agents: [],
-            tasks: { items: [], autoRun: true },
             sessionGroups: [
               {
                 projectPath: '/repo/demo',

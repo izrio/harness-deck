@@ -4,6 +4,7 @@
  * - 支持底部 / 左侧 / 右侧三种停靠位置，并跟随面板宽度自适应布局。
  */
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import type { BrowserConsoleEntry, BrowserDomElement, BrowserNetworkEntry } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -412,9 +413,11 @@ function NetworkPane({
   }, [selected, detailTab, selectedBody]);
 
   const copyText = (key: 'url' | 'curl' | 'body', text: string) => {
-    void navigator.clipboard?.writeText(text).catch(() => undefined);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1_500);
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1_500);
+    });
   };
 
   return (

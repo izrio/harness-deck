@@ -3,28 +3,81 @@
  * 待办、本会话改动、未保存文件合在一张紧凑卡片里，待办/改动列表作为浮层向上展开。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useView } from '../store.ts';
 import { loadState, postToHost, saveState } from '../vscode.ts';
+import {
+  canBackendCompact,
+  HIGH_CONTEXT_RESET_THRESHOLD,
+  HIGH_CONTEXT_WARN_THRESHOLD,
+} from '../lib/contextCompact.ts';
 import { cn } from '../lib/utils.ts';
-import { GlideMenu, Shimmer, TaskRows, ValuePill } from './beautifului/index.ts';
+import { GlideMenu, LoaderGrid, Shimmer, TaskRows, ValuePill } from './beautifului/index.ts';
 import { ChangedFileButton, Stats } from './Items.tsx';
-import { ChecklistIcon, ChevronRightIcon, CloseIcon, DiffIcon, SaveIcon, TargetIcon } from './icons.tsx';
+import {
+  AgentIcon,
+  ChecklistIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  CollapseAllIcon,
+  DiffIcon,
+  SaveIcon,
+  TargetIcon,
+} from './icons.tsx';
+import { matchParentSubSessions, SubSessionBoard } from './SubSessionBoard.tsx';
 import { useT } from '../i18n.ts';
 
-type Panel = 'todos' | 'changes';
+type Panel = 'todos' | 'changes' | 'subSessions';
 
 export function StatusDock() {
   const todos = useView((s) => s.session.todos);
   const goal = useView((s) => s.session.goal);
   const running = useView((s) => s.session.running);
+  const compacting = useView((s) => s.session.compacting === true);
+  const contextUsage = useView((s) => s.session.contextUsage);
   const changes = useView((s) => s.session.changes);
+  const sessionId = useView((s) => s.session.id);
   const sessionKey = useView((s) => s.sessionKey);
+  const subagentOf = useView((s) => s.session.subagentOf);
+  const activeBackendId = useView((s) => s.backends.active);
+  const activeBackend = useView((s) => s.backends.items.find((b) => b.id === s.backends.active));
+  const commands = useView((s) => s.commands);
+  const clientSurface = useView((s) => s.clientSurface);
+  const clientScope = useView((s) => s.clientScope);
+  const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
+  const activeTabKey = useView((s) => s.tabs.active);
+  const allSubSessions = useView((s) => s.subSessions.items);
+  const focusedSubSessionId = useView((s) => s.focusedSubSessionId);
   const dirtyFiles = useView((s) => s.workspace.dirtyFiles);
   const [open, setOpen] = useState<Panel | undefined>(() => loadState().dockOpen ?? (loadState().changesOpen ? 'changes' : undefined));
   const [dismissed, setDismissed] = useState(() => loadState().changesDismissed);
+  const [compactDismissedKey, setCompactDismissedKey] = useState<string | undefined>(undefined);
   const dockRef = useRef<HTMLElement>(null);
   const t = useT();
+
+  const canCompact = canBackendCompact(activeBackend, commands);
+  const compactReminderKey = `${activeBackendId}:${sessionId ?? sessionKey}`;
+  useEffect(() => {
+    if (
+      compactDismissedKey === compactReminderKey &&
+      (contextUsage === undefined || contextUsage < HIGH_CONTEXT_RESET_THRESHOLD)
+    ) {
+      setCompactDismissedKey(undefined);
+    }
+  }, [compactDismissedKey, compactReminderKey, contextUsage]);
+
+  const showHighContextBanner =
+    canCompact &&
+    Boolean(sessionId) &&
+    !running &&
+    !compacting &&
+    !remoteReadOnly &&
+    !subagentOf &&
+    contextUsage !== undefined &&
+    contextUsage >= HIGH_CONTEXT_WARN_THRESHOLD &&
+    compactDismissedKey !== compactReminderKey;
+  const highContextPercent = contextUsage !== undefined ? Math.round(contextUsage * 100) : 0;
 
   const signature = changes?.files.length ? `${sessionKey}|${changes.files.length}|${changes.additions}|${changes.deletions}` : undefined;
   const shownChanges = changes && signature && dismissed !== signature ? changes : undefined;
@@ -32,7 +85,27 @@ export function StatusDock() {
   const allTodosCompleted = Boolean(todos?.length && done === todos.length);
   const shownTodos = todos?.length && !allTodosCompleted ? todos : undefined;
   const hasTodos = Boolean(shownTodos);
-  const panel = open === 'todos' && hasTodos ? 'todos' : open === 'changes' && shownChanges ? 'changes' : undefined;
+  const sessionSubSessions = matchParentSubSessions(allSubSessions, {
+    backendId: activeBackendId,
+    sessionId,
+    tabKey: activeTabKey,
+  });
+  const activeSubSessions = sessionSubSessions.filter((s) => s.status === 'running' || s.status === 'queued');
+  const activeParentKey =
+    sessionId && activeBackendId
+      ? `${activeBackendId}:${sessionId}`
+      : activeTabKey
+        ? `tab:${activeTabKey}`
+        : sessionSubSessions[0]?.parentKey;
+  const hasSubSessions = sessionSubSessions.length > 0;
+  const panel =
+    open === 'todos' && hasTodos
+      ? 'todos'
+      : open === 'changes' && shownChanges
+        ? 'changes'
+        : open === 'subSessions' && hasSubSessions
+          ? 'subSessions'
+          : undefined;
 
   const close = useCallback(() => {
     setOpen(undefined);
@@ -44,6 +117,14 @@ export function StatusDock() {
       close();
     }
   }, [allTodosCompleted, open, close]);
+
+  useEffect(() => {
+    if (!focusedSubSessionId) return;
+    if (sessionSubSessions.some((s) => s.id === focusedSubSessionId)) {
+      setOpen('subSessions');
+      saveState({ dockOpen: 'subSessions' });
+    }
+  }, [focusedSubSessionId, sessionSubSessions]);
 
   useEffect(() => {
     if (!panel) return;
@@ -61,7 +142,7 @@ export function StatusDock() {
     };
   }, [panel, close]);
 
-  if (!hasTodos && !goal && !shownChanges && dirtyFiles === 0) return null;
+  if (!hasTodos && !goal && !shownChanges && !hasSubSessions && dirtyFiles === 0 && !showHighContextBanner && !compacting) return null;
 
   const toggle = (target: Panel) => {
     const next = open === target ? undefined : target;
@@ -128,6 +209,18 @@ export function StatusDock() {
         </div>
       ) : null}
 
+      {panel === 'subSessions' && hasSubSessions ? (
+        <div
+          id="dock-panel"
+          className="dock__panel dropdown-glass animate-pop-in absolute inset-x-0 bottom-[calc(100%+6px)] z-15 overflow-hidden rounded-xl border p-0 text-ink"
+          style={{ transformOrigin: 'bottom center' }}
+        >
+          <ScrollArea className="max-h-[min(50vh,360px)]">
+            <SubSessionBoard items={sessionSubSessions} parentKey={activeParentKey} />
+          </ScrollArea>
+        </div>
+      ) : null}
+
       <div className="dock__card surface-glass overflow-hidden rounded-xl border border-black/8 shadow-[var(--shadow-composer)] dark:border-white/[0.06]">
         {goal ? (
           <div
@@ -147,8 +240,105 @@ export function StatusDock() {
           </div>
         ) : null}
 
-        {hasTodos || shownChanges || dirtyFiles > 0 ? (
+        {hasTodos || shownChanges || hasSubSessions || dirtyFiles > 0 || showHighContextBanner || compacting ? (
           <div className="dock__bar flex flex-col items-stretch divide-y divide-line">
+            {compacting ? (
+              <div className="p-1" data-testid="context-compacting-strip">
+                <div className="flex h-row w-full min-w-0 items-center gap-2 rounded-control px-2 text-body-sm text-ink-2">
+                  <LoaderGrid size="sm" className="shrink-0 text-accent-ink" />
+                  <Shimmer className="min-w-0 flex-1 truncate">{t('context.compact.running')}</Shimmer>
+                </div>
+              </div>
+            ) : showHighContextBanner ? (
+              <div className="p-1" data-testid="context-high-watermark-banner">
+                <div className="flex min-h-row w-full min-w-0 flex-wrap items-center gap-1.5 rounded-control bg-orange-tint/60 px-2 py-1 text-caption">
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      'size-2 shrink-0 rounded-full',
+                      highContextPercent >= 90 ? 'bg-red' : 'bg-orange',
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 truncate font-medium',
+                      highContextPercent >= 90 ? 'text-red' : 'text-orange',
+                    )}
+                  >
+                    {t('context.compact.highBanner', highContextPercent)}
+                  </span>
+                  <div className="ml-auto flex shrink-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      data-testid="context-high-watermark-compact-btn"
+                      className="gap-1"
+                      onClick={() => postToHost({ type: 'compactSession', payload: {} })}
+                    >
+                      <CollapseAllIcon className="size-3" />
+                      <span>{t('context.compact.action')}</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      data-testid="context-high-watermark-dismiss-btn"
+                      aria-label={t('context.compact.dismiss')}
+                      title={t('context.compact.dismiss')}
+                      className="text-ink-3 hover:text-ink"
+                      onClick={() => setCompactDismissedKey(compactReminderKey)}
+                    >
+                      <CloseIcon className="size-3" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            {hasSubSessions ? (
+              <div className="p-1">
+                <button
+                  type="button"
+                  className="dock__seg dock__seg--subsessions flex h-row w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-left leading-4 text-ink transition-colors duration-100 hover:bg-hover"
+                  aria-expanded={panel === 'subSessions'}
+                  {...(panel === 'subSessions' ? { 'aria-controls': 'dock-panel' } : {})}
+                  onClick={() => toggle('subSessions')}
+                  data-testid="subsession-dock-toggle"
+                >
+                  <ChevronRightIcon
+                    className={cn(
+                      'chevron size-3.5 shrink-0 text-ink-3 transition-transform duration-200',
+                      panel === 'subSessions' && 'chevron--open rotate-90',
+                    )}
+                  />
+                  {activeSubSessions.length > 0 ? (
+                    <LoaderGrid size="sm" className="shrink-0 text-accent-ink" />
+                  ) : (
+                    <AgentIcon className="size-3.5 shrink-0 text-ink-2" />
+                  )}
+                  <span className="status-strip__label shrink-0 leading-4 font-medium text-ink">
+                    {t('subsession.dockTitle')}
+                  </span>
+                  {activeSubSessions.length > 0 ? (
+                    <span className="dock__seg-text min-w-0 flex-1 truncate leading-4 text-ink-2">
+                      <Shimmer className="max-w-full truncate align-bottom">
+                        {activeSubSessions[0]!.title}
+                      </Shimmer>
+                    </span>
+                  ) : (
+                    <span className="dock__spacer flex-1" />
+                  )}
+                  <ValuePill
+                    tone={activeSubSessions.length > 0 ? 'accent' : 'neutral'}
+                    className="text-caption tabular-nums"
+                  >
+                    {activeSubSessions.length > 0
+                      ? t('subsession.dockRunning', activeSubSessions.length)
+                      : sessionSubSessions.length}
+                  </ValuePill>
+                </button>
+              </div>
+            ) : null}
             {shownTodos ? (
               <div className="p-1">
                 <button

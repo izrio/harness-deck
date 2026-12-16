@@ -13,6 +13,7 @@ const posted: { type: string; payload: unknown }[] = [];
 /** Webview 保存的状态（草稿等）；每个用例之后清掉。 */
 let state: unknown;
 let Composer: typeof import('../src/components/Composer.tsx').Composer;
+let resolveCompositionRange: typeof import('../src/components/Composer.tsx').resolveCompositionRange;
 let UserText: typeof import('../src/components/items/UserBubble.tsx').UserText;
 let store: typeof import('../src/store.ts');
 
@@ -25,7 +26,7 @@ beforeAll(async () => {
   // jsdom 没有 requestAnimationFrame 的布局语义，同步执行即可
   globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => (callback(0), 0)) as typeof requestAnimationFrame;
   store = await import('../src/store.ts');
-  ({ Composer } = await import('../src/components/Composer.tsx'));
+  ({ Composer, resolveCompositionRange } = await import('../src/components/Composer.tsx'));
   ({ UserText } = await import('../src/components/items/UserBubble.tsx'));
 });
 
@@ -113,7 +114,8 @@ describe('输入框', () => {
     // 选择文件 -> 发送 pickFiles({ kind: 'files' })
     fireEvent.click(screen.getByTestId('composer-attach-btn'));
     expect(screen.getByTestId('composer-attach-menu')).toBeTruthy();
-    expect(screen.getAllByRole('menuitem')).toHaveLength(2);
+    expect(screen.getAllByRole('menuitem')).toHaveLength(3);
+    expect(screen.getByRole('menuitem', { name: '委派子智能体' })).toBeTruthy();
     fireEvent.click(screen.getByRole('menuitem', { name: '选择文件' }));
     expect(posted.at(-1)).toEqual({ type: 'pickFiles', payload: { kind: 'files' } });
     expect(screen.queryByTestId('composer-attach-menu')).toBeNull();
@@ -462,12 +464,24 @@ describe('输入框', () => {
     expect(backdrop.querySelector('[data-token="mention"]')?.textContent).toBe('@src/index.vue');
     expect(box.className).toContain('text-transparent');
 
-    // 输入法组合态时保留原生下划线渲染，背景层仍保留底色块
-    fireEvent.compositionStart(box);
-    expect(backdrop.className).toContain('composer__backdrop--composing');
-    expect(box.className).toContain('text-ink');
-    fireEvent.compositionEnd(box);
-    expect(backdrop.className).not.toContain('composer__backdrop--composing');
+    // 输入法组合态时保持背景镜像层可见与 token 高亮配色不变，并在组合文本下渲染虚线下划线
+    fireEvent.change(box, { target: { value: '/gencom ', selectionStart: 8 } });
+    fireEvent.compositionStart(box, { data: '' });
+    fireEvent.change(box, { target: { value: '/gencom ti', selectionStart: 10 } });
+    fireEvent.compositionUpdate(box, { data: 'ti' });
+    const skillTokenDuringIme = backdrop.querySelector('[data-token="skill"]');
+    expect(skillTokenDuringIme?.textContent).toBe('/gencom');
+    expect(skillTokenDuringIme?.className).toContain('composer__token--skill');
+    expect(backdrop.className).toContain('text-ink');
+    expect(backdrop.className).not.toContain('text-transparent');
+    expect(box.className).toContain('text-transparent');
+    const composingNode = backdrop.querySelector('[data-composing="true"]');
+    expect(composingNode?.textContent).toBe('ti');
+    expect(composingNode?.className).toContain('composer__composing');
+
+    fireEvent.change(box, { target: { value: '/gencom 提', selectionStart: 9 } });
+    fireEvent.compositionEnd(box, { data: '提' });
+    expect(backdrop.querySelector('[data-composing="true"]')).toBeNull();
     expect(box.className).toContain('text-transparent');
 
     // 3. 已发送的用户消息气泡同样标识 /skill 与 @文件
@@ -477,6 +491,17 @@ describe('输入框', () => {
     const bubbleMention = document.querySelector('[data-token="mention"]');
     expect(bubbleSkill?.textContent).toBe('/gencom');
     expect(bubbleMention?.textContent).toBe('@src/index.vue');
+  });
+
+  it('resolveCompositionRange 准确计算正常输入、光标回退与部分上屏时的 IME 组合区间', () => {
+    expect(resolveCompositionRange('/gencom ti', 10, { start: 8, data: 'ti' })).toEqual({ start: 8, end: 10 });
+    expect(resolveCompositionRange('/gencom ti', 9, { start: 8, data: 'ti' })).toEqual({ start: 8, end: 10 });
+    expect(resolveCompositionRange('/gencom 你好shijie', 16, { start: 8, data: 'shijie' })).toEqual({
+      start: 10,
+      end: 16,
+    });
+    expect(resolveCompositionRange('/gencom ', 8, undefined)).toBeUndefined();
+    expect(resolveCompositionRange('/gencom ', 8, { start: 8, data: '' })).toBeUndefined();
   });
 });
 
@@ -592,9 +617,10 @@ describe('输入框上方的状态栏', () => {
         },
         workbench: {
           overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+          artifacts: [],
+          deletedArtifacts: [],
           schedules: [],
           agents: [],
-          tasks: { items: [], autoRun: false },
           sessionGroups: [],
           sourceControl: {
             available: true,
@@ -649,9 +675,10 @@ describe('输入框上方的状态栏', () => {
       type: 'workbench',
       payload: {
         overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+        artifacts: [],
+        deletedArtifacts: [],
         schedules: [],
         agents: [],
-        tasks: { items: [], autoRun: false },
         sessionGroups: [],
         sourceControl: {
           available: true,

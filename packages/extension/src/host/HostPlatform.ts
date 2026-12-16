@@ -67,6 +67,7 @@ export type HostCommandId =
   | 'openWorkbench'
   | 'openChat'
   | 'newSession'
+  | 'compactSession'
   | 'interrupt'
   | 'selectBackend'
   | 'selectChannel'
@@ -90,6 +91,8 @@ export interface HostPlatform {
   readonly hostKind: HostIdeKind;
   readonly extensionVersion: string;
   readonly storageRoot: string;
+  /** 宿主 IDE 应用根目录（如 VS Code `vscode.env.appRoot`，供内置终端复用宿主预编译 `node-pty`）。 */
+  readonly appRoot?: string;
   /** Webview 构建产物目录（dist/webview），供 RemoteBridgeServer 托管静态壳与 PWA 资源。 */
   readonly webviewDistRoot?: string;
   /** 后台无头调度单实例锁目录（仅 Sidecar / 无头宿主提供；VS Code 宿主不启用后台进程）。 */
@@ -109,6 +112,8 @@ export interface HostPlatform {
   /** 宿主窗口获得/失去焦点时回调（用于切回窗口时立即同步外部 Git 分支等工作区变化）。 */
   onDidChangeWindowFocus?(listener: (focused: boolean) => void): () => void;
   workspaceFolders(): readonly WorkspaceFolderItem[];
+  /** 宿主工作区文件夹列表变更时回调（如 VS Code 打开/切换/增删工作区目录）。 */
+  onDidChangeWorkspaceFolders?(listener: () => void): () => void;
 
   postToWebview(message: HostToWebview): void;
   isWebviewVisible(): boolean;

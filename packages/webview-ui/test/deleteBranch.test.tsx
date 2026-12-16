@@ -15,9 +15,10 @@ function seedSourceControl(branches = ['main', 'feat/demo', 'fix/bug'], branch =
       type: 'workbench',
       payload: {
         overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+        artifacts: [],
+        deletedArtifacts: [],
         schedules: [],
         agents: [],
-        tasks: { items: [], autoRun: false },
         sessionGroups: [],
         sourceControl: {
           available: true,

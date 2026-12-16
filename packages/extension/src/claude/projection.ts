@@ -275,6 +275,22 @@ export class ClaudeSessionProjection {
             this.slashCommands = raw.slash_commands.filter((c): c is string => typeof c === 'string' && c.trim().length > 0);
           }
           this.changed();
+        } else if (raw.subtype === 'compact_boundary') {
+          const meta =
+            raw.compact_metadata && typeof raw.compact_metadata === 'object'
+              ? (raw.compact_metadata as Record<string, unknown>)
+              : undefined;
+          const preTokens =
+            typeof meta?.pre_tokens === 'number' && meta.pre_tokens > 0
+              ? Math.round(meta.pre_tokens)
+              : undefined;
+          this.items.push({
+            kind: 'notice',
+            id: `n:${++this.counter}`,
+            level: 'info',
+            text: preTokens ? t('compact.doneWithTokens', preTokens.toLocaleString()) : t('compact.done'),
+          });
+          this.changed();
         }
         return;
       }

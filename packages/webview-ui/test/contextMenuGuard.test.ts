@@ -68,4 +68,37 @@ describe('installEmptyAreaContextMenuGuard', () => {
     blankSibling.dispatchEvent(blankWhileSelectedEv);
     expect(blankWhileSelectedEv.defaultPrevented).toBe(true);
   });
+
+  it('在触屏设备（pointer: coarse 或 pointerType=touch）上始终放行原生系统菜单，保证长按选字复制可用', () => {
+    cleanup = installEmptyAreaContextMenuGuard();
+    const prose = document.createElement('p');
+    prose.textContent = '手机端长按选中的文本';
+    document.body.appendChild(prose);
+
+    // 1. 触屏 pointerType='touch' 触发 contextmenu
+    const touchEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchEv, 'pointerType', { value: 'touch' });
+    prose.dispatchEvent(touchEv);
+    expect(touchEv.defaultPrevented).toBe(false);
+
+    // 2. 粗指针媒体查询 (pointer: coarse) 匹配时放行
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const coarseEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      prose.dispatchEvent(coarseEv);
+      expect(coarseEv.defaultPrevented).toBe(false);
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
 });

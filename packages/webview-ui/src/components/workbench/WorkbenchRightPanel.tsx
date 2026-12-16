@@ -407,7 +407,7 @@ export function WorkbenchRightPanel() {
           ) : null}
           {item.kind === 'browser' && activeTabId === item.id ? (
             <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
-              <LazyBrowserView />
+              <LazyBrowserView panelTabId={item.id} />
             </Suspense>
           ) : null}
         </TabsContent>

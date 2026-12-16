@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { backendCapabilities, type AccountView, type BackendView, type NodeEnvState } from '@harness-deck/shared';
 import type { MessageKey } from '../../../i18n.ts';
 import { useT } from '../../../i18n.ts';
+import { copyTextToClipboard } from '../../../lib/clipboard.ts';
 import { cn } from '../../../lib/utils.ts';
 import { setSettingsTab } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
@@ -129,11 +130,7 @@ export function BackendCard({
 
   const handleCopyCommand = () => {
     if (!quickCopyCmd) return;
-    try {
-      void navigator.clipboard?.writeText(quickCopyCmd);
-    } catch {
-      // ignore in restricted clipboard env
-    }
+    void copyTextToClipboard(quickCopyCmd);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1_500);
   };
@@ -255,7 +252,7 @@ export function BackendCard({
                     className="gap-2 text-body-sm"
                     data-testid={`copy-install-${backend.id}`}
                     onSelect={() => {
-                      void navigator.clipboard?.writeText(backend.installCommand!);
+                      void copyTextToClipboard(backend.installCommand!);
                     }}
                   >
                     <CopyIcon className="size-3.5 text-ink-2" />

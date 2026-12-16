@@ -5,6 +5,7 @@
  * - 可拖拽调节高度的提交详情面板：变更文件目录树（点击打开 Diff）+ 提交正文与元数据
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../../../lib/clipboard.ts';
 import type {
   SourceControlCommitDetailView,
   SourceControlCommitFileView,
@@ -556,7 +557,7 @@ export function GitLogPane({
                       </div>
                     </ContextMenuTrigger>
                     <ContextMenuContent className="w-56">
-                      <ContextMenuItem onSelect={() => void navigator.clipboard?.writeText(commit.hash)}>
+                      <ContextMenuItem onSelect={() => void copyTextToClipboard(commit.hash)}>
                         <CopyIcon className="size-3.5" />
                         <span>{t('wb.git.copyHash')}</span>
                       </ContextMenuItem>
@@ -701,7 +702,7 @@ export function GitLogPane({
                         type="button"
                         className="font-mono text-accent-ink hover:underline"
                         title={t('wb.git.copyHash')}
-                        onClick={() => void navigator.clipboard?.writeText(detail.hash)}
+                        onClick={() => void copyTextToClipboard(detail.hash)}
                       >
                         {detail.shortHash}
                       </button>

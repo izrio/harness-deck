@@ -4,6 +4,7 @@
  * 2. AccountPortabilityDialog：兼容 Halo JSON 与 cockpit-tools 格式的导入 / 导出备份
  */
 import { useEffect, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import type {
   AccountAutomationConfig,
   AccountAutoSwitchStrategy,
@@ -262,14 +263,11 @@ export function AccountPortabilityDialog({
 
   const copyExportJson = async () => {
     if (!activeExport) return;
-    try {
-      await navigator.clipboard.writeText(activeExport.json);
-      setCopied(true);
-      showToast('info', t('settings.accounts.portability.copied'));
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
+    const ok = await copyTextToClipboard(activeExport.json);
+    if (!ok) return;
+    setCopied(true);
+    showToast('info', t('settings.accounts.portability.copied'));
+    setTimeout(() => setCopied(false), 1800);
   };
 
   const downloadExportJson = () => {

@@ -15,6 +15,7 @@ import {
   CommandShortcut,
 } from '@/components/ui/command';
 import { useT, type MessageKey } from '../i18n.ts';
+import { canBackendCompact } from '../lib/contextCompact.ts';
 import {
   openSettingsPage,
   setActiveModule,
@@ -27,17 +28,19 @@ import type { ThemeMode } from '../theme.ts';
 import { postToHost } from '../vscode.ts';
 import {
   CalendarIcon,
+  CollapseAllIcon,
   FilesIcon,
   GitBranchIcon,
   GlobeIcon,
+  LayersIcon,
   LayoutDashboardIcon,
-  ListTodoIcon,
   MonitorIcon,
   MoonIcon,
   PaletteIcon,
   PlusIcon,
   RefreshIcon,
   SettingsIcon,
+  StoreIcon,
   SunIcon,
   TerminalIcon,
   UsersIcon,
@@ -54,8 +57,18 @@ const PRESETS: readonly ThemePreset[] = ['default', 'grove', 'ocean', 'ember', '
 export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPaletteProps) {
   const t = useT();
   const sessions = useView((s) => s.sessions);
+  const session = useView((s) => s.session);
+  const activeBackend = useView((s) => s.backends.items.find((b) => b.id === s.backends.active));
+  const commands = useView((s) => s.commands);
   const appearance = useView((s) => s.appearance);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
+  const canCompactNow =
+    !remoteReadOnly &&
+    !session.subagentOf &&
+    Boolean(session.id) &&
+    !session.running &&
+    !session.compacting &&
+    canBackendCompact(activeBackend, commands);
 
   const run = (fn: () => void) => {
     onOpenChange(false);
@@ -101,6 +114,20 @@ export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPal
                 <GitBranchIcon className="size-3.5" />
                 <span>{t('wb.sessions.worktreeSession')}</span>
               </CommandItem>
+              {canCompactNow ? (
+                <CommandItem
+                  data-testid="command-palette-compact"
+                  onSelect={() =>
+                    run(() => {
+                      setActiveModule('sessions');
+                      postToHost({ type: 'compactSession', payload: {} });
+                    })
+                  }
+                >
+                  <CollapseAllIcon className="size-3.5" />
+                  <span>{t('context.compact.paletteLabel')}</span>
+                </CommandItem>
+              ) : null}
             </>
           ) : null}
           <CommandItem
@@ -128,13 +155,17 @@ export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPal
             <LayoutDashboardIcon className="size-3.5" />
             <span>{t('wb.nav.overview')}</span>
           </CommandItem>
+          <CommandItem onSelect={() => run(() => setActiveModule('artifacts'))}>
+            <LayersIcon className="size-3.5" />
+            <span>{t('wb.nav.artifacts')}</span>
+          </CommandItem>
           <CommandItem onSelect={() => run(() => setActiveModule('schedules'))}>
             <CalendarIcon className="size-3.5" />
             <span>{t('wb.nav.schedules')}</span>
           </CommandItem>
-          <CommandItem onSelect={() => run(() => setActiveModule('tasks'))}>
-            <ListTodoIcon className="size-3.5" />
-            <span>{t('wb.nav.tasks')}</span>
+          <CommandItem onSelect={() => run(() => setActiveModule('marketplace'))}>
+            <StoreIcon className="size-3.5" />
+            <span>{t('wb.nav.marketplace')}</span>
           </CommandItem>
           <CommandItem onSelect={() => run(() => setActiveModule('agents'))}>
             <UsersIcon className="size-3.5" />

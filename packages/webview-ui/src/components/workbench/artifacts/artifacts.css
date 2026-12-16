@@ -1,0 +1,380 @@
+/*
+ * 产物模块视觉主题：搬用 Kettu Artifacts 的卡片、光晕、示意图与空态样式。
+ * 这里把 Kettu 的局部变量映射到本项目的语义令牌，并补充产物类型色板与页面排版。
+ */
+.k-arts-shell {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+
+  /* Kettu 尺寸标尺（局部作用域，避免影响面板内 shadcn 控件） */
+  --k-radius: 6px;
+  --k-radius-xs: 2px;
+  --k-radius-card: 10px;
+  --spacing-scale: 1;
+  --type-scale: 1;
+  --type-scale-caption: 1;
+  --type-scale-small: 1;
+  --type-scale-heading: 1;
+  --ui-size: 13px;
+  --text-small: 12px;
+  --text-caption: 11px;
+  --weight-normal: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --border-width: 1px;
+  --border-width-strong: 1.5px;
+  --duration-fast: 120ms;
+  --duration-md: 200ms;
+  --duration-open: 260ms;
+  --duration-slow: 260ms;
+  --duration-slower: 420ms;
+  --duration-card-in: 240ms;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --motion-scale: 1;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Kettu shell 变量 → Halo 语义令牌 */
+  --shell-card: var(--surface);
+  --shell-card-shadow: var(--k-card-shadow);
+  --shell-chip: var(--field);
+  --shell-chip-hover: var(--hover);
+  --shell-frame: var(--field);
+  --shell-subtle: var(--k-subtle);
+  --shell-ink: var(--ink);
+  --shell-strong: var(--ink);
+  --shell-text: var(--ink-2);
+  --shell-muted: var(--ink-3);
+  --shell-faint: var(--ink-4);
+  --shell-line: var(--line);
+  --shell-line-strong: var(--line-strong);
+  --shell-edge-active: var(--line-strong);
+  --shell-accent: var(--accent);
+  --shell-accent-soft: var(--accent-tint);
+  --muted: var(--ink-3);
+  --faint: var(--ink-4);
+  --strong: var(--ink);
+  --text: var(--ink-2);
+  --text-primary: var(--ink);
+  --text-secondary: var(--ink-2);
+  --subtle: var(--k-subtle);
+  --chip: var(--field);
+  --chip-hover: var(--hover);
+  --frame: var(--field);
+  --card: var(--surface);
+  --bg-surface: var(--surface);
+  --bg-subtle: var(--field);
+  --bg-hover: var(--hover);
+  --border-default: var(--line);
+  --border-subtle: var(--line);
+  --border-strong: var(--line-strong);
+  --accent-soft: var(--accent-tint);
+  --control-on: var(--accent);
+  --control-on-tint: var(--accent-tint);
+  --switch-thumb: var(--surface);
+  --edge-active: var(--line-strong);
+  --danger: var(--red);
+  --danger-tint: var(--red-tint);
+  --success: var(--green);
+  --focus: var(--accent);
+  --canvas-ink: var(--ink);
+  --artifact-writing-ink: var(--accent-ink);
+  --toast: var(--ink);
+  --toast-foreground: var(--surface);
+  --toast-muted: var(--ink-3);
+  --elevation-toast: var(--shadow-overlay);
+
+  --k-subtle: color-mix(in srgb, var(--field) 62%, var(--canvas));
+  --k-card-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 8px 24px rgb(0 0 0 / 5%);
+  --k-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 6%), 0 14px 30px rgb(0 0 0 / 9%);
+  --artifact-card-shadow: var(--k-card-shadow);
+  --artifact-card-shadow-hover: var(--k-card-shadow-hover);
+  --card-shadow: var(--k-card-shadow);
+  --card-shadow-hover: var(--k-card-shadow-hover);
+
+  /* Kettu 产物类型色板与示意图光晕 */
+  --kind-web: #2d6e7e;
+  --kind-web-tint: #e6f2f4;
+  --kind-web-glow: #6cc0d2;
+  --kind-canvas: #7653c9;
+  --kind-canvas-tint: #f1edfb;
+  --kind-canvas-glow: #a88beb;
+  --kind-document: #2f6bd1;
+  --kind-document-tint: #e8f0fc;
+  --kind-document-glow: #7fa9f2;
+  --kind-slides: #c65a14;
+  --kind-slides-tint: #fcefe5;
+  --kind-slides-glow: #f2a066;
+  --kind-sheet: #1f7a4d;
+  --kind-sheet-tint: #e5f3eb;
+  --kind-sheet-glow: #74cf9c;
+  --artifact-glow: 0.34;
+  --artifact-glow-hover: 0.5;
+  --artifact-page-lift:
+    0 0 0 0.5px rgb(0 0 0 / 10%), 0 10px 22px -8px rgb(0 0 0 / 18%), 0 2px 4px -1px rgb(0 0 0 / 6%);
+  --artifact-card-pressed: inset 0 1px 2px rgb(0 0 0 / 6%);
+  --artifact-sheet-behind: 0.55;
+  --sketch-accent: #2f6bff;
+  --sketch-on-accent: #ffffff;
+  --sketch-on-accent-soft: color-mix(in srgb, #ffffff 55%, transparent);
+  --sketch-on-accent-bar: color-mix(in srgb, #ffffff 60%, transparent);
+}
+
+.dark .k-arts-shell {
+  --shell-card: var(--surface);
+  --shell-subtle: color-mix(in srgb, var(--field) 68%, var(--surface));
+  --k-subtle: color-mix(in srgb, var(--field) 72%, var(--surface));
+  --k-card-shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 12px 32px rgb(0 0 0 / 30%);
+  --k-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 45%), 0 16px 36px rgb(0 0 0 / 40%);
+  --artifact-page-lift:
+    0 0 0 0.5px rgb(255 255 255 / 16%), 0 12px 24px -8px rgb(0 0 0 / 70%), 0 2px 4px rgb(0 0 0 / 40%);
+  --artifact-card-pressed: inset 0 1px 2px rgb(0 0 0 / 30%);
+  --artifact-sheet-behind: 0.8;
+  --kind-web: #6cc0d2;
+  --kind-web-tint: #1e3236;
+  --kind-canvas: #a88beb;
+  --kind-canvas-tint: #2b2540;
+  --kind-document: #7fa9f2;
+  --kind-document-tint: #1f2a3d;
+  --kind-slides: #f2a066;
+  --kind-slides-tint: #3a271b;
+  --kind-sheet: #74cf9c;
+  --kind-sheet-tint: #1b2f25;
+  --artifact-glow: 0;
+  --artifact-glow-hover: 0;
+}
+
+.k-arts-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  container: k-arts / inline-size;
+}
+
+.k-arts.k-arts {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 32px 36px 56px;
+}
+
+.k-arts__title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.k-arts__sub {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink-3);
+}
+
+.k-arts__section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-top: 28px;
+}
+
+.k-arts__section-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+.k-arts__section-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.k-arts__section-title small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-4);
+  font-variant-numeric: tabular-nums;
+}
+
+.k-arts__section-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.k-arts__tabs [data-slot='tabs-list'] {
+  height: auto;
+  gap: 2px;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+
+.k-arts__tabs [data-slot='tabs-trigger'] {
+  height: 30px;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+  border-radius: 0;
+}
+
+.k-arts__tabs [data-slot='tabs-trigger'] > svg {
+  display: none;
+}
+
+.k-arts__tabs [data-slot='tabs-trigger'][data-state='active'] {
+  color: var(--ink);
+}
+
+.k-arts__search input {
+  width: 190px;
+  background: var(--surface);
+}
+
+.k-arts__filter-trigger {
+  background: var(--surface);
+}
+
+.k-arts__more .k-art__more-btn,
+.k-art__more .k-art__more-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+}
+
+.k-arts__empty .k-art__open {
+  cursor: pointer;
+}
+
+.k-arts__empty .k-art__name {
+  gap: 8px;
+}
+
+.k-arts__empty .k-arts__make-mark svg,
+.k-arts__make-tile .k-arts__make-mark svg {
+  width: 15px;
+  height: 15px;
+}
+
+.k-arts__empty .k-arts__make-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--k-radius);
+  color: var(--k-mark);
+  background: color-mix(in srgb, var(--k-mark) 11%, var(--card));
+}
+
+.k-arts__empty .k-art__panel {
+  padding: 12px;
+}
+
+.k-arts__empty .k-art__page {
+  border-radius: var(--k-radius-card);
+}
+
+.k-arts__empty h2 {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.k-arts__empty-import .k-arts__import-btn {
+  border-radius: var(--k-radius-card);
+  background: var(--surface);
+}
+
+.k-arts__grid {
+  margin-top: 16px;
+}
+
+.k-arts__grid .k-art__more {
+  top: 9px;
+  right: 11px;
+}
+
+.k-arts__bin-title {
+  font-size: 13px;
+}
+
+.k-arts__bin-action {
+  border-radius: var(--k-radius);
+}
+
+.k-arts__bin-box[data-open] .k-arts__bin-chevron {
+  transform: rotate(90deg);
+}
+
+.k-arts__bin-chevron {
+  display: grid;
+  transition: transform var(--duration-card-in) var(--ease-out-quint);
+}
+
+.k-arts__link {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.k-arts__line .k-art__dot {
+  margin: 0 8px 0 2px;
+}
+
+.k-arts__empty-import .k-arts__import-btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.k-arts-shell .ui-as-meta {
+  display: flex;
+  align-items: center;
+  gap: calc(5px * var(--spacing-scale));
+  min-width: 0;
+  font-size: var(--text-small);
+  line-height: 17px;
+  color: var(--ink-3);
+}
+
+.k-arts-shell .ui-as-meta > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 720px) {
+  .k-arts.k-arts {
+    padding: 24px 16px 40px;
+  }
+}

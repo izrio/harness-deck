@@ -4,11 +4,14 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { ContextDetail, RequestPerformance, TokenBreakdown } from '@harness-deck/shared';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '../lib/utils.ts';
+import { HIGH_CONTEXT_WARN_THRESHOLD } from '../lib/contextCompact.ts';
 import { useT } from '../i18n.ts';
-import { ChartPieIcon } from './icons.tsx';
+import { ChartPieIcon, CollapseAllIcon, SpinnerIcon } from './icons.tsx';
 
 /** 悬浮多久后弹出明细，避免扫过工具条时误弹。 */
 const OPEN_DELAY = 250;
@@ -270,17 +273,27 @@ export function ContextRing({
   usage,
   tokens,
   detail,
+  canCompact = false,
+  compacting = false,
+  compactDisabled = false,
+  onCompact,
 }: {
   usage: number;
   tokens?: { used: number; window: number };
   detail?: ContextDetail;
+  canCompact?: boolean;
+  compacting?: boolean;
+  compactDisabled?: boolean;
+  onCompact?: (instructions?: string) => void;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [focusInput, setFocusInput] = useState('');
   const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const percent = Math.round(usage * 100);
   const level = usage >= 0.9 ? 'high' : usage >= 0.7 ? 'medium' : 'low';
+  const isHighWatermark = usage >= HIGH_CONTEXT_WARN_THRESHOLD;
   const title = tokens ? t('context.ring', percent, formatTokens(tokens.used), formatTokens(tokens.window)) : t('composer.context', percent);
 
   useEffect(
@@ -296,13 +309,23 @@ export function ContextRing({
     level === 'high' ? 'text-red' : level === 'medium' ? 'text-orange' : 'text-ink-2',
   );
 
-  if (!detail && !tokens) {
+  const showCompactAction = Boolean(canCompact && onCompact);
+  if (!detail && !tokens && !showCompactAction) {
     return (
       <span className={badgeClass} title={title} role="img" aria-label={title} data-testid="context-ring">
         <ContextBadgeVisual percent={percent} />
       </span>
     );
   }
+
+  const triggerCompact = () => {
+    if (!onCompact || compactDisabled || compacting) return;
+    const trimmed = focusInput.trim();
+    onCompact(trimmed || undefined);
+    setFocusInput('');
+    clearTimers();
+    setOpen(false);
+  };
 
   const clearTimers = () => {
     clearTimeout(openTimer.current);
@@ -391,6 +414,38 @@ export function ContextRing({
               <span className="font-mono tabular-nums text-ink" data-testid="context-detail-cost">
                 {formatCost(detail.cost.amount, detail.cost.currency)}
               </span>
+            </div>
+          ) : null}
+          {showCompactAction ? (
+            <div className="flex flex-col gap-1.5 border-t border-line pt-2" data-testid="context-compact-section">
+              <Input
+                size="xs"
+                value={focusInput}
+                disabled={compactDisabled || compacting}
+                onChange={(event) => setFocusInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    triggerCompact();
+                  }
+                }}
+                placeholder={t('context.compact.placeholder')}
+                aria-label={t('context.compact.placeholder')}
+                data-testid="context-compact-focus-input"
+              />
+              <Button
+                type="button"
+                size="xs"
+                variant={isHighWatermark ? 'default' : 'secondary'}
+                disabled={compactDisabled || compacting}
+                title={compactDisabled ? t('context.compact.disabledHint') : t('context.compact.action')}
+                data-testid="context-compact-btn"
+                className="w-full justify-center gap-1.5"
+                onClick={triggerCompact}
+              >
+                {compacting ? <SpinnerIcon className="size-3" /> : <CollapseAllIcon className="size-3" />}
+                <span>{compacting ? t('context.compact.running') : t('context.compact.action')}</span>
+              </Button>
             </div>
           ) : null}
           </div>

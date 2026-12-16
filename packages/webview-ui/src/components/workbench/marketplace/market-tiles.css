@@ -1,0 +1,86 @@
+/* 市场图标块语义色彩变量（对齐 Kettu 浅/深模式品牌与技能图标块，所有色值统一收口在 CSS 变量中） */
+:root {
+  --mkt-tile-ink: #ffffff;
+  --mkt-brand-tile-ink: #ffffff;
+
+  /* 技能与分类图标块底色 */
+  --mkt-tile-pdf: #dc2626;
+  --mkt-tile-word: #2563eb;
+  --mkt-tile-excel: #16a34a;
+  --mkt-tile-powerpoint: #ea580c;
+  --mkt-tile-teal: #0d9488;
+  --mkt-tile-violet: #7c3aed;
+  --mkt-tile-cyan: #0891b2;
+  --mkt-tile-pink: #db2777;
+  --mkt-tile-amber: #d97706;
+  --mkt-tile-sky: #0284c7;
+  --mkt-tile-emerald: #059669;
+  --mkt-tile-slate: #475569;
+
+  /* 品牌标志色（浅色模式） */
+  --mkt-brand-cloudflare: #f38020;
+  --mkt-brand-github: #181717;
+  --mkt-brand-jira: #0052cc;
+  --mkt-brand-linear: #5e6ad2;
+  --mkt-brand-playwright: #2ead33;
+  --mkt-brand-postgresql: #4169e1;
+  --mkt-brand-sentry: #362d59;
+  --mkt-brand-stripe: #635bff;
+  --mkt-brand-supabase: #3ecf8e;
+  --mkt-brand-supabase-tile: #1c1c1c;
+  --mkt-brand-vercel: #111111;
+  --mkt-brand-gitlab: #fc6d26;
+  --mkt-brand-clickhouse: #fadb14;
+  --mkt-brand-clickhouse-tile: #18181b;
+  --mkt-brand-airtable: #18bfff;
+  --mkt-brand-todoist: #e44332;
+  --mkt-brand-miro: #050038;
+  --mkt-brand-miro-tile: #ffd02f;
+  --mkt-brand-webflow: #146ef5;
+  --mkt-brand-slack: #4a154b;
+  --mkt-brand-asana: #f06a6a;
+  --mkt-brand-firebase: #ff9100;
+  --mkt-brand-mongodb: #00ed64;
+  --mkt-brand-discord: #5865f2;
+  --mkt-brand-zapier: #ff4f00;
+  --mkt-brand-canva: #00c4cc;
+  --mkt-brand-figma-blue: #1abcfe;
+  --mkt-brand-figma-green: #0acf83;
+  --mkt-brand-figma-coral: #ff7262;
+  --mkt-brand-figma-red: #f24e1e;
+  --mkt-brand-figma-violet: #a259ff;
+  --mkt-brand-chrome-green: #34a853;
+  --mkt-brand-chrome-yellow: #fbbc05;
+  --mkt-brand-chrome-red: #ea4335;
+  --mkt-brand-chrome-ring: #ffffff;
+  --mkt-brand-chrome-blue: #4285f4;
+}
+
+.dark,
+[data-theme='dark'] {
+  --mkt-brand-github: #24292f;
+  --mkt-brand-vercel: #262626;
+  --mkt-brand-supabase-tile: #18181b;
+  --mkt-brand-clickhouse-tile: #27272a;
+}
+
+.mkt-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 11px;
+  background: var(--surface, var(--card));
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--line) 65%, transparent);
+}
+
+.mkt-tile[data-filled='true'] {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+.mkt-tile__svg {
+  width: calc(var(--mkt-icon-px, 20px) * var(--mkt-mark-scale, 1));
+  height: calc(var(--mkt-icon-px, 20px) * var(--mkt-mark-scale, 1));
+  display: block;
+}

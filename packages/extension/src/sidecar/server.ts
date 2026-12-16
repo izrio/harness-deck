@@ -65,6 +65,7 @@ export function startSidecarSession(
   let ideLanguage = 'en';
   const trustListeners = new Set<() => void>();
   const focusListeners = new Set<(focused: boolean) => void>();
+  const workspaceFolderListeners = new Set<() => void>();
   const secretListeners = new Set<(key: string) => void>();
   const cancelHandlers = new Map<string, () => void>();
   let progressSeq = 0;
@@ -158,6 +159,10 @@ export function startSidecarSession(
             return () => focusListeners.delete(listener);
           },
           workspaceFolders: () => workspaceFolders,
+          onDidChangeWorkspaceFolders: (listener) => {
+            workspaceFolderListeners.add(listener);
+            return () => workspaceFolderListeners.delete(listener);
+          },
           postToWebview: (message) => ide.postToWebview(message),
           isWebviewVisible: () => webviewVisible,
           focusChatView: () => ide.focusChatView(),
@@ -273,7 +278,14 @@ export function startSidecarSession(
             for (const fn of focusListeners) fn(windowFocused);
           }
         }
-        if (p.workspaceFolders !== undefined) workspaceFolders = p.workspaceFolders;
+        if (p.workspaceFolders !== undefined) {
+          const prevSig = workspaceFolders.map((f) => f.path).join('\0');
+          const nextSig = p.workspaceFolders.map((f) => f.path).join('\0');
+          workspaceFolders = p.workspaceFolders;
+          if (prevSig !== nextSig) {
+            for (const fn of workspaceFolderListeners) fn();
+          }
+        }
         if (p.httpProxy !== undefined) settingsStore?.setIdeHttpProxy(p.httpProxy);
         if (p.workspaceTrusted !== undefined) {
           const wasTrusted = workspaceTrusted;

@@ -5,6 +5,7 @@
  * - 严格遵循 shadcn-ui + size="sm" 等高规范与离线 Iconify 图标规范
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import type { CloudEnvironmentProvider, CloudEnvironmentView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import {
@@ -93,10 +94,12 @@ export function CloudEnvironmentDialog({ open, onOpenChange, editing }: CloudEnv
     : Boolean(trimmedEndpoint) && (isEdit || codeDetected || Boolean(pairingCode.trim()));
 
   const copyCommand = (key: 'colab' | 'linux', text: string): void => {
-    void navigator.clipboard?.writeText(text).catch(() => undefined);
-    setCopiedKey(key);
-    clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1600);
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1600);
+    });
   };
 
   const handleSubmit = (event: React.FormEvent): void => {

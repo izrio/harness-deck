@@ -92,9 +92,10 @@ const ACCOUNT_OPENCODE: BackendAccountCapability = {
 const ACCOUNT_ANTIGRAVITY: BackendAccountCapability = {
   supported: true,
   multiAccount: true,
-  isolation: 'credential-slot',
+  isolation: 'config-dir',
   loginKind: 'oauth-cli',
   supportsQuota: true,
+  supportsSessionIsolation: true,
 };
 
 const ACCOUNT_ZCODE: BackendAccountCapability = {
@@ -118,7 +119,9 @@ const BASIC: BackendCapabilities = {
   goal: false,
   images: true,
   rollback: 'none',
+  compact: 'dynamic',
   worktree: true,
+  orchestration: true,
 };
 
 /** dsh（DeepSeek Harness）：功能最全。 */
@@ -134,23 +137,25 @@ const DSH: BackendCapabilities = {
   questions: true,
   goal: true,
   rollback: 'files',
+  compact: 'native',
 };
 
-/** ZCode：原生协议，支持消息插队与提问卡片。 */
-const ZCODE: BackendCapabilities = { ...BASIC, account: ACCOUNT_ZCODE, steer: true, questions: true };
+/** ZCode：原生协议，支持消息插队、提问卡片与上下文压缩。 */
+const ZCODE: BackendCapabilities = { ...BASIC, account: ACCOUNT_ZCODE, steer: true, questions: true, compact: 'native' };
 
-/** Pi：原生 RPC，支持运行中 `steer` 插队。 */
-const PI: BackendCapabilities = { ...BASIC, account: ACCOUNT_PI, steer: true };
+/** Pi：原生 RPC，支持运行中 `steer` 插队与原生 `compact` 上下文压缩。 */
+const PI: BackendCapabilities = { ...BASIC, account: ACCOUNT_PI, steer: true, compact: 'native' };
 
-/** Claude Code：原生 stream-json，可查订阅额度。 */
+/** Claude Code：原生 stream-json，支持订阅额度查询与 `/compact` 上下文压缩。 */
 const CLAUDE: BackendCapabilities = {
   ...BASIC,
   protocols: ANTHROPIC_ONLY,
   account: ACCOUNT_CLAUDE,
   quota: 'claude',
+  compact: 'native',
 };
 
-/** Codex：原生 app-server，支持 OpenAI Responses/Chat、运行中插队、提问卡片与子代理调用。 */
+/** Codex：原生 app-server，支持 OpenAI Responses/Chat、运行中插队、提问卡片、子代理与原生线程压缩。 */
 const CODEX: BackendCapabilities = {
   ...BASIC,
   protocols: OPENAI_RESPONSES_CHAT,
@@ -158,15 +163,17 @@ const CODEX: BackendCapabilities = {
   steer: true,
   questions: true,
   subagents: true,
+  compact: 'native',
 };
 
-/** CodeBuddy：原生 stream-json，支持 OpenAI Chat、多会话并发、子代理调用与订阅额度。 */
+/** CodeBuddy：原生 stream-json，支持 OpenAI Chat、多会话并发、子代理调用、订阅额度与 `/compact` 压缩。 */
 const CODEBUDDY: BackendCapabilities = {
   ...BASIC,
   protocols: OPENAI_CHAT,
   account: ACCOUNT_CODEBUDDY,
   quota: 'codebuddy',
   subagents: true,
+  compact: 'native',
 };
 
 function baseFor(kind: string | undefined): BackendCapabilities {

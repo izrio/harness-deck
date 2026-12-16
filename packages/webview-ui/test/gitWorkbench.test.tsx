@@ -16,9 +16,10 @@ function hydrateSourceControl(sourceControl: SourceControlState): void {
       payload: makeSnapshot({
         workbench: {
           overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+          artifacts: [],
+          deletedArtifacts: [],
           schedules: [],
           agents: [],
-          tasks: { items: [], autoRun: true },
           sessionGroups: [],
           sourceControl,
         },

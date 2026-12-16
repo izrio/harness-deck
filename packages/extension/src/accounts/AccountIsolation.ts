@@ -31,6 +31,8 @@ export interface AccountLaunchPatch {
   readonly env: Record<string, string | undefined>;
   /** 仅当 L1 隔离改变了配置目录时提供，供会话扫描与额度查询同步对齐。 */
   readonly configDir?: string;
+  /** 当底层通过 CLI 参数切换独立配置目录时（如 Antigravity `--gemini-dir`），追加的启动参数。 */
+  readonly extraArgs?: readonly string[];
 }
 
 const ANTIGRAVITY_PRIMARY_REL = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -183,6 +185,83 @@ export function antigravityPrimaryTokenPath(env?: Readonly<Record<string, string
 
 export function antigravityFallbackTokenPath(env?: Readonly<Record<string, string | undefined>>): string {
   return join(resolveUserHome(env), ANTIGRAVITY_FALLBACK_REL);
+}
+
+export interface AntigravityIsolationPaths {
+  readonly accountHome: string;
+  readonly geminiDir: string;
+  readonly appDataDir: string;
+  readonly tokenPath: string;
+}
+
+export function antigravityAccountIsolationPaths(
+  storageRoot: string,
+  backendId: string,
+  accountId: string,
+): AntigravityIsolationPaths {
+  const accountHome = accountIsolationDir(storageRoot, backendId, accountId);
+  const geminiDir = join(accountHome, '.gemini');
+  const appDataDir = join(geminiDir, 'antigravity-cli');
+  const tokenPath = join(appDataDir, 'antigravity-oauth-token');
+  return { accountHome, geminiDir, appDataDir, tokenPath };
+}
+
+/** 返回用于解析 `antigravity-oauth-token` 与短期 `agy -p /usage` 配额查询的环境（不用于主交互进程 HOME 覆盖）。 */
+export function antigravityQuotaEnvForAccount(
+  baseEnv: Readonly<Record<string, string | undefined>>,
+  storageRoot: string,
+  backendId: string,
+  accountId: string,
+): Record<string, string | undefined> {
+  if (isSystemAccountId(accountId)) {
+    return { ...baseEnv };
+  }
+  const { accountHome } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
+  return {
+    ...baseEnv,
+    HOME: accountHome,
+    USERPROFILE: accountHome,
+  };
+}
+
+/**
+ * 将历史上仅存在 SecretStorage（`accountSlotSecretKey`）的独立 Antigravity 账号凭据
+ * 一次性落盘到 L1 隔离目录 `<accountDir>/.gemini/antigravity-cli/antigravity-oauth-token`（0600），
+ * 并在磁盘文件已被 CLI 续期更新时同步回 SecretStorage（供导入/导出与快速元数据读取复用）。
+ */
+export async function ensureAntigravityIsolatedTokenHydrated(params: {
+  readonly storageRoot: string;
+  readonly backendId: string;
+  readonly accountId: string;
+  readonly secrets: SecretStore;
+}): Promise<string | undefined> {
+  const { storageRoot, backendId, accountId, secrets } = params;
+  if (isSystemAccountId(accountId)) return undefined;
+  const { geminiDir, appDataDir, tokenPath } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
+  await Promise.all([ensureDirPrivate(geminiDir), ensureDirPrivate(appDataDir)]);
+
+  const slotKey = accountSlotSecretKey(accountId);
+  const [diskRaw, storedRaw] = await Promise.all([
+    readFile(tokenPath, 'utf8').then((raw) => (raw.trim() ? raw : undefined), () => undefined),
+    secrets.get(slotKey).then((raw) => (raw?.trim() ? raw : undefined)),
+  ]);
+
+  if (diskRaw) {
+    if (
+      !storedRaw ||
+      (diskRaw.trim() !== storedRaw.trim() &&
+        antigravityTokensSameAccount(storedRaw, diskRaw) &&
+        isNotOlderAntigravityToken(diskRaw, storedRaw))
+    ) {
+      await secrets.store(slotKey, diskRaw).catch(() => undefined);
+    }
+    return diskRaw;
+  }
+  if (storedRaw) {
+    await writeFileAtomicPrivate(tokenPath, storedRaw);
+    return storedRaw;
+  }
+  return undefined;
 }
 
 async function ensureDirPrivate(dirPath: string): Promise<void> {
@@ -750,17 +829,42 @@ export async function prepareAccountLaunchPatch(params: {
     return { env: nextEnv };
   }
 
-  // 7. Antigravity: L2 凭据槽位快照切换
+  // 7. Antigravity: L1 原生目录隔离（--gemini-dir / --app-data-dir），绝不覆盖 HOME 也不改写系统全局凭据槽位
   if (normalizedBackend === 'antigravity') {
-    if (activateSlot) {
-      await switchAntigravityCredentialSlot({
-        targetAccountId: accountId,
-        ...(previousAccountId ? { previousAccountId } : {}),
-        secrets,
-        env: baseEnv,
-      });
+    if (isSystem) {
+      return { env: nextEnv };
     }
-    return { env: nextEnv };
+    const { geminiDir, appDataDir } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
+    await Promise.all([ensureDirPrivate(geminiDir), ensureDirPrivate(appDataDir)]);
+    await ensureAntigravityIsolatedTokenHydrated({ storageRoot, backendId, accountId, secrets });
+
+    const userGeminiDir = join(userHome, '.gemini');
+    await Promise.all([
+      ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'settings.json'), join(appDataDir, 'settings.json'), false),
+      ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'skills'), join(appDataDir, 'skills'), true),
+      ensureSymlinkIfExists(join(userGeminiDir, 'antigravity', 'skills'), join(geminiDir, 'antigravity', 'skills'), true),
+      ...(!isolateSessions
+        ? [
+            ensureSymlinkIfExists(
+              join(userGeminiDir, 'antigravity-cli', 'conversations'),
+              join(appDataDir, 'conversations'),
+              true,
+            ),
+            ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'brain'), join(appDataDir, 'brain'), true),
+            ensureSymlinkIfExists(
+              join(userGeminiDir, 'antigravity', 'conversations'),
+              join(geminiDir, 'antigravity', 'conversations'),
+              true,
+            ),
+          ]
+        : []),
+    ]);
+
+    return {
+      env: nextEnv,
+      configDir: geminiDir,
+      extraArgs: ['--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+    };
   }
 
   // 8. ZCode: 无头 Linux 自动准备受管凭据密钥文件（ZCODE_CREDENTIAL_SECRET_FILE）
@@ -862,6 +966,8 @@ export async function clearAccountCredentials(params: {
     await secrets.delete(accountSlotSecretKey(accountId));
     if (isSystem) {
       await tryUnlink(antigravityPrimaryTokenPath(baseEnv));
+    } else {
+      await tryUnlink(antigravityAccountIsolationPaths(storageRoot, backendId, accountId).tokenPath);
     }
     return;
   }

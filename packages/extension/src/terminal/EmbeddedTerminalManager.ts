@@ -1,18 +1,23 @@
 /**
- * 跨平台纯 JS 内置终端会话管理器（参考 Kettu terminal-host 架构升级）：
- * - 零原生 C++ 编译依赖（VSIX / Sidecar 纯 JS 跨平台免编译）；
- * - Linux / macOS 自动通过系统 `python3` 打开真 PTY（FD 0 透传键盘输入，FD 3 独立控制窗口尺寸 TIOCSWINSZ）；
- * - Windows 或无 `python3` 环境自动降级为交互式 `child_process` Shell（PowerShell / cmd / $SHELL），
- *   关闭时通过 `taskkill /PID /T /F`（windowsHide）清理整个进程树；
+ * 跨平台内置终端会话管理器（对齐 Kettu `terminal-host` 架构）：
+ * - 通过 `ptyTransport` 自动按优先级选择真 PTY：`node-pty`（含 VS Code 自带原生模块）->
+ *   Windows 原生 ConPTY 桥接（`CreatePseudoConsole`）-> Unix Python3 真 PTY（开启 `IUTF8` 与 `VERASE=\x7f`）->
+ *   带本地规范行编辑缓冲的管道兜底；全平台退格/方向键/缩放/色彩/TUI 完整可用；
+ * - 集成 `TerminalDsrResponder`：在前端 xterm 尚未附着时自动应答 `\x1b[6n` / `\x1b[?6n` / `\x1b[5n`，
+ *   避免 PowerShell PSReadLine / Starship / Oh-My-Zsh 启动卡顿；
  * - 512KB UTF-8 安全环形回放缓冲 + 5ms 前沿立即冲刷批处理（空闲零回显延迟，突发输出自动合包）；
  * - 实时输出流扫描（OSC 0/2 窗口标题、DECSET `?2004`/`?1049`、本地 dev-server URL 自动探测）；
  * - Linux `/proc` 零子进程前台命令探测（`busy` 忙态与 `autoTitle` 自动标题），支持手动重命名与批量关闭。
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import type { Writable } from 'node:stream';
 import type { TerminalSessionView, TerminalState } from '@harness-deck/shared';
+import {
+  spawnPtyProcess,
+  type PtyHandle,
+  type PtyProviderKind,
+} from './ptyTransport.ts';
+import { TerminalDsrResponder } from './terminalDsr.ts';
 import {
   DEFAULT_REPLAY_MAX_BYTES,
   formatCommandTitle,
@@ -25,119 +30,12 @@ const OUTPUT_BATCH_MS = 5;
 const BUSY_CHECK_DEBOUNCE_MS = 160;
 const BUSY_POLL_INTERVAL_MS = 1_500;
 
-/**
- * 极简 Python3 PTY 桥接脚本：
- * - FD 0：原始终端输入 -> PTY master
- * - FD 1：PTY master 输出 -> Node stdout
- * - FD 3：窗口尺寸控制通道（每行 `cols,rows\n` -> TIOCSWINSZ）
- */
-const PYTHON_PTY_BRIDGE = `
-import fcntl, os, pty, select, signal, struct, sys, termios
-shell = sys.argv[1]
-cols = int(sys.argv[2])
-rows = int(sys.argv[3])
-pid, master = pty.fork()
-if pid == 0:
-    os.environ.setdefault("TERM", "xterm-256color")
-    os.environ.setdefault("COLORTERM", "truecolor")
-    os.execvp(shell, [shell, "-i"])
-def set_size(c, r):
-    try:
-        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
-    except Exception:
-        pass
-set_size(cols, rows)
-def on_term(_signum, _frame):
-    try:
-        os.kill(pid, signal.SIGHUP)
-    except OSError:
-        pass
-    sys.exit(0)
-signal.signal(signal.SIGTERM, on_term)
-signal.signal(signal.SIGHUP, on_term)
-ctrl_fd = 3
-fds = [master, 0]
-try:
-    os.fstat(ctrl_fd)
-    fds.append(ctrl_fd)
-except OSError:
-    ctrl_fd = -1
-ctrl_buf = b""
-while True:
-    try:
-        rlist, _, _ = select.select(fds, [], [], 0.2)
-    except (OSError, ValueError):
-        break
-    if master in rlist:
-        try:
-            data = os.read(master, 8192)
-            if not data:
-                break
-            os.write(1, data)
-        except OSError:
-            break
-    if 0 in rlist:
-        try:
-            data = os.read(0, 4096)
-            if not data:
-                break
-            os.write(master, data)
-        except OSError:
-            break
-    if ctrl_fd != -1 and ctrl_fd in rlist:
-        try:
-            chunk = os.read(ctrl_fd, 1024)
-            if not chunk:
-                fds.remove(ctrl_fd)
-                ctrl_fd = -1
-            else:
-                ctrl_buf += chunk
-                while b"\\n" in ctrl_buf:
-                    line, ctrl_buf = ctrl_buf.split(b"\\n", 1)
-                    parts = line.decode("ascii", "ignore").strip().split(",")
-                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                        set_size(int(parts[0]), int(parts[1]))
-        except OSError:
-            if ctrl_fd in fds:
-                fds.remove(ctrl_fd)
-            ctrl_fd = -1
-try:
-    _, status = os.waitpid(pid, 0)
-    code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (status >> 8)
-except Exception:
-    code = 0
-sys.exit(code if isinstance(code, int) else 0)
-`.trim();
-
-let cachedPython3Available: boolean | undefined;
-
-function hasPython3(): boolean {
-  if (process.platform === 'win32') return false;
-  if (cachedPython3Available !== undefined) return cachedPython3Available;
-  try {
-    const res = spawnSync('python3', ['--version'], { timeout: 2_000, stdio: 'ignore', windowsHide: true });
-    cachedPython3Available = res.status === 0;
-  } catch {
-    cachedPython3Available = false;
-  }
-  return cachedPython3Available;
-}
-
-function defaultShell(): { readonly file: string; readonly args: readonly string[] } {
-  if (process.platform === 'win32') {
-    const ps = process.env.ComSpec && !process.env.PSModulePath ? process.env.ComSpec : 'powershell.exe';
-    return ps.toLowerCase().includes('powershell') ? { file: ps, args: ['-NoLogo'] } : { file: ps, args: [] };
-  }
-  const sh = process.env.SHELL || '/bin/bash';
-  return { file: sh, args: ['-i'] };
-}
-
 /** 清理宿主 Electron 环境变量，保持终端子进程环境干净。 */
 function buildCleanShellEnv(baseEnv: NodeJS.ProcessEnv, cols: number, rows: number): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (key.startsWith('ELECTRON_')) continue;
+    if (key.toUpperCase().startsWith('ELECTRON_')) continue;
     env[key] = value;
   }
   env.TERM = 'xterm-256color';
@@ -166,14 +64,14 @@ export function parseProcStat(raw: string): { readonly state: string; readonly p
 
 /** 在 Linux / WSL2 下通过 `/proc` 零子进程探测 PTY 前台进程是否忙碌及命令标题。 */
 async function probeLinuxForegroundCommand(
-  bridgePid: number,
-  usesPty: boolean,
+  rootPid: number,
+  provider: PtyProviderKind,
 ): Promise<{ readonly busy: boolean; readonly commandTitle?: string } | undefined> {
-  if (process.platform !== 'linux' || !Number.isInteger(bridgePid) || bridgePid <= 0) return undefined;
+  if (process.platform !== 'linux' || !Number.isInteger(rootPid) || rootPid <= 0) return undefined;
   try {
-    let shellPid = bridgePid;
-    if (usesPty) {
-      const childrenRaw = await readFile(`/proc/${bridgePid}/task/${bridgePid}/children`, 'utf8').catch(() => '');
+    let shellPid = rootPid;
+    if (provider === 'python-pty') {
+      const childrenRaw = await readFile(`/proc/${rootPid}/task/${rootPid}/children`, 'utf8').catch(() => '');
       const firstChild = Number(childrenRaw.trim().split(/\s+/u)[0]);
       if (!Number.isInteger(firstChild) || firstChild <= 0) return undefined;
       shellPid = firstChild;
@@ -231,11 +129,11 @@ interface ManagedTerminal {
   busy: boolean;
   exitCode?: number;
   generation: number;
+  frontendAttached: boolean;
   readonly replay: TerminalReplayBuffer;
   readonly scanner: TerminalOutputScanner;
-  child?: ChildProcess;
-  resizePipe?: Writable;
-  usesPty: boolean;
+  readonly dsr: TerminalDsrResponder;
+  pty?: PtyHandle;
   pendingOutput: string;
   lastFlushAt: number;
   flushTimer?: ReturnType<typeof setTimeout>;
@@ -246,7 +144,11 @@ export interface EmbeddedTerminalManagerOptions {
   readonly onStateChange: (state: TerminalState) => void;
   readonly onOutput: (event: { readonly id: string; readonly data: string; readonly reset?: boolean }) => void;
   readonly getEnv?: () => NodeJS.ProcessEnv;
+  readonly storageRoot?: string;
+  readonly appRoot?: string;
   readonly log?: (line: string) => void;
+  /** 仅测试用：强制指定 PTY 传输层实现。 */
+  readonly forceProvider?: PtyProviderKind;
 }
 
 export class EmbeddedTerminalManager {
@@ -327,9 +229,10 @@ export class EmbeddedTerminalManager {
       running: false,
       busy: false,
       generation: 0,
+      frontendAttached: false,
       replay: new TerminalReplayBuffer(DEFAULT_REPLAY_MAX_BYTES),
       scanner: new TerminalOutputScanner(),
-      usesPty: false,
+      dsr: new TerminalDsrResponder(),
       pendingOutput: '',
       lastFlushAt: 0,
     };
@@ -341,7 +244,9 @@ export class EmbeddedTerminalManager {
   }
 
   select(id: string): void {
-    if (!this.sessions.has(id)) return;
+    const session = this.sessions.get(id);
+    if (!session) return;
+    session.frontendAttached = true;
     this.activeId = id;
     this.emitState();
   }
@@ -356,46 +261,24 @@ export class EmbeddedTerminalManager {
 
   write(id: string, data: string): void {
     const session = this.sessions.get(id);
-    if (!session || !session.running || !session.child) return;
-    if (!session.usesPty && data === '\x03') {
-      try {
-        session.child.kill('SIGINT');
-      } catch {
-        // ignore
-      }
+    if (!session || !session.running || !session.pty) return;
+    session.frontendAttached = true;
+    session.pty.write(data);
+    if (data.includes('\r') || data.includes('\n') || data.includes('\x03') || data.includes('\x04')) {
       this.scheduleBusyCheck(session);
-      return;
-    }
-    try {
-      session.child.stdin?.write(data);
-      // 非 PTY 降级模式下回显输入，让用户能看到敲出的命令
-      if (!session.usesPty) {
-        const echo = data.replace(/\r(?!\n)/gu, '\r\n');
-        this.appendOutput(session, echo);
-      }
-      if (data.includes('\r') || data.includes('\n') || data.includes('\x03') || data.includes('\x04')) {
-        this.scheduleBusyCheck(session);
-      }
-    } catch {
-      // ignore broken pipe
     }
   }
 
   resize(id: string, cols: number, rows: number): void {
     const session = this.sessions.get(id);
     if (!session) return;
+    session.frontendAttached = true;
     const nextCols = Math.max(20, Math.min(400, Math.round(cols)));
     const nextRows = Math.max(5, Math.min(200, Math.round(rows)));
     if (nextCols === session.cols && nextRows === session.rows) return;
     session.cols = nextCols;
     session.rows = nextRows;
-    if (session.resizePipe && !session.resizePipe.destroyed) {
-      try {
-        session.resizePipe.write(`${session.cols},${session.rows}\n`);
-      } catch {
-        // ignore
-      }
-    }
+    session.pty?.resize(session.cols, session.rows);
   }
 
   clear(id: string): void {
@@ -410,11 +293,12 @@ export class EmbeddedTerminalManager {
   restart(id: string): void {
     const session = this.sessions.get(id);
     if (!session) return;
-    this.killChild(session);
+    this.killPty(session);
     this.clearTimers(session);
     session.pendingOutput = '';
     session.replay.clear();
     session.scanner.reset();
+    session.dsr.reset();
     session.busy = false;
     session.autoTitle = undefined;
     session.exitCode = undefined;
@@ -427,7 +311,7 @@ export class EmbeddedTerminalManager {
     const session = this.sessions.get(id);
     if (!session) return;
     this.clearTimers(session);
-    this.killChild(session);
+    this.killPty(session);
     this.sessions.delete(id);
     if (this.activeId === id) {
       const remaining = [...this.sessions.keys()];
@@ -440,7 +324,7 @@ export class EmbeddedTerminalManager {
     if (this.sessions.size === 0) return;
     for (const session of this.sessions.values()) {
       this.clearTimers(session);
-      this.killChild(session);
+      this.killPty(session);
     }
     this.sessions.clear();
     this.activeId = undefined;
@@ -455,7 +339,7 @@ export class EmbeddedTerminalManager {
     }
     for (const session of this.sessions.values()) {
       this.clearTimers(session);
-      this.killChild(session);
+      this.killPty(session);
     }
     this.sessions.clear();
     this.activeId = undefined;
@@ -463,43 +347,36 @@ export class EmbeddedTerminalManager {
 
   private spawnProcess(session: ManagedTerminal): void {
     const generation = ++session.generation;
-    const sh = defaultShell();
-    const usePty = hasPython3();
-    session.usesPty = usePty;
     session.running = true;
     session.busy = false;
     session.exitCode = undefined;
+    session.dsr.reset();
 
     const baseEnv = this.options.getEnv?.() ?? process.env;
     const env = buildCleanShellEnv(baseEnv, session.cols, session.rows);
 
     try {
-      const child = usePty
-        ? spawn('python3', ['-u', '-c', PYTHON_PTY_BRIDGE, sh.file, String(session.cols), String(session.rows)], {
-            cwd: session.cwd,
-            env,
-            stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          })
-        : spawn(sh.file, sh.args, {
-            cwd: session.cwd,
-            env,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          });
-
-      session.child = child;
-      session.resizePipe = usePty ? ((child.stdio[3] as Writable | null | undefined) ?? undefined) : undefined;
-
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (session.generation !== generation) return;
-        this.appendOutput(session, chunk.toString('utf8'));
+      const pty = spawnPtyProcess({
+        cwd: session.cwd,
+        cols: session.cols,
+        rows: session.rows,
+        env,
+        ...(this.options.appRoot ? { appRoot: this.options.appRoot } : {}),
+        ...(this.options.storageRoot ? { storageRoot: this.options.storageRoot } : {}),
+        ...(this.options.log ? { log: this.options.log } : {}),
+        ...(this.options.forceProvider ? { forceProvider: this.options.forceProvider } : {}),
       });
-      child.stderr?.on('data', (chunk: Buffer) => {
+      session.pty = pty;
+
+      pty.onData((chunk) => {
         if (session.generation !== generation) return;
-        this.appendOutput(session, chunk.toString('utf8'));
+        const dsrReplies = session.dsr.scan(chunk, session.rows, session.cols);
+        if (dsrReplies.length > 0 && !session.frontendAttached && pty.usesPty && session.running) {
+          pty.write(dsrReplies.join(''));
+        }
+        this.appendOutput(session, chunk);
       });
-      child.once('error', (error) => {
+      pty.onError((error) => {
         if (session.generation !== generation) return;
         this.appendOutput(session, `\r\n[terminal error] ${error.message}\r\n`);
         this.flushOutput(session);
@@ -508,13 +385,12 @@ export class EmbeddedTerminalManager {
         session.exitCode = 1;
         this.emitState();
       });
-      child.once('exit', (code) => {
-        if (session.generation !== generation || session.child !== child) return;
+      pty.onExit((code) => {
+        if (session.generation !== generation || session.pty !== pty) return;
         session.running = false;
         session.busy = false;
         session.exitCode = code ?? 0;
-        session.child = undefined;
-        session.resizePipe = undefined;
+        session.pty = undefined;
         this.appendOutput(session, `\r\n[process exited with code ${String(code ?? 0)}]\r\n`);
         this.flushOutput(session);
         this.emitState();
@@ -530,41 +406,14 @@ export class EmbeddedTerminalManager {
     }
   }
 
-  private killChild(session: ManagedTerminal): void {
+  private killPty(session: ManagedTerminal): void {
     session.generation += 1;
-    const child = session.child;
-    session.child = undefined;
-    session.resizePipe = undefined;
+    const pty = session.pty;
+    session.pty = undefined;
     session.running = false;
     session.busy = false;
-    if (!child) return;
-
-    if (process.platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {
-      try {
-        const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        const timer = setTimeout(() => {
-          try {
-            killer.kill();
-          } catch {
-            // ignore
-          }
-        }, 5_000);
-        timer.unref?.();
-        killer.once('exit', () => clearTimeout(timer));
-        killer.once('error', () => clearTimeout(timer));
-      } catch {
-        // fallback below
-      }
-    }
-
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
+    if (!pty) return;
+    pty.kill();
   }
 
   private clearTimers(session: ManagedTerminal): void {
@@ -624,7 +473,7 @@ export class EmbeddedTerminalManager {
   }
 
   private scheduleBusyCheck(session: ManagedTerminal): void {
-    if (process.platform !== 'linux' || !session.running || !session.child?.pid) return;
+    if (process.platform !== 'linux' || !session.running || !session.pty?.pid) return;
     if (session.busyTimer) clearTimeout(session.busyTimer);
     const generation = session.generation;
     session.busyTimer = setTimeout(() => {
@@ -635,8 +484,8 @@ export class EmbeddedTerminalManager {
   }
 
   private async refreshBusyState(session: ManagedTerminal, generation: number): Promise<void> {
-    if (this.disposed || session.generation !== generation || !session.running || !session.child?.pid) return;
-    const probe = await probeLinuxForegroundCommand(session.child.pid, session.usesPty);
+    if (this.disposed || session.generation !== generation || !session.running || !session.pty?.pid) return;
+    const probe = await probeLinuxForegroundCommand(session.pty.pid, session.pty.provider);
     if (!probe || this.disposed || session.generation !== generation || !session.running) return;
     let changed = false;
     if (session.busy !== probe.busy) {

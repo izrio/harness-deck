@@ -8,7 +8,6 @@ import type { HostSnapshot, HostToWebview, ProjectsState } from '@harness-deck/s
 import type { BackendProfile, ProgrammaticSessionRequest } from '../src/backend/types.ts';
 import { composeAgentPrompt, deleteStoredAgent, parseStoredAgentData, resolveAgentProfiles, upsertStoredAgent } from '../src/hub/AgentStore.ts';
 import { computeNextRunAt, parseStoredScheduleData, upsertScheduleRule } from '../src/hub/ScheduleEngine.ts';
-import { createKanbanTask, parseTaskBoardState, reorderKanbanTask } from '../src/hub/TaskBoardStore.ts';
 import type { UnattendedRunner, UnattendedRunRequest } from '../src/hub/UnattendedRunner.ts';
 import { WorkbenchHub, type ActiveControllerContext, type StateStore } from '../src/hub/WorkbenchHub.ts';
 
@@ -43,7 +42,7 @@ function makeBaseSnapshot(overrides: Partial<HostSnapshot> = {}): HostSnapshot {
   };
 }
 
-describe('ScheduleEngine / AgentStore / TaskBoardStore 纯函数逻辑', () => {
+describe('ScheduleEngine / AgentStore 纯函数逻辑', () => {
   it('准确计算 daily / weekly / interval / once 下一次触发时间并清理重启遗留 running 状态', () => {
     const baseNow = new Date('2026-05-04T08:30:00').getTime(); // 周一 08:30
     const dailySameDay = computeNextRunAt({ kind: 'daily', time: '09:00' }, baseNow);
@@ -131,26 +130,10 @@ describe('ScheduleEngine / AgentStore / TaskBoardStore 纯函数逻辑', () => {
     const afterDelete = resolveAgentProfiles(stored, 'zh');
     expect(afterDelete.some((a) => a.id === 'builtin-architect')).toBe(false);
   });
-
-  it('看板支持待执行队列重排与重启后 in_progress 回退 todo', () => {
-    let board = parseTaskBoardState(undefined);
-    board = createKanbanTask(board, { prompt: '任务一', projectPath: '/repo/a', backendId: 'dsh' }, 100).board;
-    board = createKanbanTask(board, { prompt: '任务二', projectPath: '/repo/a', backendId: 'dsh' }, 200).board;
-    const secondId = board.items[1]!.id;
-
-    board = reorderKanbanTask(board, secondId, 'up');
-    expect(board.items.map((i) => i.title)).toEqual(['任务二', '任务一']);
-
-    const recovered = parseTaskBoardState({
-      autoRun: true,
-      items: [{ ...board.items[0]!, status: 'in_progress' }],
-    });
-    expect(recovered.items[0]?.status).toBe('todo');
-  });
 });
 
-describe('WorkbenchHub 五大模块协同与顺序调度', () => {
-  it('定时任务无人值守运行：结果写入规则历史且生成的会话绝不进入会话列表；总览五块准确聚合', async () => {
+describe('WorkbenchHub 模块协同与智能体委派', () => {
+  it('定时任务无人值守运行：结果写入规则历史且生成的会话绝不进入会话列表；总览准确聚合，委派智能体直接发起会话', async () => {
     const store = new MemoryStore();
     const posted: HostToWebview[] = [];
     const unattendedRequests: UnattendedRunRequest[] = [];
@@ -294,64 +277,31 @@ describe('WorkbenchHub 五大模块协同与顺序调度', () => {
     expect(st1.overview.upcoming.some((u) => u.ruleId === 'rule-daily')).toBe(true);
     expect(st1.overview.unread.some((u) => u.kind === 'schedule-run')).toBe(true);
 
-    // 2. 验证任务看板按顺序连续执行（todo -> in_progress -> review，自动拉起下一条）
+    // 2. 验证从智能体预设「委派任务」直接切换项目/底层并携带组合指令发起会话
     snapshot = makeBaseSnapshot({
       session: { title: '空闲', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
     });
 
     await hub.handleMessage({
-      type: 'createTask',
+      type: 'delegateToAgent',
       payload: {
-        title: '第一步：实现接口',
-        prompt: '编写 REST 接口',
-        projectPath: '/repo/alpha',
-        backendId: 'dsh',
-        model: 'deepseek-chat',
-      },
-    });
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: '第二步：补齐文档',
-        prompt: '更新 API 文档',
+        agentId: 'builtin-builder',
+        prompt: '编写 REST 接口并补齐单测',
         projectPath: '/repo/beta',
-        backendId: 'claude',
+        runImmediately: true,
       },
     });
 
-    // 等异步微任务完成第一次任务派发
-    await new Promise((r) => setTimeout(r, 20));
     expect(startedSessions).toHaveLength(1);
-    expect(startedSessions[0]?.projectPath).toBe('/repo/alpha');
-    expect(startedSessions[0]?.backendId).toBe('dsh');
-    expect(hub.state().tasks.items.map((t) => t.status)).toEqual(['in_progress', 'todo']);
-
-    // 模拟第一个任务会话完成一轮输出
-    currentTime += 5_000;
-    assistantReplies.set('task-sess-1', 'REST 接口已实现并通过自测。');
-    hub.observeSession({
-      sessionId: 'task-sess-1',
-      title: '第一步：实现接口',
-      running: false,
-      sync: 'live',
-      interactionIds: [],
-      hasTurnOutput: true,
-    });
-
-    await new Promise((r) => setTimeout(r, 30));
-    // 第一个任务进入待验收（review），第二个任务自动切换到 /repo/beta + claude 开始执行！
-    const tasksAfterFirst = hub.state().tasks.items;
-    expect(tasksAfterFirst[0]?.status).toBe('review');
-    expect(tasksAfterFirst[0]?.summary).toContain('REST 接口已实现');
-    expect(tasksAfterFirst[1]?.status).toBe('in_progress');
-    expect(startedSessions).toHaveLength(2);
-    expect(startedSessions[1]?.projectPath).toBe('/repo/beta');
-    expect(startedSessions[1]?.backendId).toBe('claude');
+    expect(startedSessions[0]?.projectPath).toBe('/repo/beta');
+    expect(startedSessions[0]?.req.prompt).toContain('编写 REST 接口并补齐单测');
+    expect(startedSessions[0]?.req.prompt).toContain('全栈工程师');
+    expect(posted).toContainEqual({ type: 'switchWorkbenchModule', payload: { module: 'sessions' } });
 
     hub.dispose();
   });
 
-  it('多智能体并发保活时通过 liveContexts 与 backendContext 正确聚合与结算后台任务', async () => {
+  it('多智能体并发保活时通过 liveContexts 与 backendContext 正确聚合与结算后台会话', async () => {
     const store = new MemoryStore();
     const posted: HostToWebview[] = [];
     let currentTime = 1_700_000_000_000;
@@ -368,7 +318,7 @@ describe('WorkbenchHub 五大模块协同与顺序调度', () => {
       configs: {},
     };
 
-    let dshSnapshot = makeBaseSnapshot({
+    const dshSnapshot = makeBaseSnapshot({
       session: { id: 'dsh-live', title: 'DSH 执行中', running: true, hasOlder: false, loadingOlder: false, sync: 'live' },
       sessions: [{ id: 'dsh-live', title: 'DSH 执行中', updatedAt: currentTime, running: true }],
     });
@@ -405,7 +355,7 @@ describe('WorkbenchHub 五大模块协同与顺序调度', () => {
         workspacePath: '/repo/alpha',
         snapshot: claudeSnapshot,
         crossProjectSessions: [],
-        latestAssistantText: (id) => (id === 'task-sess-1' ? 'Claude 后台任务已交付' : undefined),
+        latestAssistantText: (id) => (id === 'claude-bg' ? 'Claude 后台会话已交付' : undefined),
       },
     ];
 
@@ -446,32 +396,28 @@ describe('WorkbenchHub 五大模块协同与顺序调度', () => {
     expect(st0.overview.running.some((r) => r.backendId === 'dsh' && r.id === 'run-sess:dsh:dsh-live')).toBe(true);
     expect(st0.overview.running.some((r) => r.backendId === 'claude' && r.id === 'run-sess:claude:claude-bg')).toBe(true);
 
-    // 看板派发一个使用 claude 的任务，随后切回前台聚焦 dsh
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: '后台 Claude 任务',
-        prompt: '生成测试报告',
-        projectPath: '/repo/alpha',
-        backendId: 'claude',
-        autoStart: true,
+    // 后台 claude 会话先运行再完成并携带 backendId='claude' 上报，即使此时 activeContext 是 dsh 也能准确同步未读摘要
+    currentTime += 1_000;
+    hub.observeSession(
+      {
+        sessionId: 'claude-bg',
+        title: 'Claude 后台会话',
+        running: true,
+        sync: 'live',
+        interactionIds: [],
+        hasTurnOutput: false,
       },
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    activeBackend = 'dsh';
-    dshSnapshot = makeBaseSnapshot({
-      session: { id: 'dsh-live', title: 'DSH 闲置', running: false, hasOlder: false, loadingOlder: false, sync: 'idle' },
-    });
-
-    // 后台 claude 会话结束并携带 backendId='claude' 上报，即使此时 activeContext 是 dsh 也能准确结算该任务
-    currentTime += 3_000;
+      'claude',
+    );
+    currentTime += 2_000;
     claudeSnapshot = makeBaseSnapshot({
-      session: { id: 'task-sess-1', title: '后台 Claude 任务', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+      session: { id: 'claude-bg', title: 'Claude 后台会话', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+      sessions: [{ id: 'claude-bg', title: 'Claude 后台会话', updatedAt: currentTime, running: false }],
     });
     hub.observeSession(
       {
-        sessionId: 'task-sess-1',
-        title: '后台 Claude 任务',
+        sessionId: 'claude-bg',
+        title: 'Claude 后台会话',
         running: false,
         sync: 'live',
         interactionIds: [],
@@ -479,11 +425,10 @@ describe('WorkbenchHub 五大模块协同与顺序调度', () => {
       },
       'claude',
     );
-    await new Promise((r) => setTimeout(r, 20));
 
-    const settledTask = hub.state().tasks.items[0];
-    expect(settledTask?.status).toBe('review');
-    expect(settledTask?.summary).toContain('Claude 后台任务已交付');
+    const stAfter = hub.state();
+    const claudeUnread = stAfter.overview.unread.find((u) => u.kind === 'session' && u.sessionId === 'claude-bg' && u.backendId === 'claude');
+    expect(claudeUnread?.summary).toContain('Claude 后台会话已交付');
 
     hub.dispose();
   });
@@ -863,251 +808,6 @@ describe('会话列表排序', () => {
   });
 });
 
-describe('带定时设置的看板任务调度', () => {
-  it('未到点前不会由自动顺序队列提前抢跑，到点后由 tickSchedules 自动触发并透传权限与推进下一次时间', async () => {
-    const store = new MemoryStore();
-    let nowMs = new Date('2026-05-04T08:30:00').getTime();
-    const startedReqs: ProgrammaticSessionRequest[] = [];
-    const projects: ProjectsState = {
-      currentPath: '/repo/alpha',
-      recent: [{ path: '/repo/alpha', name: 'alpha', lastOpenedAt: 100, isCurrent: true }],
-      configs: {},
-    };
-    const hub = new WorkbenchHub({
-      globalState: store,
-      runner: { run: async () => ({ status: 'succeeded', output: '' }) } as unknown as UnattendedRunner,
-      locale: () => 'zh',
-      isWorkspaceTrusted: () => true,
-      isWebviewVisible: () => true,
-      workspacePath: () => '/repo/alpha',
-      projects: () => projects,
-      profiles: () => [{ id: 'dsh', kind: 'dsh', name: 'DeepSeek' }],
-      schedulePermission: () => 'workspace-write',
-      activeContext: () => ({
-        backendId: 'dsh',
-        backendName: 'DeepSeek',
-        workspacePath: '/repo/alpha',
-        snapshot: makeBaseSnapshot(),
-        crossProjectSessions: [],
-        latestAssistantText: () => '每日巡检已完成',
-      }),
-      switchProjectAndBackend: async () => undefined,
-      startProgrammaticSession: async (req) => {
-        startedReqs.push(req);
-        return `sess-${startedReqs.length}`;
-      },
-      switchSessionInActive: async () => undefined,
-      openNewSessionInActive: async () => undefined,
-      post: () => undefined,
-      focusView: async () => undefined,
-      openPanel: () => undefined,
-      log: () => undefined,
-      now: () => nowMs,
-      enableTimer: false,
-    });
-
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: '每日巡检',
-        prompt: '运行类型检查',
-        projectPath: '/repo/alpha',
-        backendId: 'dsh',
-        permissionPreset: 'danger-full-access',
-        schedule: { kind: 'daily', time: '09:00' },
-      },
-    });
-
-    // 当前 08:30 未到 09:00，即使 autoRun=true 也不应抢跑
-    expect(startedReqs).toHaveLength(0);
-    const created = hub.state().tasks.items[0]!;
-    expect(created.status).toBe('todo');
-    expect(created.scheduledAt).toBe(new Date('2026-05-04T09:00:00').getTime());
-
-    // 推进到 09:01，tickSchedules 自动触发：原周期任务留在 todo 并推进下一次计划到次日 09:00，派生独立执行记录进入 in_progress
-    nowMs = new Date('2026-05-04T09:01:00').getTime();
-    await hub.tickSchedules();
-    await vi.waitFor(() => {
-      expect(hub.state().tasks.items.find((t) => t.sourceTaskId === created.id)?.sessionId).toBeTruthy();
-    });
-
-    expect(startedReqs).toHaveLength(1);
-    expect(startedReqs[0]?.permissionPreset).toBe('danger-full-access');
-    const itemsAfterTick = hub.state().tasks.items;
-    expect(itemsAfterTick).toHaveLength(2);
-    const templateAfterTick = itemsAfterTick.find((t) => t.id === created.id)!;
-    const spawnedRun = itemsAfterTick.find((t) => t.sourceTaskId === created.id)!;
-    expect(templateAfterTick.status).toBe('todo');
-    expect(templateAfterTick.scheduledAt).toBe(new Date('2026-05-05T09:00:00').getTime());
-    expect(templateAfterTick.lastRunAt).toBe(nowMs);
-    expect(spawnedRun.status).toBe('in_progress');
-    expect(spawnedRun.schedule).toBeUndefined();
-    expect(spawnedRun.scheduledAt).toBeUndefined();
-
-    // 验收完成并点「清空已完成」：仅清掉派生执行记录，周期定时任务仍稳留在待执行
-    await hub.handleMessage({ type: 'updateTaskStatus', payload: { id: spawnedRun.id, status: 'done' } });
-    await hub.handleMessage({ type: 'clearDoneTasks', payload: {} });
-    expect(hub.state().tasks.items).toHaveLength(1);
-    expect(hub.state().tasks.items[0]!.id).toBe(created.id);
-    expect(hub.state().tasks.items[0]!.status).toBe('todo');
-
-    // 手动点「立即执行」（未到次日 09:00）：原周期任务依然留在 todo 且保留次日 09:00 排期，另派生一条执行记录进入 in_progress
-    nowMs = new Date('2026-05-04T14:30:00').getTime();
-    await hub.handleMessage({ type: 'runTaskNow', payload: { id: created.id } });
-    await vi.waitFor(() => {
-      expect(hub.state().tasks.items.find((t) => t.sourceTaskId === created.id)?.sessionId).toBeTruthy();
-    });
-
-    expect(startedReqs).toHaveLength(2);
-    const afterManualRun = hub.state().tasks.items;
-    expect(afterManualRun).toHaveLength(2);
-    const templateAfterManual = afterManualRun.find((t) => t.id === created.id)!;
-    const manualRun = afterManualRun.find((t) => t.sourceTaskId === created.id)!;
-    expect(templateAfterManual.status).toBe('todo');
-    expect(templateAfterManual.scheduledAt).toBe(new Date('2026-05-05T09:00:00').getTime());
-    expect(manualRun.status).toBe('in_progress');
-    expect(manualRun.id).not.toBe(spawnedRun.id);
-
-    // 验证旧版已落在 done 的周期定时任务在反序列化时自动拆分为「待执行定时计划 + 已完成历史记录」
-    const migrated = parseTaskBoardState({
-      autoRun: true,
-      items: [
-        {
-          id: 'task-legacy-daily',
-          title: '定时代码审查',
-          prompt: '审查代码',
-          status: 'done',
-          projectPath: '/repo/alpha',
-          projectName: 'alpha',
-          backendId: 'dsh',
-          schedule: { kind: 'daily', time: '01:00' },
-          scheduledAt: new Date('2026-05-05T01:00:00').getTime(),
-          lastRunAt: new Date('2026-05-04T14:00:00').getTime(),
-          sessionId: 'ses-old-1',
-          summary: '审查完成',
-          createdAt: 1000,
-          completedAt: 2000,
-        },
-      ],
-    });
-    expect(migrated.items).toHaveLength(2);
-    const migratedTemplate = migrated.items.find((t) => t.id === 'task-legacy-daily')!;
-    const migratedHistory = migrated.items.find((t) => t.sourceTaskId === 'task-legacy-daily')!;
-    expect(migratedTemplate.status).toBe('todo');
-    expect(migratedTemplate.schedule).toEqual({ kind: 'daily', time: '01:00' });
-    expect(migratedTemplate.scheduledAt).toBe(new Date('2026-05-05T01:00:00').getTime());
-    expect(migratedTemplate.sessionId).toBeUndefined();
-    expect(migratedHistory.status).toBe('done');
-    expect(migratedHistory.sessionId).toBe('ses-old-1');
-    expect(migratedHistory.summary).toBe('审查完成');
-    expect(migratedHistory.schedule).toBeUndefined();
-
-    // 单次定时任务（once）仍直接流转自身，不派生多余卡片
-    await hub.handleMessage({ type: 'updateTaskStatus', payload: { id: manualRun.id, status: 'done' } });
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: '一次性发布',
-        prompt: '发布版本',
-        projectPath: '/repo/alpha',
-        backendId: 'dsh',
-        schedule: { kind: 'once', runAt: new Date('2026-05-04T16:00:00').getTime() },
-      },
-    });
-    const onceTask = hub.state().tasks.items.find((t) => t.title === '一次性发布')!;
-    const countBeforeOnce = hub.state().tasks.items.length;
-    await hub.handleMessage({ type: 'runTaskNow', payload: { id: onceTask.id } });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(hub.state().tasks.items).toHaveLength(countBeforeOnce);
-    expect(hub.state().tasks.items.find((t) => t.id === onceTask.id)?.status).toBe('in_progress');
-    expect(hub.state().tasks.items.find((t) => t.id === onceTask.id)?.scheduledAt).toBeUndefined();
-    hub.dispose();
-  });
-
-  it('开启独立 Worktree 的任务在执行时自动创建 worktree 并切入该目录启动会话', async () => {
-    const store = new MemoryStore();
-    const switchedTo: { projectPath: string; backendId?: string }[] = [];
-    const preparedCalls: { repoPath: string; branch?: string }[] = [];
-    const projects: ProjectsState = {
-      currentPath: '/repo/alpha',
-      recent: [{ path: '/repo/alpha', name: 'alpha', lastOpenedAt: 1000, isCurrent: true }],
-      configs: {},
-    };
-    let sessionStartedResolve!: () => void;
-    const sessionStarted = new Promise<void>((r) => {
-      sessionStartedResolve = r;
-    });
-    const hub = new WorkbenchHub({
-      globalState: store,
-      runner: { run: async () => ({ status: 'succeeded', output: '' }) } as unknown as UnattendedRunner,
-      locale: () => 'zh',
-      isWorkspaceTrusted: () => true,
-      isWebviewVisible: () => true,
-      workspacePath: () => '/repo/alpha',
-      projects: () => projects,
-      profiles: () => [{ id: 'dsh', kind: 'dsh', name: 'DeepSeek' }],
-      schedulePermission: () => 'workspace-write',
-      activeContext: () => ({
-        backendId: 'dsh',
-        backendName: 'DeepSeek',
-        workspacePath: '/repo/alpha',
-        snapshot: makeBaseSnapshot(),
-        crossProjectSessions: [],
-        latestAssistantText: () => '',
-      }),
-      prepareTaskWorktree: async (repoPath, branch) => {
-        preparedCalls.push({ repoPath, ...(branch ? { branch } : {}) });
-        return {
-          worktreePath: '/repo/alpha-feat-task-wt',
-          branch: branch || 'wt-auto',
-        };
-      },
-      switchProjectAndBackend: async (projectPath, backendId) => {
-        switchedTo.push({ projectPath, ...(backendId ? { backendId } : {}) });
-      },
-      startProgrammaticSession: async () => {
-        sessionStartedResolve();
-        return 'sess-wt-1';
-      },
-      switchSessionInActive: async () => undefined,
-      openNewSessionInActive: async () => undefined,
-      post: () => undefined,
-      focusView: async () => undefined,
-      openPanel: () => undefined,
-      log: () => undefined,
-      now: () => 2000,
-      enableTimer: false,
-    });
-
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: 'Worktree 任务',
-        prompt: '修复构建脚本',
-        projectPath: '/repo/alpha',
-        backendId: 'dsh',
-        useWorktree: true,
-        worktreeBranch: 'feat/task-wt',
-        autoStart: true,
-      },
-    });
-    await sessionStarted;
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(preparedCalls).toEqual([{ repoPath: '/repo/alpha', branch: 'feat/task-wt' }]);
-    expect(switchedTo).toEqual([{ projectPath: '/repo/alpha-feat-task-wt', backendId: 'dsh' }]);
-    const task = hub.state().tasks.items[0]!;
-    expect(task.status).toBe('in_progress');
-    expect(task.useWorktree).toBe(true);
-    expect(task.worktreeBranch).toBe('feat/task-wt');
-    expect(task.worktreePath).toBe('/repo/alpha-feat-task-wt');
-    expect(task.sessionId).toBe('sess-wt-1');
-    hub.dispose();
-  });
-});
-
 describe('会话过期策略（默认 7 天）', () => {
   it('默认隐藏超过 7 天未活跃的历史会话，豁免运行中/待确认/已打开会话，调大天数或设为 0 后立即恢复', async () => {
     const DAY = 86_400_000;
@@ -1188,143 +888,6 @@ describe('会话过期策略（默认 7 天）', () => {
     nowMs += 5 * DAY; // s-fresh 现在距今 8 天
     await hub.tickSchedules();
     expect(visibleIds()).not.toContain('s-fresh');
-
-    hub.dispose();
-  });
-});
-
-describe('编辑已有任务与定时计划（updateTask）', () => {
-  it('支持编辑任务内容、定时频率、关闭定时以及更新图片附件，同时拒绝修改执行中任务', async () => {
-    const store = new MemoryStore();
-    const nowMs = new Date('2026-05-04T08:00:00').getTime(); // 周一 08:00
-    const projects: ProjectsState = {
-      currentPath: '/repo/alpha',
-      recent: [
-        { path: '/repo/alpha', name: 'alpha', lastOpenedAt: nowMs, isCurrent: true },
-        { path: '/repo/beta', name: 'beta', lastOpenedAt: nowMs - 1000 },
-      ],
-      configs: {},
-    };
-    const hub = new WorkbenchHub({
-      globalState: store,
-      runner: { run: async () => ({ status: 'failed', output: '' }) } as unknown as UnattendedRunner,
-      locale: () => 'zh',
-      isWorkspaceTrusted: () => true,
-      isWebviewVisible: () => true,
-      workspacePath: () => '/repo/alpha',
-      projects: () => projects,
-      profiles: () => [
-        { id: 'dsh', kind: 'dsh', name: 'DeepSeek' },
-        { id: 'claude', kind: 'claude', name: 'Claude Code' },
-      ],
-      schedulePermission: () => 'workspace-write',
-      activeContext: () => ({
-        backendId: 'dsh',
-        backendName: 'DeepSeek',
-        workspacePath: '/repo/alpha',
-        snapshot: makeBaseSnapshot(),
-        crossProjectSessions: [],
-        latestAssistantText: () => undefined,
-      }),
-      switchProjectAndBackend: async () => undefined,
-      startProgrammaticSession: async () => undefined,
-      switchSessionInActive: async () => undefined,
-      openNewSessionInActive: async () => undefined,
-      post: () => undefined,
-      focusView: async () => undefined,
-      openPanel: () => undefined,
-      log: () => undefined,
-      now: () => nowMs,
-      enableTimer: false,
-    });
-
-    // 关闭 autoRun 方便先检验编辑逻辑
-    await hub.handleMessage({ type: 'setTaskQueueAutoRun', payload: { autoRun: false } });
-
-    // 1. 创建一个每天 09:00 的定时任务（附带 2 张图片）
-    await hub.handleMessage({
-      type: 'createTask',
-      payload: {
-        title: '每日巡检',
-        prompt: '检查构建产物',
-        images: [
-          { localId: 'img-1', mediaType: 'image/png', data: 'AAAA', name: 'a.png' },
-          { localId: 'img-2', mediaType: 'image/png', data: 'BBBB', name: 'b.png' },
-        ],
-        projectPath: '/repo/alpha',
-        backendId: 'dsh',
-        schedule: { kind: 'daily', time: '09:00' },
-      },
-    });
-    const created = hub.state().tasks.items[0]!;
-    expect(created.schedule).toEqual({ kind: 'daily', time: '09:00' });
-    expect(created.scheduledAt).toBe(new Date('2026-05-04T09:00:00').getTime());
-    expect(created.images?.map((i) => i.localId)).toEqual(['img-1', 'img-2']);
-
-    // 2. 编辑任务：修改标题、内容、定时计划改为每周三 10:30、切换项目与运行时、仅保留 img-2 并追加 img-3
-    await hub.handleMessage({
-      type: 'updateTask',
-      payload: {
-        id: created.id,
-        title: '周三深度巡检',
-        prompt: '检查构建产物与依赖漏洞',
-        keepImageLocalIds: ['img-2'],
-        images: [{ localId: 'img-3', mediaType: 'image/png', data: 'CCCC', name: 'c.png' }],
-        projectPath: '/repo/beta',
-        backendId: 'claude',
-        model: 'claude-sonnet-4-5',
-        useWorktree: true,
-        worktreeBranch: 'chore/weekly-audit',
-        schedule: { kind: 'weekly', days: [3], time: '10:30' },
-      },
-    });
-    const edited = hub.state().tasks.items[0]!;
-    expect(edited.id).toBe(created.id);
-    expect(edited.title).toBe('周三深度巡检');
-    expect(edited.prompt).toBe('检查构建产物与依赖漏洞');
-    expect(edited.projectPath).toBe('/repo/beta');
-    expect(edited.projectName).toBe('beta');
-    expect(edited.backendId).toBe('claude');
-    expect(edited.model).toBe('claude-sonnet-4-5');
-    expect(edited.useWorktree).toBe(true);
-    expect(edited.worktreeBranch).toBe('chore/weekly-audit');
-    expect(edited.schedule).toEqual({ kind: 'weekly', days: [3], time: '10:30' });
-    expect(edited.scheduledAt).toBe(new Date('2026-05-06T10:30:00').getTime());
-    expect(edited.images?.map((i) => i.localId)).toEqual(['img-2', 'img-3']);
-
-    // 3. 关闭定时计划（schedule: null）：清除 schedule 与 scheduledAt，未传图片字段时原图片保持不变
-    await hub.handleMessage({
-      type: 'updateTask',
-      payload: {
-        id: created.id,
-        title: '即时巡检',
-        prompt: '立刻检查构建产物',
-        projectPath: '/repo/beta',
-        backendId: 'claude',
-        schedule: null,
-      },
-    });
-    const unscheduled = hub.state().tasks.items[0]!;
-    expect(unscheduled.schedule).toBeUndefined();
-    expect(unscheduled.scheduledAt).toBeUndefined();
-    expect(unscheduled.images?.map((i) => i.localId)).toEqual(['img-2', 'img-3']);
-
-    // 4. 将任务置为 in_progress 后，updateTask 被忽略不篡改
-    await hub.handleMessage({ type: 'updateTaskStatus', payload: { id: created.id, status: 'in_progress' } });
-    await hub.handleMessage({
-      type: 'updateTask',
-      payload: {
-        id: created.id,
-        title: '不应生效的标题',
-        prompt: '不应生效的内容',
-        projectPath: '/repo/alpha',
-        backendId: 'dsh',
-        schedule: { kind: 'interval', minutes: 15 },
-      },
-    });
-    const runningTask = hub.state().tasks.items[0]!;
-    expect(runningTask.title).toBe('即时巡检');
-    expect(runningTask.schedule).toBeUndefined();
 
     hub.dispose();
   });

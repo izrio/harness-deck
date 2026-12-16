@@ -1,0 +1,239 @@
+import { EventEmitter } from 'node:events';
+import { request as httpRequest } from 'node:http';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CdpBridgeServer, type CdpDebuggerLike } from '../src/cdpBridgeServer.ts';
+
+class FakeDebugger extends EventEmitter implements CdpDebuggerLike {
+  attached = false;
+  attachCount = 0;
+  detachCount = 0;
+  readonly commands: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  handler: (method: string, params?: Record<string, unknown>) => Promise<unknown> = async () => ({});
+
+  attach(): void {
+    this.attached = true;
+    this.attachCount += 1;
+  }
+
+  detach(): void {
+    this.attached = false;
+    this.detachCount += 1;
+  }
+
+  isAttached(): boolean {
+    return this.attached;
+  }
+
+  async sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown> {
+    this.commands.push({ method, ...(commandParams ? { params: commandParams } : {}) });
+    return this.handler(method, commandParams);
+  }
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
+});
+
+describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)', () => {
+  it('拒绝非法令牌路径升级，并通过合法令牌端到端转发 CDP 命令、大负载与事件', async () => {
+    const dbg = new FakeDebugger();
+    const bigData = 'A'.repeat(120_000);
+    dbg.handler = async (method, params) => {
+      if (method === 'Page.captureScreenshot') {
+        return { data: bigData };
+      }
+      if (method === 'Runtime.evaluate') {
+        if (params?.expression === 'throw') throw new Error('boom');
+        return { result: { value: 'ok' } };
+      }
+      return { echo: method };
+    };
+
+    const bridge = new CdpBridgeServer(dbg);
+    cleanups.push(() => bridge.close());
+
+    const wsUrl = await bridge.start();
+    expect(wsUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/cdp\/[a-f0-9]{48}$/u);
+    expect(dbg.isAttached()).toBe(true);
+
+    // 1. 非法路径必须返回 403 拒绝握手
+    const parsedUrl = new URL(wsUrl);
+    const forbiddenStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port: Number(parsedUrl.port),
+        path: '/cdp/wrong-token',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          'Sec-WebSocket-Version': '13',
+        },
+      });
+      req.on('response', (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(forbiddenStatus).toBe(403);
+
+    // 2. 使用 Node 原生 WebSocket 通过合法令牌直连，验证双向 CDP JSON-RPC 与大帧收发
+    const ws = new WebSocket(wsUrl);
+    cleanups.push(() => {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+    });
+
+    const received: Record<string, unknown>[] = [];
+    const waiters: Array<() => void> = [];
+    const waitForMessage = (predicate: (msg: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        const existing = received.find(predicate);
+        if (existing) return resolve(existing);
+        const check = () => {
+          const hit = received.find(predicate);
+          if (hit) resolve(hit);
+        };
+        waiters.push(check);
+      });
+
+    ws.addEventListener('message', (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+      for (const fn of [...waiters]) fn();
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener('open', () => resolve(), { once: true });
+      ws.addEventListener('error', (err) => reject(err), { once: true });
+    });
+
+    // 普通命令
+    ws.send(JSON.stringify({ id: 1, method: 'Page.enable' }));
+    const r1 = await waitForMessage((m) => m.id === 1);
+    expect(r1).toEqual({ id: 1, result: { echo: 'Page.enable' } });
+
+    // 超过 64KB 的大负载（验证 64-bit WebSocket 帧长度编码）
+    ws.send(JSON.stringify({ id: 2, method: 'Page.captureScreenshot', params: { format: 'png' } }));
+    const r2 = await waitForMessage((m) => m.id === 2);
+    expect((r2.result as { data: string }).data).toBe(bigData);
+
+    // 异常命令返回标准 JSON-RPC error
+    ws.send(JSON.stringify({ id: 3, method: 'Runtime.evaluate', params: { expression: 'throw' } }));
+    const r3 = await waitForMessage((m) => m.id === 3);
+    expect(r3).toMatchObject({ id: 3, error: { message: 'boom' } });
+
+    // Debugger 异步事件广播给已连接客户端
+    dbg.emit('message', {}, 'Page.loadEventFired', { timestamp: 42 });
+    const evt = await waitForMessage((m) => m.method === 'Page.loadEventFired');
+    expect(evt).toEqual({ method: 'Page.loadEventFired', params: { timestamp: 42 } });
+
+    // 关闭桥接后自动 detach debugger
+    await bridge.close();
+    expect(dbg.isAttached()).toBe(false);
+    expect(dbg.detachCount).toBe(1);
+  });
+
+  it('NativeBrowserController 正确创建、定位、显隐、截静态图并销毁 Electron WebContentsView', async () => {
+    const mockDebugger = new FakeDebugger();
+    const viewInstances: Array<{
+      bounds: { x: number; y: number; width: number; height: number };
+      visible: boolean;
+      zoomFactor: number;
+      destroyed: boolean;
+    }> = [];
+
+    const childViews: unknown[] = [];
+    const fakeWindow = {
+      isDestroyed: () => false,
+      contentView: {
+        addChildView: (v: unknown) => childViews.push(v),
+        removeChildView: (v: unknown) => {
+          const idx = childViews.indexOf(v);
+          if (idx >= 0) childViews.splice(idx, 1);
+        },
+      },
+    };
+
+    vi.doMock('electron', () => ({
+      WebContentsView: class MockWebContentsView {
+        bounds = { x: 0, y: 0, width: 0, height: 0 };
+        visible = false;
+        zoomFactor = 1;
+        destroyed = false;
+        webContents = {
+          debugger: mockDebugger,
+          isDestroyed: () => this.destroyed,
+          close: () => {
+            this.destroyed = true;
+          },
+          setZoomFactor: (f: number) => {
+            this.zoomFactor = f;
+          },
+          getZoomFactor: () => this.zoomFactor,
+          capturePage: async () => ({
+            isEmpty: () => false,
+            toDataURL: () => 'data:image/png;base64,c3RpbGw=',
+          }),
+          setWindowOpenHandler: () => undefined,
+          loadURL: async () => undefined,
+          on: () => undefined,
+        };
+        constructor() {
+          viewInstances.push(this);
+        }
+        setBounds(b: { x: number; y: number; width: number; height: number }) {
+          this.bounds = b;
+        }
+        setVisible(v: boolean) {
+          this.visible = v;
+        }
+        setBackgroundColor() {
+          // noop
+        }
+      },
+    }));
+
+    const { NativeBrowserController, sanitizeNativeBrowserBounds } = await import('../src/nativeBrowser.ts');
+    cleanups.push(() => vi.doUnmock('electron'));
+
+    expect(sanitizeNativeBrowserBounds({ x: -5, y: 12.6, width: 640.4, height: 480.8, zoomFactor: 0.75 })).toEqual({
+      x: 0,
+      y: 13,
+      width: 640,
+      height: 481,
+      zoomFactor: 0.75,
+    });
+
+    const ctrl = new NativeBrowserController(() => fakeWindow as never);
+    cleanups.push(() => ctrl.destroy());
+
+    const ensured = await ctrl.ensure({ x: 300, y: 60, width: 700, height: 500, zoomFactor: 1 });
+    expect(ensured.active).toBe(true);
+    expect(ensured.visible).toBe(true);
+    expect(ensured.cdpUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/cdp\//u);
+    expect(childViews).toHaveLength(1);
+    expect(viewInstances[0]?.bounds).toEqual({ x: 300, y: 60, width: 700, height: 500 });
+
+    ctrl.setBounds({ x: 320, y: 80, width: 640, height: 400, zoomFactor: 0.5 });
+    expect(viewInstances[0]?.bounds).toEqual({ x: 320, y: 80, width: 640, height: 400 });
+    expect(viewInstances[0]?.zoomFactor).toBe(0.5);
+
+    const still = await ctrl.captureStill();
+    expect(still).toBe('data:image/png;base64,c3RpbGw=');
+
+    ctrl.setVisible(false);
+    expect(viewInstances[0]?.visible).toBe(false);
+    expect(ctrl.getState().visible).toBe(false);
+
+    await ctrl.destroy();
+    expect(ctrl.getState()).toEqual({ active: false, visible: false });
+    expect(childViews).toHaveLength(0);
+    expect(viewInstances[0]?.destroyed).toBe(true);
+  });
+});

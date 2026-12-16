@@ -3,6 +3,7 @@
  * 点击 skills.sh 技能卡片后按需拉取完整 SKILL.md 文档、安装命令与仓库链接，支持直接一键安装。
  */
 import { useState } from 'react';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import type { SkillMarketDetail } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import {
@@ -23,12 +24,12 @@ import {
   ExternalLinkIcon,
   GitBranchIcon,
   GlobeIcon,
-  PuzzleIcon,
   ShieldCheckIcon,
   SpinnerIcon,
   TerminalIcon,
 } from '../icons.tsx';
 import { Markdown } from '../Markdown.tsx';
+import { MarketItemTile } from '../workbench/marketplace/MarketItemTile.tsx';
 
 function formatInstallCount(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/u, '')}M`;
@@ -54,7 +55,8 @@ export function SkillMarketDetailDialog({
 
   const handleCopyCommand = () => {
     if (!detail) return;
-    void navigator.clipboard?.writeText(detail.installCommand).then(() => {
+    void copyTextToClipboard(detail.installCommand).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     });
@@ -70,7 +72,14 @@ export function SkillMarketDetailDialog({
         >
           <DialogHeader className="shrink-0 border-b border-line/60 px-5 py-4">
             <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 text-heading">
-              <PuzzleIcon className="size-4 shrink-0 text-accent-ink" />
+              <MarketItemTile
+                kind="skill"
+                id={detail.id}
+                name={detail.name}
+                repo={detail.repo}
+                description={detail.description}
+                size="sm"
+              />
               <span className="font-mono">/{detail.name}</span>
               {detail.isOfficial ? (
                 <ValuePill tone="accent" className="gap-1 px-1.5 py-0.5 text-micro">

@@ -5,6 +5,7 @@
  * 2. 授权配对与已绑定用户：生成一次性 6 位 `/pair <码>` 配对指令并管理已授权的 IM 用户
  */
 import { useEffect, useState } from 'react';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import type {
   ImBotChannelView,
   ImBotFeishuDomain,
@@ -98,14 +99,11 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
   const hasEnabledChannel = IM_BOT_PLATFORMS.some((p) => state.channels[p].enabled);
 
   const copyPairCommand = async (code: string) => {
-    try {
-      await navigator.clipboard.writeText(`/pair ${code}`);
-      setCopiedPair(true);
-      showToast('info', t('remote.imBot.pairingCopied'));
-      setTimeout(() => setCopiedPair(false), 1800);
-    } catch {
-      // ignore clipboard restrictions
-    }
+    const ok = await copyTextToClipboard(`/pair ${code}`);
+    if (!ok) return;
+    setCopiedPair(true);
+    showToast('info', t('remote.imBot.pairingCopied'));
+    setTimeout(() => setCopiedPair(false), 1800);
   };
 
   return (

@@ -45,6 +45,7 @@ import { Composer } from './components/Composer.tsx';
 import { Header } from './components/Header.tsx';
 import { MarkdownPreviewModal } from './components/MarkdownPreviewModal.tsx';
 import { MobilePairingGate } from './components/MobilePairingGate.tsx';
+import { MobileSelectionBar } from './components/MobileSelectionBar.tsx';
 import { RuntimeBanner } from './components/RuntimeBanner.tsx';
 import { RuntimeSetupView } from './components/RuntimeSetupView.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
@@ -53,10 +54,11 @@ import { SplitPaneWorkspace } from './components/SplitPaneWorkspace.tsx';
 import { Thread } from './components/Thread.tsx';
 import { Toasts } from './components/Toasts.tsx';
 import { AgentsView } from './components/workbench/AgentsView.tsx';
+import { ArtifactsView } from './components/workbench/ArtifactsView.tsx';
+import { MarketplaceView } from './components/workbench/MarketplaceView.tsx';
 import { OverviewView } from './components/workbench/OverviewView.tsx';
 import { SchedulesView } from './components/workbench/SchedulesView.tsx';
 import { SessionsView } from './components/workbench/SessionsView.tsx';
-import { TasksView } from './components/workbench/TasksView.tsx';
 import { WorkbenchRightPanel } from './components/workbench/WorkbenchRightPanel.tsx';
 import { WorkbenchSidebar } from './components/workbench/WorkbenchSidebar.tsx';
 import {
@@ -77,7 +79,6 @@ import { useT } from './i18n.ts';
 
 export function App() {
   useEffect(() => startHostBridge((msg) => applyHostMessage(msg)), []);
-  useEffect(() => installEmptyAreaContextMenuGuard(), []);
 
   const transport = useTransportState();
   const ready = useView((s) => s.ready);
@@ -102,6 +103,12 @@ export function App() {
   const deepLinkedRef = useRef(false);
   const isMobileRemote = clientSurface === 'mobile-web';
 
+  // 仅桌面 IDE 端抑制空白区右键菜单；移动端 Web 保留系统原生选字复制长按菜单
+  useEffect(() => {
+    if (isMobileRemote) return;
+    return installEmptyAreaContextMenuGuard();
+  }, [isMobileRemote]);
+
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     try {
       return loadState().sessionsSidebarOpen ?? true;
@@ -117,8 +124,12 @@ export function App() {
   const rightPanelTab = useView((s) => s.rightPanelTab);
 
   // 全局快捷键：Cmd/Ctrl+K 打开命令面板，Ctrl/Cmd+J 快速切换右侧栏终端
+  // 焦点位于内置终端（.xterm）时，放行 Ctrl+K（行尾删除）与 Ctrl+J（换行）给 shell，仅保留 macOS Cmd 快捷键
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const targetEl = event.target instanceof Element ? event.target : null;
+      const inXterm = Boolean(targetEl?.closest('.xterm'));
+      if (inXterm && event.ctrlKey && !event.metaKey) return;
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setCommandPaletteOpen((open) => !open);
@@ -273,6 +284,7 @@ export function App() {
 
   return (
     <div className="app" style={{ paddingBottom: 'var(--hd-keyboard-inset, 0px)' }}>
+      <MobileSelectionBar />
       <Header
         sidebarOpen={sidebarOpen}
         onToggleSidebar={toggleSidebar}
@@ -323,6 +335,16 @@ export function App() {
               <OverviewView />
             </div>
           ) : null}
+          {!settingsOpen && !viewerOpen && activeModule === 'artifacts' ? (
+            <div
+              id="workbench-panel-artifacts"
+              role="tabpanel"
+              aria-labelledby="workbench-tab-artifacts"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <ArtifactsView />
+            </div>
+          ) : null}
           {!settingsOpen && !viewerOpen && activeModule === 'schedules' ? (
             <div
               id="workbench-panel-schedules"
@@ -333,6 +355,16 @@ export function App() {
               <SchedulesView />
             </div>
           ) : null}
+          {!settingsOpen && !viewerOpen && activeModule === 'marketplace' ? (
+            <div
+              id="workbench-panel-marketplace"
+              role="tabpanel"
+              aria-labelledby="workbench-tab-marketplace"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <MarketplaceView />
+            </div>
+          ) : null}
           {!settingsOpen && !viewerOpen && activeModule === 'agents' ? (
             <div
               id="workbench-panel-agents"
@@ -341,16 +373,6 @@ export function App() {
               className="flex min-h-0 flex-1 flex-col overflow-hidden"
             >
               <AgentsView />
-            </div>
-          ) : null}
-          {!settingsOpen && !viewerOpen && activeModule === 'tasks' ? (
-            <div
-              id="workbench-panel-tasks"
-              role="tabpanel"
-              aria-labelledby="workbench-tab-tasks"
-              className="flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
-              <TasksView />
             </div>
           ) : null}
           <SessionsView hidden={hideChat}>

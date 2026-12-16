@@ -4,7 +4,7 @@
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
-import { AcpController, type AcpInitialize, type AuthMethod, type PreferredModel, type StoredSession } from '../acp/AcpController.ts';
+import { AcpController, type AcpInitialize, type AuthMethod, type PreferredModel } from '../acp/AcpController.ts';
 import { AcpConnection, AcpTimeoutError } from '../acp/connection.ts';
 import {
   detectAcpSkillMode,
@@ -13,6 +13,7 @@ import {
   type PreparedBackendLaunch,
 } from '../extensions/mcpService.ts';
 import { skillsForBackend } from '../extensions/skillService.ts';
+import { t } from '../i18n.ts';
 import { prepareAcpProviderRuntime } from '../providers/ProviderRuntime.ts';
 import {
   BrowserBridge,
@@ -23,38 +24,60 @@ import {
   resolveBrowserUrl,
   shouldEnableBrowserBridgeAsync,
 } from '../runtime/browserBridge.ts';
-import { extraSearchDirsForCommand, locateExecutable, verifyExecutableFile } from '../runtime/locate.ts';
-import { t } from '../i18n.ts';
+import { extraSearchDirsForCommand, locateExecutable } from '../runtime/locate.ts';
 import { commandSpecForProfile } from './envCache.ts';
 import type { BackendHost } from './host.ts';
+import {
+  createBackendStateBindings,
+  createBackendTraceLogger,
+  createCleanupTracker,
+  formatExitDetail,
+  prepareBackendExtensions,
+  resolveCachedBackendExecutable,
+} from './launcherHelpers.ts';
 import type { BackendProfile, RunningBackend } from './types.ts';
 
 /** 协议版本：ACP v1。 */
 const PROTOCOL_VERSION = 1;
-/** 排查日志里每条消息最多保留的字符数。 */
-const TRACE_LIMIT = 4_000;
-/** 握手最多等多久：设置里的命令不是 ACP 代理（不回复 initialize）时，不能一直停在「启动中」。 */
+/** 启动握手最多等多久：设置里的命令不是 ACP 代理（不回复 initialize）时，不能一直停在「启动中」。 */
 const INITIALIZE_TIMEOUT_MS = 30_000;
+const PROCESS_PER_SESSION_FLAG = '--process-per-session';
+const UNKNOWN_PROCESS_PER_SESSION_RE =
+  /(?:flag provided but not defined|unknown flag|unrecognized option|unexpected argument)[^.\n]*process[-_]per[-_]session|process[-_]per[-_]session[^.\n]*(?:unknown|not defined|unexpected)/iu;
+
+function mergeAcpAccountArgs(base: readonly string[], accountArgs: readonly string[]): string[] {
+  const next = [...base];
+  for (let i = 0; i < accountArgs.length; i += 1) {
+    const arg = accountArgs[i]!;
+    if (arg.startsWith('--') && arg !== PROCESS_PER_SESSION_FLAG) {
+      const flagPrefix = `${arg}=`;
+      const alreadySet = base.some((existing) => existing === arg || existing.startsWith(flagPrefix));
+      const hasValue = i + 1 < accountArgs.length && !accountArgs[i + 1]!.startsWith('-');
+      if (alreadySet) {
+        if (hasValue) i += 1;
+        continue;
+      }
+      next.push(arg);
+      if (hasValue) {
+        next.push(accountArgs[i + 1]!);
+        i += 1;
+      }
+    } else if (!base.includes(arg)) {
+      next.push(arg);
+    }
+  }
+  return next;
+}
 
 export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' }>, host: BackendHost): RunningBackend {
-  const state = host.workspaceState;
-  const key = (name: string) => host.stateKey(`acp.${profile.id}.${name}`);
+  const modelKey = `harnessDeck.acp.${profile.id}.model`;
   let status: RuntimeStatus = { kind: 'idle' };
   let connection: AcpConnection | undefined;
   let browserBridge: BrowserBridge | undefined;
   let generation = 0;
+  let disableProcessPerSession = false;
   let latestPrepared: PreparedBackendLaunch | undefined;
-  const pendingCleanups = new Set<() => Promise<void>>();
-  const trackCleanup = (cleanup?: () => Promise<void>): (() => Promise<void>) | undefined => {
-    if (!cleanup) return undefined;
-    pendingCleanups.add(cleanup);
-    return cleanup;
-  };
-  const releaseCleanup = async (cleanup?: () => Promise<void>): Promise<void> => {
-    if (!cleanup) return;
-    pendingCleanups.delete(cleanup);
-    await cleanup().catch(() => undefined);
-  };
+  const cleanups = createCleanupTracker();
   const opener = createAcpBrowserOpener(profile.name, host);
   const fallbackSkillMode: AcpSkillInjectionMode = (() => {
     const kind = detectAcpSkillMode(profile);
@@ -64,42 +87,25 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
   const common = host.controllerOptions();
   const controller = new AcpController({
     ...common,
+    ...createBackendStateBindings<PreferredModel>(host, {
+      profileId: profile.id,
+      workspacePrefix: `acp.${profile.id}`,
+      // 模型选择按用户记（不分工作区）：换个项目打开，新对话也是上次选的模型；已有会话各自独立持久化
+      modelKey,
+      includePermissions: true,
+      permissionKey: `harnessDeck.acp.${profile.id}.permission`,
+      ...(profile.signInHint ? { signInHint: profile.signInHint } : {}),
+    }),
     workspacePath: host.workspacePath(),
     backendId: profile.id,
     backendName: profile.name,
     restartRuntime: () => void restart(),
-    loadActiveSessionId: () => state.get<string>(key('activeSessionId')),
-    saveActiveSessionId: (sessionId) => void state.update(key('activeSessionId'), sessionId),
-    loadSessions: () => state.get<StoredSession[]>(key('sessions')),
-    saveSessions: (sessions) => void state.update(key('sessions'), [...sessions]),
-    // 模型选择按用户记（不分工作区）：换个项目打开，新对话也是上次选的模型；已有会话各自独立持久化
-    loadPreferredModel: () => host.globalState.get<PreferredModel>(`harnessDeck.acp.${profile.id}.model`),
-    savePreferredModel: (preferred) => void host.globalState.update(`harnessDeck.acp.${profile.id}.model`, preferred),
-    loadSessionModels: () => host.globalState.get<Record<string, PreferredModel>>(`harnessDeck.sessionModels.${profile.id}`),
-    saveSessionModels: (models) => void host.globalState.update(`harnessDeck.sessionModels.${profile.id}`, models),
-    loadPreferredPermission: () => host.globalState.get<string>(`harnessDeck.acp.${profile.id}.permission`),
-    savePreferredPermission: (mode) => void host.globalState.update(`harnessDeck.acp.${profile.id}.permission`, mode),
-    loadSessionPermissions: () => host.globalState.get<Record<string, string>>(`harnessDeck.sessionPermissions.${profile.id}`),
-    saveSessionPermissions: (modes) => void host.globalState.update(`harnessDeck.sessionPermissions.${profile.id}`, modes),
-    loadOpenTabs: () => state.get<string[]>(key('openTabs')),
-    saveOpenTabs: (ids) => void state.update(key('openTabs'), [...ids]),
     authenticate: (methods, run) =>
       signIn(profile.name, methods, run, host, {
         onStart: () => opener.beginSignIn(),
         onEnd: () => opener.endSignIn(),
       }),
     singleSession: profile.singleSession === true,
-    ...(profile.signInHint ? { signInHint: profile.signInHint } : {}),
-    boundProvider: () => host.boundProvider?.(profile.id),
-    ...(host.onProviderModelSelected
-      ? {
-          onProviderModelSelected: (providerId: string, model: string, sessionId?: string) =>
-            host.onProviderModelSelected?.(providerId, model, {
-              backendId: profile.id,
-              ...(sessionId ? { sessionId } : {}),
-            }),
-        }
-      : {}),
     mcpServers: () =>
       mcpServersForBackend(
         common.runtimeMcpServers?.() ?? common.extensions?.().mcp.servers ?? latestPrepared?.mcpServers ?? [],
@@ -117,6 +123,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     controller.setRuntimeStatus(next);
     host.onStatus(next);
   };
+  const trace = createBackendTraceLogger(host);
 
   const start = async (): Promise<void> => {
     if (!host.isWorkspaceTrusted()) {
@@ -127,37 +134,28 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     const current = ++generation;
     const env = host.processEnv(profile.env);
     const cmdSpec = commandSpecForProfile(profile);
-    const cached = host.getCachedExecutable?.(profile.id, cmdSpec);
-    let verifiedStat = cached ? await verifyExecutableFile(cached.command, process.platform) : undefined;
-    if (current !== generation) return;
 
-    let executablePath = verifiedStat?.command;
-    if (!executablePath) {
-      if (cached) host.setCachedExecutable?.(profile.id, cmdSpec, undefined);
-      setStatus({ kind: 'locating' });
-      const located = await locateExecutable(profile.command, {
-        env,
-        platform: process.platform,
-        extraDirs: extraSearchDirsForCommand(profile.command, env, process.platform),
-      });
-      if (current !== generation) return;
-      if (located.kind === 'notFound') {
-        host.log(`找不到 ${profile.name} 的命令 ${profile.command}`);
-        host.setCachedExecutable?.(profile.id, cmdSpec, undefined);
-        setStatus({ kind: 'notInstalled', detail: profile.installHint ?? t('acp.notFound', profile.command) });
-        return;
-      }
-      executablePath = located.command;
-      verifiedStat = await verifyExecutableFile(executablePath, process.platform);
-      if (current !== generation) return;
-      host.setCachedExecutable?.(profile.id, cmdSpec, {
-        command: executablePath,
-        ...(verifiedStat ? { mtimeMs: verifiedStat.mtimeMs, size: verifiedStat.size } : {}),
-      });
-    } else {
-      host.log(`使用缓存的 ${profile.name} 命令路径：${executablePath}`);
-    }
+    const resolved = await resolveCachedBackendExecutable({
+      host,
+      profileId: profile.id,
+      cmdSpec,
+      env,
+      isCurrent: () => current === generation,
+      setStatus,
+      locate: () =>
+        locateExecutable(profile.command, {
+          env,
+          platform: process.platform,
+          extraDirs: extraSearchDirsForCommand(profile.command, env, process.platform),
+        }),
+      notFoundLog: () => `找不到 ${profile.name} 的命令 ${profile.command}`,
+      notFoundDetail: () => profile.installHint ?? t('acp.notFound', profile.command),
+      probeVersion: false,
+      onCacheHit: (cmd) => host.log(`使用缓存的 ${profile.name} 命令路径：${cmd}`),
+    });
+    if (!resolved) return;
 
+    const { command: executablePath, verifiedStat } = resolved;
     setStatus({ kind: 'starting' });
     let launchArgs: readonly string[] = profile.args;
     let launchEnv: Record<string, string | undefined> = env;
@@ -181,7 +179,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
         if (adapted) {
           launchArgs = adapted.args;
           launchEnv = adapted.env;
-          const savedPref = host.globalState.get<PreferredModel>(`harnessDeck.acp.${profile.id}.model`);
+          const savedPref = host.globalState.get<PreferredModel>(modelKey);
           const chosen = savedPref?.model ?? boundProvider.defaultModel ?? boundProvider.models[0]?.id;
           if (chosen) host.onProviderModelSelected?.(boundProvider.id, chosen, { backendId: profile.id });
         }
@@ -192,28 +190,32 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       try {
         const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv);
         if (current !== generation) return;
-        if (accountPatch) launchEnv = accountPatch.env;
+        if (accountPatch) {
+          launchEnv = accountPatch.env;
+          if (accountPatch.extraArgs?.length) {
+            launchArgs = mergeAcpAccountArgs(launchArgs, accountPatch.extraArgs);
+          }
+        }
       } catch (error) {
         host.log(`准备 ${profile.name} 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    if (disableProcessPerSession) {
+      launchArgs = launchArgs.filter((arg) => arg !== PROCESS_PER_SESSION_FLAG);
+    }
 
-    let launchCleanup: (() => Promise<void>) | undefined;
-    if (host.prepareBackendLaunch) {
-      try {
-        latestPrepared = await host.prepareBackendLaunch(profile);
-        launchCleanup = trackCleanup(latestPrepared.cleanup);
-        if (current !== generation) {
-          await releaseCleanup(launchCleanup);
-          return;
-        }
-        if (latestPrepared.extraArgs.length > 0) {
-          launchArgs = [...launchArgs, ...latestPrepared.extraArgs];
-        }
-      } catch (error) {
-        host.log(`准备 ${profile.name} 的 Skills/MCP 挂载失败：${error instanceof Error ? error.message : String(error)}`);
+    const ext = await prepareBackendExtensions(host, profile, `${profile.name} 的 Skills/MCP 挂载`, {
+      tracker: cleanups,
+      isCurrent: () => current === generation,
+    });
+    if (ext.cancelled) return;
+    if (ext.prepared) {
+      latestPrepared = ext.prepared;
+      if (ext.prepared.extraArgs.length > 0) {
+        launchArgs = [...launchArgs, ...ext.prepared.extraArgs];
       }
     }
+    const launchCleanup = ext.cleanup;
 
     if (await shouldEnableBrowserBridgeAsync(launchEnv, process.platform)) {
       if (current !== generation) return;
@@ -240,6 +242,19 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       }
     }
 
+    const hasProcessPerSession = launchArgs.includes(PROCESS_PER_SESSION_FLAG);
+    let handshaking = true;
+    let retryingWithoutProcessPerSession = false;
+    const maybeRetryWithoutProcessPerSession = (detail: string): boolean => {
+      if (!handshaking || !hasProcessPerSession || disableProcessPerSession || !UNKNOWN_PROCESS_PER_SESSION_RE.test(detail)) {
+        return false;
+      }
+      disableProcessPerSession = true;
+      retryingWithoutProcessPerSession = true;
+      host.log(`${profile.name} CLI 不支持 ${PROCESS_PER_SESSION_FLAG}，自动回退为标准 ACP 启动模式`);
+      return true;
+    };
+
     const conn = new AcpConnection({
       command: executablePath,
       args: launchArgs,
@@ -253,37 +268,40 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       onRawStdout: (line) => {
         opener.observeOutput(line);
       },
-      // 排查用：设置 harnessDeck.backendTrace 打开后，收发的 ACP 消息原文写到运行日志
-      trace: (direction, line) => {
-        if (!host.settings.get<boolean>('backendTrace', false)) return;
-        host.runtimeLog(`${direction === 'in' ? '←' : '→'} ${line.length > TRACE_LIMIT ? `${line.slice(0, TRACE_LIMIT)}…(${line.length})` : line}`, 'stdout');
-      },
+      trace,
       onNotification: (method, params) => {
         if (method === 'session/update') controller.onSessionUpdate(params);
         else opener.observeNotification(method, params);
       },
       onRequest: (method, params) => controller.onAgentRequest(method, params),
       onExit: (code, signal, stderr) => {
-        void releaseCleanup(launchCleanup);
+        void cleanups.release(launchCleanup);
         if (current !== generation) return;
+        if (maybeRetryWithoutProcessPerSession(stderr)) {
+          connection = undefined;
+          controller.setLink(undefined);
+          void start();
+          return;
+        }
         host.log(`${profile.name} 退出（${signal ?? code}）`);
         connection = undefined;
         controller.setLink(undefined);
-        setStatus({ kind: 'failed', message: t('acp.exited', profile.name, stderr.split('\n').slice(-5).join('\n') || String(signal ?? code)) });
+        setStatus({ kind: 'failed', message: t('acp.exited', profile.name, formatExitDetail(stderr, code, signal)) });
       },
     });
     connection = conn;
     try {
       await conn.start();
-      host.log(`已启动 ${profile.name}：${executablePath} ${profile.args.join(' ')}`);
+      host.log(`已启动 ${profile.name}：${executablePath} ${launchArgs.join(' ')}`);
       const init = await conn.request<AcpInitialize>('initialize', {
         protocolVersion: PROTOCOL_VERSION,
         // 文件和终端由代理自己处理（不通过编辑器）
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: 'harness-deck', title: 'Halo', version: host.extensionVersion },
       }, INITIALIZE_TIMEOUT_MS);
+      handshaking = false;
       if (current !== generation) {
-        await releaseCleanup(launchCleanup);
+        await cleanups.release(launchCleanup);
         return;
       }
       const agent = init.agentInfo;
@@ -298,9 +316,18 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       setStatus({ kind: 'connected', version: agent?.version ?? '', newerThanTested: false });
       controller.setLink(conn, init);
     } catch (error) {
-      await releaseCleanup(launchCleanup);
+      handshaking = false;
+      await cleanups.release(launchCleanup);
       if (current !== generation) return;
       const message = error instanceof AcpTimeoutError ? t('acp.initTimeout', profile.command, INITIALIZE_TIMEOUT_MS / 1000) : error instanceof Error ? error.message : String(error);
+      if (retryingWithoutProcessPerSession || maybeRetryWithoutProcessPerSession(message)) {
+        connection = undefined;
+        await conn.dispose();
+        if (!retryingWithoutProcessPerSession) {
+          void start();
+        }
+        return;
+      }
       host.log(`启动 ${profile.name} 失败：${message}`);
       connection = undefined;
       await conn.dispose();
@@ -314,7 +341,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     connection = undefined;
     controller.setLink(undefined);
     await conn?.dispose();
-    await Promise.all([...pendingCleanups].map((cleanup) => releaseCleanup(cleanup)));
+    await cleanups.releaseAll();
   };
 
   const restart = async (): Promise<void> => {

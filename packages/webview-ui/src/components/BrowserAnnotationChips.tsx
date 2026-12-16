@@ -8,6 +8,7 @@ import type { BrowserElementAnnotation } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useT } from '../i18n.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import {
   browserAnnotationHost,
   browserAnnotationKey,
@@ -45,13 +46,11 @@ function BrowserAnnotationPreview({
   ].filter(Boolean);
 
   const copySelector = () => {
-    void navigator.clipboard
-      ?.writeText(annotation.selector)
-      .then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1_200);
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(annotation.selector).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1_200);
+    });
   };
 
   return (

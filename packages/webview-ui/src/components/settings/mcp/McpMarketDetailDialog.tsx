@@ -4,6 +4,7 @@
  * 支持查看源码 / 在 mcpmarket.com 打开、复制启动命令并一键安装或打开配置弹窗。
  */
 import { useState } from 'react';
+import { copyTextToClipboard } from '../../../lib/clipboard.ts';
 import type { McpMarketDetail } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import {
@@ -24,12 +25,12 @@ import {
   ExternalLinkIcon,
   GitBranchIcon,
   GlobeIcon,
-  ServerIcon,
   SlidersIcon,
   SpinnerIcon,
   TerminalIcon,
 } from '../../icons.tsx';
 import { Markdown } from '../../Markdown.tsx';
+import { MarketItemTile } from '../../workbench/marketplace/MarketItemTile.tsx';
 
 function formatStars(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/u, '')}M`;
@@ -53,7 +54,8 @@ export function McpMarketDetailDialog({
 
   const handleCopyCommand = () => {
     if (!detail?.installCommand) return;
-    void navigator.clipboard?.writeText(detail.installCommand).then(() => {
+    void copyTextToClipboard(detail.installCommand).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     });
@@ -69,7 +71,15 @@ export function McpMarketDetailDialog({
         >
           <DialogHeader className="shrink-0 border-b border-line/60 px-5 py-4">
             <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 text-heading">
-              <ServerIcon className="size-4 shrink-0 text-accent-ink" />
+              <MarketItemTile
+                kind="mcp"
+                id={detail.id}
+                name={detail.name}
+                {...(detail.brand ? { brand: detail.brand } : {})}
+                {...(detail.url ? { url: detail.url } : {})}
+                description={detail.description}
+                size="sm"
+              />
               <span className="font-mono">{detail.name}</span>
               <ValuePill
                 tone={detail.transport === 'stdio' ? 'neutral' : 'accent'}
@@ -93,17 +103,19 @@ export function McpMarketDetailDialog({
             </DialogDescription>
 
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                data-testid="mcp-detail-open-market"
-                onClick={() => postToHost({ type: 'openExternal', payload: { url: detail.marketUrl } })}
-              >
-                <GlobeIcon className="size-3" />
-                <span>{t('settings.mcp.market.detail.openMarket')}</span>
-                <ExternalLinkIcon className="size-3 text-ink-3" />
-              </Button>
+              {detail.slug || detail.marketUrl.startsWith('https://mcpmarket.com/') ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  data-testid="mcp-detail-open-market"
+                  onClick={() => postToHost({ type: 'openExternal', payload: { url: detail.marketUrl } })}
+                >
+                  <GlobeIcon className="size-3" />
+                  <span>{t('settings.mcp.market.detail.openMarket')}</span>
+                  <ExternalLinkIcon className="size-3 text-ink-3" />
+                </Button>
+              ) : null}
               {detail.repositoryUrl ? (
                 <Button
                   type="button"

@@ -6,6 +6,7 @@ import { describe, it } from 'vitest';
 import type { AccountLoginProgress } from '@harness-deck/shared';
 import { AccountAuthFlowManager, detectAuthCodePrompt, type AccountLoginHostDeps } from '../src/accounts/AccountAuthFlow.ts';
 import { accountSlotSecretKey, systemAccountId } from '../src/accounts/AccountStore.ts';
+import { antigravityAccountIsolationPaths } from '../src/accounts/AccountIsolation.ts';
 import type { SecretStore } from '../src/host/HostPlatform.ts';
 
 function memorySecrets(): SecretStore & { readonly map: Map<string, string> } {
@@ -27,6 +28,15 @@ function memorySecrets(): SecretStore & { readonly map: Map<string, string> } {
 const FAKE_AGY = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
+let geminiDir = path.join(process.env.HOME || '', '.gemini');
+let appDataDir = 'antigravity-cli';
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === '--gemini-dir' && process.argv[i + 1]) {
+    geminiDir = process.argv[++i];
+  } else if (process.argv[i] === '--app-data-dir' && process.argv[i + 1]) {
+    appDataDir = process.argv[++i];
+  }
+}
 process.stdout.write('Open this link in a browser to log in with Google:\\n\\n  https://accounts.google.com/o/oauth2/auth?client_id=x&state=y\\n\\n');
 process.stdout.write('Then paste the authorization code, or the full URL of the page you land on, and press Enter:\\n');
 let buf = '';
@@ -40,7 +50,7 @@ process.stdin.on('data', (chunk) => {
     process.stderr.write('Error: invalid authorization code\\n');
     process.exit(1);
   }
-  const file = path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  const file = path.join(geminiDir, appDataDir, 'antigravity-oauth-token');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, '{"token":"fresh"}');
   process.exit(0);
@@ -123,6 +133,9 @@ describe('AccountAuthFlowManager', () => {
         const script = join(root, 'fake-agy');
         await writeFile(script, FAKE_AGY);
         await chmod(script, 0o755);
+        const sysTokenPath = join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+        await mkdir(join(root, '.gemini', 'antigravity-cli'), { recursive: true });
+        await writeFile(sysTokenPath, '{"token":"sys-untouched"}', 'utf8');
         const secrets = memorySecrets();
         const progress: (AccountLoginProgress | undefined)[] = [];
         const flow = new AccountAuthFlowManager(makeDeps(root, secrets, progress));
@@ -142,11 +155,10 @@ describe('AccountAuthFlowManager', () => {
         assert.equal(flow.submitAuthCode('acc-1', 'good-code'), true);
         await waitForProgress(flow, (p) => p?.phase === 'succeeded');
 
+        const isolated = antigravityAccountIsolationPaths(join(root, 'storage'), 'antigravity', 'acc-1');
         assert.equal(await secrets.get(accountSlotSecretKey('acc-1')), '{"token":"fresh"}');
-        assert.equal(
-          await readFile(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'),
-          '{"token":"fresh"}',
-        );
+        assert.equal(await readFile(isolated.tokenPath, 'utf8'), '{"token":"fresh"}');
+        assert.equal(await readFile(sysTokenPath, 'utf8'), '{"token":"sys-untouched"}');
       } finally {
         await rm(root, { recursive: true, force: true });
       }

@@ -1,8 +1,8 @@
 /**
  * 委派任务弹窗：Modal + 会话输入框卡片。
  *
- * 与「新建任务」「新建智能体」一致，复用会话输入框（`composer` 卡片）的样式与交互：
- * 支持 @ 引用文件、附件选择（与任务输入框共用 pendingTaskFiles 通道）以及 Cmd/Ctrl+Enter 提交。
+ * 与「新建智能体」一致，复用会话输入框（`composer` 卡片）的样式与交互：
+ * 支持 @ 引用文件、附件选择（与任务附件共用 pendingTaskFiles 通道）以及 Cmd/Ctrl+Enter 提交。
  */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { AgentProfile } from '@harness-deck/shared';
@@ -228,7 +228,7 @@ export function AgentDelegateDialog({
                         size="xs"
                         className="w-full"
                         data-testid="agent-delegate-project"
-                        aria-label={t('wb.tasks.selectProject')}
+                        aria-label={t('wb.overview.factsProject')}
                       >
                         <SelectValue />
                       </SelectTrigger>

@@ -3,19 +3,22 @@
  * 去线留白：Node 运行环境退居顶部轻量状态条，智能体列表使用无边框柔和色块。
  */
 import { useEffect, useRef, useState } from 'react';
-import type { BackendView } from '@harness-deck/shared';
+import type { BackendView, OrchestrationPreferences, SubSessionPermissionPolicy } from '@harness-deck/shared';
 import { useT } from '../../i18n.ts';
 import { useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { AgentIcon, GlobeIcon, PlusIcon } from '../icons.tsx';
+import { NumberStepper } from '../NumberStepper.tsx';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { NodeEnvBanner } from './agents/NodeEnvBanner.tsx';
 import { BackendCard } from './agents/BackendCard.tsx';
+import { SettingsSection } from './SettingsSection.tsx';
 
 interface AgentFormState {
   readonly isNew: boolean;
@@ -75,6 +78,24 @@ export function AgentSettings() {
   const providers = useView((s) => s.providers.items);
   const accounts = useView((s) => s.accounts);
   const nodeEnv = backends.nodeEnv;
+  const orchestrationPrefs: OrchestrationPreferences = useView(
+    (s) => s.preferences.orchestration,
+  ) ?? {
+    enabled: true,
+    permissionPolicy: 'inherit-capped',
+    maxConcurrency: 4,
+  };
+  const updateOrchestration = (patch: Partial<OrchestrationPreferences>) => {
+    postToHost({
+      type: 'setPreferences',
+      payload: {
+        orchestration: {
+          ...orchestrationPrefs,
+          ...patch,
+        },
+      },
+    });
+  };
   const requestedVersionsRef = useRef(new Set<string>());
   const [form, setForm] = useState<AgentFormState | undefined>();
   const [formError, setFormError] = useState<string | undefined>();
@@ -278,6 +299,91 @@ export function AgentSettings() {
           {t('settings.agents.filterEmpty')}
         </div>
       )}
+
+      <SettingsSection title={t('settings.orchestration.title')} testId="settings-orchestration">
+        <div className="flex flex-col divide-y divide-line/55 px-4">
+          <div className="flex items-center justify-between gap-6 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-body leading-5 text-ink">{t('settings.orchestration.enabled')}</div>
+              <div className="mt-1 text-body-sm leading-relaxed text-ink-3">
+                {t('settings.orchestration.enabledHint')}
+              </div>
+            </div>
+            <Switch
+              data-testid="orchestration-enabled"
+              aria-label={t('settings.orchestration.enabled')}
+              checked={orchestrationPrefs.enabled}
+              onCheckedChange={(checked) => updateOrchestration({ enabled: checked })}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-6 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-body leading-5 text-ink">{t('settings.orchestration.permissionPolicy')}</div>
+              <div className="mt-1 text-body-sm leading-relaxed text-ink-3">
+                {t('settings.orchestration.permissionPolicyHint')}
+              </div>
+            </div>
+            <div className="w-60 shrink-0">
+              <Select
+                disabled={!orchestrationPrefs.enabled}
+                value={orchestrationPrefs.permissionPolicy}
+                onValueChange={(value) =>
+                  updateOrchestration({ permissionPolicy: value as SubSessionPermissionPolicy })
+                }
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="w-full"
+                  data-testid="orchestration-permission-policy"
+                  aria-label={t('settings.orchestration.permissionPolicy')}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="inherit-capped" data-testid="orchestration-policy-inherit-capped">
+                    {t('settings.orchestration.policy.inheritCapped')}
+                  </SelectItem>
+                  <SelectItem value="read-only" data-testid="orchestration-policy-read-only">
+                    {t('settings.orchestration.policy.readOnly')}
+                  </SelectItem>
+                  <SelectItem value="workspace-write" data-testid="orchestration-policy-workspace-write">
+                    {t('settings.orchestration.policy.workspaceWrite')}
+                  </SelectItem>
+                  <SelectItem value="inherit-full" data-testid="orchestration-policy-inherit-full">
+                    {t('settings.orchestration.policy.inheritFull')}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-6 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-body leading-5 text-ink">{t('settings.orchestration.maxConcurrency')}</div>
+              <div className="mt-1 text-body-sm leading-relaxed text-ink-3">
+                {t('settings.orchestration.maxConcurrencyHint')}
+              </div>
+            </div>
+            <NumberStepper
+              size="sm"
+              decLabel="-"
+              incLabel="+"
+              decDisabled={!orchestrationPrefs.enabled || orchestrationPrefs.maxConcurrency <= 1}
+              incDisabled={!orchestrationPrefs.enabled || orchestrationPrefs.maxConcurrency >= 8}
+              onDec={() =>
+                updateOrchestration({ maxConcurrency: Math.max(1, orchestrationPrefs.maxConcurrency - 1) })
+              }
+              onInc={() =>
+                updateOrchestration({ maxConcurrency: Math.min(8, orchestrationPrefs.maxConcurrency + 1) })
+              }
+              valueTestId="orchestration-max-concurrency"
+            >
+              {orchestrationPrefs.maxConcurrency}
+            </NumberStepper>
+          </div>
+        </div>
+      </SettingsSection>
 
       <Dialog open={Boolean(form)} onOpenChange={(open) => !open && closeForm()}>
         {form ? (

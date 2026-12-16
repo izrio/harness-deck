@@ -65,7 +65,25 @@ function isTargetInNonEmptySelection(target: EventTarget | null, win: Window): b
   return false;
 }
 
-export function shouldAllowNativeContextMenu(target: EventTarget | null, win: Window = window): boolean {
+function isTouchOrCoarseDevice(win: Window, event?: MouseEvent): boolean {
+  const pointerType = (event as { readonly pointerType?: string } | undefined)?.pointerType;
+  if (pointerType === 'touch' || pointerType === 'pen') return true;
+  if (typeof win.matchMedia === 'function') {
+    try {
+      if (win.matchMedia('(pointer: coarse)')?.matches) return true;
+    } catch {
+      // ignore in test env
+    }
+  }
+  return false;
+}
+
+export function shouldAllowNativeContextMenu(
+  target: EventTarget | null,
+  win: Window = window,
+  event?: MouseEvent,
+): boolean {
+  if (isTouchOrCoarseDevice(win, event)) return true;
   const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
   if (!el) return false;
   if (el.closest('[data-allow-native-context-menu], .xterm')) return true;
@@ -74,11 +92,11 @@ export function shouldAllowNativeContextMenu(target: EventTarget | null, win: Wi
   return false;
 }
 
-/** 在 `document` 冒泡阶段安装空白区右键抑制监听，返回清理函数。 */
+/** 在 `document` 冒泡阶段安装空白区右键抑制监听，返回清理函数。触屏设备上始终放行原生系统菜单以保证长按选字复制可用。 */
 export function installEmptyAreaContextMenuGuard(doc: Document = document, win: Window = window): () => void {
   const onContextMenu = (event: MouseEvent) => {
     if (event.defaultPrevented) return;
-    if (shouldAllowNativeContextMenu(event.target, win)) return;
+    if (shouldAllowNativeContextMenu(event.target, win, event)) return;
     event.preventDefault();
   };
   doc.addEventListener('contextmenu', onContextMenu);

@@ -1,6 +1,6 @@
 /**
  * 输入框图片粘贴与拖拽公共工具：
- * 供主会话 `Composer` 与「新增任务」弹窗 `TaskCreateDialog` 共享，
+ * 供主会话 `Composer` 使用，
  * 保证图片类型/大小/数量校验、base64 读取与本地预览缓存行为一致。
  */
 import type { PromptImage } from '@harness-deck/shared';

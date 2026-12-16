@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CdpClient, type CdpSocketLike } from '../src/browser/CdpClient.ts';
+import { ScreencastPipeline } from '../src/browser/screencastPipeline.ts';
 import {
   EmbeddedBrowserManager,
   type BrowserFramePayload,
@@ -410,12 +411,18 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     expect(launched.url).toBe('http://localhost:5173');
 
     const metricsCall = calls.find((c) => c.method === 'Emulation.setDeviceMetricsOverride');
-    expect(metricsCall?.params).toMatchObject({ width: 600, height: 400, deviceScaleFactor: 2 });
+    expect(metricsCall?.params).toMatchObject({
+      width: 600,
+      height: 400,
+      screenWidth: 600,
+      screenHeight: 400,
+      deviceScaleFactor: 2,
+    });
 
     const screencastCall = calls.find((c) => c.method === 'Page.startScreencast');
     expect(screencastCall?.params).toMatchObject({
       format: 'jpeg',
-      quality: 72,
+      quality: 88,
       maxWidth: 1200,
       maxHeight: 800,
     });
@@ -1348,5 +1355,194 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     );
     expect(manager.getState().pageGeneration).toBe(genBefore + 1);
     expect(manager.getSelectedElement()).toBeUndefined();
+  });
+
+  it('ScreencastPipeline 在 WSL 桥接下支持 2x 推流、高画质 JPEG 与静止后无损 PNG 补帧', async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const fakeClient = {
+        connected: true,
+        send: async (method: string, params?: Record<string, unknown>) => {
+          sent.push({ method, ...(params ? { params } : {}) });
+          if (method === 'Page.captureScreenshot') {
+            return { data: 'crisp-png-base64' };
+          }
+          return {};
+        },
+      } as unknown as CdpClient;
+
+      let dpr = 2;
+      let usingWslBridge = true;
+      const frames: BrowserFramePayload[] = [];
+      const pipeline = new ScreencastPipeline({
+        getClient: () => fakeClient,
+        isRunning: () => true,
+        isDisposed: () => false,
+        isUsingWslBridge: () => usingWslBridge,
+        getViewport: () => ({ width: 640, height: 480, deviceScaleFactor: dpr }),
+        applyViewportMetrics: async () => undefined,
+        onFrame: (frame) => frames.push(frame),
+      });
+
+      // WSL 桥接下 DPR=2 保留完整 2x 分辨率（不再压到 1x）
+      await pipeline.startScreencast(fakeClient);
+      expect(sent[0]).toEqual({
+        method: 'Page.startScreencast',
+        params: { format: 'jpeg', quality: 88, maxWidth: 1280, maxHeight: 960, everyNthFrame: 1 },
+      });
+
+      // 非 WSL 桥接下 DPR=3 支持完整 3x 推流
+      usingWslBridge = false;
+      dpr = 3;
+      await pipeline.startScreencast(fakeClient);
+      expect(sent[1]).toEqual({
+        method: 'Page.startScreencast',
+        params: { format: 'jpeg', quality: 88, maxWidth: 1920, maxHeight: 1440, everyNthFrame: 1 },
+      });
+
+      // 收到一帧 JPEG 推流后，静止 220ms 自动补发一帧无损 PNG（optimizeForSpeed: true）
+      pipeline.handleScreencastFrame({
+        data: 'live-jpeg-base64',
+        sessionId: 7,
+        metadata: { deviceWidth: 640, deviceHeight: 480 },
+      });
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({ format: 'jpeg', data: 'live-jpeg-base64' });
+
+      await vi.advanceTimersByTimeAsync(220);
+      expect(sent.some((c) => c.method === 'Page.captureScreenshot')).toBe(true);
+      const captureCall = sent.find((c) => c.method === 'Page.captureScreenshot');
+      expect(captureCall?.params).toEqual({ format: 'png', optimizeForSpeed: true });
+      expect(frames.at(-1)).toMatchObject({ format: 'png', data: 'crisp-png-base64' });
+
+      pipeline.reset();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('EmbeddedBrowserManager 在 disableScreencast 模式下附着原生 WebContentsView CDP：不推流也不覆盖设备指标，但保留导航与 AI 截图', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'halo-browser-native-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const origConnect = CdpClient.connect.bind(CdpClient);
+    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation((wsUrl) => {
+      return origConnect(wsUrl, {
+        socketFactory: () => {
+          const socket = new FakeSocket();
+          socket.send = (raw: string) => {
+            const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
+            calls.push({ method: msg.method, ...(msg.params ? { params: msg.params } : {}) });
+            queueMicrotask(() => {
+              if (msg.method === 'Page.navigate') {
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { frameId: 'f1', loaderId: 'l1' } }));
+                socket.emit('message', JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
+                return;
+              }
+              if (msg.method === 'Page.getNavigationHistory') {
+                socket.emit(
+                  'message',
+                  JSON.stringify({
+                    id: msg.id,
+                    result: { currentIndex: 0, entries: [{ id: 1, url: 'https://example.com', title: 'Example' }] },
+                  }),
+                );
+                return;
+              }
+              if (msg.method === 'Page.captureScreenshot') {
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { data: 'ai-shot-png' } }));
+                return;
+              }
+              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+            });
+          };
+          queueMicrotask(() => socket.emit('open'));
+          return socket;
+        },
+      });
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    const frames: BrowserFramePayload[] = [];
+    const manager = new EmbeddedBrowserManager({
+      storageRoot: tmpRoot,
+      onStateChange: () => undefined,
+      onFrame: (f) => frames.push(f),
+    });
+    cleanups.push(() => manager.dispose());
+
+    const state = await manager.launch({
+      cdpUrl: 'ws://127.0.0.1:54321/cdp/secret',
+      url: 'https://example.com',
+      disableScreencast: true,
+    });
+    expect(state.status).toBe('running');
+    expect(state.url).toBe('https://example.com');
+    expect(state.cdpUrl).toBe('ws://127.0.0.1:54321/cdp/secret');
+    // 原生视图模式下绝不启动 screencast，也不篡改原生设备指标，也不产生 UI 截图帧
+    expect(calls.some((c) => c.method === 'Page.startScreencast')).toBe(false);
+    expect(calls.some((c) => c.method === 'Emulation.setDeviceMetricsOverride')).toBe(false);
+    expect(frames).toHaveLength(0);
+
+    // 但 AI MCP 主动请求截图仍正常工作
+    const aiShot = await manager.aiScreenshot();
+    expect(aiShot).toMatchObject({
+      data: 'ai-shot-png',
+      mimeType: 'image/png',
+      url: 'https://example.com',
+      title: 'Example',
+    });
+  });
+
+  it('terminalBrowserModule 为多个浏览器标签创建独立 EmbeddedBrowserManager 实例并按 tabId 隔离切换与关闭', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'halo-browser-multitab-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const { createTerminalBrowserModule } = await import('../src/host/modules/terminalBrowserModule.ts');
+    const posted: Array<{ type: string; tabId?: string; payload: unknown }> = [];
+    const globalMap = new Map<string, unknown>();
+    const mod = createTerminalBrowserModule({
+      platform: {
+        storageRoot: tmpRoot,
+        extensionVersion: '0.29.2',
+        isWorkspaceTrusted: () => true,
+        globalState: {
+          get: <T>(k: string, fallback?: T) => (globalMap.has(k) ? (globalMap.get(k) as T) : fallback),
+          update: async (k: string, v: unknown) => void globalMap.set(k, v),
+        },
+        settings: {
+          get: <T>(_k: string, fallback?: T) => fallback as T,
+        },
+      } as never,
+      post: (msg) => posted.push(msg as { type: string; tabId?: string; payload: unknown }),
+      log: () => undefined,
+      getWorkspacePath: () => tmpRoot,
+      getActiveWorkspacePath: () => tmpRoot,
+      readRecentProjects: () => [],
+      onBrowserAiToggled: () => undefined,
+    });
+    cleanups.push(() => mod.dispose());
+
+    const mgr1 = mod.browserManager;
+    mod.handleMessage({ type: 'browserSelectTab', payload: { tabId: 'browser-2' } });
+    const mgr2 = mod.browserManager;
+    expect(mgr2).not.toBe(mgr1);
+    expect(posted.at(-1)).toMatchObject({
+      type: 'browserState',
+      tabId: 'browser-2',
+      payload: expect.objectContaining({ status: 'stopped', url: 'about:blank' }),
+    });
+
+    // 切回 browser-1 拿到原先独立实例
+    mod.handleMessage({ type: 'browserSelectTab', payload: { tabId: 'browser' } });
+    expect(mod.browserManager).toBe(mgr1);
+
+    // 关闭 browser-2 后再选择 browser-2 会创建全新实例
+    mod.handleMessage({ type: 'browserCloseTab', payload: { tabId: 'browser-2' } });
+    mod.handleMessage({ type: 'browserSelectTab', payload: { tabId: 'browser-2' } });
+    expect(mod.browserManager).not.toBe(mgr2);
+    expect(mod.browserManager).not.toBe(mgr1);
   });
 });

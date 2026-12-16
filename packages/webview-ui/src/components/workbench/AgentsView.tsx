@@ -2,7 +2,7 @@
  * 工作台 · 智能体模块（AgentsView）
  *
  * 保存专长（specialty）、指令（instructions）、模型与底层配置、工具开关与权限预设；
- * 支持一键「开始会话」或直接「委派任务」至任务看板按序执行。
+ * 支持一键「开始会话」或直接「委派任务」发起智能体对话。
  */
 import { useEffect, useMemo, useState } from 'react';
 import type { AgentProfile, AgentToolConfig, ModelOption } from '@harness-deck/shared';

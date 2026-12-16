@@ -13,6 +13,8 @@ import type {
   ProjectsState,
   QuotaView,
   ScheduleRule,
+  SubSessionsState,
+  SubSessionView,
   TabView,
   WebviewToHost,
   WorkbenchState,
@@ -22,6 +24,7 @@ import { SKILL_MARKET_CATALOG } from '../components/settings/skillCatalog.ts';
 import {
   createInitialSessionList,
   createInitialSessions,
+  createInitialSubSessions,
   createInitialWorkbench,
   PREVIEW_BACKENDS,
   PREVIEW_COMMANDS,
@@ -108,6 +111,7 @@ function installMockHost(): void {
   let locale: Locale = resolveLocale(preferences.language);
   let projects: ProjectsState = PREVIEW_PROJECTS;
   let workbench: WorkbenchState = createInitialWorkbench();
+  let subSessions: SubSessionsState = createInitialSubSessions();
   let browserState: BrowserState = {
     status: 'stopped',
     url: 'about:blank',
@@ -209,6 +213,7 @@ function installMockHost(): void {
       projects,
       extensions: PREVIEW_EXTENSIONS,
       workbench,
+      subSessions,
       browser: browserState,
     };
   };
@@ -355,26 +360,18 @@ function installMockHost(): void {
         return;
 
       case 'newSession': {
-        const emptyTab = tabs.find((t) => !t.sessionId);
-        if (emptyTab) {
-          tabs = tabs.map((t) =>
-            t.key === emptyTab.key ? { ...t, backendId: backends.active, backendName: backendNameOf(backends.active) } : t,
-          );
-          activeTabKey = emptyTab.key;
-        } else {
-          const key = nextId('tab');
-          tabs = [
-            ...tabs,
-            {
-              key,
-              backendId: backends.active,
-              backendName: backendNameOf(backends.active),
-              title: locale === 'zh' ? '新对话' : 'New chat',
-              running: false,
-            },
-          ];
-          activeTabKey = key;
-        }
+        const key = nextId('tab');
+        tabs = [
+          ...tabs,
+          {
+            key,
+            backendId: backends.active,
+            backendName: backendNameOf(backends.active),
+            title: locale === 'zh' ? '新对话' : 'New chat',
+            running: false,
+          },
+        ];
+        activeTabKey = key;
         syncTabsAndList();
         pushActiveSession();
         return;
@@ -621,6 +618,18 @@ function installMockHost(): void {
             ? { notifications: { ...preferences.notifications, ...p.notifications } }
             : {}),
           ...(p.advanced && preferences.advanced ? { advanced: { ...preferences.advanced, ...p.advanced } } : {}),
+          ...(p.orchestration
+            ? {
+                orchestration: {
+                  ...(preferences.orchestration ?? {
+                    enabled: true,
+                    permissionPolicy: 'inherit-capped',
+                    maxConcurrency: 4,
+                  }),
+                  ...p.orchestration,
+                },
+              }
+            : {}),
         };
         locale = resolveLocale(preferences.language);
         postToWebview({ type: 'preferences', payload: preferences });
@@ -923,6 +932,148 @@ function installMockHost(): void {
         });
         return;
 
+      case 'refreshArtifacts':
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+
+      case 'markArtifactSeen':
+        workbench = {
+          ...workbench,
+          artifacts: workbench.artifacts.map((item) =>
+            item.id === message.payload.id ? { ...item, seenAt: item.updatedAt } : item,
+          ),
+        };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+
+      case 'renameArtifact':
+        workbench = {
+          ...workbench,
+          artifacts: workbench.artifacts.map((item) =>
+            item.id === message.payload.id ? { ...item, title: message.payload.title } : item,
+          ),
+          deletedArtifacts: workbench.deletedArtifacts.map((item) =>
+            item.id === message.payload.id ? { ...item, title: message.payload.title } : item,
+          ),
+        };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+
+      case 'deleteArtifact': {
+        const at = Date.now();
+        const target = workbench.artifacts.find((item) => item.id === message.payload.id);
+        if (!target) return;
+        workbench = {
+          ...workbench,
+          artifacts: workbench.artifacts.filter((item) => item.id !== target.id),
+          deletedArtifacts: [{ ...target, deletedAt: at }, ...workbench.deletedArtifacts],
+        };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+      }
+
+      case 'restoreArtifact': {
+        const target = workbench.deletedArtifacts.find((item) => item.id === message.payload.id);
+        if (!target) return;
+        const { deletedAt: _deletedAt, ...restored } = target;
+        workbench = {
+          ...workbench,
+          artifacts: [restored, ...workbench.artifacts].sort((a, b) => b.updatedAt - a.updatedAt),
+          deletedArtifacts: workbench.deletedArtifacts.filter((item) => item.id !== target.id),
+        };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+      }
+
+      case 'eraseArtifact':
+        workbench = {
+          ...workbench,
+          artifacts: workbench.artifacts.filter((item) => item.id !== message.payload.id),
+          deletedArtifacts: workbench.deletedArtifacts.filter((item) => item.id !== message.payload.id),
+        };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+
+      case 'emptyArtifactsTrash':
+        workbench = { ...workbench, deletedArtifacts: [] };
+        postToWebview({ type: 'workbench', payload: workbench });
+        return;
+
+      case 'importArtifacts': {
+        const now = Date.now();
+        const id = nextId('artifact');
+        const item = {
+          id,
+          title: locale === 'zh' ? '导入的文档' : 'Imported document',
+          kind: 'document' as const,
+          format: 'md',
+          path: `${PREVIEW_WORKSPACE_PATH}/imports/${id}.md`,
+          relativePath: `${id}.md`,
+          projectPath: PREVIEW_WORKSPACE_PATH,
+          projectName: 'harness-deck',
+          origin: 'imported' as const,
+          size: 1024,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          seenAt: now,
+        };
+        workbench = { ...workbench, artifacts: [item, ...workbench.artifacts] };
+        postToWebview({ type: 'workbench', payload: workbench });
+        postToWebview({ type: 'toast', payload: { level: 'info', text: locale === 'zh' ? '已导入 1 个产物' : 'Imported 1 artifact' } });
+        return;
+      }
+
+      case 'readArtifactPreview': {
+        const artifact =
+          workbench.artifacts.find((item) => item.id === message.payload.id) ??
+          workbench.deletedArtifacts.find((item) => item.id === message.payload.id);
+        const base = {
+          requestId: message.payload.requestId,
+          artifactId: message.payload.id,
+          format: artifact?.format ?? '',
+        };
+        if (!artifact) {
+          postToWebview({ type: 'artifactPreview', payload: { ...base, previewKind: 'unsupported', error: 'Artifact not found' } });
+          return;
+        }
+        if (artifact.format === 'md') {
+          postToWebview({
+            type: 'artifactPreview',
+            payload: {
+              ...base,
+              previewKind: 'markdown',
+              content: `# ${artifact.title}\n\n这是产物模块返回的模拟 Markdown 预览。\n\n- 支持面板内直接阅读\n- 可以在编辑器或浏览器中打开原文件\n\n\`\`\`ts\nconst artifact = 'preview';\n\`\`\``,
+            },
+          });
+          return;
+        }
+        if (artifact.format === 'html') {
+          postToWebview({
+            type: 'artifactPreview',
+            payload: {
+              ...base,
+              previewKind: 'html',
+              content: `<!doctype html>\n<html lang="zh-CN">\n  <body>\n    <h1>${artifact.title}</h1>\n  </body>\n</html>`,
+            },
+          });
+          return;
+        }
+        if (artifact.format === 'csv' || artifact.format === 'tsv') {
+          postToWebview({
+            type: 'artifactPreview',
+            payload: {
+              ...base,
+              previewKind: 'csv',
+              content: '项目,负责人,状态\n类型检查,Ada,通过\n单元测试,Lin,通过\n发布打包,Sam,进行中',
+            },
+          });
+          return;
+        }
+        postToWebview({ type: 'artifactPreview', payload: { ...base, previewKind: 'unsupported' } });
+        return;
+      }
+
       case 'markUnreadRead':
         workbench = {
           ...workbench,
@@ -969,119 +1120,6 @@ function installMockHost(): void {
         postToWebview({ type: 'workbench', payload: workbench });
         return;
 
-      case 'createTask': {
-        const p = message.payload;
-        const task = {
-          id: nextId('task'),
-          title: p.title?.trim() || p.prompt.slice(0, 32),
-          prompt: p.prompt,
-          status: p.autoStart ? ('in_progress' as const) : ('todo' as const),
-          projectPath: p.projectPath,
-          projectName: p.projectPath.split('/').pop() || p.projectPath,
-          backendId: p.backendId,
-          provider: p.provider,
-          model: p.model,
-          reasoningEffort: p.reasoningEffort,
-          agentId: p.agentId,
-          permissionPreset: p.permissionPreset,
-          ...(p.useWorktree
-            ? {
-                useWorktree: true,
-                ...(p.worktreeBranch ? { worktreeBranch: p.worktreeBranch } : {}),
-                ...(p.autoStart
-                  ? { worktreePath: `${p.projectPath}-${(p.worktreeBranch || 'wt-preview').replace(/[^a-zA-Z0-9._-]+/gu, '-')}` }
-                  : {}),
-              }
-            : {}),
-          ...(p.schedule ? { schedule: p.schedule } : {}),
-          createdAt: Date.now(),
-        };
-        workbench = { ...workbench, tasks: { ...workbench.tasks, items: [task, ...workbench.tasks.items] } };
-        postToWebview({ type: 'workbench', payload: workbench });
-        return;
-      }
-
-      case 'updateTask': {
-        const p = message.payload;
-        workbench = {
-          ...workbench,
-          tasks: {
-            ...workbench.tasks,
-            items: workbench.tasks.items.map((item) => {
-              if (item.id !== p.id || item.status === 'in_progress') return item;
-              const {
-                schedule: _prevSchedule,
-                scheduledAt: _prevAt,
-                provider: _prevProvider,
-                model: _prevModel,
-                reasoningEffort: _prevEffort,
-                agentId: _prevAgent,
-                permissionPreset: _prevPerm,
-                useWorktree: _prevWt,
-                worktreeBranch: _prevWtBranch,
-                ...rest
-              } = item;
-              return {
-                ...rest,
-                title: p.title?.trim() || p.prompt.slice(0, 32) || item.title,
-                prompt: p.prompt,
-                projectPath: p.projectPath,
-                projectName: p.projectPath.split('/').pop() || p.projectPath,
-                backendId: p.backendId,
-                ...(p.provider ? { provider: p.provider } : {}),
-                ...(p.model ? { model: p.model } : {}),
-                ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
-                ...(p.agentId ? { agentId: p.agentId } : {}),
-                ...(p.permissionPreset ? { permissionPreset: p.permissionPreset } : {}),
-                ...(p.useWorktree
-                  ? { useWorktree: true, ...(p.worktreeBranch ? { worktreeBranch: p.worktreeBranch } : {}) }
-                  : {}),
-                ...(p.schedule ? { schedule: p.schedule } : {}),
-              };
-            }),
-          },
-        };
-        postToWebview({ type: 'workbench', payload: workbench });
-        return;
-      }
-
-      case 'updateTaskStatus':
-        workbench = {
-          ...workbench,
-          tasks: {
-            ...workbench.tasks,
-            items: workbench.tasks.items.map((item) => (item.id === message.payload.id ? { ...item, status: message.payload.status } : item)),
-          },
-        };
-        postToWebview({ type: 'workbench', payload: workbench });
-        return;
-
-      case 'deleteTask':
-        workbench = {
-          ...workbench,
-          tasks: { ...workbench.tasks, items: workbench.tasks.items.filter((item) => item.id !== message.payload.id) },
-        };
-        postToWebview({ type: 'workbench', payload: workbench });
-        return;
-
-      case 'clearDoneTasks':
-        workbench = {
-          ...workbench,
-          tasks: {
-            ...workbench.tasks,
-            items: workbench.tasks.items.filter(
-              (item) => item.status !== 'done' || (item.schedule !== undefined && item.schedule.kind !== 'once' && !item.sourceTaskId),
-            ),
-          },
-        };
-        postToWebview({ type: 'workbench', payload: workbench });
-        return;
-
-      case 'setTaskQueueAutoRun':
-        workbench = { ...workbench, tasks: { ...workbench.tasks, autoRun: message.payload.autoRun } };
-        postToWebview({ type: 'workbench', payload: workbench });
-        return;
-
       case 'openProjectSession': {
         const existing = tabs.find((t) => t.sessionId === message.payload.sessionId);
         if (existing) {
@@ -1123,6 +1161,7 @@ function installMockHost(): void {
 
       case 'startProjectSession':
       case 'startAgentSession':
+      case 'delegateToAgent':
         handleMessage({ type: 'newSession', payload: {} });
         postToWebview({ type: 'navigateToSession', payload: {} });
         return;
@@ -1372,6 +1411,104 @@ function installMockHost(): void {
       case 'browserForward':
       case 'browserReload':
         return;
+
+      case 'startSubSession': {
+        const p = message.payload;
+        const parentSessionId = p.parentSessionId ?? currentSessionId();
+        const parentTabKey = p.parentTabKey ?? currentTab()?.key;
+        const backendId = p.backendId ?? backends.active;
+        const backendName = backends.items.find((b) => b.id === backendId)?.name ?? backendId;
+        const agent = p.agentId ? workbench.agents.find((a) => a.id === p.agentId) : undefined;
+        const created: SubSessionView = {
+          id: nextId('sub'),
+          parentKey: parentSessionId ? `${backends.active}:${parentSessionId}` : `tab:${parentTabKey ?? 'preview'}`,
+          parentBackendId: backends.active,
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(parentTabKey ? { parentTabKey } : {}),
+          backendId,
+          backendName,
+          ...(agent ? { agentId: agent.id, agentName: agent.name } : {}),
+          title: p.title?.trim() || p.prompt.trim().slice(0, 60),
+          prompt: p.prompt,
+          projectPath: PREVIEW_WORKSPACE_PATH,
+          permission: p.permission ?? 'workspace-write',
+          origin: 'user-composer',
+          status: 'running',
+          ...(p.autoReport !== undefined ? { autoReport: p.autoReport } : {}),
+          createdAt: Date.now(),
+          startedAt: Date.now(),
+        };
+        subSessions = { items: [...subSessions.items, created] };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
+      case 'stopSubSession': {
+        const now = Date.now();
+        subSessions = {
+          items: subSessions.items.map((item) =>
+            item.id === message.payload.id ? { ...item, status: 'cancelled', endedAt: now } : item,
+          ),
+        };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
+      case 'stopAllSubSessions': {
+        const now = Date.now();
+        subSessions = {
+          items: subSessions.items.map((item) =>
+            item.status === 'running' || item.status === 'queued'
+              ? { ...item, status: 'cancelled', endedAt: now }
+              : item,
+          ),
+        };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
+      case 'retrySubSession': {
+        const orig = subSessions.items.find((i) => i.id === message.payload.id);
+        if (orig) {
+          const retried: SubSessionView = {
+            ...orig,
+            id: nextId('sub'),
+            status: 'running',
+            retryOf: orig.id,
+            createdAt: Date.now(),
+            startedAt: Date.now(),
+          };
+          subSessions = { items: [...subSessions.items, retried] };
+          postToWebview({ type: 'subSessions', payload: subSessions });
+        }
+        return;
+      }
+
+      case 'reportSubSessionToParent': {
+        subSessions = {
+          items: subSessions.items.map((item) =>
+            item.id === message.payload.id ? { ...item, reportedToParent: true } : item,
+          ),
+        };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
+      case 'dismissSubSession': {
+        subSessions = {
+          items: subSessions.items.filter((item) => item.id !== message.payload.id),
+        };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
+      case 'clearCompletedSubSessions': {
+        subSessions = {
+          items: subSessions.items.filter((item) => item.status === 'running' || item.status === 'queued'),
+        };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
 
       default:
         postToWebview({

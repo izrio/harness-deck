@@ -83,6 +83,7 @@ const ALL_COMMANDS: readonly HostCommandId[] = [
   'openWorkbench',
   'openChat',
   'newSession',
+  'compactSession',
   'interrupt',
   'selectBackend',
   'selectChannel',
@@ -153,6 +154,7 @@ export function activate(context: vscode.ExtensionContext): void {
     hostKind: 'vscode',
     extensionVersion: String(context.extension.packageJSON.version ?? '0.4.0'),
     storageRoot: context.globalStorageUri.fsPath,
+    appRoot: vscode.env.appRoot,
     webviewDistRoot: join(context.extensionPath, 'dist', 'webview'),
     globalState: {
       get: <T>(key: string) => context.globalState.get<T>(key),
@@ -196,6 +198,10 @@ export function activate(context: vscode.ExtensionContext): void {
       (vscode.workspace.workspaceFolders ?? [])
         .filter((f) => f.uri.scheme === 'file')
         .map((f) => ({ name: f.name, path: f.uri.fsPath })),
+    onDidChangeWorkspaceFolders: (listener) => {
+      const sub = vscode.workspace.onDidChangeWorkspaceFolders(() => listener());
+      return () => sub.dispose();
+    },
     postToWebview: (message) => viewHolder.provider?.post(message),
     isWebviewVisible: () => viewHolder.provider?.visible ?? false,
     focusChatView: async () => {

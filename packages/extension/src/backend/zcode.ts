@@ -5,69 +5,49 @@
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
-import type { StoredSession } from '../acp/AcpController.ts';
 import type { PreparedBackendLaunch } from '../extensions/mcpService.ts';
 import { t } from '../i18n.ts';
 import { prepareZcodeProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { ZcodeConnection, ZcodeTimeoutError } from '../zcode/connection.ts';
 import { locateZcode, verifyZcodeTarget } from '../zcode/locate.ts';
 import { ZcodeController, type ZcodePreferredModel } from '../zcode/ZcodeController.ts';
-import { probeCommandVersion } from './npmManager.ts';
 import { commandSpecForProfile } from './envCache.ts';
 import type { BackendHost } from './host.ts';
+import {
+  createBackendStateBindings,
+  createBackendTraceLogger,
+  createCleanupTracker,
+  formatExitDetail,
+  prepareBackendExtensions,
+} from './launcherHelpers.ts';
+import { probeCommandVersion } from './npmManager.ts';
 import type { BackendProfile, RunningBackend } from './types.ts';
 
-const TRACE_LIMIT = 4_000;
 const STARTUP_PROBE_TIMEOUT_MS = 30_000;
 
 export function createZcodeBackend(
   profile: Extract<BackendProfile, { kind: 'zcode' }>,
   host: BackendHost,
 ): RunningBackend {
-  const state = host.workspaceState;
-  const key = (name: string) => host.stateKey(`zcode.${name}`);
-  const modelKey = `harnessDeck.${profile.id}.model`;
-  const sessionModelsKey = `harnessDeck.sessionModels.${profile.id}`;
   let status: RuntimeStatus = { kind: 'idle' };
   let connection: ZcodeConnection | undefined;
   let latestPrepared: PreparedBackendLaunch | undefined;
   let generation = 0;
-  const pendingCleanups = new Set<() => Promise<void>>();
-  const releaseCleanup = async (cleanup?: () => Promise<void>): Promise<void> => {
-    if (!cleanup) return;
-    pendingCleanups.delete(cleanup);
-    await cleanup().catch(() => undefined);
-  };
+  const cleanups = createCleanupTracker();
 
   const common = host.controllerOptions();
   const controller = new ZcodeController({
     ...common,
+    ...createBackendStateBindings<ZcodePreferredModel>(host, {
+      profileId: profile.id,
+      workspacePrefix: 'zcode',
+      ...(profile.signInHint ? { signInHint: profile.signInHint } : {}),
+    }),
     runtimeMcpServers: () =>
       common.runtimeMcpServers?.() ?? latestPrepared?.mcpServers ?? common.extensions?.().mcp.servers ?? [],
     isZcodeSettingsManaged: () => Boolean(latestPrepared?.zcodeSettingsPath),
     workspacePath: host.workspacePath(),
     restartRuntime: () => void restart(),
-    loadActiveSessionId: () => state.get<string>(key('activeSessionId')),
-    saveActiveSessionId: (sessionId) => void state.update(key('activeSessionId'), sessionId),
-    loadSessions: () => state.get<StoredSession[]>(key('sessions')),
-    saveSessions: (sessions) => void state.update(key('sessions'), [...sessions]),
-    loadPreferredModel: () => host.globalState.get<ZcodePreferredModel>(modelKey),
-    savePreferredModel: (preferred) => void host.globalState.update(modelKey, preferred),
-    loadSessionModels: () => host.globalState.get<Record<string, ZcodePreferredModel>>(sessionModelsKey),
-    saveSessionModels: (models) => void host.globalState.update(sessionModelsKey, models),
-    loadOpenTabs: () => state.get<string[]>(key('openTabs')),
-    saveOpenTabs: (ids) => void state.update(key('openTabs'), [...ids]),
-    ...(profile.signInHint ? { signInHint: profile.signInHint } : {}),
-    boundProvider: () => host.boundProvider?.(profile.id),
-    ...(host.onProviderModelSelected
-      ? {
-          onProviderModelSelected: (providerId: string, model: string, sessionId?: string) =>
-            host.onProviderModelSelected?.(providerId, model, {
-              backendId: profile.id,
-              ...(sessionId ? { sessionId } : {}),
-            }),
-        }
-      : {}),
   });
 
   const setStatus = (next: RuntimeStatus): void => {
@@ -75,6 +55,7 @@ export function createZcodeBackend(
     controller.setRuntimeStatus(next);
     host.onStatus(next);
   };
+  const trace = createBackendTraceLogger(host);
 
   const start = async (): Promise<void> => {
     if (!host.isWorkspaceTrusted()) {
@@ -152,26 +133,19 @@ export function createZcodeBackend(
         host.log(`准备 ZCode 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+
     latestPrepared = undefined;
-    let launchCleanup: (() => Promise<void>) | undefined;
-    if (host.prepareBackendLaunch) {
-      try {
-        latestPrepared = await host.prepareBackendLaunch(profile);
-        if (latestPrepared.cleanup) {
-          launchCleanup = latestPrepared.cleanup;
-          pendingCleanups.add(launchCleanup);
-        }
-        if (current !== generation) {
-          await releaseCleanup(launchCleanup);
-          return;
-        }
-        if (latestPrepared.zcodeSettingsPath) {
-          spawnEnv = { ...spawnEnv, ZCODE_CLI_SETTINGS_FILE: latestPrepared.zcodeSettingsPath };
-        }
-      } catch (error) {
-        host.log(`准备 ZCode 扩展/MCP 配置失败：${error instanceof Error ? error.message : String(error)}`);
-      }
+    const ext = await prepareBackendExtensions(host, profile, 'ZCode 扩展/MCP 配置', {
+      tracker: cleanups,
+      isCurrent: () => current === generation,
+    });
+    if (ext.cancelled) return;
+    latestPrepared = ext.prepared;
+    const launchCleanup = ext.cleanup;
+    if (latestPrepared?.zcodeSettingsPath) {
+      spawnEnv = { ...spawnEnv, ZCODE_CLI_SETTINGS_FILE: latestPrepared.zcodeSettingsPath };
     }
+
     const spawnArgs = [...located.scriptArgs, 'app-server', '--stdio'];
     const conn = new ZcodeConnection({
       command: located.command,
@@ -180,24 +154,18 @@ export function createZcodeBackend(
       env: spawnEnv,
       log: host.log,
       onStderr: (line) => host.runtimeLog(line, 'stderr'),
-      trace: (direction, line) => {
-        if (!host.settings.get<boolean>('backendTrace', false)) return;
-        host.runtimeLog(
-          `${direction === 'in' ? '←' : '→'} ${line.length > TRACE_LIMIT ? `${line.slice(0, TRACE_LIMIT)}…(${line.length})` : line}`,
-          'stdout',
-        );
-      },
+      trace,
       onNotification: (method, params) => controller.onNotification(method, params),
       onRequest: (method, params) => controller.onAgentRequest(method, params),
       onExit: (code, signal, stderr) => {
-        void releaseCleanup(launchCleanup);
+        void cleanups.release(launchCleanup);
         if (current !== generation) return;
         host.log(`ZCode 退出（${signal ?? code}）`);
         connection = undefined;
         controller.setLink(undefined);
         setStatus({
           kind: 'failed',
-          message: t('acp.exited', profile.name, stderr.split('\n').slice(-5).join('\n') || String(signal ?? code)),
+          message: t('acp.exited', profile.name, formatExitDetail(stderr, code, signal)),
         });
       },
     });
@@ -211,13 +179,13 @@ export function createZcodeBackend(
         if (err instanceof ZcodeTimeoutError || !conn.running) throw err;
       });
       if (current !== generation) {
-        await releaseCleanup(launchCleanup);
+        await cleanups.release(launchCleanup);
         return;
       }
       setStatus({ kind: 'connected', version, newerThanTested: false });
       controller.setLink(conn);
     } catch (error) {
-      await releaseCleanup(launchCleanup);
+      await cleanups.release(launchCleanup);
       if (current !== generation) return;
       const message =
         error instanceof ZcodeTimeoutError
@@ -238,7 +206,7 @@ export function createZcodeBackend(
     connection = undefined;
     controller.setLink(undefined);
     await conn?.dispose();
-    await Promise.all([...pendingCleanups].map((cleanup) => releaseCleanup(cleanup)));
+    await cleanups.releaseAll();
   };
 
   const restart = async (): Promise<void> => {

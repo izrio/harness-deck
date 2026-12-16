@@ -135,11 +135,31 @@ export class CodexSessionProjection {
   usage?: { readonly used: number; readonly size: number };
   runningSince?: number;
   activeTurnId?: string;
+  compacting = false;
 
   constructor(private readonly workspacePath: string) {}
 
   get running(): boolean {
     return this.runningSince !== undefined;
+  }
+
+  setCompacting(active: boolean): void {
+    if (this.compacting === active) return;
+    this.compacting = active;
+    this.changed();
+  }
+
+  addCompactionNotice(tokensBefore?: number): void {
+    this.items.push({
+      kind: 'notice',
+      id: `n:${++this.counter}`,
+      level: 'info',
+      text:
+        tokensBefore && tokensBefore > 0
+          ? t('compact.doneWithTokens', Math.round(tokensBefore).toLocaleString())
+          : t('compact.done'),
+    });
+    this.changed();
   }
 
   snapshotItems(): readonly Item[] {
@@ -734,6 +754,21 @@ export class CodexSessionProjection {
           changes: [],
         });
         this.changed();
+        return;
+      }
+      case 'contextCompaction': {
+        if (completed) {
+          this.compacting = false;
+          if (!isReplay) {
+            this.addCompactionNotice();
+          } else {
+            this.items.push({ kind: 'notice', id: `n:${++this.counter}`, level: 'info', text: t('compact.done') });
+            this.changed();
+          }
+        } else if (!isReplay) {
+          this.compacting = true;
+          this.changed();
+        }
         return;
       }
       case 'imageView': {

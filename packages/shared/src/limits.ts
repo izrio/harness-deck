@@ -11,10 +11,14 @@ export type ImageMediaType = (typeof IMAGE_MEDIA_TYPES)[number];
 export const MAX_IMAGES = 10;
 export const MAX_IMAGE_BASE64 = 20_000_000;
 
-/** 工作台核心模块：总览 / 改动 / 定时 / 智能体 / 任务 / 会话。 */
-export const WORKBENCH_MODULES = ['overview', 'changes', 'schedules', 'agents', 'tasks', 'sessions'] as const;
+/** 工作台核心模块：总览 / 产物 / 改动 / 定时 / 市场 / 智能体 / 会话。 */
+export const WORKBENCH_MODULES = [
+  'overview',
+  'artifacts',
+  'changes',
+  'schedules',
+  'marketplace',
+  'agents',
+  'sessions',
+] as const;
 export type WorkbenchModule = (typeof WORKBENCH_MODULES)[number];
-
-/** 任务看板四列状态。 */
-export const TASK_COLUMNS = ['todo', 'in_progress', 'review', 'done'] as const;
-export type TaskColumn = (typeof TASK_COLUMNS)[number];

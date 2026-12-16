@@ -16,6 +16,11 @@ import {
   BUILTIN_BROWSER_MCP_INSTRUCTIONS,
   BUILTIN_BROWSER_MCP_NAME,
 } from '../browser/BrowserMcpServer.ts';
+import {
+  BUILTIN_AGENTS_MCP_ID,
+  BUILTIN_AGENTS_MCP_INSTRUCTIONS,
+  BUILTIN_AGENTS_MCP_NAME,
+} from '../orchestration/AgentOrchestrationMcpServer.ts';
 import { skillsForBackend, stageSkillsForBackend } from './skillService.ts';
 
 /** ZCode 内置浏览器插件 ID；启用 Halo 内置浏览器 MCP 时需抑制，避免其 `control-browser` 技能拦截模型转去调用不可用的 `mcp__node_repl__js`。 */
@@ -303,7 +308,8 @@ export function importMcpServersSetting(
   const targetAgents = uniqueStrings(agents);
   for (const item of incoming) {
     const existing = parseMcpServersSetting(state).find((s) => s.id === normalizeMcpId(item.name));
-    const mergedAgents = existing ? uniqueStrings([...existing.agents, ...targetAgents]) : targetAgents;
+    const mergedAgents =
+      targetAgents.length === 0 ? [] : existing ? uniqueStrings([...existing.agents, ...targetAgents]) : targetAgents;
     state = upsertMcpServerSetting(state, {
       ...item,
       id: existing?.id ?? normalizeMcpId(item.name),
@@ -314,10 +320,12 @@ export function importMcpServersSetting(
   return Array.isArray(state) ? (state as Record<string, unknown>[]) : [];
 }
 
-/** 筛选出已启用且分配给指定 Agent 的 MCP 服务器列表（兼容旧配置中指定的 `oh-my-pi`）。 */
+/** 筛选出已启用且分配给指定 Agent 的 MCP 服务器列表（agents 为空表示全部智能体均可使用，兼容旧配置中指定的 `oh-my-pi`）。 */
 export function mcpServersForBackend(servers: readonly McpServerConfig[], backendId: string): McpServerConfig[] {
   return servers.filter(
-    (s) => s.enabled && (s.agents.includes(backendId) || (backendId === 'pi' && s.agents.includes('oh-my-pi'))),
+    (s) =>
+      s.enabled &&
+      (s.agents.length === 0 || s.agents.includes(backendId) || (backendId === 'pi' && s.agents.includes('oh-my-pi'))),
   );
 }
 
@@ -330,7 +338,7 @@ export function buildClaudeMcpConfigJson(
   for (const server of servers) {
     if (!server.enabled) continue;
     const deferPatch =
-      options?.disableDeferForBuiltinBrowser && isBuiltinBrowserMcp(server) ? { defer_loading: false } : {};
+      options?.disableDeferForBuiltinBrowser && isBuiltinHaloMcp(server) ? { defer_loading: false } : {};
     if (server.transport === 'stdio') {
       if (!server.command) continue;
       mcpServers[server.name] = {
@@ -371,7 +379,12 @@ export function buildPiMcpExtensionJs(servers: readonly McpServerConfig[]): stri
     while (usedNames.has(safeName)) safeName = `${safeName}_1`;
 
     const builtinBrowser = isBuiltinBrowserMcp(server);
-    const descriptionPatch = builtinBrowser ? { description: BUILTIN_BROWSER_MCP_INSTRUCTIONS } : {};
+    const builtinAgents = isBuiltinAgentsMcp(server);
+    const descriptionPatch = builtinBrowser
+      ? { description: BUILTIN_BROWSER_MCP_INSTRUCTIONS }
+      : builtinAgents
+        ? { description: BUILTIN_AGENTS_MCP_INSTRUCTIONS }
+        : {};
     if (server.transport === 'stdio') {
       if (!server.command) continue;
       usedNames.add(safeName);
@@ -473,19 +486,41 @@ function isBuiltinBrowserMcp(server: McpServerConfig): boolean {
   return server.id === BUILTIN_BROWSER_MCP_ID || server.name === BUILTIN_BROWSER_MCP_NAME;
 }
 
+function isBuiltinAgentsMcp(server: McpServerConfig): boolean {
+  return server.id === BUILTIN_AGENTS_MCP_ID || server.name === BUILTIN_AGENTS_MCP_NAME;
+}
+
+function isBuiltinHaloMcp(server: McpServerConfig): boolean {
+  return isBuiltinBrowserMcp(server) || isBuiltinAgentsMcp(server);
+}
+
+function withAgentsCallerBackend(server: McpServerConfig, backendId: string): McpServerConfig {
+  if (!isBuiltinAgentsMcp(server)) return server;
+  if (server.transport === 'stdio') {
+    return {
+      ...server,
+      env: { ...(server.env ?? {}), HALO_AGENTS_BACKEND_ID: backendId },
+    };
+  }
+  return {
+    ...server,
+    headers: { ...(server.headers ?? {}), 'X-Halo-Backend-Id': backendId },
+  };
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**
  * 将统一 MCP 配置转换为 ZCode `session/create` / `session/resume` 所需的 `mcpServers` 结构：
- * 为 Halo 内置浏览器 MCP 标记 `alwaysLoad: true`，防止 ZCode 的工具延迟加载将其隐藏在工具搜索之后。
+ * 为 Halo 内置浏览器及协作 MCP 标记 `alwaysLoad: true`，防止 ZCode 的工具延迟加载将其隐藏在工具搜索之后。
  */
 export function toZcodeMcpServers(servers: readonly McpServerConfig[]): ZcodeMcpServerWire[] {
   const wire: ZcodeMcpServerWire[] = [];
   for (const server of servers) {
     if (!server.enabled) continue;
-    const alwaysLoad = isBuiltinBrowserMcp(server) ? { alwaysLoad: true } : {};
+    const alwaysLoad = isBuiltinHaloMcp(server) ? { alwaysLoad: true } : {};
     if (server.transport === 'stdio') {
       if (!server.command) continue;
       wire.push({
@@ -536,7 +571,7 @@ export function buildZcodeRuntimeSettings(
   for (const server of validMcp) {
     const builtinBrowser = isBuiltinBrowserMcp(server);
     if (builtinBrowser) hasBuiltinBrowser = true;
-    const alwaysLoad = builtinBrowser ? { alwaysLoad: true } : {};
+    const alwaysLoad = isBuiltinHaloMcp(server) ? { alwaysLoad: true } : {};
     if (server.transport === 'stdio') {
       mergedServers[server.name] = {
         type: 'stdio',
@@ -786,9 +821,13 @@ export async function prepareBackendLaunch(params: {
   readonly skills: readonly InstalledSkillView[];
   readonly mcpServers: readonly McpServerConfig[];
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly excludeMcpIds?: readonly string[];
 }): Promise<PreparedBackendLaunch> {
   const staged = await stageSkillsForBackend(params.storageRoot, params.profile.id, params.skills);
-  const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id);
+  const excludeSet = params.excludeMcpIds?.length ? new Set(params.excludeMcpIds) : undefined;
+  const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id)
+    .filter((s) => !excludeSet?.has(s.id))
+    .map((s) => withAgentsCallerBackend(s, params.profile.id));
   const launchId = `${params.profile.kind}-${randomUUID().slice(0, 12)}`;
   const launchDir = join(params.storageRoot, 'runtime', 'launches', launchId);
   const makeCleanup = (dir: string) => async (): Promise<void> => {

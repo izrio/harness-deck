@@ -9,6 +9,69 @@ declare namespace NodeJS {
 }
 
 declare module 'electron' {
+  export interface Rectangle {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+
+  export interface NativeImage {
+    toDataURL(): string;
+    isEmpty(): boolean;
+  }
+
+  export interface Debugger {
+    attach(protocolVersion?: string): void;
+    detach(): void;
+    isAttached(): boolean;
+    sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>;
+    on(event: 'message', listener: (event: unknown, method: string, params: Record<string, unknown>) => void): this;
+    on(event: 'detach', listener: (event: unknown, reason: string) => void): this;
+    removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  }
+
+  export interface WebContents {
+    readonly debugger: Debugger;
+    loadURL(url: string): Promise<void>;
+    getURL(): string;
+    isDestroyed(): boolean;
+    close(opts?: { waitForBeforeUnload?: boolean }): void;
+    setZoomFactor(factor: number): void;
+    getZoomFactor(): number;
+    capturePage(rect?: Rectangle): Promise<NativeImage>;
+    setWindowOpenHandler(handler: (details: { url: string }) => { action: 'deny' | 'allow' }): void;
+    send(channel: string, ...args: unknown[]): void;
+    on(event: string, listener: (...args: unknown[]) => void): this;
+  }
+
+  export class View {
+    addChildView(view: View, index?: number): void;
+    removeChildView(view: View): void;
+    setBounds(bounds: Rectangle): void;
+    getBounds(): Rectangle;
+    setVisible(visible: boolean): void;
+    getVisible(): boolean;
+    setBackgroundColor(color: string): void;
+  }
+
+  export interface WebContentsViewConstructorOptions {
+    webPreferences?: {
+      partition?: string;
+      preload?: string;
+      contextIsolation?: boolean;
+      nodeIntegration?: boolean;
+      sandbox?: boolean;
+      webSecurity?: boolean;
+      focusOnNavigation?: boolean;
+    };
+  }
+
+  export class WebContentsView extends View {
+    constructor(options?: WebContentsViewConstructorOptions);
+    readonly webContents: WebContents;
+  }
+
   export interface BrowserWindowOptions {
     width?: number;
     height?: number;
@@ -29,20 +92,19 @@ declare module 'electron' {
   }
   export class BrowserWindow {
     constructor(options?: BrowserWindowOptions);
+    readonly contentView: View;
+    readonly webContents: WebContents;
     loadURL(url: string): Promise<void>;
     show(): void;
     hide(): void;
     focus(): void;
     isVisible(): boolean;
     isMinimized(): boolean;
+    isDestroyed(): boolean;
     restore(): void;
-    getBounds(): { x: number; y: number; width: number; height: number };
+    getBounds(): Rectangle;
     on(event: string, listener: (...args: unknown[]) => void): this;
     once(event: string, listener: (...args: unknown[]) => void): this;
-    webContents: {
-      setWindowOpenHandler(handler: (details: { url: string }) => { action: 'deny' | 'allow' }): void;
-      send(channel: string, ...args: unknown[]): void;
-    };
   }
   export class Tray {
     constructor(icon: unknown);
@@ -60,9 +122,9 @@ declare module 'electron' {
     buildFromTemplate(template: readonly Record<string, unknown>[]): unknown;
   };
   export const nativeImage: {
-    createEmpty(): unknown;
-    createFromPath(path: string): unknown;
-    createFromDataURL(url: string): unknown;
+    createEmpty(): NativeImage;
+    createFromPath(path: string): NativeImage;
+    createFromDataURL(url: string): NativeImage;
   };
   export const app: {
     isPackaged: boolean;

@@ -192,7 +192,7 @@ export function GitBranchesPane({
                   e.stopPropagation();
                   onCheckoutBranch(b.name);
                 }}
-                className="shrink-0 px-1.5 text-caption text-ink-2 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-ink"
+                className="shrink-0 px-1.5 text-caption text-ink-2 opacity-0 transition-opacity group-hover:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-hover hover:text-ink"
               >
                 {t('wb.git.checkout')}
               </Button>

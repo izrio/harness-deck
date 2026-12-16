@@ -5,6 +5,7 @@
  *   以及点击任意 Diff 行直接写批注并回填到对话输入框让智能体修复。
  */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { Button } from '@/components/ui/button';
 import {
   ContextMenu,
@@ -671,14 +672,12 @@ export function DiffViewerModal() {
   const copyFileContent = () => {
     const text = isFile ? draftContent : diff.after ?? '';
     if (!text) return;
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => {
-        setCopied(true);
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => setCopied(false), 1_200);
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1_200);
+    });
   };
 
   const sendLineComment = (lineNumber: number, lineText: string, comment: string) => {

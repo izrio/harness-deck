@@ -31,6 +31,7 @@ export const hostCommandSchema = z.enum([
   'openWorkbench',
   'openChat',
   'newSession',
+  'compactSession',
   'interrupt',
   'selectBackend',
   'selectModel',

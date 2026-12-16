@@ -14,11 +14,13 @@ import {
 } from '@/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Textarea } from '@/components/ui/textarea';
-import { useView } from '../store.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
+import { requestPrefill, useView } from '../store.ts';
+import { formatMobileQuote } from './MobileSelectionBar.tsx';
 import { cn } from '../lib/utils.ts';
 import { LoadingState } from './beautifului/index.ts';
 import { BackendLogo } from './BackendLogo.tsx';
-import { ArrowRightIcon, CheckIcon, CopyIcon, GitForkIcon, SendIcon, UndoIcon } from './icons.tsx';
+import { ArrowRightIcon, CheckIcon, CopyIcon, GitForkIcon, QuoteIcon, SendIcon, UndoIcon } from './icons.tsx';
 import { useT, type Translate } from '../i18n.ts';
 import { postToHost } from '../vscode.ts';
 
@@ -116,6 +118,7 @@ export function IconAction({ label, title, onClick, children }: { label: string;
 /** 对齐 Beautiful UI StreamingText 底部操作图标行。 */
 export function AssistantActions({ text, inline = false }: { text: string; inline?: boolean }) {
   const t = useT();
+  const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timerRef.current), []);
@@ -124,18 +127,27 @@ export function AssistantActions({ text, inline = false }: { text: string; inlin
       <IconAction
         label={copied ? t('assistant.copied') : t('assistant.copy')}
         onClick={() =>
-          void navigator.clipboard
-            .writeText(text)
-            .then(() => {
-              setCopied(true);
-              clearTimeout(timerRef.current);
-              timerRef.current = setTimeout(() => setCopied(false), 1_200);
-            })
-            .catch(() => undefined)
+          void copyTextToClipboard(text).then((ok) => {
+            if (!ok) return;
+            setCopied(true);
+            clearTimeout(timerRef.current);
+            timerRef.current = setTimeout(() => setCopied(false), 1_200);
+          })
         }
       >
         {copied ? <CheckIcon className="size-3.5 text-green" /> : <CopyIcon className="size-3.5" />}
       </IconAction>
+      {!remoteReadOnly ? (
+        <IconAction
+          label={t('mobile.assistant.quote')}
+          onClick={() => {
+            const quoted = formatMobileQuote(text);
+            if (quoted) requestPrefill(quoted, 'append');
+          }}
+        >
+          <QuoteIcon className="size-3.5" />
+        </IconAction>
+      ) : null}
     </div>
   );
 }

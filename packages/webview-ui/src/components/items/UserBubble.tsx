@@ -7,6 +7,7 @@ import {
 import { collectSkillNames, splitMentions } from '../../mentions.ts';
 import { requestMarkdownPreview, requestPrefill, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import { cn } from '../../lib/utils.ts';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -176,18 +177,16 @@ export function UserActions({
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timerRef.current), []);
   return (
-    <div className="mt-0.5 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
+    <div className="mt-0.5 flex items-center gap-0.5 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-hover/user:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
       <IconAction
         label={copied ? t('user.copied') : t('user.copy')}
         onClick={() =>
-          void navigator.clipboard
-            .writeText(rawText ?? text)
-            .then(() => {
-              setCopied(true);
-              clearTimeout(timerRef.current);
-              timerRef.current = setTimeout(() => setCopied(false), 1_200);
-            })
-            .catch(() => undefined)
+          void copyTextToClipboard(rawText ?? text).then((ok) => {
+            if (!ok) return;
+            setCopied(true);
+            clearTimeout(timerRef.current);
+            timerRef.current = setTimeout(() => setCopied(false), 1_200);
+          })
         }
       >
         {copied ? <CheckIcon className="size-3.5 text-green" /> : <CopyIcon className="size-3.5" />}

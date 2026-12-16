@@ -20,7 +20,7 @@ describe('Antigravity 内置 ACP 底层', () => {
       kind: 'acp',
       name: 'Antigravity',
       command: 'agy',
-      args: ['acp'],
+      args: ['acp', '--process-per-session'],
       env: {},
       installHint: 'hint:antigravity',
       signInHint: 'hint:antigravity-sign-in',
@@ -33,9 +33,9 @@ describe('Antigravity 内置 ACP 底层', () => {
       name: 'Antigravity',
       kind: 'acp',
       builtin: true,
-      command: 'agy acp',
+      command: 'agy acp --process-per-session',
       executable: 'agy',
-      args: ['acp'],
+      args: ['acp', '--process-per-session'],
       nativeInstaller: 'install-and-update',
     });
     expect(view.installCommand).toMatch(/antigravity\.google\/cli\/install\.(?:sh|ps1)/u);

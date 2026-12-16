@@ -2,9 +2,20 @@
  * 输入框（Beautiful UI PromptBar / ChatComposer 卡片）：
  * 上面是上下文标签和图片缩略图、中间是多行输入、下面是工具条（模型、权限、上下文用量、发送/停止）。
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import type { CommandView, PromptImage } from '@harness-deck/shared';
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+} from 'react';
+import type { CommandView, PromptImage, SubSessionPermissionPreset } from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
+import { Button } from '@/components/ui/button';
 import {
   addBrowserAnnotation,
   clearActiveBrowserSelection,
@@ -20,16 +31,28 @@ import {
   formatBrowserAnnotationsPrompt,
 } from '../lib/browserAnnotations.ts';
 import { extractImageFiles, extractPastedImages, preparePromptImages } from '../lib/imageInput.ts';
+import { canBackendCompact } from '../lib/contextCompact.ts';
 import { ImageThumb } from './Images.tsx';
 import { collectSkillNames, extractFileTrigger, formatFileMention, splitMentions, type ActiveAtToken } from '../mentions.ts';
 import { loadState, MAX_PERSISTED_DRAFT_CHARS, postToHost, saveState } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
+import { AgentDelegatePicker, type DelegateTarget } from './AgentDelegatePicker.tsx';
 import { AttachMenuButton } from './AttachMenuButton.tsx';
+import { BackendLogo } from './BackendLogo.tsx';
 import { BrowserAnnotationChips } from './BrowserAnnotationChips.tsx';
 import { Completion, type CompletionItem } from './Completion.tsx';
 import { ContextChips } from './ContextChips.tsx';
 import { ContextRing } from './ContextRing.tsx';
-import { AgentIcon, ArrowUpIcon, CloseIcon, FileIcon, PaperclipIcon, PlanIcon, StopIcon } from './icons.tsx';
+import {
+  AgentIcon,
+  ArrowUpIcon,
+  CloseIcon,
+  CornerDownLeftIcon,
+  FileIcon,
+  PlanIcon,
+  ShieldIcon,
+  StopIcon,
+} from './icons.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import { PermissionPicker } from './PermissionPicker.tsx';
 import { StatusDock } from './StatusDock.tsx';
@@ -141,6 +164,58 @@ function triggerAt(text: string, caret: number): Trigger | undefined {
   return file ? { kind: 'file', token: file.token, start: file.start } : undefined;
 }
 
+export interface CompositionState {
+  readonly start: number;
+  readonly data: string;
+}
+
+/** 定位当前输入法组合（IME preedit）子串在文本中的起止区间，用于高亮镜像层渲染虚线下划线。 */
+export function resolveCompositionRange(
+  text: string,
+  caret: number,
+  composition: CompositionState | undefined,
+): { readonly start: number; readonly end: number } | undefined {
+  if (!composition || !composition.data) return undefined;
+  const { start, data } = composition;
+  const len = data.length;
+  if (start >= 0 && start + len <= text.length && text.slice(start, start + len) === data) {
+    return { start, end: start + len };
+  }
+  const clampedCaret = Math.max(0, Math.min(caret, text.length));
+  const beforeCaret = Math.max(0, clampedCaret - len);
+  if (text.slice(beforeCaret, beforeCaret + len) === data) {
+    return { start: beforeCaret, end: beforeCaret + len };
+  }
+  const idx = text.indexOf(data, Math.max(0, Math.min(start, text.length)));
+  if (idx >= 0 && idx <= clampedCaret && idx + len >= clampedCaret) {
+    return { start: idx, end: idx + len };
+  }
+  return undefined;
+}
+
+function renderSegmentWithComposing(
+  segment: string,
+  offset: number,
+  range: { readonly start: number; readonly end: number } | undefined,
+): ReactNode {
+  if (!range || !segment) return segment;
+  const segEnd = offset + segment.length;
+  const overlapStart = Math.max(offset, range.start);
+  const overlapEnd = Math.min(segEnd, range.end);
+  if (overlapStart >= overlapEnd) return segment;
+  const localStart = overlapStart - offset;
+  const localEnd = overlapEnd - offset;
+  return (
+    <>
+      {localStart > 0 ? segment.slice(0, localStart) : null}
+      <span className="composer__composing" data-composing="true">
+        {segment.slice(localStart, localEnd)}
+      </span>
+      {localEnd < segment.length ? segment.slice(localEnd) : null}
+    </>
+  );
+}
+
 let nextRequestId = 0;
 
 export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => void } = {}) {
@@ -199,16 +274,46 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const [dismissedFor, setDismissedFor] = useState<string | undefined>();
   const [requestId, setRequestId] = useState(-1);
   const [toggledKey, setToggledKey] = useState<string | undefined>();
+  const [delegateOpen, setDelegateOpen] = useState(false);
+  const [delegateTarget, setDelegateTarget] = useState<DelegateTarget | undefined>();
+  const [delegatePermission, setDelegatePermission] = useState<SubSessionPermissionPreset>('workspace-write');
+  const [delegateAutoReport, setDelegateAutoReport] = useState(true);
+  const delegateStash = useRef(new Map<string, DelegateTarget | undefined>());
+  const selectDelegateTarget = (target: DelegateTarget | undefined) => {
+    setDelegateTarget(target);
+    if (target?.defaultPermission) {
+      setDelegatePermission(target.defaultPermission);
+    } else if (target) {
+      setDelegatePermission('workspace-write');
+    }
+  };
+  const cycleDelegatePermission = () => {
+    setDelegatePermission((prev) =>
+      prev === 'read-only' ? 'workspace-write' : prev === 'workspace-write' ? 'danger-full-access' : 'read-only',
+    );
+  };
   const ref = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
-  const [composing, setComposing] = useState(false);
+  const [composition, setComposition] = useState<CompositionState | undefined>(undefined);
   const [inputHeight, setInputHeight] = useState<number | undefined>(() => loadState().inputHeight);
 
   const highlightParts = useMemo(
     () => (text && text.length <= HIGHLIGHT_MAX_CHARS ? splitMentions(text, skillNames) : []),
     [text, skillNames],
+  );
+  const highlightSegments = useMemo(() => {
+    let offset = 0;
+    return highlightParts.map((part) => {
+      const start = offset;
+      offset += part.text.length;
+      return { part, start };
+    });
+  }, [highlightParts]);
+  const composingRange = useMemo(
+    () => resolveCompositionRange(text, caret, composition),
+    [text, caret, composition],
   );
   const showBackdrop = useMemo(() => highlightParts.some((part) => part.kind !== 'text'), [highlightParts]);
 
@@ -273,12 +378,16 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
       drafts: hasPrevText && text.length <= MAX_PERSISTED_DRAFT_CHARS ? { ...rest, [previous]: text } : rest,
     });
     setText(next);
+    setComposition(undefined);
     imageStash.current.set(previous, images);
     setImages(imageStash.current.get(tabKey) ?? []);
     imageStash.current.delete(tabKey);
     pastedTextStash.current.set(previous, pastedTexts);
     setPastedTexts(pastedTextStash.current.get(tabKey) ?? []);
     pastedTextStash.current.delete(tabKey);
+    delegateStash.current.set(previous, delegateTarget);
+    setDelegateTarget(delegateStash.current.get(tabKey));
+    delegateStash.current.delete(tabKey);
     setCaret(next.length);
   }, [tabKey]);
 
@@ -509,15 +618,41 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const canSend =
     connected &&
     !readOnly &&
-    (hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0);
+    (delegateTarget
+      ? hasText || pastedTexts.length > 0 || effectiveBrowserAnnotations.length > 0
+      : hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0);
   const send = () => {
     if (!canSend) return;
     const trimmed = hasText ? text.trim() : '';
     const outgoingParts = [...pastedTexts.map((p) => p.text), ...(trimmed ? [trimmed] : [])];
     const baseText = outgoingParts.join('\n\n');
     const outgoingText = formatBrowserAnnotationsPrompt(baseText, effectiveBrowserAnnotations);
+    if (delegateTarget) {
+      if (!outgoingText.trim()) return;
+      postToHost({
+        type: 'startSubSession',
+        payload: {
+          backendId: delegateTarget.backendId,
+          ...(delegateTarget.agentId ? { agentId: delegateTarget.agentId } : {}),
+          prompt: outgoingText,
+          permission: delegatePermission,
+          autoReport: delegateAutoReport,
+          ...(session.id ? { parentSessionId: session.id } : {}),
+          ...(tabKey ? { parentTabKey: tabKey } : {}),
+        },
+      });
+      setText('');
+      setComposition(undefined);
+      setPastedTexts([]);
+      setCaret(0);
+      setToggledKey(undefined);
+      setDelegateTarget(undefined);
+      clearBrowserAnnotations(draftAnnotationKey);
+      return;
+    }
     postToHost({ type: 'sendMessage', payload: { text: outgoingText, includeActive, ...(images.length ? { images } : {}) } });
     setText('');
+    setComposition(undefined);
     setPastedTexts([]);
     setCaret(0);
     setImages([]);
@@ -547,10 +682,43 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
       }
     }
     if (event.key === 'Enter' && !event.shiftKey && !composing) {
+      // 移动端虚拟键盘缺少 Shift+Enter，回车默认换行，通过发送按钮提交（桌面端仍为回车直接发送）
+      const isCoarsePointer =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        Boolean(window.matchMedia('(pointer: coarse)')?.matches);
+      if (clientSurface === 'mobile-web' || isCoarsePointer) {
+        return;
+      }
       event.preventDefault();
       send();
       return;
     }
+  };
+
+  const insertMobileTrigger = (symbol: '@' | '/') => {
+    const el = ref.current;
+    const pos = el?.selectionStart ?? text.length;
+    const before = text.slice(0, pos);
+    const after = text.slice(el?.selectionEnd ?? pos);
+    const needsSpaceBefore = symbol === '@' && before.length > 0 && !/\s$/u.test(before);
+    const nextText =
+      symbol === '/' && before.trim().length === 0
+        ? `/${after}`
+        : `${before}${needsSpaceBefore ? ' ' : ''}${symbol}${after}`;
+    const nextCaret =
+      symbol === '/' && before.trim().length === 0
+        ? 1
+        : before.length + (needsSpaceBefore ? 1 : 0) + 1;
+    setDismissedFor(undefined);
+    setText(nextText);
+    setCaret(nextCaret);
+    requestAnimationFrame(() => {
+      const target = ref.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCaret, nextCaret);
+    });
   };
 
   const syncCaret = () => setCaret(ref.current?.selectionStart ?? 0);
@@ -559,6 +727,9 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     !showStop || hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0;
 
   const isMobileRemote = useView((s) => s.clientSurface === 'mobile-web');
+  const activeBackend = useView((s) => s.backends.items.find((b) => b.id === s.backends.active));
+  const canCompact = canBackendCompact(activeBackend, commands);
+  const compactDisabled = !connected || readOnly || !session.id || session.running || session.compacting === true;
 
   return (
     <div
@@ -628,6 +799,58 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           onPinActive={(annotation) => addBrowserAnnotation(annotation, { tabKey: draftAnnotationKey })}
           onClearActive={() => clearActiveBrowserSelection(true)}
         />
+        {delegateTarget ? (
+          <div
+            className="mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 rounded-xl bg-accent-tint/55 px-2.5 py-1 text-caption"
+            data-testid="composer-delegate-bar"
+          >
+            <BackendLogo backend={{ id: delegateTarget.backendId, name: delegateTarget.label }} size="sm" />
+            <span className="font-medium text-accent-ink">
+              {t('composer.delegateTargetBadge', delegateTarget.label)}
+            </span>
+            <div className="ml-auto flex items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="composer-delegate-permission"
+                onClick={cycleDelegatePermission}
+              >
+                <ShieldIcon className="size-3" />
+                <span>
+                  {delegatePermission === 'read-only'
+                    ? t('composer.delegatePermReadOnly')
+                    : delegatePermission === 'danger-full-access'
+                      ? t('composer.delegatePermFull')
+                      : t('composer.delegatePermWrite')}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant={delegateAutoReport ? 'secondary' : 'ghost'}
+                size="xs"
+                aria-pressed={delegateAutoReport}
+                title={t('composer.delegateAutoReportTitle')}
+                data-testid="composer-delegate-autoreport"
+                onClick={() => setDelegateAutoReport((prev) => !prev)}
+              >
+                <CornerDownLeftIcon className="size-3" />
+                <span>{t('composer.delegateAutoReport')}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t('composer.delegateClear')}
+                title={t('composer.delegateClear')}
+                data-testid="composer-delegate-clear"
+                onClick={() => setDelegateTarget(undefined)}
+              >
+                <CloseIcon className="size-3" />
+              </Button>
+            </div>
+          </div>
+        ) : null}
         {pastedTexts.length ? (
           <div className="composer__pasted flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="composer-pasted-texts">
             {pastedTexts.map((item) => {
@@ -669,14 +892,11 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
               ref={backdropRef}
               aria-hidden="true"
               data-testid="composer-highlight-backdrop"
-              className={cn(
-                'composer__backdrop pointer-events-none absolute inset-0 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words border-0 px-2 pt-1.5 pb-1 leading-[1.5]',
-                composing ? 'composer__backdrop--composing text-transparent' : 'text-ink',
-              )}
+              className="composer__backdrop pointer-events-none absolute inset-0 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words border-0 px-2 pt-1.5 pb-1 leading-[1.5] text-ink"
             >
-              {highlightParts.map((part, index) =>
+              {highlightSegments.map(({ part, start }, index) =>
                 part.kind === 'text' ? (
-                  part.text
+                  <Fragment key={index}>{renderSegmentWithComposing(part.text, start, composingRange)}</Fragment>
                 ) : (
                   <span
                     key={index}
@@ -686,7 +906,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
                       part.kind === 'skill' ? 'composer__token--skill' : 'composer__token--mention',
                     )}
                   >
-                    {part.text}
+                    {renderSegmentWithComposing(part.text, start, composingRange)}
                   </span>
                 ),
               )}
@@ -697,7 +917,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
             ref={ref}
             className={cn(
               'composer__input relative z-[1] block min-h-10 w-full resize-none border-0 bg-transparent px-2 pt-1.5 pb-1 outline-none leading-[1.5] whitespace-pre-wrap break-words placeholder:truncate placeholder:text-ink-3',
-              showBackdrop && !composing
+              showBackdrop
                 ? 'text-transparent caret-ink selection:bg-brand/25 selection:text-transparent'
                 : 'text-ink',
             )}
@@ -707,9 +927,19 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
               setText(event.target.value);
               setCaret(event.target.selectionStart);
             }}
-            onCompositionStart={() => setComposing(true)}
-            onCompositionEnd={() => setComposing(false)}
-            onBlur={() => setComposing(false)}
+            onCompositionStart={(event) =>
+              setComposition({ start: event.currentTarget.selectionStart ?? text.length, data: event.data ?? '' })
+            }
+            onCompositionUpdate={(event) => {
+              const data = event.data ?? '';
+              const sel = event.currentTarget.selectionStart ?? text.length;
+              setComposition((prev) => ({
+                start: prev?.start ?? Math.max(0, sel - data.length),
+                data,
+              }));
+            }}
+            onCompositionEnd={() => setComposition(undefined)}
+            onBlur={() => setComposition(undefined)}
             onScroll={syncBackdropScroll}
             onSelect={syncCaret}
             onClick={syncCaret}
@@ -737,9 +967,11 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
                   ? t('mobile.readOnlyBanner')
                   : t('subagent.readOnlyHint')
                 : connected
-                  ? session.running
-                    ? t('composer.placeholderRunning')
-                    : t('composer.placeholder')
+                  ? delegateTarget
+                    ? t('composer.delegatePlaceholder', delegateTarget.label)
+                    : session.running
+                      ? t('composer.placeholderRunning')
+                      : t('composer.placeholder')
                   : t('composer.placeholderOffline')
             }
             rows={1}
@@ -751,26 +983,16 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
         </div>
         <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1.5 [&>*]:flex-none [&>.model-picker]:min-w-0 [&>.model-picker]:flex-[0_1_auto]">
           <div className="relative flex items-center">
-            {clientSurface === 'mobile-web' ? (
-              <button
-                type="button"
-                data-testid="composer-attach-btn"
-                disabled={!connected || readOnly}
-                aria-label={t('composer.attach')}
-                title={t('composer.attach')}
-                onClick={() => imageInputRef.current?.click()}
-                className="flex size-ctl-xs items-center justify-center rounded-control text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40"
-              >
-                <PaperclipIcon className="size-4" strokeWidth={1.75} />
-              </button>
-            ) : (
-              <AttachMenuButton
-                disabled={!connected || readOnly}
-                testId="composer-attach-btn"
-                menuTestId="composer-attach-menu"
-                onPick={(kind) => postToHost({ type: 'pickFiles', payload: { kind } })}
-              />
-            )}
+            <AttachMenuButton
+              mode={clientSurface === 'mobile-web' ? 'mobile' : 'ide'}
+              disabled={!connected || readOnly}
+              testId="composer-attach-btn"
+              menuTestId="composer-attach-menu"
+              onPick={(kind) => postToHost({ type: 'pickFiles', payload: { kind } })}
+              onPickImage={() => imageInputRef.current?.click()}
+              onInsertTrigger={insertMobileTrigger}
+              onOpenDelegate={() => setDelegateOpen(true)}
+            />
             <input
               ref={imageInputRef}
               type="file"
@@ -786,6 +1008,13 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
             />
           </div>
           <ModelPicker disabled={!connected || readOnly} />
+          <AgentDelegatePicker
+            selected={delegateTarget}
+            onSelect={selectDelegateTarget}
+            open={delegateOpen}
+            onOpenChange={setDelegateOpen}
+            disabled={!connected || readOnly}
+          />
           {session.planMode ? (
             <button
               type="button"
@@ -804,6 +1033,15 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
               usage={session.contextUsage}
               {...(session.contextTokens ? { tokens: session.contextTokens } : {})}
               {...(session.contextDetail ? { detail: session.contextDetail } : {})}
+              canCompact={canCompact}
+              compacting={session.compacting === true}
+              compactDisabled={compactDisabled}
+              onCompact={(instructions) =>
+                postToHost({
+                  type: 'compactSession',
+                  payload: instructions ? { instructions } : {},
+                })
+              }
             />
           ) : null}
           <span className="composer__spacer min-w-0 flex-1!" />

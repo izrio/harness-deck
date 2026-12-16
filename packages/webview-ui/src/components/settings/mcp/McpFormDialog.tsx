@@ -1,17 +1,15 @@
 import type { McpTransport } from '@harness-deck/shared';
 import { PlugIcon } from '../../icons.tsx';
-import { AgentMultiSelect } from '../AgentMultiSelect.tsx';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import type { McpFormState } from './mcpParsers.ts';
-import type { BackendView } from '@harness-deck/shared';
 import type { Dispatch, SetStateAction } from 'react';
 import { useT } from '../../../i18n.ts';
 
-export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste, setShowJsonPaste, jsonText, setJsonText, closeForm, applyPastedJson, submitForm }: { agents: readonly Pick<BackendView, 'id' | 'name'>[]; form: McpFormState | undefined; setForm: (form: McpFormState | undefined) => void; formError: string | undefined; showJsonPaste: boolean; setShowJsonPaste: Dispatch<SetStateAction<boolean>>; jsonText: string; setJsonText: (text: string) => void; closeForm: () => void; applyPastedJson: () => void; submitForm: () => void }) {
+export function McpFormDialog({ form, setForm, formError, showJsonPaste, setShowJsonPaste, jsonText, setJsonText, closeForm, applyPastedJson, submitForm }: { form: McpFormState | undefined; setForm: (form: McpFormState | undefined) => void; formError: string | undefined; showJsonPaste: boolean; setShowJsonPaste: Dispatch<SetStateAction<boolean>>; jsonText: string; setJsonText: (text: string) => void; closeForm: () => void; applyPastedJson: () => void; submitForm: () => void }) {
   const t = useT();
   return (
     <Dialog open={Boolean(form)} onOpenChange={(open) => !open && closeForm()}>
@@ -161,41 +159,6 @@ export function McpFormDialog({ agents, form, setForm, formError, showJsonPaste,
                 </label>
               </>
             )}
-
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-body-sm font-medium text-ink-2">{t('settings.mcp.form.agents')}</span>
-                <div className="flex items-center gap-1.5 text-caption">
-                  <Button
-                    type="button"
-                    variant="link"
-                    size="xs"
-                    className="h-auto p-0 text-caption text-accent-ink"
-                    onClick={() => setForm({ ...form, agents: agents.map((a) => a.id) })}
-                  >
-                    {t('settings.mcp.form.selectAllAgents')}
-                  </Button>
-                  <span className="text-ink-4">·</span>
-                  <Button
-                    type="button"
-                    variant="link"
-                    size="xs"
-                    className="h-auto p-0 text-caption text-ink-3"
-                    onClick={() => setForm({ ...form, agents: [] })}
-                  >
-                    {t('settings.mcp.form.clearAgents')}
-                  </Button>
-                </div>
-              </div>
-              <AgentMultiSelect
-                agents={agents}
-                value={form.agents}
-                variant="pill"
-                ariaLabel={t('settings.mcp.form.agents')}
-                testIdPrefix="mcp-form-agent"
-                onChange={(next) => setForm({ ...form, agents: next })}
-              />
-            </div>
 
             {formError ? (
               <div className="text-caption text-red" role="alert" data-testid="mcp-form-error">

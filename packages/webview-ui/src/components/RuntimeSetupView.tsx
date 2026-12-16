@@ -8,6 +8,7 @@ import type { BackendView } from '@harness-deck/shared';
 import { openSettingsPage, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { useT, type MessageKey } from '../i18n.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { Button } from '@/components/ui/button';
 import { BackendLogo } from './BackendLogo.tsx';
 import setupAgentsIllustration from '../assets/illustrations/setup-agents.jpg?inline';
@@ -45,11 +46,7 @@ export function RuntimeSetupView() {
   const copyCommand = (backend: BackendView) => {
     const cmd = backend.installCommand ?? backend.installHint;
     if (!cmd) return;
-    try {
-      void navigator.clipboard?.writeText(cmd);
-    } catch {
-      // ignore in restricted clipboard env
-    }
+    void copyTextToClipboard(cmd);
     setCopiedId(backend.id);
     window.setTimeout(() => setCopiedId((prev) => (prev === backend.id ? undefined : prev)), 1_500);
   };

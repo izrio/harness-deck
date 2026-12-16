@@ -4,6 +4,7 @@
  * 将 API Key 安全保存在本机 SecretStorage，并支持一键绑定到底层 CLI Agent 与工作台智能体预设。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import { PROVIDER_PRESETS, isProviderReadyForBackend, parseEffortsInput, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
@@ -369,9 +370,11 @@ export function ProviderSettings() {
 
   const copyGatewayOrigin = () => {
     if (!protocolGatewayOrigin) return;
-    void navigator.clipboard?.writeText(protocolGatewayOrigin);
-    setCopiedOrigin(true);
-    setTimeout(() => setCopiedOrigin(false), 1_500);
+    void copyTextToClipboard(protocolGatewayOrigin).then((ok) => {
+      if (!ok) return;
+      setCopiedOrigin(true);
+      setTimeout(() => setCopiedOrigin(false), 1_500);
+    });
   };
 
   return (

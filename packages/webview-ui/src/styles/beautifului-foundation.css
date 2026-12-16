@@ -1109,8 +1109,6 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
 .xterm .xterm-rows {
   pointer-events: none;
   color: var(--ink);
-  font-family: var(--font-mono);
-  font-size: var(--terminal-font-size, 12px);
   font-kerning: none;
   white-space: pre;
 }
@@ -1237,3 +1235,19 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
     outline-offset: -2px;
   }
 }
+
+/* ── Mobile / Touch Ergonomics: 保留原生文本长按选择与复制弹窗，并确保悬停操作按钮在触屏下可点击 ── */
+@media (hover: none), (pointer: coarse) {
+  .prose,
+  .assistant,
+  .user__bubble,
+  .code-block,
+  .code-block pre,
+  .code-block code,
+  .notice {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+}
+

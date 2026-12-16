@@ -10,38 +10,43 @@ import * as store from '../src/store.ts';
 
 const posted: unknown[] = [];
 
-function chooseSelectOption(testId: string, optionName: string | RegExp) {
-  const trigger = screen.getByTestId(testId);
-  fireEvent.keyDown(trigger, { key: 'ArrowDown' });
-  fireEvent.click(screen.getByRole('option', { name: optionName }));
-}
-
 function sampleWorkbench(): WorkbenchState {
   return {
     overview: {
       waiting: [
         {
-          id: 'review:task-r1',
-          kind: 'task-review',
-          title: '重构支付网关模块',
-          subtitle: '已完成全部测试等待验收',
+          id: 'inter:dsh:ap-pay',
+          kind: 'interaction',
+          title: 'bash · pnpm test --filter pay',
+          subtitle: '运行支付网关单测以确认重构结果',
           projectName: 'alpha',
           backendName: 'DeepSeek',
+          sessionId: 's1',
           projectPath: '/repo/alpha',
           backendId: 'dsh',
-          taskId: 'task-r1',
+          askedAt: Date.now() - 30_000,
+          interaction: {
+            kind: 'approval',
+            id: 'ap-pay',
+            toolName: 'bash',
+            reason: '运行支付网关单测',
+            subjectKind: 'command',
+            subject: 'pnpm test --filter pay',
+            dirtyFiles: [],
+            previewable: false,
+          },
         },
       ],
       todos: [
         {
-          id: 'kanban-todo:task-t1',
-          kind: 'kanban-todo',
+          id: 'agent-todo:dsh:s1:0',
+          kind: 'agent-todo',
           content: '补充 E2E 用例',
           status: 'pending',
-          contextLabel: 'alpha · DeepSeek',
+          contextLabel: '性能优化分析',
+          sessionId: 's1',
           projectPath: '/repo/alpha',
           backendId: 'dsh',
-          taskId: 'task-t1',
         },
       ],
       running: [
@@ -81,6 +86,8 @@ function sampleWorkbench(): WorkbenchState {
         },
       ],
     },
+    artifacts: [],
+    deletedArtifacts: [],
     schedules: [
       {
         id: 'rule-1',
@@ -127,35 +134,6 @@ function sampleWorkbench(): WorkbenchState {
         updatedAt: 0,
       },
     ],
-    tasks: {
-      autoRun: true,
-      items: [
-        {
-          id: 'task-t1',
-          title: '补充 E2E 用例',
-          prompt: '覆盖核心下单流程的端到端测试',
-          status: 'todo',
-          projectPath: '/repo/alpha',
-          projectName: 'alpha',
-          backendId: 'dsh',
-          createdAt: 1000,
-        },
-        {
-          id: 'task-r1',
-          title: '重构支付网关模块',
-          prompt: '抽离统一支付渠道接口',
-          status: 'review',
-          projectPath: '/repo/alpha',
-          projectName: 'alpha',
-          backendId: 'dsh',
-          sessionId: 's-pay',
-          summary: '已抽离 PaymentAdapter 并通过单测',
-          createdAt: 900,
-          completedAt: 950,
-          unread: true,
-        },
-      ],
-    },
     sessionGroups: [
       {
         projectPath: '/repo/alpha',
@@ -254,11 +232,15 @@ function workbenchSnapshot(): HostSnapshot {
 
 const host = (message: HostToWebview) => act(() => store.applyHostMessage(message));
 
+let persistedMockState: unknown;
+
 beforeAll(() => {
   (globalThis as unknown as { acquireVsCodeApi: () => unknown }).acquireVsCodeApi = () => ({
     postMessage: (message: unknown) => posted.push(message),
-    getState: () => undefined,
-    setState: () => undefined,
+    getState: () => persistedMockState,
+    setState: (next: unknown) => {
+      persistedMockState = next;
+    },
   });
   globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => (callback(0), 0)) as typeof requestAnimationFrame;
   Element.prototype.scrollIntoView ??= () => undefined;
@@ -267,10 +249,11 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   store.resetStoreForTests();
+  persistedMockState = undefined;
   posted.length = 0;
 });
 
-describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目）与右侧文件/Git 面板', () => {
+describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右侧文件/Git 面板', () => {
   it('右侧面板：点击展开后支持「文件」树浏览与「Git」改动提交、推送确认与 PR 保留草稿', async () => {
     const snapshot = workbenchSnapshot();
     const workbench = snapshot.workbench!;
@@ -538,7 +521,7 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
     expect(screen.getByTestId('workbench-overview')).toBeTruthy();
-    expect(screen.getByTestId('overview-block-waiting').textContent).toContain('重构支付网关模块');
+    expect(screen.getByTestId('overview-block-waiting').textContent).toContain('bash · pnpm test --filter pay');
     expect(screen.getByTestId('overview-block-unread').textContent).toContain('类型检查与 42 个测试全部通过');
     expect(screen.getByTestId('overview-block-todos').textContent).toContain('补充 E2E 用例');
 
@@ -680,142 +663,6 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(screen.queryByTestId('agent-form')).toBeNull();
   });
 
-  it('任务模块：扁平四列看板（待执行无+按钮、运行时仅图标），弹窗复用会话输入框并支持文件/模型/Auto与定时设置', () => {
-    render(createElement(App));
-    host({ type: 'snapshot', payload: workbenchSnapshot() });
-    fireEvent.click(screen.getByTestId('workbench-tab-tasks'));
-
-    expect(screen.getByTestId('kanban-col-todo')).toBeTruthy();
-    expect(screen.getByTestId('kanban-col-in_progress')).toBeTruthy();
-    expect(screen.getByTestId('kanban-col-review')).toBeTruthy();
-    expect(screen.getByTestId('kanban-col-done')).toBeTruthy();
-
-    // 「待执行」列头右侧已去掉新增图标按钮
-    expect(screen.queryByTestId('kanban-todo-add-btn')).toBeNull();
-
-    // 任务卡片运行时仅用图标展示，不展示文字
-    const reviewCard = screen.getByTestId('task-card-task-r1');
-    const backendIcon = screen.getByTestId('task-backend-icon-task-r1');
-    expect(backendIcon.getAttribute('title')).toBe('DeepSeek');
-    expect(reviewCard.textContent).not.toContain('DeepSeek');
-
-    // 默认不内联渲染创建表单，点击「新增任务」打开 Modal 弹窗（支持 Escape 关闭）
-    expect(screen.queryByTestId('kanban-task-creator')).toBeNull();
-    fireEvent.click(screen.getByTestId('task-new-btn'));
-    const taskModal = screen.getByTestId('kanban-task-creator');
-    expect(taskModal.getAttribute('role')).toBe('dialog');
-    expect(taskModal.getAttribute('aria-modal')).toBe('true');
-    expect(screen.getByTestId('task-dialog-icon')).toBeTruthy();
-
-    // 任务内容复用会话输入框（支持文件、运行时、模型、Auto，不展示用量与上下文）
-    const taskComposer = screen.getByTestId('task-composer');
-    expect(taskComposer.querySelector('[data-testid="usage-badge"]')).toBeNull();
-    expect(taskComposer.querySelector('[data-testid="context-ring"]')).toBeNull();
-    expect(screen.getByTestId('task-attach-btn')).toBeTruthy();
-    const runtimePicker = screen.getByTestId('task-runtime-picker');
-    const modelPicker = screen.getByTestId('task-model-picker');
-    expect(runtimePicker.querySelector('[data-logo="dsh"]')).toBeTruthy();
-    expect(runtimePicker.compareDocumentPosition(modelPicker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByTestId('task-permission-picker')).toBeTruthy();
-
-    // 验证标题输入框位于任务内容输入之前（表单第一个）
-    const titleInput = screen.getByTestId('task-input-title');
-    const promptTextarea = screen.getByTestId('task-input-prompt');
-    expect(titleInput.compareDocumentPosition(promptTextarea) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByTestId('kanban-task-creator')).toBeNull();
-
-    // 重新打开弹窗：附件选文件、切换运行时并刷新模型列表、选模型与权限、开启定时时间并提交
-    fireEvent.click(screen.getByTestId('task-new-btn'));
-    fireEvent.change(screen.getByTestId('task-input-title'), { target: { value: '搜索优化' } });
-    fireEvent.change(screen.getByTestId('task-input-prompt'), { target: { value: '实现跨项目会话搜索优化' } });
-    chooseSelectOption('task-select-project', 'beta');
-
-    // 在模型选择器前面切换运行时到 Claude Code，向宿主拉取该运行时的模型列表
-    fireEvent.click(screen.getByTestId('task-runtime-picker'));
-    fireEvent.click(screen.getByTestId('task-runtime-option-claude'));
-    const fetchReq = posted.find((m) => (m as { type?: string }).type === 'fetchBackendModels') as
-      | { type: 'fetchBackendModels'; payload: { requestId: number; backendId: string } }
-      | undefined;
-    expect(fetchReq?.payload.backendId).toBe('claude');
-    host({
-      type: 'backendModelsFetched',
-      payload: {
-        requestId: fetchReq!.payload.requestId,
-        backendId: 'claude',
-        models: {
-          current: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
-          options: [
-            {
-              provider: 'anthropic',
-              model: 'claude-sonnet-4-5',
-              name: 'Claude Sonnet 4.5',
-              group: 'Anthropic',
-              efforts: [],
-            },
-            {
-              provider: 'anthropic',
-              model: 'claude-opus-4-6',
-              name: 'Claude Opus 4.6',
-              group: 'Anthropic',
-              efforts: [],
-            },
-          ],
-        },
-      },
-    });
-
-    // 点击附件按钮展开文件/文件夹菜单，分别请求宿主选文件或选文件夹，并插入返回的 @引用
-    fireEvent.click(screen.getByTestId('task-attach-btn'));
-    fireEvent.click(screen.getByTestId('task-attach-menu-files'));
-    expect(posted).toContainEqual({ type: 'pickTaskFiles', payload: { projectPath: '/repo/beta', kind: 'files' } });
-    fireEvent.click(screen.getByTestId('task-attach-btn'));
-    fireEvent.click(screen.getByTestId('task-attach-menu-folders'));
-    expect(posted).toContainEqual({ type: 'pickTaskFiles', payload: { projectPath: '/repo/beta', kind: 'folders' } });
-    host({ type: 'taskFilesPicked', payload: { paths: ['src/search.ts'] } });
-    expect((screen.getByTestId('task-input-prompt') as HTMLTextAreaElement).value).toContain('@src/search.ts');
-
-    // 在刷新后的模型列表中选择 Claude Opus 4.6，并在权限选择器中切换权限
-    fireEvent.click(screen.getByTestId('task-model-picker'));
-    expect(screen.queryByRole('menuitemradio', { name: 'DeepSeek R1' })).toBeNull();
-    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Claude Opus 4.6' }));
-    fireEvent.click(screen.getByTestId('task-permission-picker'));
-    fireEvent.click(screen.getByRole('menuitem', { name: /完全访问/ }));
-
-    // 开启定时执行并设置为每天 09:30
-    fireEvent.click(screen.getByTestId('task-schedule-toggle'));
-    chooseSelectOption('task-schedule-freq', '每天');
-    fireEvent.change(screen.getByTestId('task-schedule-time'), { target: { value: '09:30' } });
-
-    fireEvent.click(screen.getByTestId('task-create-btn'));
-    expect(screen.queryByTestId('kanban-task-creator')).toBeNull();
-
-    expect(posted).toContainEqual(
-      expect.objectContaining({
-        type: 'createTask',
-        payload: expect.objectContaining({
-          title: '搜索优化',
-          prompt: expect.stringContaining('@src/search.ts'),
-          projectPath: '/repo/beta',
-          backendId: 'claude',
-          provider: 'anthropic',
-          model: 'claude-opus-4-6',
-          permissionPreset: 'danger-full-access',
-          schedule: { kind: 'daily', time: '09:30' },
-        }),
-      }),
-    );
-
-    // 切换按顺序执行开关
-    fireEvent.click(screen.getByTestId('tasks-auto-run-switch'));
-    expect(posted).toContainEqual({ type: 'setTaskQueueAutoRun', payload: { autoRun: false } });
-
-    // 待验收任务点击「验收通过」
-    fireEvent.click(screen.getByTestId('task-approve-task-r1'));
-    expect(posted).toContainEqual({ type: 'updateTaskStatus', payload: { id: 'task-r1', status: 'done' } });
-  });
-
   it('会话模块：Kettu 风格按项目文件夹分组、单行展示左侧模型图标与右侧三态指示器，支持折叠聚合与项目内新建', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
@@ -891,16 +738,16 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(s2Button.textContent).toContain('Beta 接口设计');
     expect(s2Button.textContent).toContain('Claude Code');
 
-    // 左侧工作台导航与会话列表在切换模块时持久保留，点击任务右侧 + 直接跳转任务并打开新增弹窗
+    // 左侧工作台导航与会话列表在切换模块时持久保留，不再显示任务菜单，点击定时任务右侧 + 直接打开新建定时规则编辑器
     fireEvent.click(screen.getByTestId('workbench-tab-overview'));
     expect(screen.getByTestId('workbench-overview')).toBeTruthy();
     expect(screen.getByTestId('project-sessions-sidebar')).toBeTruthy();
     expect(screen.getByTestId('grouped-session-s1')).toBeTruthy();
+    expect(screen.queryByTestId('workbench-tab-tasks')).toBeNull();
+    expect(screen.queryByTestId('sidebar-new-task-btn')).toBeNull();
 
-    fireEvent.click(screen.getByTestId('sidebar-new-task-btn'));
-    expect(screen.getByTestId('workbench-tasks')).toBeTruthy();
-    expect(screen.getByTestId('kanban-task-creator')).toBeTruthy();
-    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.click(screen.getByTestId('sidebar-new-schedule-btn'));
+    expect(screen.getByTestId('schedules-editor')).toBeTruthy();
     fireEvent.click(screen.getByTestId('workbench-tab-sessions'));
 
     // 删除会话：先弹出确认，确认后通知宿主移除（不立即删除）
@@ -933,9 +780,10 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
-    // 1. 左侧会话菜单名称为「会话」，且不再包含「改动」菜单
+    // 1. 左侧会话菜单名称为「会话」，且不再包含「改动」与「任务」菜单
     expect(screen.getByTestId('workbench-tab-sessions').textContent).toContain('会话');
     expect(screen.queryByTestId('workbench-tab-changes')).toBeNull();
+    expect(screen.queryByTestId('workbench-tab-tasks')).toBeNull();
 
     // 2. 移除历史记录按钮与面板，且顶部右侧不再有设置按钮
     expect(screen.queryByTestId('history-button')).toBeNull();
@@ -993,64 +841,13 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('设置页返回后仍在的草稿');
   });
 
-  it('任务模块：新增任务支持配置独立 Worktree 与分支名，且卡片展示分支与清理入口', () => {
-    const base = workbenchSnapshot();
-    const withWorktreeTask: HostSnapshot = {
-      ...base,
-      workbench: {
-        ...base.workbench!,
-        tasks: {
-          autoRun: false,
-          items: [
-            {
-              id: 'task-wt-1',
-              title: '隔离重构',
-              prompt: '在 worktree 里重构认证层',
-              status: 'review',
-              projectPath: '/repo/alpha',
-              projectName: 'alpha',
-              backendId: 'dsh',
-              useWorktree: true,
-              worktreeBranch: 'feat/auth-refactor',
-              worktreePath: '/repo/alpha-feat-auth-refactor',
-              sessionId: 's-wt-1',
-              createdAt: 1000,
-            },
-          ],
-        },
-      },
-    };
+  it('历史持久化保存了已移除的 tasks 模块时，收到工作台快照后自动回退到 overview', () => {
+    persistedMockState = { activeModule: 'tasks' };
     render(createElement(App));
-    host({ type: 'snapshot', payload: withWorktreeTask });
-    fireEvent.click(screen.getByTestId('workbench-tab-tasks'));
+    host({ type: 'snapshot', payload: workbenchSnapshot() });
 
-    // 已有 worktree 任务展示分支标识，并支持一键清理 worktree
-    expect(screen.getByTestId('task-worktree-badge-task-wt-1').textContent).toContain('feat/auth-refactor');
-    fireEvent.click(screen.getByTestId('task-worktree-cleanup-task-wt-1'));
-    expect(posted).toContainEqual({
-      type: 'removeWorktree',
-      payload: { path: '/repo/alpha-feat-auth-refactor' },
-    });
-
-    // 新增任务弹窗支持开启 Worktree 并输入分支名
-    fireEvent.click(screen.getByTestId('task-new-btn'));
-    expect(screen.queryByTestId('task-worktree-branch')).toBeNull();
-    fireEvent.click(screen.getByTestId('task-worktree-toggle'));
-    const branchInput = screen.getByTestId('task-worktree-branch') as HTMLInputElement;
-    fireEvent.change(branchInput, { target: { value: 'feat/task-wt' } });
-    fireEvent.change(screen.getByTestId('task-input-prompt'), { target: { value: '在独立 worktree 中补全单测' } });
-    fireEvent.click(screen.getByTestId('task-create-btn'));
-
-    expect(posted).toContainEqual(
-      expect.objectContaining({
-        type: 'createTask',
-        payload: expect.objectContaining({
-          prompt: '在独立 worktree 中补全单测',
-          useWorktree: true,
-          worktreeBranch: 'feat/task-wt',
-        }),
-      }),
-    );
+    expect(store.getState().activeModule).toBe('overview');
+    expect(screen.getByTestId('workbench-overview')).toBeTruthy();
   });
 
   it('Git 目录树将同一父目录下的文件聚合为层级树节点并自动压缩单子节点路径', () => {
@@ -1159,5 +956,20 @@ describe('工作台五大模块（总览 / 定时 / 智能体 / 任务 / 项目�
     expect(screen.getByTestId('right-panel-tab-git')).toBeTruthy();
     fireEvent.click(screen.getByTestId('right-panel-close-tab-git'));
     expect(screen.getByTestId('right-panel-empty-launcher')).toBeTruthy();
+  });
+
+  it('侧边栏总览菜单上方提供「新建会话」按钮，点击切到会话并发送 newSession', () => {
+    render(createElement(App));
+    host({ type: 'snapshot', payload: workbenchSnapshot() });
+
+    const newSessionBtn = screen.getByTestId('sidebar-top-new-session-btn');
+    const overviewTab = screen.getByTestId('workbench-tab-overview');
+    // 位于总览菜单项之前
+    expect(newSessionBtn.compareDocumentPosition(overviewTab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    posted.length = 0;
+    fireEvent.click(newSessionBtn);
+    expect(store.getState().activeModule).toBe('sessions');
+    expect(posted).toContainEqual({ type: 'newSession', payload: {} });
   });
 });

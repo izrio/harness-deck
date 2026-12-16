@@ -17,12 +17,14 @@ beforeEach(() => {
 });
 
 describe('AGENTS.md UI 合规', () => {
-  it('技能安装弹窗里发现的技能使用 shadcn Checkbox 并可勾选', () => {
+  it('技能安装弹窗里发现的技能使用 shadcn Checkbox 并可勾选', async () => {
     render(<App />);
     act(() => applyHostMessage({ type: 'snapshot', payload: makeSnapshot() }));
-    fireEvent.click(screen.getByTestId('settings-button'));
-    fireEvent.click(screen.getByTestId('settings-tab-skills'));
-    fireEvent.click(screen.getByTestId('skill-install-btn'));
+    fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    const addBtn = screen.getByTestId('market-add-btn');
+    addBtn.focus();
+    fireEvent.keyDown(addBtn, { key: 'Enter' });
+    fireEvent.click(await screen.findByTestId('market-add-skill-git'));
     act(() =>
       applyHostMessage({
         type: 'extensions',
@@ -49,12 +51,14 @@ describe('AGENTS.md UI 合规', () => {
     expect(box.getAttribute('aria-checked')).not.toBe(before);
   });
 
-  it('MCP 导入候选使用 shadcn Checkbox 并可勾选', () => {
+  it('MCP 导入候选使用 shadcn Checkbox 并可勾选', async () => {
     render(<App />);
     act(() => applyHostMessage({ type: 'snapshot', payload: makeSnapshot() }));
-    fireEvent.click(screen.getByTestId('settings-button'));
-    fireEvent.click(screen.getByTestId('settings-tab-mcp'));
-    fireEvent.click(screen.getByTestId('mcp-import-btn'));
+    fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    const addBtn = screen.getByTestId('market-add-btn');
+    addBtn.focus();
+    fireEvent.keyDown(addBtn, { key: 'Enter' });
+    fireEvent.click(await screen.findByTestId('market-import-mcp'));
     act(() =>
       applyHostMessage({
         type: 'extensions',

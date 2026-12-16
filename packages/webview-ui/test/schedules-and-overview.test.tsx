@@ -12,9 +12,10 @@ const vscode = mockVsCodeApi();
 function emptyWorkbench(overrides: Partial<WorkbenchState> = {}): WorkbenchState {
   return {
     overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+    artifacts: [],
+    deletedArtifacts: [],
     schedules: [],
     agents: [],
-    tasks: { items: [], autoRun: false },
     sessionGroups: [],
     ...overrides,
   };
@@ -277,5 +278,147 @@ describe('Kettu 风格总览模块（OverviewView）', () => {
     expect(screen.getByTestId('overview-running-now-panel')).toBeTruthy();
     fireEvent.click(screen.getByLabelText('停止运行'));
     expect(vscode.posted).toContainEqual({ type: 'cancelScheduleRun', payload: { id: 'r1' } });
+  });
+
+  it('总览 v2 支持三视角切换（待评审 / 全景 / 已处理）、按需系统提醒条、队列分类筛选与自然日归组历史', () => {
+    render(<OverviewView />);
+    const now = Date.now();
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          accounts: {
+            items: [
+              {
+                id: 'claude-pro',
+                backendId: 'claude',
+                label: 'Claude Max',
+                status: 'authenticated',
+                quota: {
+                  queriedAt: now,
+                  windows: [{ kind: 'session', label: '5h', usedPercent: 95, remainingPercent: 5 }],
+                },
+              },
+            ],
+            channels: {},
+          },
+          workbench: emptyWorkbench({
+            artifacts: [
+              {
+                id: 'art-1',
+                title: '架构评审报告',
+                kind: 'document',
+                format: 'md',
+                path: '/repo/demo/report.md',
+                relativePath: 'report.md',
+                projectPath: '/repo/demo',
+                projectName: 'demo',
+                origin: 'workspace',
+                size: 1024,
+                version: 1,
+                createdAt: now - 3600_000,
+                updatedAt: now - 600_000,
+              },
+            ],
+            sourceControl: {
+              available: true,
+              branch: 'main',
+              additions: 12,
+              deletions: 4,
+              updatedAt: now,
+              files: [{ path: 'src/a.ts', status: 'modified', staged: false }],
+            },
+            overview: {
+              waiting: [
+                {
+                  id: 'inter:claude:p1',
+                  kind: 'interaction',
+                  title: 'bash · pnpm test',
+                  subtitle: '运行测试',
+                  projectName: 'demo',
+                  backendName: 'Claude Code',
+                  backendId: 'claude',
+                  sessionId: 's1',
+                  projectPath: '/repo/demo',
+                  askedAt: now - 3_000,
+                  risk: 'safe',
+                  interaction: {
+                    kind: 'approval',
+                    id: 'p1',
+                    toolName: 'bash',
+                    reason: '运行测试',
+                    subjectKind: 'command',
+                    subject: 'pnpm test',
+                    dirtyFiles: [],
+                    previewable: false,
+                  },
+                },
+              ],
+              todos: [],
+              running: [
+                {
+                  id: 'run-sess:s2',
+                  kind: 'session',
+                  title: '重构支付模块',
+                  backendId: 'dsh',
+                  backendName: 'DeepSeek',
+                  sessionId: 's2',
+                  projectName: 'demo',
+                },
+              ],
+              upcoming: [
+                {
+                  id: 'up-daily',
+                  kind: 'schedule',
+                  ruleId: 'rule-daily',
+                  title: '每日晨间体检',
+                  backendName: 'DeepSeek',
+                  nextRunAt: now + 3_600_000,
+                },
+              ],
+              unread: [
+                {
+                  id: 'unread-1',
+                  kind: 'session',
+                  title: '单测修复完成',
+                  summary: '所有 18 个测试通过',
+                  timestamp: now - 120_000,
+                  backendId: 'claude',
+                  sessionId: 's3',
+                },
+              ],
+            },
+          }),
+        }),
+      });
+    });
+
+    // 1. 高水位额度（95%）触发顶部系统提醒条，支持暂时收起
+    expect(screen.getByTestId('overview-alert-strip').textContent).toContain('Claude Max');
+    expect(screen.getByTestId('overview-alert-strip').textContent).toContain('95%');
+
+    // 2. 待评审队列分类筛选胶囊
+    fireEvent.click(screen.getByTestId('overview-filter-message'));
+    expect(screen.queryByTestId('overview-block-waiting')).toBeNull();
+    expect(screen.getByTestId('overview-block-unread').textContent).toContain('单测修复完成');
+    fireEvent.click(screen.getByTestId('overview-filter-all'));
+
+    // 3. 切换到「全景」视角：4 张脉搏卡、正在进行、近期产物、即将触发定时任务均可正常展示与交互
+    fireEvent.click(screen.getByTestId('overview-tab-panorama'));
+    expect(screen.getByTestId('overview-panorama')).toBeTruthy();
+    expect(screen.getByTestId('overview-pulse-review').textContent).toContain('2');
+    expect(screen.getByTestId('overview-pulse-live').textContent).toContain('1');
+    expect(screen.getByTestId('overview-pulse-quota').textContent).toContain('95%');
+    expect(screen.getByTestId('overview-pano-live').textContent).toContain('重构支付模块');
+    expect(screen.getByTestId('overview-pano-deliveries').textContent).toContain('架构评审报告');
+    expect(screen.getByTestId('overview-pano-upcoming').textContent).toContain('每日晨间体检');
+
+    // 4. 归档未读消息后切换到「已处理」视角：按自然日（今天）归组展示
+    fireEvent.click(screen.getByTestId('overview-tab-open'));
+    fireEvent.click(screen.getByTestId('overview-mark-all-read'));
+    fireEvent.click(screen.getByTestId('overview-tab-done'));
+    const doneList = screen.getByTestId('overview-done-list');
+    expect(doneList.textContent).toContain('今天');
+    expect(doneList.textContent).toContain('单测修复完成');
   });
 });

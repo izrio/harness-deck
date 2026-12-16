@@ -62,6 +62,10 @@ describe('webview store', () => {
     expect(getState().settingsTab).toBe('appearance');
 
     setSettingsTab('extensions');
-    expect(getState().settingsTab).toBe('skills');
+    expect(getState().settingsTab).toBe('appearance');
+
+    openSettingsPage('extensions');
+    expect(getState().settingsOpen).toBe(false);
+    expect(getState().activeModule).toBe('marketplace');
   });
 });

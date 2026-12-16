@@ -9,6 +9,7 @@ import type { WorkbenchModule } from '@harness-deck/shared/limits';
 import { openSettingsPage, setActiveModule, setSettingsTab, toggleRightPanel, useView } from '../store.ts';
 import { postToHost, reconnectMobileTransport, useTransportState } from '../vscode.ts';
 import { useIsMobile } from '../hooks/use-mobile.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { cn } from '../lib/utils.ts';
 import {
   ChatIcon,
@@ -17,13 +18,14 @@ import {
   CopyIcon,
   ExpandPanelIcon,
   GitBranchIcon,
+  LayersIcon,
   LayoutDashboardIcon,
-  ListTodoIcon,
   PanelRightIcon,
   QrCodeIcon,
   SettingsIcon,
   SidebarIcon,
   SmartphoneIcon,
+  StoreIcon,
   UsersIcon,
   WifiIcon,
   WifiOffIcon,
@@ -39,14 +41,16 @@ function renderModuleIcon(mod: WorkbenchModule) {
   switch (mod) {
     case 'overview':
       return <LayoutDashboardIcon className="size-3.5 shrink-0" />;
+    case 'artifacts':
+      return <LayersIcon className="size-3.5 shrink-0" />;
     case 'changes':
       return <GitBranchIcon className="size-3.5 shrink-0" />;
     case 'schedules':
       return <ClockIcon className="size-3.5 shrink-0" />;
+    case 'marketplace':
+      return <StoreIcon className="size-3.5 shrink-0" />;
     case 'agents':
       return <UsersIcon className="size-3.5 shrink-0" />;
-    case 'tasks':
-      return <ListTodoIcon className="size-3.5 shrink-0" />;
     case 'sessions':
       return <ChatIcon className="size-3.5 shrink-0" />;
   }
@@ -154,7 +158,7 @@ export function Header({
         <div className="flex shrink-0 items-center gap-1" data-testid="header-actions">
           {startedRuntimes.length > 0 ? (
             <div
-              className="mr-1 flex items-center gap-1"
+              className="mr-1 flex max-w-[44vw] touch-pan-x items-center gap-1 overflow-x-auto sm:max-w-none"
               role="group"
               aria-label={t('header.runtime.listLabel')}
               data-testid="header-started-runtimes"
@@ -327,10 +331,12 @@ function IdeRemoteQuickPopover() {
 
   const copyPairing = () => {
     if (!pairing?.url) return;
-    void navigator.clipboard?.writeText(pairing.url).catch(() => undefined);
-    setCopied(true);
-    clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopied(false), 1_500);
+    void copyTextToClipboard(pairing.url).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1_500);
+    });
   };
 
   return (

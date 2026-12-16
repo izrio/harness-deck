@@ -80,7 +80,8 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   const cloudEnvironments = projects.cloudEnvironments ?? [];
   const activeCloud = projects.activeEnvironment?.kind === 'cloud' ? projects.activeEnvironment : undefined;
   const cloudRecent = projects.cloudRecent ?? [];
-  const currentProjectPath = projects.currentPath ?? sourceControl?.root;
+  const currentProjectPath =
+    projects.currentPath ?? activeTab?.worktreePath ?? activeTab?.projectPath ?? sourceControl?.root;
   const currentProjectName = useMemo(() => {
     if (currentProjectPath) {
       const hit = projectOptions.find(([p]) => p === currentProjectPath);
@@ -384,7 +385,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                                       aria-label={t('composer.editCloud')}
                                       title={t('composer.editCloud')}
                                       onClick={() => openEditCloudDialog(env)}
-                                      className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+                                      className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
                                     >
                                       <PencilIcon className="size-3" />
                                     </Button>

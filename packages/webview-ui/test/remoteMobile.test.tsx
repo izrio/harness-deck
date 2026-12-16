@@ -770,9 +770,10 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
           },
           workbench: {
             overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+            artifacts: [],
+            deletedArtifacts: [],
             schedules: [],
             agents: [],
-            tasks: { items: [], autoRun: true },
             sessionGroups: [
               {
                 projectPath: '/repo',

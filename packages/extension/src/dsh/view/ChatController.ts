@@ -4,7 +4,6 @@
  * Extension Host 是状态的唯一来源（docs/DESIGN.md D7）：Webview 加载后取一次快照，之后只收增量。
  * 推送按约 30ms 合并，流式输出时不会产生消息风暴。不依赖 vscode API，便于测试。
  */
-import { isAbsolute, resolve } from 'node:path';
 import {
   renderDelay,
   type ChatBackendController,
@@ -12,6 +11,17 @@ import {
   type CrossProjectSession,
   type ProgrammaticSessionRequest,
 } from '../../backend/types.ts';
+import {
+  askAboutActiveSelection,
+  buildTabsState,
+  discoverWorkspaceSkillCommands,
+  findLatestAssistantMarkdown,
+  pinActiveEditorAttachment,
+  postToast,
+  resolveWorkspacePath,
+  tryHandleCommonWebviewMessage,
+  waitUntil,
+} from '../../backend/controllerHelpers.ts';
 import { deriveTurns } from '@harness-deck/shared';
 import type {
   CommandView,
@@ -46,7 +56,6 @@ import {
 } from '../../vm/context.ts';
 import { project, projectEvents, type EventsProjection, type FileStep, type Projection, type ToolCallInfo } from './projector.ts';
 import { EditorContext, type GatherOptions } from '../../vm/EditorContext.ts';
-import { attachPickedPaths } from '../../vm/pickedFiles.ts';
 import { TabsModel } from '../../vm/TabsModel.ts';
 import { lineStats, reverseHunks, reverseToolDiffs } from '../../vm/diffs.ts';
 import { noWorkbench, type Workbench } from '../../vm/workbench.ts';
@@ -66,7 +75,7 @@ import {
 
 export { friendlyError, plainTitle } from './viewHelpers.ts';
 import { getLocale, t } from '../../i18n.ts';
-import { discoverWorkspaceSkillsForBackend, mergeCommandSkills, skillsForBackend } from '../../extensions/skillService.ts';
+import { mergeCommandSkills, skillsForBackend } from '../../extensions/skillService.ts';
 
 export interface ChatControllerOptions extends ControllerHostOptions {
   readonly workspacePath: string;
@@ -242,17 +251,13 @@ export class ChatController implements ChatBackendController {
   }
 
   private tabsState(service: SessionService | undefined, current: SessionHeader, attention: ReadonlySet<string>): TabsState {
-    const flag = (sessionId: string | undefined) => (sessionId && attention.has(sessionId) ? { needsAttention: true } : {});
-    const items = this.tabs.view(
-      { title: current.title, running: current.running, ...flag(this.tabs.current?.sessionId) },
-      (sessionId) => ({
-        title: this.titleFor(sessionId, service?.projections(sessionId) ?? {}, []),
-        running: service?.sessions.find((s) => s.sessionId === sessionId)?.running ?? false,
-        ...flag(sessionId),
-      }),
-      newSessionTitle(),
-    );
-    return { items, active: this.tabs.activeTabKey };
+    return buildTabsState({
+      tabs: this.tabs,
+      current,
+      waitingSessions: attention,
+      titleOf: (sessionId) => this.titleFor(sessionId, service?.projections(sessionId) ?? {}, []),
+      isRunning: (sessionId) => service?.sessions.find((s) => s.sessionId === sessionId)?.running ?? false,
+    });
   }
 
   /** 多根工作区切换文件夹：会话列表、新建会话和路径显示都换到这个文件夹。 */
@@ -290,13 +295,9 @@ export class ChatController implements ChatBackendController {
   private async refreshWorkspaceSkills(): Promise<void> {
     const seq = ++this.workspaceSkillsSeq;
     const cwd = this.workspacePath;
-    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'dsh').catch(() => []);
+    const commands = await discoverWorkspaceSkillCommands(cwd, 'dsh');
     if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
-    this.workspaceSkills = discovered.map((s) => ({
-      name: s.name,
-      description: s.description,
-      source: 'skill' as const,
-    }));
+    this.workspaceSkills = commands;
     this.scheduleRender();
   }
 
@@ -340,22 +341,12 @@ export class ChatController implements ChatBackendController {
 
   /** 右键菜单「解释 / 修复 / 写测试」：带上当前选区（没有选区时是当前文件）立即发送。 */
   async askAboutSelection(template: TemplateName): Promise<void> {
-    const attachment = this.editorContext.active();
-    if (!attachment) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    await this.send(templatePrompt(template, ''), { includeActive: false, extra: [attachment], diagnostics: template === 'fix' });
+    await askAboutActiveSelection(template, this.editorContext, this.options.post, (text, opts) => this.send(text, opts));
   }
 
   /** 右键菜单「添加到对话」：固定当前选区（或文件），下一条消息发送时附带。 */
   pinActiveEditor(): void {
-    if (!this.editorContext.pinActive()) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    this.scheduleRender();
-    this.options.post({ type: 'focusComposer', payload: {} });
+    pinActiveEditorAttachment(this.editorContext, this.options.post, () => this.scheduleRender());
   }
 
   setRuntimeStatus(status: RuntimeStatus): void {
@@ -507,49 +498,48 @@ export class ChatController implements ChatBackendController {
   }
 
   async handle(message: WebviewToHost): Promise<void> {
+    const common = tryHandleCommonWebviewMessage(message, {
+      options: this.options,
+      workbench: this.workbench,
+      editorContext: this.editorContext,
+      tabs: this.tabs,
+      workspacePath: () => this.workspacePath,
+      snapshot: () => this.snapshot(),
+      send: (text, opts) => this.send(text, opts),
+      queueAction: (action) => this.queueAction(action),
+      renameSession: (title) => this.renameSession(title),
+      compactSession: (instructions) => this.compactSession(instructions),
+      configureApiKey: () => this.configureApiKey(),
+      interrupt: (sessionId) => this.interrupt(sessionId),
+      restartRuntime: () => this.options.restartRuntime(),
+      openDiff: (ref) => this.openDiff(ref),
+      appearanceChanged: () => this.appearanceChanged(),
+      preferencesChanged: () => this.preferencesChanged(),
+      scheduleRender: () => this.scheduleRender(),
+      toast: (level, text) => this.toast(level, text),
+      searchFiles: (requestId, query) => this.searchFiles(requestId, query),
+      switchSession: (payload) => {
+        if (payload.parentId) this.subagentParents.set(payload.sessionId, payload.parentId);
+        if (payload.label) this.subagentLabels.set(payload.sessionId, payload.label);
+        this.tabs.open(payload.sessionId);
+      },
+      openDiffRequest: async ({ ref, token }) => {
+        const key = JSON.stringify(ref);
+        if (this.openingDiffs.has(key)) return;
+        this.openingDiffs.add(key);
+        try {
+          await this.openDiff(ref);
+        } finally {
+          this.openingDiffs.delete(key);
+          if (token !== undefined) this.options.post({ type: 'diffOpened', payload: { token } });
+        }
+      },
+    });
+    if (common) return common;
+
     switch (message.type) {
-      case 'ready':
-        this.options.post({ type: 'snapshot', payload: this.snapshot() });
-        return;
-      case 'sendMessage': {
-        const accepted = await this.send(message.payload.text, { includeActive: message.payload.includeActive ?? true, ...(message.payload.images ? { images: message.payload.images } : {}) });
-        // 没发出去（没连上、建不了会话…）：输入框已经清空了，把文字放回去
-        if (!accepted) this.options.post({ type: 'restoreDraft', payload: { text: message.payload.text } });
-        return;
-      }
       case 'loadImage':
         return this.loadImage(message.payload.attachmentId);
-      case 'searchFiles':
-        return this.searchFiles(message.payload.requestId, message.payload.query);
-      case 'queueAction':
-        return this.queueAction(message.payload);
-      case 'renameSession':
-        return this.renameSession(message.payload.title);
-      case 'configureApiKey':
-        return this.configureApiKey();
-      case 'selectFolder':
-        this.options.selectFolder?.();
-        return;
-      case 'removeAttachment':
-        this.editorContext.unpin(message.payload.id);
-        this.scheduleRender();
-        return;
-      case 'interrupt':
-        return this.interrupt(message.payload.sessionId);
-      case 'newSession':
-        this.tabs.openNew();
-        return;
-      case 'switchSession':
-        if (message.payload.parentId) this.subagentParents.set(message.payload.sessionId, message.payload.parentId);
-        if (message.payload.label) this.subagentLabels.set(message.payload.sessionId, message.payload.label);
-        this.tabs.open(message.payload.sessionId);
-        return;
-      case 'activateTab':
-        this.tabs.activate(message.payload.key);
-        return;
-      case 'closeTab':
-        this.tabs.close(message.payload.key);
-        return;
       case 'loadOlder':
         await this.stream?.loadOlder();
         return;
@@ -559,15 +549,6 @@ export class ChatController implements ChatBackendController {
         return this.retryPending(message.payload.requestId);
       case 'discardPending':
         if (this.activeId) this.service?.discardPending(this.activeId, message.payload.requestId);
-        return;
-      case 'openExternal':
-        this.options.openExternal(message.payload.url);
-        return;
-      case 'restartRuntime':
-        this.options.restartRuntime();
-        return;
-      case 'showLogs':
-        this.options.showLogs();
         return;
       case 'openWebUI':
         this.options.openWebUI(this.activeId ? this.buildView().view.session.title : undefined);
@@ -583,117 +564,12 @@ export class ChatController implements ChatBackendController {
         }
         return;
       }
-      case 'openDiff': {
-        const { ref, token } = message.payload;
-        const key = JSON.stringify(ref);
-        if (this.openingDiffs.has(key)) return;
-        this.openingDiffs.add(key);
-        try {
-          await this.openDiff(ref);
-        } finally {
-          this.openingDiffs.delete(key);
-          if (token !== undefined) this.options.post({ type: 'diffOpened', payload: { token } });
-        }
-        return;
-      }
-      case 'openSettings':
-        this.options.openSettings?.();
-        return;
-      case 'setAppearance':
-        try {
-          await this.options.setAppearance?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('appearance.failed', describe(error)));
-          this.appearanceChanged();
-        }
-        return;
-      case 'setPreferences':
-        try {
-          await this.options.setPreferences?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('preferences.failed', describe(error)));
-          this.preferencesChanged();
-        }
-        return;
-      case 'selectBackend':
-      case 'checkBackendEnv':
-      case 'fetchBackendVersions':
-      case 'installBackend':
-      case 'uninstallBackend':
-      case 'upsertBackendProfile':
-      case 'deleteBackendProfile':
-      case 'testNotification':
-      case 'setProjectWorktreeConfig':
-      case 'addRecentProject':
-      case 'removeRecentProject':
-      case 'openProject':
-      case 'createWorktree':
-      case 'runProjectVerify':
-      case 'previewMarkdown':
-      case 'openWorkbenchPanel':
-      case 'markUnreadRead':
-      case 'upsertSchedule':
-      case 'toggleSchedule':
-      case 'deleteSchedule':
-      case 'runScheduleNow':
-      case 'markScheduleRunRead':
-      case 'upsertAgent':
-      case 'deleteAgent':
-      case 'startAgentSession':
-      case 'delegateToAgent':
-      case 'createTask':
-      case 'updateTask':
-      case 'updateTaskStatus':
-      case 'reorderTask':
-      case 'deleteTask':
-      case 'clearDoneTasks':
-      case 'setTaskQueueAutoRun':
-      case 'runTaskNow':
-      case 'startProjectSession':
-      case 'openProjectSession':
-      case 'deleteProjectSession':
-      case 'scanGitSkills':
-      case 'installGitSkills':
-      case 'updateSkill':
-      case 'syncSkill':
-      case 'deleteSkill':
-      case 'scanAgentSkills':
-      case 'pickLocalSkillDir':
-      case 'fetchSkillMarket':
-      case 'fetchSkillMarketDetail':
-      case 'importLocalSkills':
-      case 'upsertMcpServer':
-      case 'toggleMcpServer':
-      case 'deleteMcpServer':
-      case 'scanAgentMcpConfigs':
-      case 'pickMcpConfigFile':
-      case 'fetchMcpMarket':
-      case 'fetchMcpMarketDetail':
-      case 'importMcpServers':
-      case 'upsertProvider':
-      case 'deleteProvider':
-      case 'bindProviderAgents':
-      case 'fetchProviderModels':
-        return;
-      case 'pickFiles': {
-        const picked = await this.options.pickFiles?.(message.payload.kind);
-        attachPickedPaths(picked, this.editorContext, {
-          post: (msg) => this.options.post(msg),
-          toast: (level, text) => this.toast(level, text),
-          scheduleRender: () => this.scheduleRender(),
-        });
-        return;
-      }
-      case 'openFile': {
-        const { path, startLine, endLine } = message.payload;
-        return this.workbench.openFile(this.absolute(path), startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined);
-      }
       case 'selectPermission':
         return this.selectPermission(message.payload.preset, message.payload.confirmed);
-      case 'saveAll':
-        return this.workbench.saveAll();
       case 'rollbackLastTurn':
         return this.rollbackLastTurn(message.payload.confirmed);
+      default:
+        return;
     }
   }
 
@@ -1000,7 +876,7 @@ export class ChatController implements ChatBackendController {
   }
 
   private absolute(path: string): string {
-    return isAbsolute(path) ? path : resolve(this.workspacePath, path);
+    return resolveWorkspacePath(this.workspacePath, path);
   }
 
   /**
@@ -1161,6 +1037,27 @@ export class ChatController implements ChatBackendController {
   }
 
   /** dsh 的斜杠命令：结果以 command/run、command/done 事件出现在对话里。 */
+  private async compactSession(instructions?: string): Promise<void> {
+    const service = this.service;
+    if (!service) {
+      this.toast('error', t('notConnected'));
+      return;
+    }
+    const sessionId = this.activeId;
+    if (!sessionId) {
+      this.toast('info', t('compact.noSession'));
+      return;
+    }
+    if (this.isSessionRunning(sessionId)) {
+      this.toast('info', t('compact.running'));
+      return;
+    }
+    const focus = instructions?.trim();
+    const line = focus ? `/compact ${focus}` : '/compact';
+    this.toast('info', t('compact.started'));
+    await this.runCommand(line);
+  }
+
   private async runCommand(line: string): Promise<boolean> {
     const service = this.service;
     if (!service) {
@@ -1558,7 +1455,7 @@ export class ChatController implements ChatBackendController {
     }));
   }
 
-  /** 由智能体或顺序看板任务发起一个新会话并可选发送首条消息。 */
+  /** 由智能体预设发起一个新会话并可选发送首条消息。 */
   async startProgrammaticSession(req: ProgrammaticSessionRequest): Promise<string | undefined> {
     const service = await this.waitForService(20_000);
     if (!service) {
@@ -1608,22 +1505,11 @@ export class ChatController implements ChatBackendController {
       this.stream?.sessionId === sessionId ? this.stream : this.background.get(sessionId);
     if (!targetStream) return undefined;
     const projected = projectEvents({ events: targetStream.journal.events, workspacePath: this.workspacePath });
-    for (let i = projected.items.length - 1; i >= 0; i--) {
-      const item = projected.items[i];
-      if (item?.kind === 'assistant' && item.markdown.trim()) {
-        return item.markdown.trim();
-      }
-    }
-    return undefined;
+    return findLatestAssistantMarkdown(projected.items);
   }
 
   private async waitForService(timeoutMs: number): Promise<SessionService | undefined> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (this.service?.initialized) return this.service;
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    return this.service?.initialized ? this.service : undefined;
+    return waitUntil(() => (this.service?.initialized ? this.service : undefined), timeoutMs, 80);
   }
 
   private viewContext(): ViewContext {
@@ -1631,7 +1517,7 @@ export class ChatController implements ChatBackendController {
   }
 
   private toast(level: 'info' | 'error', text: string): void {
-    this.options.post({ type: 'toast', payload: { level, text } });
+    postToast(this.options.post, level, text);
   }
 }
 

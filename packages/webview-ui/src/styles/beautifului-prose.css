@@ -288,8 +288,12 @@ html .composer__backdrop:hover::-webkit-scrollbar-thumb {
   box-shadow: 0 0 0 2px var(--composer-mention-bg);
 }
 
-.composer__backdrop--composing .composer__token {
-  color: transparent;
+.composer__composing {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: currentColor;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
 }
 
 /* ---------- Utility ---------- */

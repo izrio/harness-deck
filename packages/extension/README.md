@@ -12,7 +12,7 @@
 - **CodeBuddy**（原生）：腾讯 [CodeBuddy](https://www.codebuddy.ai/cli)（以 `codebuddy -p` 双向 `stream-json` 原生对接），支持多标签并发运行、子代理、订阅额度与 `~/.codebuddy/projects` 本地历史会话。
 - **Pi**（原生）：[Pi Coding Agent](https://pi.dev)（以 `pi --mode rpc` 原生对接），支持多家模型提供方、思考档位与运行中 `steer` 插队。
 - **ZCode**（原生）：智谱 [ZCode](https://zcode.z.ai/)（`zcode app-server --stdio` 原生对接），支持逐字流式、推理、工具行、审批、提问卡片与消息插队。
-- **ACP 代理**：任何支持 [Agent Client Protocol](https://agentclientprotocol.com) 的代理。内置了 [OpenCode](https://opencode.ai)（`opencode acp`）与 Google Antigravity（`agy acp`），也可以自己加（例如 Gemini CLI）。
+- **ACP 代理**：任何支持 [Agent Client Protocol](https://agentclientprotocol.com) 的代理。内置了 [OpenCode](https://opencode.ai)（`opencode acp`）与 Google Antigravity（`agy acp --process-per-session`），也可以自己加（例如 Gemini CLI）。
 
 Agent 能力（读写文件、执行命令、审批、会话、模型）都由底层提供；插件负责启动和连接底层、显示界面，并补上 VS Code 的集成。这个插件以前叫 **DSH Copilot**。
 
@@ -82,6 +82,7 @@ Agent 能力（读写文件、执行命令、审批、会话、模型）都由�
 - **切换底层**：第一次打开面板时会让你选底层（显示每个底层是否已安装、没装时的安装命令）；之后在首页点底层标签，或「…」→「底层」切换。同一时间运行一个底层，每个底层的会话分开保存。
 - **上下文**：输入框上方显示当前编辑器——有选区时附带选中的代码和行号，否则只附带文件路径。点一下标签这条消息就不附带。
 - **标签**：顶部标签可以拖动调整顺序；右键标签可关闭当前、左侧、右侧、其他或全部标签。关闭只是收起标签，会话仍保留，可从会话列表重新打开。
+- **产物**：工作台「产物」模块（位于「定时任务」上方）汇总项目里的文档、幻灯片、网页、画布和表格产物，支持类型/项目/搜索/「有改动」筛选、卡片查看器内预览、重命名与导入文件或文件夹；移入「最近删除」的产物保留 30 天，不改变磁盘原文件。
 - **删除会话**：工作台「会话」按项目分组列出历史会话；悬停条目右侧的删除按钮，或右键选择「删除会话」，确认后从列表移除并关闭对应标签（运行中的会话需要结束后才能删除）。删除只影响面板列表，不会删除底层（`~/.claude`、`~/.codebuddy` 等）的历史文件。
 - **会话排序**：项目内的会话按首次创建时间倒序排列；之后无论哪个会话有新活动，列表位置都不再变化。
 - **`@` 引用文件、`/` 命令**：`/explain`、`/fix`、`/test`、`/new`，以及底层自己的命令。
@@ -90,7 +91,7 @@ Agent 能力（读写文件、执行命令、审批、会话、模型）都由�
 - **改动**：修改文件的那一行显示增删行数，点击在 Diff 编辑器里查看。
 - **审批**：底层要执行需要确认的操作时，对话末尾出现审批卡片。
 - **模型、模式**：输入框工具条切换模型（上方选择模型、下方滑动调整思考等级）和权限 / 模式。ACP 底层的模型是按会话设置的：新对话沿用你上次选的模型和思考等级，已有会话保持自己的。
-- **官方账号与渠道管理**：在「设置 → Agent → 账号」中可为 Claude Code、Codex、CodeBuddy、Antigravity、Pi、OpenCode、DeepSeek 等智能体登录并管理多个官方渠道账号（支持独立凭据隔离、可选独立会话历史与按账号查询订阅额度），并可在设置页、模型选择器顶部或命令面板随时将智能体在「官方账号」与「第三方服务商」之间一键切换。Antigravity 等需要回填授权码的官方登录，会在浏览器授权后于登录弹窗中提示粘贴授权码（或回调页完整网址），提交后才算登录成功。
+- **官方账号与渠道管理**：在「设置 → Agent → 账号」中可为 Claude Code、Codex、CodeBuddy、Antigravity、Pi、OpenCode、DeepSeek 等智能体登录并管理多个官方渠道账号（支持原生目录隔离 / 独立凭据槽、可选独立会话历史与按账号查询订阅额度），并可在设置页、模型选择器顶部或命令面板随时将智能体在「官方账号」与「第三方服务商」之间一键切换。Antigravity 等支持按账号隔离配置目录与常驻进程的底层，在多会话、多账号间切换时复用已就绪的热进程而无需整机重启；需要回填授权码的官方登录会在浏览器授权后提示粘贴授权码（或回调页完整网址），提交后才算登录成功。
 - **外观、字体和排版**：设置 → 外观中可切换浅色 / 深色 / 跟随系统主题，以及阅读与聊天排版参数。
 - **滚动到底部**：往上翻看历史时右下角出现「↓」按钮，有新内容时带提示点，点一下回到底部并继续跟随。
 
@@ -171,10 +172,10 @@ OpenCode 支持 Build / Plan 模式与模型切换；Antigravity 只能用账号
 ## 多智能体协作与效率增强
 
 - **浏览器元素 & Markdown 选区批注**：在内置浏览器审查模式下点击元素可截取局部 PNG 截图并附带批注回传对话；在 Markdown / 计划预览中划选文本可直接添加行内批注或回填计划修改意见。
+- **单会话多智能体协作（Orchestration）**：无需离开当前主会话，既可从输入框「委派子智能体」选择其他底层或自定义智能体并发分派子任务（支持独立权限预设、结果自动/手动回传主对话，主会话继续运行不中断），也可由主会话通过内置 `halo-agents` MCP（`list_agents`、`start_session`、`get_session`、`wait_session`、`stop_session`，支持 `after` 依赖链与级联停止）自主编排子会话协作；实时子会话看板收口在输入框上方 `StatusDock` 及侧边栏父会话缩进子行中，并可在「设置 → 智能体 → 智能体启动的子会话」调整开关、权限上限策略与并发上限。
 - **跨底层上下文交接（Context Handoff）**：在任意回合菜单选择交接至其他智能体底层，自动整理结构化目标、改动文件与工具摘要，支持一键发送或预填到输入框再编辑。
 - **5 维 Token 构成 & 键盘审批流**：上下文环展示 Cache Read / Cache Write / Input / Output / Reasoning 五维分布；审批卡片支持 `Enter`/`Y`（允许）、`A`（始终允许）、`Esc`/`N`（拒绝）、`P`（预览 Diff）快捷键。
 - **远程 MCP 一键 OAuth 2.1**：支持 RFC 9728 / 8414 自动发现、RFC 7591 动态客户端注册与本地回环 PKCE（S256）授权，令牌仅存入宿主 `SecretStore` 并在临近过期时自动刷新。
-- **看板 YAML 多步工作流 & 人工门禁**：任务卡片支持零依赖轻量 YAML 编排多步骤与跨底层切换，并通过 `gateAfter` / `gate` 步骤暂停等待人工审批、附带反馈重试上一步或终止。
 - **2–4 窗格分屏 & 并行 Worktree**：宽屏/桌面端支持 2–4 窗格并行查看与就地回复，同一底层可在多个独立 Git Worktree 控制器中真正并行运行而不互抢焦点。
 
 ## 隐私
@@ -185,7 +186,7 @@ OpenCode 支持 Build / Plan 模式与模型切换；Antigravity 只能用账号
 
 ## English
 
-A VS Code chat panel for coding agents: streaming replies, compact tool rows, approvals, questions, and VS Code diffs for every change. The agent behind the panel is switchable: native **DeepSeek** (`dsh`), **Claude Code** (`claude -p`), **Codex** (`codex app-server`), **CodeBuddy** (`codebuddy -p`), **Pi** (`pi --mode rpc`), and **ZCode** (`zcode app-server --stdio`), plus any [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent — **OpenCode** (`opencode acp`) and **Antigravity** (`agy acp`) are built in. Formerly **DSH Copilot**.
+A VS Code chat panel for coding agents: streaming replies, compact tool rows, approvals, questions, and VS Code diffs for every change. The agent behind the panel is switchable: native **DeepSeek** (`dsh`), **Claude Code** (`claude -p`), **Codex** (`codex app-server`), **CodeBuddy** (`codebuddy -p`), **Pi** (`pi --mode rpc`), and **ZCode** (`zcode app-server --stdio`), plus any [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent — **OpenCode** (`opencode acp`) and **Antigravity** (`agy acp --process-per-session`) are built in. Formerly **DSH Copilot**.
 
 **Setup**: install at least one backend (via npm or one-click install in Settings → Agents) and sign in with its CLI or bind a model provider in Settings → Providers:
 
@@ -199,12 +200,12 @@ A VS Code chat panel for coding agents: streaming replies, compact tool rows, ap
 
 **Differences**: all backends support streaming, tool rows, approvals, to-dos, stop, diffs, models/modes, session history, concurrent multi-tab sessions, session changes bar, and serial worktree sessions. Message steering is supported on DeepSeek, Pi, ZCode, and Codex; subagent cards on DeepSeek, Codex, and CodeBuddy; question cards on DeepSeek, ZCode, and Codex; subscription quota on Claude Code, CodeBuddy, and Antigravity; per-turn file rollback, `/goal`, and the browser Web UI link are DeepSeek-only.
 
-**Settings**: `harnessDeck.backends`, `harnessDeck.accounts`, `harnessDeck.backendChannels`, `harnessDeck.providers`, `harnessDeck.dsh.path`, `harnessDeck.dsh.profile`, `harnessDeck.claude.path`, `harnessDeck.codex.path`, `harnessDeck.codebuddy.path`, `harnessDeck.pi.path`, `harnessDeck.zcode.path`, `harnessDeck.context.includeActiveEditor`, `harnessDeck.ui.language`, `harnessDeck.ui.fontSize`, `harnessDeck.ui.fontFamily`, `harnessDeck.ui.codeFontFamily`, `harnessDeck.ui.showTurnChanges`, `harnessDeck.quota.enabled`, `harnessDeck.sessions.expirationDays`.
+**Settings**: `harnessDeck.backends`, `harnessDeck.accounts`, `harnessDeck.backendChannels`, `harnessDeck.providers`, `harnessDeck.dsh.path`, `harnessDeck.dsh.profile`, `harnessDeck.claude.path`, `harnessDeck.codex.path`, `harnessDeck.codebuddy.path`, `harnessDeck.pi.path`, `harnessDeck.zcode.path`, `harnessDeck.context.includeActiveEditor`, `harnessDeck.ui.language`, `harnessDeck.ui.fontSize`, `harnessDeck.ui.fontFamily`, `harnessDeck.ui.codeFontFamily`, `harnessDeck.ui.showTurnChanges`, `harnessDeck.quota.enabled`, `harnessDeck.sessions.expirationDays`, `harnessDeck.orchestration.enabled`, `harnessDeck.orchestration.permissionPolicy`, `harnessDeck.orchestration.maxConcurrency`.
 
-**Official Accounts & Channel Switching**: manage multiple official accounts per agent under Settings → Agent → Accounts (isolated config directories / credential slots / official API keys with optional isolated sessions and per-account subscription quota) and switch any agent between official accounts and third-party providers from Settings, the Model Picker header, or the Command Palette (`Switch Model Channel / Official Account`). For sign-ins that require pasting an authorization code (e.g. Antigravity), the sign-in dialog asks for the code (or the callback page URL) after browser authorization and only reports success once it is submitted.
+**Official Accounts & Channel Switching**: manage multiple official accounts per agent under Settings → Agent → Accounts (isolated config directories / credential slots / official API keys with optional isolated sessions and per-account subscription quota) and switch any agent between official accounts and third-party providers from Settings, the Model Picker header, or the Command Palette (`Switch Model Channel / Official Account`). Antigravity isolates non-system accounts via `--gemini-dir` + `--app-data-dir` and pools warm `agy acp --process-per-session` processes per account/channel so switching sessions or accounts does not restart active backends. For sign-ins that require pasting an authorization code (e.g. Antigravity), the sign-in dialog asks for the code (or the callback page URL) after browser authorization and only reports success once it is submitted.
 
 **Mobile Remote Access (PWA + LAN / Quick Tunnel / Tailscale / Relay E2EE / BYO Tunnel)**: disabled by default. Enable from Settings → Mobile Remote, the IDE header remote popover, or `Halo: Toggle Mobile Remote Access`; scanning the 5-minute single-use QR link (`#code=` + `#ek=` fragment-pinned host ECDH key) auto-pairs your phone browser or installed PWA with WebCrypto ECDH P-256 + HKDF-SHA256 + AES-256-GCM end-to-end encryption over WebSocket. Supports one-click `cloudflared` Quick Tunnel (`*.trycloudflare.com`), Tailscale `serve`, self-hosted Relay, custom HTTPS tunnels, seamless cross-route session handoff (`#handoff=` single-use ticket), offline idempotent outbox queuing during reconnects, live `read-only` / `operate` scope switching and device renaming, per-device revocation, in-app Diff review, local VAPID Web Push, and IM Webhooks (Feishu, WeCom, DingTalk, Telegram, Slack, Discord, Bark, ntfy, custom) with deep links directly to the active session. Standalone headless, **Cloud Environments (Google Colab / Remote Linux)**, and **SSH One-Click Remote Host**: connect via pairing URL or direct SSH tunnel with automatic remote sidecar bootstrapping from the **Switch project → Connect cloud environment** menu (or Settings → Projects → Cloud Environments).
 
-**Collaboration & Productivity**: includes visual browser DOM element annotation (with cropped PNG screenshots) & Markdown/plan selection annotation, cross-backend **Context Handoff**, 5-dimension Token Breakdown (`Cache Read / Cache Write / Input / Output / Reasoning`) with keyboard-driven approval shortcuts (`Enter`/`Y`, `A`, `Esc`/`N`, `P`), one-click **Remote MCP OAuth 2.1** (RFC 9728/8414 discovery, RFC 7591 DCR, loopback PKCE `S256`, `SecretStore` token storage & auto-refresh), zero-dependency **YAML Multi-step Workflows with Manual Approval Gates** on Kanban tasks, and **2–4 Split Panes** with parallel Git worktree backend isolation.
+**Collaboration & Productivity**: includes visual browser DOM element annotation (with cropped PNG screenshots) & Markdown/plan selection annotation, **single-session multi-agent collaboration** (composer sub-agent delegation picker + live `StatusDock` sub-session board + sidebar nested rows + built-in `halo-agents` MCP with `after` DAG dependencies, cascade stop, concurrency cap, and `Settings → Agents → Sessions agents start` permission controls), cross-backend **Context Handoff**, 5-dimension Token Breakdown (`Cache Read / Cache Write / Input / Output / Reasoning`) with keyboard-driven approval shortcuts (`Enter`/`Y`, `A`, `Esc`/`N`, `P`), one-click **Remote MCP OAuth 2.1** (RFC 9728/8414 discovery, RFC 7591 DCR, loopback PKCE `S256`, `SecretStore` token storage & auto-refresh), and **2–4 Split Panes** with parallel Git worktree backend isolation.
 
 **Privacy**: the extension itself makes no network requests; the backend makes all model requests. Only the context chips you see above the input box are attached to a message.

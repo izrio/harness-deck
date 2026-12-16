@@ -66,10 +66,12 @@ describe('backendCapabilities', () => {
     expect(caps.steer).toBe(false);
   });
 
-  it('Antigravity 只能账号登录', () => {
+  it('Antigravity 只能账号登录并支持 L1 目录与会话隔离', () => {
     const caps = backendCapabilities({ id: 'antigravity', kind: 'acp', command: 'agy acp' });
     expect(caps.protocols).toEqual({ kind: 'account-only' });
     expect(caps.quota).toBe('antigravity');
+    expect(caps.account?.isolation).toBe('config-dir');
+    expect(caps.account?.supportsSessionIsolation).toBe(true);
   });
 
   it('自定义 ACP 代理默认使用基础能力', () => {

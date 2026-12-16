@@ -1,0 +1,296 @@
+import {
+  DEFAULT_SESSION_EXPIRATION_DAYS,
+  normalizeSessionExpirationDays,
+  type AdvancedPreferences,
+  type AppearanceState,
+  type ChatCommand,
+  type NotificationPreferences,
+  type OrchestrationPreferences,
+  type PreferencesState,
+  type ThemePreset,
+  type WebviewToHost,
+} from '@harness-deck/shared';
+import type { SchedulePermissionPreset } from '../../hub/UnattendedRunner.ts';
+import { safeProfile } from '../../runtime/launch.ts';
+import type { HostPlatform } from '../HostPlatform.ts';
+
+export interface PreferencesModuleDeps {
+  readonly platform: HostPlatform;
+  readonly onQuotaDisabled: () => void;
+}
+
+export interface PreferencesModule {
+  readonly writeSetting: (sub: string | undefined, key: string, value: unknown) => Promise<void>;
+  readonly readSchedulePermission: () => SchedulePermissionPreset;
+  readonly readOrchestrationPreferences: () => OrchestrationPreferences;
+  readonly readNotificationPreferences: () => NotificationPreferences;
+  readonly readAdvancedPreferences: () => AdvancedPreferences;
+  readonly readChatCommands: () => ChatCommand[];
+  readonly isQuotaFetchEnabled: () => boolean;
+  readonly readSessionExpirationDays: () => number;
+  readonly readPreferences: () => PreferencesState;
+  readonly readAppearance: () => AppearanceState;
+  readonly applyAppearancePatch: (
+    patch: Extract<WebviewToHost, { type: 'setAppearance' }>['payload'],
+  ) => Promise<void>;
+  readonly applyPreferencesPatch: (
+    patch: Extract<WebviewToHost, { type: 'setPreferences' }>['payload'],
+  ) => Promise<void>;
+}
+
+export function createPreferencesModule(deps: PreferencesModuleDeps): PreferencesModule {
+  const { platform } = deps;
+
+  const writeSetting = async (sub: string | undefined, key: string, value: unknown): Promise<void> => {
+    const fullKey = sub ? `${sub}.${key}` : key;
+    await platform.settings.update(fullKey, value);
+  };
+
+  const readSchedulePermission = (): SchedulePermissionPreset => {
+    const raw = platform.settings.get<string>('schedules.permission', 'danger-full-access');
+    return raw === 'workspace-write' || raw === 'read-only' ? raw : 'danger-full-access';
+  };
+
+  const readOrchestrationPreferences = (): OrchestrationPreferences => {
+    const enabled = platform.settings.get<boolean>('orchestration.enabled', true) !== false;
+    const rawPolicy = platform.settings.get<string>('orchestration.permissionPolicy', 'inherit-capped');
+    const permissionPolicy: OrchestrationPreferences['permissionPolicy'] =
+      rawPolicy === 'inherit-full' || rawPolicy === 'read-only' || rawPolicy === 'workspace-write'
+        ? rawPolicy
+        : 'inherit-capped';
+    const rawConcurrency = platform.settings.get<number>('orchestration.maxConcurrency', 4);
+    const maxConcurrency = Number.isFinite(rawConcurrency)
+      ? Math.max(1, Math.min(8, Math.round(rawConcurrency)))
+      : 4;
+    return { enabled, permissionPolicy, maxConcurrency };
+  };
+
+  const readNotificationPreferences = (): NotificationPreferences => ({
+    enabled: platform.settings.get<boolean>('notifications.enabled', true),
+    onlyWhenUnfocused: platform.settings.get<boolean>('notifications.onlyWhenUnfocused', true),
+    onAttention: platform.settings.get<boolean>('notifications.onAttention', true),
+    onTurnComplete: platform.settings.get<boolean>('notifications.onTurnComplete', true),
+    onUnexpectedExit: platform.settings.get<boolean>('notifications.onUnexpectedExit', true),
+    onScheduledComplete: platform.settings.get<boolean>('notifications.onScheduledComplete', true),
+  });
+
+  const readAdvancedPreferences = (): AdvancedPreferences => ({
+    dshPath: platform.settings.get<string>('dsh.path', ''),
+    dshProfile: safeProfile(platform.settings.get<string>('dsh.profile', 'web') || 'web'),
+    zcodePath: platform.settings.get<string>('zcode.path', ''),
+    claudePath: platform.settings.get<string>('claude.path', ''),
+    piPath: platform.settings.get<string>('pi.path', ''),
+    codexPath: platform.settings.get<string>('codex.path', ''),
+    codebuddyPath: platform.settings.get<string>('codebuddy.path', ''),
+    backendTrace: platform.settings.get<boolean>('backendTrace', false),
+  });
+
+  const readChatCommands = (): ChatCommand[] => {
+    const raw = platform.settings.get<unknown>('chatCommands', []);
+    if (!Array.isArray(raw)) return [];
+    const result: ChatCommand[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const rawName = typeof obj.name === 'string' ? obj.name.trim().replace(/^\/+/u, '') : '';
+      const rawPrompt = typeof obj.prompt === 'string' ? obj.prompt : '';
+      const rawDesc = typeof obj.description === 'string' ? obj.description.trim() : '';
+      if (!rawName || /\s/u.test(rawName) || !rawPrompt.trim()) continue;
+      const key = rawName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push({
+        name: rawName,
+        prompt: rawPrompt,
+        ...(rawDesc ? { description: rawDesc } : {}),
+      });
+    }
+    return result;
+  };
+
+  const isQuotaFetchEnabled = (): boolean => platform.settings.get<boolean>('quota.enabled', true);
+
+  const readSessionExpirationDays = (): number =>
+    normalizeSessionExpirationDays(
+      platform.settings.get<number>('sessions.expirationDays', DEFAULT_SESSION_EXPIRATION_DAYS),
+    );
+
+  const readPreferences = (): PreferencesState => {
+    const rawLang = platform.settings.get<string>('ui.language', 'auto');
+    const language: PreferencesState['language'] = rawLang === 'zh' || rawLang === 'en' ? rawLang : 'auto';
+    return {
+      language,
+      includeActiveEditor: platform.settings.get<boolean>('context.includeActiveEditor', true),
+      showTurnChanges: platform.settings.get<boolean>('ui.showTurnChanges', false),
+      fetchQuota: isQuotaFetchEnabled(),
+      sessionExpirationDays: readSessionExpirationDays(),
+      schedulePermission: readSchedulePermission(),
+      orchestration: readOrchestrationPreferences(),
+      notifications: readNotificationPreferences(),
+      advanced: readAdvancedPreferences(),
+      chatCommands: readChatCommands(),
+    };
+  };
+
+  const readAppearance = (): AppearanceState => {
+    const rawTheme = platform.settings.get<string>('ui.theme', 'dark');
+    const theme = rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system' ? rawTheme : 'dark';
+    const rawPreset = platform.settings.get<string>('ui.preset', 'default');
+    const preset: ThemePreset | undefined =
+      rawPreset === 'grove' || rawPreset === 'ocean' || rawPreset === 'ember' || rawPreset === 'iris'
+        ? rawPreset
+        : undefined;
+    const highContrast = platform.settings.get<boolean>('ui.highContrast', false);
+    const size = platform.settings.get<number>('ui.fontSize', 0);
+    const family = platform.settings.get<string>('ui.fontFamily', '').trim();
+    const lineHeight = platform.settings.get<number>('ui.lineHeight', 0);
+    const paragraphSpacing = platform.settings.get<number>('ui.paragraphSpacing', -1);
+    const contentWidth = platform.settings.get<number>('ui.contentWidth', 0);
+    const code = platform.settings.get<string>('ui.codeFontFamily', '').trim();
+    const terminalFontSize = platform.settings.get<number>('ui.terminalFontSize', 0);
+    const terminalLineHeight = platform.settings.get<number>('ui.terminalLineHeight', 0);
+    return {
+      ...(theme ? { theme } : {}),
+      ...(preset ? { preset } : {}),
+      ...(highContrast ? { highContrast: true } : {}),
+      ...(Number.isFinite(size) && size > 0 ? { fontSize: Math.min(32, Math.max(8, Math.round(size))) } : {}),
+      ...(family ? { fontFamily: family } : {}),
+      ...(Number.isFinite(lineHeight) && lineHeight > 0
+        ? { lineHeight: Math.min(2.4, Math.max(1.2, Number(lineHeight.toFixed(2)))) }
+        : {}),
+      ...(Number.isFinite(paragraphSpacing) && paragraphSpacing >= 0
+        ? { paragraphSpacing: Math.min(32, Math.max(0, Math.round(paragraphSpacing))) }
+        : {}),
+      ...(Number.isFinite(contentWidth) && contentWidth > 0
+        ? { contentWidth: Math.min(1600, Math.max(520, Math.round(contentWidth))) }
+        : {}),
+      ...(code ? { codeFontFamily: code } : {}),
+      ...(Number.isFinite(terminalFontSize) && terminalFontSize > 0
+        ? { terminalFontSize: Math.min(24, Math.max(9, Math.round(terminalFontSize))) }
+        : {}),
+      ...(Number.isFinite(terminalLineHeight) && terminalLineHeight > 0
+        ? { terminalLineHeight: Math.min(2.4, Math.max(1.1, Number(terminalLineHeight.toFixed(2)))) }
+        : {}),
+    };
+  };
+
+  const applyAppearancePatch = async (
+    patch: Extract<WebviewToHost, { type: 'setAppearance' }>['payload'],
+  ): Promise<void> => {
+    for (const [key, value] of Object.entries(patch) as [string, number | string | boolean | null | undefined][]) {
+      if (value === undefined) continue;
+      const cleared =
+        value === null ||
+        value === '' ||
+        (key === 'theme' && value === 'dark') ||
+        (key === 'preset' && value === 'default') ||
+        (key === 'highContrast' && value === false) ||
+        (key === 'paragraphSpacing' && typeof value === 'number' && value < 0) ||
+        (key !== 'paragraphSpacing' && typeof value === 'number' && value <= 0);
+      await writeSetting('ui', key, cleared ? undefined : value);
+    }
+  };
+
+  const applyPreferencesPatch = async (
+    patch: Extract<WebviewToHost, { type: 'setPreferences' }>['payload'],
+  ): Promise<void> => {
+    if (patch.language !== undefined) {
+      await writeSetting('ui', 'language', patch.language === 'auto' ? undefined : patch.language);
+    }
+    if (patch.includeActiveEditor !== undefined) {
+      await writeSetting('context', 'includeActiveEditor', patch.includeActiveEditor);
+    }
+    if (patch.showTurnChanges !== undefined) {
+      await writeSetting('ui', 'showTurnChanges', patch.showTurnChanges);
+    }
+    if (patch.fetchQuota !== undefined) {
+      await writeSetting('quota', 'enabled', patch.fetchQuota);
+      if (!patch.fetchQuota) {
+        deps.onQuotaDisabled();
+      }
+    }
+    if (patch.sessionExpirationDays !== undefined) {
+      const normalized = normalizeSessionExpirationDays(patch.sessionExpirationDays);
+      await writeSetting(
+        'sessions',
+        'expirationDays',
+        normalized === DEFAULT_SESSION_EXPIRATION_DAYS ? undefined : normalized,
+      );
+    }
+    if (patch.schedulePermission !== undefined) {
+      await writeSetting(
+        'schedules',
+        'permission',
+        patch.schedulePermission === 'danger-full-access' ? undefined : patch.schedulePermission,
+      );
+    }
+    if (patch.orchestration) {
+      if (patch.orchestration.enabled !== undefined) {
+        await writeSetting('orchestration', 'enabled', patch.orchestration.enabled ? undefined : false);
+      }
+      if (patch.orchestration.permissionPolicy !== undefined) {
+        await writeSetting(
+          'orchestration',
+          'permissionPolicy',
+          patch.orchestration.permissionPolicy === 'inherit-capped' ? undefined : patch.orchestration.permissionPolicy,
+        );
+      }
+      if (patch.orchestration.maxConcurrency !== undefined) {
+        const clamped = Math.max(1, Math.min(8, Math.round(patch.orchestration.maxConcurrency)));
+        await writeSetting('orchestration', 'maxConcurrency', clamped === 4 ? undefined : clamped);
+      }
+    }
+    if (patch.notifications) {
+      for (const [key, value] of Object.entries(patch.notifications)) {
+        if (value !== undefined) await writeSetting('notifications', key, value);
+      }
+    }
+    if (patch.advanced) {
+      if (patch.advanced.dshPath !== undefined) {
+        await writeSetting('dsh', 'path', patch.advanced.dshPath.trim() || undefined);
+      }
+      if (patch.advanced.dshProfile !== undefined) {
+        const trimmed = patch.advanced.dshProfile.trim();
+        const normalized = trimmed ? safeProfile(trimmed) : 'web';
+        await writeSetting('dsh', 'profile', normalized === 'web' ? undefined : normalized);
+      }
+      if (patch.advanced.zcodePath !== undefined) {
+        await writeSetting('zcode', 'path', patch.advanced.zcodePath.trim() || undefined);
+      }
+      if (patch.advanced.claudePath !== undefined) {
+        await writeSetting('claude', 'path', patch.advanced.claudePath.trim() || undefined);
+      }
+      if (patch.advanced.piPath !== undefined) {
+        await writeSetting('pi', 'path', patch.advanced.piPath.trim() || undefined);
+      }
+      if (patch.advanced.codexPath !== undefined) {
+        await writeSetting('codex', 'path', patch.advanced.codexPath.trim() || undefined);
+      }
+      if (patch.advanced.codebuddyPath !== undefined) {
+        await writeSetting('codebuddy', 'path', patch.advanced.codebuddyPath.trim() || undefined);
+      }
+      if (patch.advanced.backendTrace !== undefined) {
+        await writeSetting(undefined, 'backendTrace', patch.advanced.backendTrace);
+      }
+    }
+    if (patch.chatCommands !== undefined) {
+      await writeSetting(undefined, 'chatCommands', patch.chatCommands.length > 0 ? patch.chatCommands : undefined);
+    }
+  };
+
+  return {
+    writeSetting,
+    readSchedulePermission,
+    readOrchestrationPreferences,
+    readNotificationPreferences,
+    readAdvancedPreferences,
+    readChatCommands,
+    isQuotaFetchEnabled,
+    readSessionExpirationDays,
+    readPreferences,
+    readAppearance,
+    applyAppearancePatch,
+    applyPreferencesPatch,
+  };
+}

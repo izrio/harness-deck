@@ -6,6 +6,7 @@
  * - 可拖拽调节高度的底部提交面板：Amend 勾选（自动回填上次提交说明）+ AI 生成 + Commit / Commit and Push
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../../../lib/clipboard.ts';
 import type { SourceControlFileView, SourceControlState } from '@harness-deck/shared';
 import type { MessageKey } from '../../../i18n.ts';
 import { useT } from '../../../i18n.ts';
@@ -457,7 +458,7 @@ export function GitCommitPane({
             </>
           ) : null}
           <ContextMenuSeparator />
-          <ContextMenuItem onSelect={() => void navigator.clipboard?.writeText(normalized)}>
+          <ContextMenuItem onSelect={() => void copyTextToClipboard(normalized)}>
             <CopyIcon className="size-3.5" />
             <span>{t('wb.git.copyPath')}</span>
           </ContextMenuItem>

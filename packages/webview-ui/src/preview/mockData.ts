@@ -1,12 +1,12 @@
 import { backendCapabilities } from '@harness-deck/shared';
 import type {
   AgentProfile,
+  ArtifactItem,
   BackendsState,
   CommandView,
   ExtensionsState,
   FileCandidate,
   Item,
-  KanbanTask,
   ModelState,
   PendingInteraction,
   PermissionState,
@@ -16,6 +16,7 @@ import type {
   ScheduleRule,
   SessionHeader,
   SessionListItem,
+  SubSessionsState,
   WorkbenchState,
 } from '@harness-deck/shared';
 
@@ -29,6 +30,7 @@ export interface PreviewSessionData {
 const now = Date.now();
 const min = 60_000;
 const hour = 60 * min;
+const day = 24 * hour;
 
 export const PREVIEW_WORKSPACE_PATH = '/workspace/harness-deck';
 
@@ -474,53 +476,97 @@ export function createInitialWorkbench(): WorkbenchState {
     },
   ];
 
-  const tasks: KanbanTask[] = [
+  const artifacts: ArtifactItem[] = [
     {
-      id: 'task-1',
-      title: '补充浏览器预览快捷键与 Mock 演示',
-      prompt: '在浏览器本地预览中支持主题切换、流式回复与审批交互演示。',
-      status: 'review',
+      id: 'artifact-preview-report',
+      title: '产品需求说明',
+      kind: 'document',
+      format: 'md',
+      path: `${PREVIEW_WORKSPACE_PATH}/docs/artifacts/requirements.md`,
+      relativePath: 'docs/artifacts/requirements.md',
       projectPath: PREVIEW_WORKSPACE_PATH,
       projectName: 'harness-deck',
-      backendId: 'dsh',
-      agentId: 'builtin-builder',
-      sessionId: 'session-preview-main',
-      createdAt: now - 40 * min,
-      startedAt: now - 25 * min,
-      completedAt: now - 5 * min,
-      summary: '已完成 index.html 与 mockHost.ts，可在浏览器直接交互预览。',
-      unread: true,
+      origin: 'workspace',
+      size: 4820,
+      version: 2,
+      createdAt: now - 2 * day,
+      updatedAt: now - 25 * min,
+      seenAt: now - 3 * hour,
     },
     {
-      id: 'task-2',
-      title: '核对浅色与深色主题下的对比度',
-      prompt: '依次切换浅色与深色主题检查气泡和表格可读性。',
-      status: 'todo',
+      id: 'artifact-preview-deck',
+      title: '季度发布演示',
+      kind: 'slides',
+      format: 'pptx',
+      path: `${PREVIEW_WORKSPACE_PATH}/docs/artifacts/release-deck.pptx`,
+      relativePath: 'docs/artifacts/release-deck.pptx',
       projectPath: PREVIEW_WORKSPACE_PATH,
       projectName: 'harness-deck',
-      backendId: 'claude',
-      agentId: 'builtin-reviewer',
-      createdAt: now - 20 * min,
-    },
-    {
-      id: 'task-3',
-      title: '整理 v0.4.0 发布说明',
-      prompt: '汇总最近提交中的功能变更与已知限制。',
-      status: 'done',
-      projectPath: PREVIEW_WORKSPACE_PATH,
-      projectName: 'harness-deck',
-      backendId: 'dsh',
+      origin: 'imported',
+      size: 1_240_000,
+      version: 1,
       createdAt: now - 4 * hour,
-      startedAt: now - 3.5 * hour,
-      completedAt: now - 3 * hour,
-      summary: '已更新 CHANGELOG.md 中的 v0.4.0 变更记录。',
+      updatedAt: now - 4 * hour,
+      seenAt: now - 4 * hour,
+    },
+    {
+      id: 'artifact-preview-sheet',
+      title: '发布检查清单',
+      kind: 'sheet',
+      format: 'csv',
+      path: `${PREVIEW_WORKSPACE_PATH}/docs/artifacts/release-checklist.csv`,
+      relativePath: 'docs/artifacts/release-checklist.csv',
+      projectPath: PREVIEW_WORKSPACE_PATH,
+      projectName: 'harness-deck',
+      origin: 'workspace',
+      size: 960,
+      version: 1,
+      createdAt: now - 30 * hour,
+      updatedAt: now - 30 * hour,
+      seenAt: now - 30 * hour,
+    },
+    {
+      id: 'artifact-preview-web',
+      title: '落地页原型',
+      kind: 'web',
+      format: 'html',
+      path: `${PREVIEW_WORKSPACE_PATH}/docs/artifacts/landing.html`,
+      relativePath: 'docs/artifacts/landing.html',
+      projectPath: PREVIEW_WORKSPACE_PATH,
+      projectName: 'harness-deck',
+      origin: 'workspace',
+      size: 5320,
+      version: 3,
+      createdAt: now - 3 * day,
+      updatedAt: now - 2 * hour,
+      seenAt: now - 5 * hour,
+    },
+  ];
+  const deletedArtifacts: ArtifactItem[] = [
+    {
+      id: 'artifact-preview-old',
+      title: '旧版规格草稿',
+      kind: 'document',
+      format: 'md',
+      path: `${PREVIEW_WORKSPACE_PATH}/docs/artifacts/old-spec.md`,
+      relativePath: 'docs/artifacts/old-spec.md',
+      projectPath: PREVIEW_WORKSPACE_PATH,
+      projectName: 'harness-deck',
+      origin: 'workspace',
+      size: 2100,
+      version: 1,
+      createdAt: now - 9 * day,
+      updatedAt: now - 8 * day,
+      seenAt: now - 8 * day,
+      deletedAt: now - 2 * day,
     },
   ];
 
   return {
     agents,
+    artifacts,
+    deletedArtifacts,
     schedules,
-    tasks: { items: tasks, autoRun: true },
     sessionGroups: [
       {
         projectPath: PREVIEW_WORKSPACE_PATH,
@@ -560,27 +606,64 @@ export function createInitialWorkbench(): WorkbenchState {
           projectPath: PREVIEW_WORKSPACE_PATH,
           backendId: 'dsh',
         },
-        {
-          id: 'w-2',
-          kind: 'task-review',
-          title: '补充浏览器预览快捷键与 Mock 演示',
-          subtitle: '已完成 index.html 与 mockHost.ts，等待验收',
-          projectName: 'harness-deck',
-          backendName: 'DeepSeek',
-          taskId: 'task-1',
-        },
       ],
       todos: [
         { id: 'todo-1', kind: 'agent-todo', content: '实现浏览器本地预览 Mock Host', status: 'in_progress', contextLabel: '浏览器本地预览模式调试', sessionId: 'session-preview-main', projectPath: PREVIEW_WORKSPACE_PATH, backendId: 'dsh' },
-        { id: 'todo-2', kind: 'kanban-todo', content: '核对浅色与深色主题下的对比度', status: 'pending', contextLabel: 'harness-deck', taskId: 'task-2' },
       ],
       running: [],
       upcoming: [
         { id: 'up-1', kind: 'schedule', title: '每日构建与单测巡检', backendName: 'DeepSeek', projectName: 'harness-deck', nextRunAt: now + 35 * min, ruleId: 'sched-nightly' },
       ],
       unread: [
-        { id: 'un-1', kind: 'task-review', title: '补充浏览器预览快捷键与 Mock 演示', summary: '已完成 index.html 与 mockHost.ts，可在浏览器直接交互预览。', timestamp: now - 5 * min, taskId: 'task-1' },
+        { id: 'un-1', kind: 'schedule-run', title: '每日构建与单测巡检', summary: 'typecheck、lint 与全部单元测试均已通过。', timestamp: now - 5 * min, projectPath: PREVIEW_WORKSPACE_PATH, backendId: 'dsh', ruleId: 'sched-nightly', runId: 'run-1' },
       ],
     },
+  };
+}
+
+export function createInitialSubSessions(): SubSessionsState {
+  return {
+    items: [
+      {
+        id: 'sub-preview-1',
+        parentKey: 'dsh:session-preview-main',
+        parentBackendId: 'dsh',
+        parentSessionId: 'session-preview-main',
+        parentTabKey: 'tab-1',
+        backendId: 'claude',
+        backendName: 'Claude Code',
+        agentId: 'reviewer',
+        agentName: '代码评审专家',
+        title: '审查 mockHost 状态推送竞态条件',
+        prompt: '审查 mockHost 与 Store 的状态推送顺序，确认无竞态或重复渲染。',
+        projectPath: PREVIEW_WORKSPACE_PATH,
+        permission: 'read-only',
+        origin: 'agent-mcp',
+        status: 'succeeded',
+        createdAt: now - 4 * min,
+        startedAt: now - 4 * min + 500,
+        endedAt: now - 3 * min,
+        output: '检查完成：未发现 `items` 重置与增量 patch 之间的竞态条件。',
+      },
+      {
+        id: 'sub-preview-2',
+        parentKey: 'dsh:session-preview-main',
+        parentBackendId: 'dsh',
+        parentSessionId: 'session-preview-main',
+        parentTabKey: 'tab-1',
+        backendId: 'codex',
+        backendName: 'Codex',
+        title: '补充 SubSessionBoard 单测用例',
+        prompt: '为 SubSessionBoard 和 Composer 委派选择器编写 Vitest 交互单测。',
+        projectPath: PREVIEW_WORKSPACE_PATH,
+        permission: 'workspace-write',
+        origin: 'user-composer',
+        status: 'running',
+        after: ['sub-preview-1'],
+        autoReport: true,
+        createdAt: now - 2 * min,
+        startedAt: now - 2 * min + 200,
+      },
+    ],
   };
 }

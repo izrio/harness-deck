@@ -149,6 +149,20 @@ describe('UnifiedTabsModel 跨智能体统一会话标签', () => {
     const blank = model.openNew('pi');
     expect(summary().map((t) => t.sessionId)).toEqual(['s1', 's2', 'c1', undefined]);
     expect(model.activeTabKey).toBe(blank.key);
+
+    // 连续多次点击新建空对话：持续在最右侧新增独立空标签，不复用已有空标签
+    const blank2 = model.openNew('pi');
+    const blank3 = model.openNew('pi');
+    expect(blank2.key).not.toBe(blank.key);
+    expect(blank3.key).not.toBe(blank2.key);
+    expect(summary().map((t) => t.sessionId)).toEqual(['s1', 's2', 'c1', undefined, undefined, undefined]);
+    expect(model.activeTabKey).toBe(blank3.key);
+
+    // 多个空标签之间可独立关闭，直到只剩唯一空标签时才不可关闭
+    const closedBlank2 = model.close(blank2.key);
+    expect(closedBlank2?.activeChanged).toBe(false);
+    expect(model.items.map((t) => t.key)).not.toContain(blank2.key);
+    expect(model.activeTabKey).toBe(blank3.key);
   });
 
   it('拖动排序写回持久化顺序，批量关闭按相对位置处理后保留活动标签或接管右侧标签', () => {

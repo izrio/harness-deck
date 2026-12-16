@@ -338,13 +338,17 @@ export class BrowserMcpServer {
   private starting?: Promise<string>;
 
   constructor(
-    private readonly browser: EmbeddedBrowserManager,
+    private readonly browserSource: EmbeddedBrowserManager | (() => EmbeddedBrowserManager),
     private readonly options?: {
       readonly version?: string;
       readonly log?: (line: string) => void;
     },
   ) {
     this.token = randomBytes(24).toString('hex');
+  }
+
+  private get browser(): EmbeddedBrowserManager {
+    return typeof this.browserSource === 'function' ? this.browserSource() : this.browserSource;
   }
 
   get url(): string | undefined {

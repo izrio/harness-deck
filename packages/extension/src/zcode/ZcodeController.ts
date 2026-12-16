@@ -4,11 +4,9 @@
  * 支持逐字流式回复与推理、工具行归并与 Diff、审批与提问卡片、排队与运行中插队（`session/steer`）、
  * 多标签、跨项目会话汇总以及工作台无人值守/编程式会话启动。
  */
-import { isAbsolute, resolve } from 'node:path';
 import { deriveTurns } from '@harness-deck/shared';
 import type {
   BackendsState,
-  ChangedFileView,
   CommandView,
   ConnectionState,
   DiffRef,
@@ -27,7 +25,24 @@ import type {
   TabsState,
   WebviewToHost,
 } from '@harness-deck/shared';
-import { isUnrestrictedMode, wholeFile, type StoredSession } from '../acp/AcpController.ts';
+import { isUnrestrictedMode, type StoredSession } from '../acp/AcpController.ts';
+import {
+  askAboutActiveSelection,
+  buildSessionChanges,
+  buildTabsState,
+  describeAuthOrError as formatAuthOrError,
+  discoverWorkspaceSkillCommands,
+  enrichPromptWithSkillCatalog,
+  findLatestAssistantMarkdown,
+  formatErrorMessage,
+  openProjectionDiff,
+  pinActiveEditorAttachment,
+  postToast,
+  rememberStoredSession,
+  resolveWorkspacePath,
+  tryHandleCommonWebviewMessage,
+  waitUntil,
+} from '../backend/controllerHelpers.ts';
 import { isPathInsideProject } from '../projects/ProjectService.ts';
 import {
   renderDelay,
@@ -38,12 +53,7 @@ import {
 } from '../backend/types.ts';
 import { getLocale, t } from '../i18n.ts';
 import { mcpServersForBackend, toZcodeMcpServers, type ZcodeMcpServerWire } from '../extensions/mcpService.ts';
-import {
-  discoverWorkspaceSkillsForBackend,
-  formatSkillsPromptCatalog,
-  mergeCommandSkills,
-  skillsForBackend,
-} from '../extensions/skillService.ts';
+import { mergeCommandSkills, skillsForBackend } from '../extensions/skillService.ts';
 import {
   CONTEXT_OPEN,
   isTemplate,
@@ -55,10 +65,7 @@ import {
   type ContextAttachment,
   type TemplateName,
 } from '../vm/context.ts';
-import { reverseToolDiffs } from '../vm/diffs.ts';
 import { EditorContext, type GatherOptions } from '../vm/EditorContext.ts';
-import { displayPath } from '../vm/paths.ts';
-import { attachPickedPaths } from '../vm/pickedFiles.ts';
 import { TabsModel } from '../vm/TabsModel.ts';
 import { ViewPublisher, type ControllerView } from '../vm/ViewPublisher.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
@@ -412,12 +419,7 @@ export class ZcodeController implements ChatBackendController {
   }
 
   latestAssistantText(sessionId: string): string | undefined {
-    const items = this.projections.get(sessionId)?.snapshotItems() ?? [];
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (item?.kind === 'assistant' && item.markdown.trim()) return item.markdown.trim();
-    }
-    return undefined;
+    return findLatestAssistantMarkdown(this.projections.get(sessionId)?.snapshotItems() ?? []);
   }
 
   workspaceChanged(): void {
@@ -493,21 +495,11 @@ export class ZcodeController implements ChatBackendController {
   }
 
   async askAboutSelection(template: TemplateName): Promise<void> {
-    const attachment = this.editorContext.active();
-    if (!attachment) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    await this.send(templatePrompt(template, ''), { includeActive: false, extra: [attachment], diagnostics: template === 'fix' });
+    await askAboutActiveSelection(template, this.editorContext, this.options.post, (text, opts) => this.send(text, opts));
   }
 
   pinActiveEditor(): void {
-    if (!this.editorContext.pinActive()) {
-      this.toast('info', t('context.none'));
-      return;
-    }
-    this.scheduleRender();
-    this.options.post({ type: 'focusComposer', payload: {} });
+    pinActiveEditorAttachment(this.editorContext, this.options.post, () => this.scheduleRender());
   }
 
   async renameSession(explicitTitle?: string): Promise<void> {
@@ -532,68 +524,31 @@ export class ZcodeController implements ChatBackendController {
   }
 
   async handle(message: WebviewToHost): Promise<void> {
+    const common = tryHandleCommonWebviewMessage(message, {
+      options: this.options,
+      workbench: this.workbench,
+      editorContext: this.editorContext,
+      tabs: this.tabs,
+      workspacePath: () => this.workspacePath,
+      snapshot: () => this.snapshot(),
+      send: (text, opts) => this.send(text, opts),
+      queueAction: (action) => this.queueAction(action),
+      renameSession: (title) => this.renameSession(title),
+      compactSession: (instructions) => this.compactSession(instructions),
+      configureApiKey: () => this.configureApiKey(),
+      interrupt: (sessionId) => this.interrupt(sessionId),
+      restartRuntime: () => this.options.restartRuntime(),
+      openDiff: (ref) => this.openDiff(ref),
+      appearanceChanged: () => this.appearanceChanged(),
+      preferencesChanged: () => this.preferencesChanged(),
+      scheduleRender: () => this.scheduleRender(),
+      toast: (level, text) => this.toast(level, text),
+    });
+    if (common) return common;
+
     switch (message.type) {
-      case 'ready':
-        this.options.post({ type: 'snapshot', payload: this.snapshot() });
-        return;
-      case 'sendMessage': {
-        const accepted = await this.send(message.payload.text, {
-          includeActive: message.payload.includeActive ?? true,
-          images: message.payload.images ?? [],
-        });
-        if (!accepted) this.options.post({ type: 'restoreDraft', payload: { text: message.payload.text } });
-        return;
-      }
-      case 'searchFiles': {
-        let items: { path: string; kind: 'file' | 'directory' }[] = [];
-        try {
-          items = await this.workbench.findFiles(message.payload.query);
-        } catch (error) {
-          this.options.log(`文件搜索失败：${describe(error)}`);
-        }
-        this.options.post({ type: 'fileCandidates', payload: { requestId: message.payload.requestId, items: items.slice(0, 50) } });
-        return;
-      }
-      case 'removeAttachment':
-        this.editorContext.unpin(message.payload.id);
-        this.scheduleRender();
-        return;
-      case 'queueAction':
-        await this.queueAction(message.payload);
-        return;
-      case 'renameSession':
-        return this.renameSession(message.payload.title);
-      case 'configureApiKey':
-        return this.configureApiKey();
-      case 'selectFolder':
-        this.options.selectFolder?.();
-        return;
-      case 'interrupt':
-        await this.interrupt(message.payload.sessionId);
-        return;
-      case 'newSession':
-        this.tabs.openNew();
-        return;
-      case 'switchSession':
-        this.tabs.open(message.payload.sessionId);
-        return;
-      case 'activateTab':
-        this.tabs.activate(message.payload.key);
-        return;
-      case 'closeTab':
-        this.tabs.close(message.payload.key);
-        return;
       case 'selectModel':
         return this.selectModel(message.payload.provider, message.payload.model, message.payload.reasoningEffort);
-      case 'openExternal':
-        this.options.openExternal(message.payload.url);
-        return;
-      case 'restartRuntime':
-        this.options.restartRuntime();
-        return;
-      case 'showLogs':
-        this.options.showLogs();
-        return;
       case 'openWebUI':
         this.toast('info', t('acp.noWebUI', 'ZCode'));
         return;
@@ -610,40 +565,8 @@ export class ZcodeController implements ChatBackendController {
         }
         return;
       }
-      case 'openDiff':
-        try {
-          await this.openDiff(message.payload.ref);
-        } finally {
-          if (message.payload.token !== undefined) this.options.post({ type: 'diffOpened', payload: { token: message.payload.token } });
-        }
-        return;
-      case 'openFile': {
-        const { path, startLine, endLine } = message.payload;
-        return this.workbench.openFile(this.absolute(path), startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined);
-      }
       case 'selectPermission':
         await this.setMode(message.payload.preset, message.payload.confirmed);
-        return;
-      case 'saveAll':
-        return this.workbench.saveAll();
-      case 'openSettings':
-        this.options.openSettings?.();
-        return;
-      case 'setAppearance':
-        try {
-          await this.options.setAppearance?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('appearance.failed', describe(error)));
-          this.appearanceChanged();
-        }
-        return;
-      case 'setPreferences':
-        try {
-          await this.options.setPreferences?.(message.payload);
-        } catch (error) {
-          this.toast('error', t('preferences.failed', describe(error)));
-          this.preferencesChanged();
-        }
         return;
       case 'loadImage': {
         const { attachmentId } = message.payload;
@@ -655,15 +578,6 @@ export class ZcodeController implements ChatBackendController {
           }
         }
         this.options.post({ type: 'imageData', payload: { attachmentId, ...(dataUrl ? { dataUrl } : {}) } });
-        return;
-      }
-      case 'pickFiles': {
-        const picked = await this.options.pickFiles?.(message.payload.kind);
-        attachPickedPaths(picked, this.editorContext, {
-          post: (msg) => this.options.post(msg),
-          toast: (level, text) => this.toast(level, text),
-          scheduleRender: () => this.scheduleRender(),
-        });
         return;
       }
       default:
@@ -927,13 +841,9 @@ export class ZcodeController implements ChatBackendController {
   private async refreshWorkspaceSkills(): Promise<void> {
     const seq = ++this.workspaceSkillsSeq;
     const cwd = this.workspacePath;
-    const discovered = await discoverWorkspaceSkillsForBackend(cwd, 'zcode', { includeUserHome: true }).catch(() => []);
+    const commands = await discoverWorkspaceSkillCommands(cwd, 'zcode', { includeUserHome: true });
     if (seq !== this.workspaceSkillsSeq || cwd !== this.workspacePath) return;
-    this.workspaceSkills = discovered.map((s) => ({
-      name: s.name,
-      description: s.description,
-      source: 'skill' as const,
-    }));
+    this.workspaceSkills = commands;
     this.scheduleRender();
   }
 
@@ -975,6 +885,40 @@ export class ZcodeController implements ChatBackendController {
   }
 
   // ---------------------------------------------------------------- 消息发送、插队与停止
+
+  /** 通过 ZCode 原生命令通道执行 `/compact` 压缩当前会话上下文。 */
+  private async compactSession(instructions?: string): Promise<void> {
+    const link = this.link;
+    if (!link) {
+      this.toast('error', t('notConnected'));
+      return;
+    }
+    const sessionId = this.activeId;
+    if (!sessionId) {
+      this.toast('info', t('compact.noSession'));
+      return;
+    }
+    const projection = this.projectionFor(sessionId);
+    if (projection.running) {
+      this.toast('info', t('compact.running'));
+      return;
+    }
+    const focus = instructions?.trim();
+    const line = focus ? `/compact ${focus}` : '/compact';
+    this.toast('info', t('compact.started'));
+    try {
+      await link.request('commands/execute', { sessionId, line });
+    } catch (error) {
+      const msg = describe(error);
+      // 部分 ZCode 版本不暴露 commands/execute 时退回作为斜杠消息下发
+      if (/method not found|unknown method|not supported|-32601/iu.test(msg)) {
+        await this.dispatchSend(link, sessionId, line, []);
+        return;
+      }
+      this.options.log(`ZCode compact 失败：${msg}`);
+      this.toast('error', t('compact.failed', msg));
+    }
+  }
 
   async send(text: string, options: GatherOptions & { images?: readonly PromptImage[] } = {}): Promise<boolean> {
     const slash = parseSlash(text);
@@ -1361,81 +1305,27 @@ export class ZcodeController implements ChatBackendController {
   // ---------------------------------------------------------------- Diff 与视图计算
 
   private async openDiff(ref: DiffRef): Promise<void> {
-    if (ref.kind === 'session') return this.openSessionDiff(ref.path);
-    if (ref.kind !== 'tool' || !this.activeId) return;
-    const diffs = this.projections.get(this.activeId)?.diffsOf(ref.callId) ?? [];
-    const diff = diffs[0];
-    if (!diff) {
-      this.toast('info', t('diff.noRecord'));
-      return;
-    }
-    const path = this.absolute(diff.path);
-    const current = await this.workbench.readFile(path);
-    const created = diff.oldText === null;
-    if (diffs.length > 1 && current !== undefined) {
-      const samePathDiffs = diffs.filter((d) => this.absolute(d.path) === path);
-      const reversed = reverseToolDiffs(current, samePathDiffs);
-      if (reversed !== undefined) {
-        await this.workbench.openDiff({ kind: 'contents', path, before: created ? '' : reversed, created, scope: 'turn' });
-        return;
-      }
-    }
-    const whole = wholeFile(diff, current);
-    await this.workbench.openDiff({
-      kind: 'contents',
-      path,
-      before: whole ?? diff.oldText ?? '',
-      ...(whole !== undefined || current === diff.newText ? {} : { after: diff.newText }),
-      created,
-      scope: 'turn',
+    await openProjectionDiff({
+      ref,
+      projection: this.activeId ? this.projections.get(this.activeId) : undefined,
+      workspacePath: this.workspacePath,
+      workbench: this.workbench,
+      toast: (level, text) => this.toast(level, text),
     });
-  }
-
-  private async openSessionDiff(path: string): Promise<void> {
-    const change = (this.activeId ? this.projections.get(this.activeId) : undefined)
-      ?.fileChanges()
-      .find((f) => this.absolute(f.path) === path);
-    if (!change || change.diffs.length === 0) return this.workbench.openFile(path);
-    const current = await this.workbench.readFile(path);
-    const before = current === undefined ? undefined : reverseToolDiffs(current, change.diffs);
-    if (before !== undefined) {
-      await this.workbench.openDiff({ kind: 'contents', path, before: change.created ? '' : before, created: change.created, scope: 'session' });
-      return;
-    }
-    const last = change.calls.at(-1);
-    if (last) return this.openDiff({ kind: 'tool', callId: last });
-    return this.workbench.openFile(path);
   }
 
   private sessionChanges(projection: ZcodeSessionProjection | undefined): SessionChangesView | undefined {
-    const files = projection?.fileChanges() ?? [];
-    if (files.length === 0) return undefined;
-    const views: ChangedFileView[] = files.map((f) => {
-      const path = this.absolute(f.path);
-      return {
-        path: displayPath(path, this.workspacePath),
-        ref: { kind: 'session', path },
-        additions: f.additions,
-        deletions: f.deletions,
-        ...(f.created ? { created: true } : {}),
-      };
-    });
-    return {
-      files: views,
-      additions: files.reduce((n, f) => n + f.additions, 0),
-      deletions: files.reduce((n, f) => n + f.deletions, 0),
-    };
+    return buildSessionChanges(projection, this.workspacePath);
   }
 
   private tabsState(current: SessionHeader): TabsState {
-    const waiting = this.interactions.sessionsWaiting();
-    const flag = (sid: string | undefined) => (sid && waiting.has(sid) ? { needsAttention: true } : {});
-    const items = this.tabs.view(
-      { title: current.title, running: current.running, ...flag(this.tabs.current?.sessionId) },
-      (sid) => ({ title: this.titleOf(sid), running: this.projections.get(sid)?.running ?? false, ...flag(sid) }),
-      t('session.new'),
-    );
-    return { items, active: this.tabs.activeTabKey };
+    return buildTabsState({
+      tabs: this.tabs,
+      current,
+      waitingSessions: this.interactions.sessionsWaiting(),
+      titleOf: (sid) => this.titleOf(sid),
+      isRunning: (sid) => this.projections.get(sid)?.running ?? false,
+    });
   }
 
   private scheduleRender(): void {
@@ -1544,8 +1434,10 @@ export class ZcodeController implements ChatBackendController {
       labels: Object.fromEntries(DEFAULT_MODES.map((m) => [m.id, { name: locale === 'zh' ? m.zh : m.en }])),
     };
 
+    const hasCompact = this.agentCommands.some((c) => c.name === 'compact');
     const baseCommands: CommandView[] = [
       ...pluginCommands().map((c) => ({ ...c, source: 'plugin' as const })),
+      ...(!hasCompact ? [{ name: 'compact', description: t('compact.commandDesc'), source: 'agent' as const }] : []),
       ...this.agentCommands,
     ];
     const extraSkills: CommandView[] = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'zcode')
@@ -1569,23 +1461,13 @@ export class ZcodeController implements ChatBackendController {
 
   private enrichPromptWithSkills(sessionId: string, text: string): string {
     const activeSkills = skillsForBackend(this.options.extensions?.().skills.items ?? [], 'zcode');
-    if (activeSkills.length === 0) return text;
-    const knownNames = new Set(this.agentCommands.map((c) => c.name));
-    const slash = parseSlash(text);
-    let body = text;
-    if (slash && !knownNames.has(slash.name)) {
-      const matched = activeSkills.find((s) => s.name === slash.name || s.id === slash.name);
-      if (matched) {
-        const taskPart = slash.args.trim() ? `\n\nTask: ${slash.args.trim()}` : '';
-        body = `Use the Agent Skill "${matched.name}" by reading its instructions at "${matched.skillMdPath}".${taskPart}`;
-      }
-    }
-    if (!this.skillCatalogInjected.has(sessionId)) {
-      this.skillCatalogInjected.add(sessionId);
-      const catalog = formatSkillsPromptCatalog(activeSkills);
-      if (catalog) return `${catalog}\n\n${body}`;
-    }
-    return body;
+    return enrichPromptWithSkillCatalog({
+      sessionId,
+      text,
+      skills: activeSkills,
+      injectedSessions: this.skillCatalogInjected,
+      knownCommandNames: new Set(this.agentCommands.map((c) => c.name)),
+    });
   }
 
   private projectionFor(sessionId: string): ZcodeSessionProjection {
@@ -1599,13 +1481,7 @@ export class ZcodeController implements ChatBackendController {
   }
 
   private remember(sessionId: string, title: string, force = false): void {
-    const existing = this.stored.find((s) => s.id === sessionId);
-    if (existing && !force && existing.title) {
-      this.stored = this.stored.map((s) => (s.id === sessionId ? { ...s, updatedAt: Date.now() } : s));
-    } else {
-      const clean = title.replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE);
-      this.stored = [{ id: sessionId, title: clean, updatedAt: Date.now() }, ...this.stored.filter((s) => s.id !== sessionId)];
-    }
+    this.stored = rememberStoredSession(this.stored, sessionId, title, MAX_TITLE, force);
     this.options.saveSessions(this.stored.slice(0, 200));
   }
 
@@ -1620,24 +1496,15 @@ export class ZcodeController implements ChatBackendController {
   }
 
   private describeAuthOrError(error: unknown): string {
-    const msg = describe(error);
-    if (/auth|credential|api[-_ ]?key|unauthoriz|not logged|login|-32000/iu.test(msg)) {
-      return this.options.signInHint ? `${msg}（${this.options.signInHint}）` : msg;
-    }
-    return msg;
+    return formatAuthOrError(error, this.options.signInHint, /auth|credential|api[-_ ]?key|unauthoriz|not logged|login|-32000/iu);
   }
 
   private async waitForLink(timeoutMs: number): Promise<ZcodeLink | undefined> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (this.link) return this.link;
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    return this.link;
+    return waitUntil(() => this.link, timeoutMs, 80);
   }
 
   private absolute(path: string): string {
-    return isAbsolute(path) ? path : resolve(this.workspacePath, path);
+    return resolveWorkspacePath(this.workspacePath, path);
   }
 
   private backends(): BackendsState {
@@ -1645,7 +1512,7 @@ export class ZcodeController implements ChatBackendController {
   }
 
   private toast(level: 'info' | 'error', text: string): void {
-    this.options.post({ type: 'toast', payload: { level, text } });
+    postToast(this.options.post, level, text);
   }
 }
 
@@ -1831,6 +1698,4 @@ export function buildZcodeAttachments(images: readonly PromptImage[]): Record<st
   });
 }
 
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+const describe = formatErrorMessage;

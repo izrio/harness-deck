@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { cachedHighlight, highlight, type HighlightedLines } from './highlighter.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { cn } from '../lib/utils.ts';
 import { CheckIcon, CodeIcon, CopyIcon } from './icons.tsx';
 import { useT } from '../i18n.ts';
@@ -43,14 +44,12 @@ export const CodeBlock = memo(function CodeBlock({
 
   const t = useT();
   const copy = () => {
-    void navigator.clipboard
-      .writeText(code)
-      .then(() => {
-        setCopied(true);
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => setCopied(false), 1_200);
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(code).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1_200);
+    });
   };
 
   const rawLines = code.split('\n');

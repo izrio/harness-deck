@@ -51,11 +51,31 @@ export class PiSessionProjection {
   /** 每条助手消息的用量和费用（悬浮明细）。 */
   readonly usageTracker = new UsageTracker();
   runningSince?: number;
+  compacting = false;
 
   constructor(private readonly workspacePath: string) {}
 
   get running(): boolean {
     return this.runningSince !== undefined;
+  }
+
+  setCompacting(active: boolean): void {
+    if (this.compacting === active) return;
+    this.compacting = active;
+    this.changed();
+  }
+
+  addCompactionNotice(tokensBefore?: number): void {
+    this.items.push({
+      kind: 'notice',
+      id: `n:${++this.counter}`,
+      level: 'info',
+      text:
+        tokensBefore && tokensBefore > 0
+          ? t('compact.doneWithTokens', Math.round(tokensBefore).toLocaleString())
+          : t('compact.done'),
+    });
+    this.changed();
   }
 
   setContextWindow(windowTokens: number | undefined): void {
@@ -339,6 +359,25 @@ export class PiSessionProjection {
           this.endTurn(now, 'completed');
         }
         return;
+      }
+
+      case 'auto_compaction_start': {
+        this.compacting = true;
+        break;
+      }
+
+      case 'auto_compaction_end': {
+        this.compacting = false;
+        const result = raw.result && typeof raw.result === 'object' ? (raw.result as Record<string, unknown>) : undefined;
+        const tokensBefore = typeof result?.tokensBefore === 'number' ? result.tokensBefore : undefined;
+        const errMsg = typeof raw.errorMessage === 'string' && raw.errorMessage.trim() ? raw.errorMessage.trim() : undefined;
+        if (errMsg) {
+          this.items.push({ kind: 'notice', id: `n:${++this.counter}`, level: 'error', text: t('compact.failed', errMsg) });
+        } else if (raw.aborted !== true) {
+          this.addCompactionNotice(tokensBefore);
+          return;
+        }
+        break;
       }
 
       case 'extension_error': {
