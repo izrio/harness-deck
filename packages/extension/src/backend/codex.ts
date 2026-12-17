@@ -85,6 +85,7 @@ export function createCodexBackend(
     let extraArgs: string[] = [];
 
     const boundProvider = host.boundProvider?.(profile.id);
+    let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
     if (boundProvider && host.ensureProviderProxy) {
       try {
         const proxyScope = buildProviderProxyScope(profile.id);
@@ -114,7 +115,10 @@ export function createCodexBackend(
       try {
         const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv);
         if (current !== generation) return;
-        if (accountPatch) launchEnv = accountPatch.env;
+        if (accountPatch) {
+          launchEnv = accountPatch.env;
+          launchIsolation = accountPatch.isolation;
+        }
       } catch (error) {
         host.log(`准备 Codex 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
       }
@@ -136,6 +140,7 @@ export function createCodexBackend(
       args: spawnArgs,
       cwd: host.workspacePath(),
       env: launchEnv,
+      ...(launchIsolation ? { isolation: launchIsolation } : {}),
       log: host.log,
       onStderr: (line) => host.runtimeLog(line, 'stderr'),
       trace,

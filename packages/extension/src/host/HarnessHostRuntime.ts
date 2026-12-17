@@ -36,6 +36,7 @@ import {
   type WorkbenchState,
 } from '@harness-deck/shared';
 import { listTurnCheckpoints } from '../git/CheckpointManager.ts';
+import { HaloDaemonRuntimeBridge } from '../daemon/RuntimeBridge.ts';
 import { createAcpBackend } from '../backend/acp.ts';
 import { createClaudeBackend } from '../backend/claude.ts';
 import { createCodebuddyBackend } from '../backend/codebuddy.ts';
@@ -294,6 +295,13 @@ export function createHarnessHostRuntime(
 
   const processEnv = (extra: Readonly<Record<string, string | undefined>> = {}): Record<string, string | undefined> =>
     processEnvWithProxy(extra, platform.settings.getHttpProxy());
+
+  // 常驻 Rust `halo-daemon` 隔离与原生 PTY 底座（后台惰性拉起，无二进制时自动无感降级到 Node）
+  const daemonBridge = new HaloDaemonRuntimeBridge({
+    getHttpProxy: () => platform.settings.getHttpProxy(),
+    log,
+  });
+  void daemonBridge.ensureStarted();
 
   let workspacePathRef = (): string => '';
 
@@ -3388,6 +3396,7 @@ export function createHarnessHostRuntime(
       notifiers.clear();
       active = undefined;
       await Promise.all([...stops, accountsProviders.dispose()]);
+      daemonBridge.dispose();
     },
   };
 }

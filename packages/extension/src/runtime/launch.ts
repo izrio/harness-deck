@@ -5,8 +5,14 @@
  * Host 就绪后在 stdout 打印带启动令牌的 URL（`http://127.0.0.1:<port>/?token=…`），
  * dsh 文档说明这一行就是就绪信号（packages/bundle/web-app/README）。
  */
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import {
+  isDaemonManagedChild,
+  killDaemonManagedChild,
+  spawnManagedChild,
+} from '../daemon/RuntimeBridge.ts';
+import type { SessionIsolationSpec } from '../daemon/types.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { t } from '../i18n.ts';
 
@@ -22,6 +28,8 @@ export interface LaunchOptions {
   readonly signal?: AbortSignal;
   /** 每一行 dsh 输出（已脱敏），用于写日志。 */
   readonly onOutput?: (line: string, stream: 'stdout' | 'stderr') => void;
+  /** 可选声明式 Rust 隔离策略（交由 `halo-daemon` 实施）。 */
+  readonly isolation?: SessionIsolationSpec;
 }
 
 export interface LaunchedRuntime {
@@ -119,6 +127,7 @@ export function trackChild(child: ChildProcess): void {
   exitHookInstalled = true;
   process.once('exit', () => {
     for (const live of liveChildren) {
+      if (isDaemonManagedChild(live)) continue;
       if (live.pid === undefined || live.exitCode !== null || live.signalCode !== null) continue;
       if (process.platform === 'win32') live.kill();
       else signalGroup(live.pid, 'SIGTERM');
@@ -199,14 +208,15 @@ export function launchRuntime(options: LaunchOptions): Promise<LaunchedRuntime> 
       reject(new LaunchError(t('runtime.aborted'), ''));
       return;
     }
-    const child = spawn(spec.file, spec.args, {
+    const child = spawnManagedChild(spec.file, spec.args, {
       cwd: options.cwd,
-      env: { ...options.env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
+      env: { ...options.env, NO_COLOR: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
       // POSIX 下放进独立进程组，退出时能连同 dsh 的子进程一起结束
       detached: process.platform !== 'win32',
       windowsHide: true,
       ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      ...(options.isolation ? { isolation: options.isolation } : {}),
     });
     trackChild(child);
 
@@ -253,9 +263,21 @@ export function launchRuntime(options: LaunchOptions): Promise<LaunchedRuntime> 
  * @param graceMs - 等待优雅退出的时间。
  */
 export async function stopRuntime(child: ChildProcess, graceMs = 5_000): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
-  const pid = child.pid;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+
+  if (isDaemonManagedChild(child)) {
+    await killDaemonManagedChild(child, false);
+    const graceful = await Promise.race([exited.then(() => true), delay(graceMs).then(() => false)]);
+    if (!graceful) {
+      await killDaemonManagedChild(child, true);
+      await Promise.race([exited, delay(1_000)]);
+    }
+    return;
+  }
+
+  if (child.pid === undefined) return;
+  const pid = child.pid;
 
   if (process.platform === 'win32') {
     // Windows 没有进程组信号，用 taskkill 结束整个进程树

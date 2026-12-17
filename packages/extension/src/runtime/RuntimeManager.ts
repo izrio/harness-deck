@@ -38,6 +38,8 @@ export interface RuntimeConfig {
   readonly wslMountRoots?: readonly string[];
   /** 进程结束/启动失败时清理本次启动独占的临时配置文件。 */
   readonly cleanup?: () => Promise<void>;
+  /** 可选声明式 Rust 隔离策略（交由 `halo-daemon` 实施）。 */
+  readonly isolation?: import('../daemon/types.ts').SessionIsolationSpec;
 }
 
 export interface RuntimeEndpoint {
@@ -256,6 +258,7 @@ export class RuntimeManager {
         readyTimeoutMs: config.readyTimeoutMs,
         onOutput: this.options.runtimeLog,
         signal,
+        ...(config.isolation ? { isolation: config.isolation } : {}),
       });
     } catch (error) {
       if (signal.aborted) return undefined;

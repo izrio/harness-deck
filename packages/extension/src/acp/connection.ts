@@ -6,7 +6,9 @@
  *
  * 协议见 https://agentclientprotocol.com 。这里只做传输，不理解具体方法。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
+import type { SessionIsolationSpec } from '../daemon/types.ts';
 import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 /** JSON-RPC 错误：代理返回的 error 对象。 */
@@ -47,6 +49,7 @@ export interface AcpConnectionOptions {
   readonly onRawStdout?: (line: string) => void;
   /** 排查用：收发的每一条消息（原文）。返回 false 或没有提供时不记录。 */
   readonly trace?: (direction: 'in' | 'out', line: string) => void;
+  readonly isolation?: SessionIsolationSpec;
 }
 
 interface Pending {
@@ -80,14 +83,15 @@ export class AcpConnection {
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
       const spec = spawnSpec(this.options.command, this.options.args, process.platform, this.options.env);
-      const child = spawn(spec.file, spec.args, {
+      const child = spawnManagedChild(spec.file, spec.args, {
         cwd: this.options.cwd,
-        env: { ...this.options.env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
+        env: { ...this.options.env, NO_COLOR: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
         // POSIX 下放进独立进程组，结束时连同代理的子进程一起结束
         detached: process.platform !== 'win32',
         windowsHide: true,
         ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(this.options.isolation ? { isolation: this.options.isolation } : {}),
       });
       this.child = child;
       trackChild(child);

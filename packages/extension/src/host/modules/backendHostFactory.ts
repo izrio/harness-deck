@@ -19,6 +19,7 @@ import {
 import {
   accountIsolationDir,
   antigravityAccountIsolationPaths,
+  buildAccountIsolationSpec,
   prepareAccountLaunchPatch,
 } from '../../accounts/AccountIsolation.ts';
 import { isSystemAccountId, systemAccountId } from '../../accounts/AccountStore.ts';
@@ -401,7 +402,23 @@ export function createBackendHostForProfile(
       } else if (lowerBackend === 'codebuddy') {
         accountsProviders.setLastActiveCodebuddyAccountId(accountId);
       }
-      return patch;
+      const siblingAccountIds = accountsProviders
+        .readAccounts()
+        .filter((a) => a.backendId.toLowerCase() === lowerBackend)
+        .map((a) => a.id);
+      const isolation = buildAccountIsolationSpec({
+        backendId,
+        accountId,
+        siblingAccountIds,
+        storageRoot,
+        workspaceDir: resolveEntry()?.workspacePath ?? deps.getWorkspacePath(),
+        ...(patch.configDir ? { configDir: patch.configDir } : {}),
+        baseEnv,
+      });
+      return {
+        ...patch,
+        isolation,
+      };
     },
     ensureProviderProxy: async (scope) => {
       const { providerProxy } = accountsProviders;

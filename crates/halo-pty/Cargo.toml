@@ -1,0 +1,11 @@
+[package]
+name = "halo-pty"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+halo-protocol = { path = "../halo-protocol" }
+base64.workspace = true
+portable-pty = "0.8"
+thiserror.workspace = true
+tokio.workspace = true

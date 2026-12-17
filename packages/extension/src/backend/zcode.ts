@@ -106,6 +106,7 @@ export function createZcodeBackend(
     setStatus({ kind: 'starting', ...(version ? { version } : {}) });
     let spawnEnv: Record<string, string | undefined> = { ...baseEnv, ...located.extraEnv };
     const boundProvider = host.boundProvider?.(profile.id);
+    let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
     if (boundProvider && host.ensureProviderProxy) {
       try {
         const proxyScope = buildProviderProxyScope(profile.id);
@@ -128,7 +129,10 @@ export function createZcodeBackend(
       try {
         const accountPatch = await host.prepareAccountLaunch(profile.id, spawnEnv);
         if (current !== generation) return;
-        if (accountPatch) spawnEnv = accountPatch.env;
+        if (accountPatch) {
+          spawnEnv = accountPatch.env;
+          launchIsolation = accountPatch.isolation;
+        }
       } catch (error) {
         host.log(`准备 ZCode 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
       }
@@ -152,6 +156,7 @@ export function createZcodeBackend(
       args: spawnArgs,
       cwd: host.workspacePath(),
       env: spawnEnv,
+      ...(launchIsolation ? { isolation: launchIsolation } : {}),
       log: host.log,
       onStderr: (line) => host.runtimeLog(line, 'stderr'),
       trace,

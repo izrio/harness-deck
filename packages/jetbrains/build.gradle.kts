@@ -44,6 +44,11 @@ val syncBundleAssets by tasks.registering(Sync::class) {
     from(extensionDistDir.dir("webview")) {
         into("harness-deck/webview")
     }
+    if (extensionDistDir.dir("bin").asFile.exists()) {
+        from(extensionDistDir.dir("bin")) {
+            into("harness-deck/bin")
+        }
+    }
     into(generatedAssetsDir)
 }
 

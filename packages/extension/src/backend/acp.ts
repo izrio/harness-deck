@@ -160,6 +160,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     let launchArgs: readonly string[] = profile.args;
     let launchEnv: Record<string, string | undefined> = env;
     const boundProvider = host.boundProvider?.(profile.id);
+    let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
     if (boundProvider && host.ensureProviderProxy) {
       try {
         const proxyScope = buildProviderProxyScope(profile.id);
@@ -192,6 +193,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
         if (current !== generation) return;
         if (accountPatch) {
           launchEnv = accountPatch.env;
+          launchIsolation = accountPatch.isolation;
           if (accountPatch.extraArgs?.length) {
             launchArgs = mergeAcpAccountArgs(launchArgs, accountPatch.extraArgs);
           }
@@ -260,6 +262,7 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       args: launchArgs,
       cwd: host.workspacePath(),
       env: launchEnv,
+      ...(launchIsolation ? { isolation: launchIsolation } : {}),
       log: host.log,
       onStderr: (line) => {
         host.runtimeLog(line, 'stderr');

@@ -93,6 +93,7 @@ export function createClaudeBackend(
 
     controller.setSpawner(async (spawnParams) => {
       let launchEnv: Record<string, string | undefined> = host.processEnv();
+      let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
       const providerExtraArgs: string[] = [];
       const sessionId = spawnParams.sessionId;
       const boundProvider = host.boundProvider?.(profile.id, sessionId);
@@ -147,6 +148,7 @@ export function createClaudeBackend(
           const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv, sessionId);
           if (accountPatch) {
             launchEnv = accountPatch.env;
+            launchIsolation = accountPatch.isolation;
             if (!sessionId) currentClaudeConfigDir = accountPatch.configDir;
           }
         } catch (error) {
@@ -169,6 +171,7 @@ export function createClaudeBackend(
         extraArgs,
         cwd: spawnParams.cwd,
         env: launchEnv,
+        ...(launchIsolation ? { isolation: launchIsolation } : {}),
         log: host.log,
         onStderr: (line) => host.runtimeLog(line, 'stderr'),
         trace,

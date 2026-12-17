@@ -1,0 +1,140 @@
+use halo_protocol::{IsolationReport, PlatformCapabilities, SessionIsolationSpec};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use thiserror::Error;
+use tokio::process::Child;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[derive(Debug, Error)]
+pub enum SandboxError {
+    #[error("failed to prepare isolation path '{path}': {source}")]
+    PreparePath {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to spawn isolated process: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("invalid path containing interior NUL byte: {0}")]
+    InvalidPath(String),
+}
+
+/// Request passed to platform sandbox spawner.
+pub struct SandboxSpawnRequest {
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub isolation: SessionIsolationSpec,
+}
+
+/// RAII guard that removes temporary mask directories when dropped.
+pub struct CleanupGuard(pub Vec<PathBuf>);
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Handle to a spawned isolated child process plus cleanup resources.
+pub struct SpawnedProcess {
+    pub child: Child,
+    pub pid: u32,
+    pub report: IsolationReport,
+    /// Temporary empty mask directories cleaned up after process exit.
+    pub cleanup: CleanupGuard,
+    #[cfg(target_os = "windows")]
+    pub job_handle: Option<windows::JobHandle>,
+}
+
+/// Detect available OS isolation primitives on the current host.
+pub fn detect_capabilities() -> PlatformCapabilities {
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_capabilities()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect_capabilities()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::detect_capabilities()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        PlatformCapabilities {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Build the final sanitized environment for the child process.
+pub fn build_child_env(
+    requested: &BTreeMap<String, String>,
+    strip_env_keys: &[String],
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    for key in strip_env_keys {
+        env.remove(key);
+    }
+    for (k, v) in requested {
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
+/// Spawn a child process inside the strongest supported isolation for this platform.
+pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, SandboxError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::spawn_isolated(req)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::spawn_isolated(req)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::spawn_isolated(req)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(SandboxError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported platform",
+        )))
+    }
+}
+
+/// Terminate an entire process tree (process group on Unix, Job Object / taskkill on Windows).
+pub fn kill_process_tree(pid: u32, force: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::kill_process_tree(pid, force)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::kill_process_tree(pid, force)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::kill_process_tree(pid, force)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (pid, force);
+        Ok(())
+    }
+}

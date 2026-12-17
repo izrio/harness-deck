@@ -1,7 +1,28 @@
 // 用 esbuild 分别打包 VS Code 扩展入口（dist/extension.cjs）与无 vscode 依赖的独立守护入口（dist/sidecar.cjs）。
+import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { context, build } from 'esbuild';
 
 const watch = process.argv.includes('--watch');
+const extRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = resolve(extRoot, '..', '..');
+
+/** 若已编译 Rust `halo-daemon` 产物，自动同步到 `dist/bin/<platform>-<arch>/`。 */
+function stageDaemonBinary() {
+  const exe = process.platform === 'win32' ? 'halo-daemon.exe' : 'halo-daemon';
+  const releaseBin = join(repoRoot, 'target', 'release', exe);
+  const src = existsSync(releaseBin) ? releaseBin : undefined;
+  if (!src) return;
+  const targetDir = join(extRoot, 'dist', 'bin', `${process.platform}-${process.arch}`);
+  mkdirSync(targetDir, { recursive: true });
+  const dest = join(targetDir, exe);
+  copyFileSync(src, dest);
+  if (process.platform !== 'win32') {
+    chmodSync(dest, 0o755);
+  }
+  console.log(`Staged halo-daemon -> ${dest}`);
+}
 
 const common = {
   bundle: true,
@@ -34,4 +55,5 @@ if (watch) {
   await Promise.all([extCtx.watch(), sidecarCtx.watch()]);
 } else {
   await Promise.all([build(extensionOptions), build(sidecarOptions)]);
+  stageDaemonBinary();
 }

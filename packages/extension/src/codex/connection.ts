@@ -3,7 +3,9 @@
  * 使用按行分隔的 JSON-RPC (NDJSON) 与 Codex 子进程双向通信，
  * 支持客户端请求/通知、服务端通知，以及服务端发起的审批与提问反向请求。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
+import type { SessionIsolationSpec } from '../daemon/types.ts';
 import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class CodexError extends Error {
@@ -53,6 +55,7 @@ export interface CodexConnectionOptions {
   readonly log?: (line: string) => void;
   readonly onStderr?: (line: string) => void;
   readonly trace?: (direction: 'in' | 'out', line: string) => void;
+  readonly isolation?: SessionIsolationSpec;
 }
 
 interface PendingRequest {
@@ -78,13 +81,14 @@ export class CodexConnection implements CodexLink {
     return new Promise((resolve, reject) => {
       const args = this.options.args ?? ['app-server', '--listen', 'stdio://'];
       const spec = spawnSpec(this.options.command, args, process.platform, this.options.env);
-      const child = spawn(spec.file, spec.args, {
+      const child = spawnManagedChild(spec.file, spec.args, {
         cwd: this.options.cwd,
-        env: { ...this.options.env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
+        env: { ...this.options.env, NO_COLOR: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
         ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(this.options.isolation ? { isolation: this.options.isolation } : {}),
       });
       this.child = child;
       trackChild(child);

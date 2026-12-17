@@ -1,0 +1,9 @@
+[package]
+name = "halo-vault"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rand.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true

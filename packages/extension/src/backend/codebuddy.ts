@@ -138,6 +138,7 @@ export function createCodebuddyBackend(
 
     controller.setSpawner(async (spawnParams) => {
       let launchEnv: Record<string, string | undefined> = host.processEnv();
+      let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
       const sessionId = spawnParams.sessionId;
       const boundProvider = host.boundProvider?.(profile.id, sessionId);
       if (boundProvider && host.ensureProviderProxy) {
@@ -174,6 +175,7 @@ export function createCodebuddyBackend(
           const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv, sessionId);
           if (accountPatch) {
             launchEnv = accountPatch.env;
+            launchIsolation = accountPatch.isolation;
             if (!sessionId) currentCodebuddyConfigDir = accountPatch.configDir;
           }
         } catch (error) {
@@ -194,6 +196,7 @@ export function createCodebuddyBackend(
         extraArgs,
         cwd: spawnParams.cwd,
         env: launchEnv,
+        ...(launchIsolation ? { isolation: launchIsolation } : {}),
         log: host.log,
         onStderr: (line) => host.runtimeLog(line, 'stderr'),
         trace,

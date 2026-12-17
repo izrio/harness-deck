@@ -68,11 +68,13 @@ export function createPiBackend(
     readonly env: Record<string, string | undefined>;
     readonly extraArgs: string[];
     readonly agentDir?: string;
+    readonly isolation?: import('../daemon/types.ts').SessionIsolationSpec;
     readonly cleanup: () => Promise<void>;
   }> => {
     let launchEnv: Record<string, string | undefined> = baseEnv;
     let extraArgs: string[] = [];
     let agentDir: string | undefined;
+    let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
     const cleanups: (() => Promise<void>)[] = [];
 
     const boundProvider = host.boundProvider?.(profile.id, sessionId);
@@ -110,6 +112,7 @@ export function createPiBackend(
         if (accountPatch) {
           launchEnv = accountPatch.env;
           agentDir = accountPatch.configDir;
+          launchIsolation = accountPatch.isolation;
         }
       } catch (error) {
         host.log(`准备 Pi 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
@@ -131,6 +134,7 @@ export function createPiBackend(
       env: launchEnv,
       extraArgs,
       ...(agentDir ? { agentDir } : {}),
+      ...(launchIsolation ? { isolation: launchIsolation } : {}),
       cleanup,
     };
   };
@@ -151,6 +155,7 @@ export function createPiBackend(
       extraArgs: cfg.extraArgs,
       cwd: params.cwd,
       env: cfg.env,
+      ...(cfg.isolation ? { isolation: cfg.isolation } : {}),
       log: host.log,
       onStderr: (line) => host.runtimeLog(line, 'stderr'),
       trace,

@@ -109,6 +109,7 @@ async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' 
   const boundProvider = host.boundProvider?.(profile.id);
   let providerPatch: Awaited<ReturnType<typeof prepareDshProviderRuntime>>;
   let launchEnv = host.processEnv();
+  let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
   if (boundProvider && host.ensureProviderProxy) {
     try {
       const proxyScope = buildProviderProxyScope(profile.id);
@@ -129,7 +130,10 @@ async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' 
   } else if (host.prepareAccountLaunch) {
     try {
       const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv);
-      if (accountPatch) launchEnv = accountPatch.env;
+      if (accountPatch) {
+        launchEnv = accountPatch.env;
+        launchIsolation = accountPatch.isolation;
+      }
     } catch (error) {
       host.log(`准备 DeepSeek 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
     }
@@ -143,6 +147,7 @@ async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' 
     profile: host.settings.get<string>('dsh.profile', 'web') || 'web',
     cwd: host.workspacePath(),
     env: launchEnv,
+    ...(launchIsolation ? { isolation: launchIsolation } : {}),
     ...(launcherArgs.length > 0 ? { launcherArgs } : {}),
     ...(prepared?.cleanup ? { cleanup: prepared.cleanup } : {}),
     ...(cachedExecutable ? { cachedExecutable } : {}),

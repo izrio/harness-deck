@@ -4,7 +4,9 @@
  * 启动 `claude` 进程，通过 stdin/stdout NDJSON 收发用户消息、控制请求（interrupt / set_model / set_permission_mode）
  * 以及工具权限审批（`can_use_tool`）。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
+import type { SessionIsolationSpec } from '../daemon/types.ts';
 import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class ClaudeError extends Error {
@@ -55,6 +57,7 @@ export interface ClaudeConnectionOptions {
   readonly log?: (line: string) => void;
   readonly onStderr?: (line: string) => void;
   readonly trace?: (direction: 'in' | 'out', line: string) => void;
+  readonly isolation?: SessionIsolationSpec;
 }
 
 interface PendingControl {
@@ -112,13 +115,14 @@ export class ClaudeConnection implements ClaudeLink {
     return new Promise((resolve, reject) => {
       const cliArgs = buildClaudeArgs(this.options);
       const spec = spawnSpec(this.options.command, cliArgs, process.platform, this.options.env);
-      const child = spawn(spec.file, spec.args, {
+      const child = spawnManagedChild(spec.file, spec.args, {
         cwd: this.options.cwd,
-        env: { ...this.options.env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
+        env: { ...this.options.env, NO_COLOR: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
         ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(this.options.isolation ? { isolation: this.options.isolation } : {}),
       });
       this.child = child;
       trackChild(child);

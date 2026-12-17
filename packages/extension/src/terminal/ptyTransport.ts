@@ -8,14 +8,22 @@
  *    杜绝任何环境下出现「输入后按退格键无法删除字符」的问题。
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import type { Writable } from 'node:stream';
+import type { HaloDaemonClient } from '../daemon/DaemonClient.ts';
 
-export type PtyProviderKind = 'node-pty' | 'conpty-bridge' | 'python-pty' | 'pipe-fallback';
+export type PtyProviderKind = 'halo-daemon' | 'node-pty' | 'conpty-bridge' | 'python-pty' | 'pipe-fallback';
+
+let activeDaemonPtyClient: HaloDaemonClient | undefined;
+
+/** Register or clear the persistent Rust `halo-daemon` client for native PTY allocation. */
+export function registerDaemonPtyClient(client: HaloDaemonClient | undefined): void {
+  activeDaemonPtyClient = client;
+}
 
 export interface PtyHandle {
   readonly pid: number;
@@ -1249,12 +1257,133 @@ function spawnPipeFallbackHandle(shell: ShellSpec, opts: SpawnPtyOptions): PtyHa
   };
 }
 
-/** 按优先级启动最可靠的真 PTY 进程（`node-pty` -> Windows ConPTY / Unix Python PTY -> 带行编辑的管道兜底）。 */
+function spawnDaemonPtyHandle(client: HaloDaemonClient, shell: ShellSpec, opts: SpawnPtyOptions): PtyHandle {
+  const ptyId = `pty-${randomUUID()}`;
+  let livePid = 0;
+  let ready = false;
+  let killed = false;
+  let exitEmitted = false;
+  let bufferedExitCode: number | undefined;
+  const pendingWrites: string[] = [];
+  let pendingResize: { cols: number; rows: number } | undefined;
+  const bufferedData: string[] = [];
+  const dataListeners: Array<(data: string) => void> = [];
+  const exitListeners: Array<(code: number) => void> = [];
+  const errorListeners: Array<(err: Error) => void> = [];
+
+  const emitData = (chunk: string) => {
+    if (dataListeners.length === 0) {
+      bufferedData.push(chunk);
+    } else {
+      for (const cb of dataListeners) cb(chunk);
+    }
+  };
+  const emitExit = (code: number) => {
+    if (exitEmitted) return;
+    exitEmitted = true;
+    bufferedExitCode = code;
+    for (const cb of exitListeners) cb(code);
+  };
+
+  void (async () => {
+    try {
+      const info = await client.spawnPty({
+        ptyId,
+        command: shell.file,
+        args: [...shell.args],
+        cwd: opts.cwd,
+        env: toStringEnv(opts.env),
+        cols: opts.cols,
+        rows: opts.rows,
+      });
+      livePid = info.pid;
+      await client.attachPty(ptyId, 0, {
+        onOutput: (_chunk, buf) => emitData(buf.toString('utf8')),
+        onExit: (ev) => emitExit(ev.exitCode ?? 0),
+      });
+      ready = true;
+      if (killed) {
+        await client.killPty(ptyId).catch(() => undefined);
+        return;
+      }
+      if (pendingResize) {
+        const { cols, rows } = pendingResize;
+        pendingResize = undefined;
+        await client.resizePty(ptyId, cols, rows).catch(() => undefined);
+      }
+      while (pendingWrites.length > 0) {
+        const next = pendingWrites.shift()!;
+        await client.writePty(ptyId, next).catch(() => undefined);
+      }
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      opts.log?.(`terminal: halo-daemon PTY failed: ${err.message}`);
+      for (const cb of errorListeners) cb(err);
+      emitExit(1);
+    }
+  })();
+
+  return {
+    get pid() {
+      return livePid;
+    },
+    usesPty: true,
+    provider: 'halo-daemon',
+    write(data) {
+      if (killed) return;
+      if (!ready) {
+        pendingWrites.push(data);
+        return;
+      }
+      void client.writePty(ptyId, data).catch(() => undefined);
+    },
+    resize(cols, rows) {
+      if (killed) return;
+      if (!ready) {
+        pendingResize = { cols, rows };
+        return;
+      }
+      void client.resizePty(ptyId, cols, rows).catch(() => undefined);
+    },
+    kill() {
+      if (killed) return;
+      killed = true;
+      if (ready) {
+        void client.killPty(ptyId).catch(() => undefined);
+      }
+    },
+    onData(listener) {
+      dataListeners.push(listener);
+      while (bufferedData.length > 0) {
+        listener(bufferedData.shift()!);
+      }
+    },
+    onExit(listener) {
+      exitListeners.push(listener);
+      if (bufferedExitCode !== undefined) {
+        listener(bufferedExitCode);
+      }
+    },
+    onError(listener) {
+      errorListeners.push(listener);
+    },
+  };
+}
+
+/** 按优先级启动最可靠的真 PTY 进程（`halo-daemon` -> `node-pty` -> Windows ConPTY / Unix Python PTY -> 带行编辑的管道兜底）。 */
 export function spawnPtyProcess(opts: SpawnPtyOptions): PtyHandle {
   const shell = resolveDefaultShell(process.platform, opts.env);
 
   if (opts.forceProvider === 'pipe-fallback') {
     return spawnPipeFallbackHandle(shell, opts);
+  }
+
+  // 0. 优先使用常驻 Rust `halo-daemon` 原生 PTY（portable-pty，零 Node ABI 依赖且支持跨重载保活）
+  if (
+    (!opts.forceProvider || opts.forceProvider === 'halo-daemon') &&
+    activeDaemonPtyClient?.isConnected
+  ) {
+    return spawnDaemonPtyHandle(activeDaemonPtyClient, shell, opts);
   }
 
   // 1. 优先尝试原生 node-pty（VS Code 自带或桌面端安装，全平台最佳性能）

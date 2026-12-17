@@ -23,6 +23,10 @@ extraResources:
     to: webview
   - from: ../extension/media/icon.png
     to: media/icon.png
+  - from: ../extension/dist/bin
+    to: bin
+    filter:
+      - '**/*'
 
 mac:
   icon: build/icon.png

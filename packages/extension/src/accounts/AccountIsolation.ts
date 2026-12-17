@@ -16,6 +16,12 @@ import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, wri
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { AccountConfig, AccountRegion } from '@harness-deck/shared';
+import type {
+  BindMountSpec,
+  IsolationLevel,
+  SessionGatewayBinding,
+  SessionIsolationSpec,
+} from '../daemon/types.ts';
 import type { SecretStore } from '../host/HostPlatform.ts';
 import { parseEpochMs, rec, type Rec } from '../quota/util.ts';
 import { isWslEnvironment } from '../runtime/wsl.ts';
@@ -33,6 +39,8 @@ export interface AccountLaunchPatch {
   readonly configDir?: string;
   /** 当底层通过 CLI 参数切换独立配置目录时（如 Antigravity `--gemini-dir`），追加的启动参数。 */
   readonly extraArgs?: readonly string[];
+  /** 声明式 Rust 隔离策略（供 `halo-daemon` 实施 mount-ns、Landlock 与零明文凭据代理）。 */
+  readonly isolation?: SessionIsolationSpec;
 }
 
 const ANTIGRAVITY_PRIMARY_REL = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -1001,4 +1009,83 @@ export async function removeIsolatedAccountData(params: {
     secrets.delete(accountSlotSecretKey(accountId)),
     rm(accountIsolationDir(storageRoot, backendId, accountId), { recursive: true, force: true }).catch(() => undefined),
   ]);
+}
+
+export interface BuildAccountIsolationSpecParams {
+  readonly backendId: string;
+  readonly accountId: string;
+  /** 同底层（或全宿主）所有其他已知账号 ID，用于在 mount-ns 中屏蔽跨账号凭据目录读取。 */
+  readonly siblingAccountIds?: readonly string[];
+  readonly storageRoot: string;
+  readonly workspaceDir: string;
+  readonly configDir?: string;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>;
+  readonly level?: IsolationLevel;
+  readonly gatewayBindings?: readonly SessionGatewayBinding[];
+  readonly stripEnvKeys?: readonly string[];
+  readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * 构造供 Rust `halo-daemon` 执行的声明式会话账号隔离契约（`SessionIsolationSpec`）：
+ * - `denyReadPaths`：自动屏蔽同底层其他独立账号的隔离目录，防止子进程跨账号偷读凭据；
+ * - `bindMounts`：Linux/WSL2 下为 Antigravity 独立账号把专属 OAuth token bind-mount 到标准路径，
+ *   实现无宿主机污染的多会话并发多账号运行；
+ * - `gatewayBindings` & `stripEnvKeys`：配合 `halo-vault` 实现零明文密钥代理。
+ */
+export function buildAccountIsolationSpec(
+  params: BuildAccountIsolationSpecParams,
+): SessionIsolationSpec {
+  const {
+    backendId,
+    accountId,
+    siblingAccountIds = [],
+    storageRoot,
+    workspaceDir,
+    configDir,
+    baseEnv,
+    level = 'workspace',
+    gatewayBindings = [],
+    stripEnvKeys = [],
+    platform = process.platform,
+  } = params;
+
+  const normalizedBackend = backendId.toLowerCase();
+  const isSystem = isSystemAccountId(accountId);
+  const denyReadPaths: string[] = [];
+  const bindMounts: BindMountSpec[] = [];
+
+  for (const otherId of siblingAccountIds) {
+    if (!otherId || otherId === accountId || isSystemAccountId(otherId)) continue;
+    denyReadPaths.push(accountIsolationDir(storageRoot, backendId, otherId));
+  }
+
+  let resolvedConfigDir = configDir;
+  if (!resolvedConfigDir && !isSystem) {
+    resolvedConfigDir = accountIsolationDir(storageRoot, backendId, accountId);
+  }
+
+  // Linux/WSL2 下通过私有 mount namespace 为 Antigravity 独立账号并发挂载专属 OAuth token，
+  // 即使 CLI 内部回落读取 `~/.gemini/antigravity-cli/antigravity-oauth-token` 也不会踩踏宿主机或其他会话。
+  if (platform === 'linux' && normalizedBackend === 'antigravity' && !isSystem) {
+    const { tokenPath } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
+    const hostTokenPath = antigravityPrimaryTokenPath(baseEnv);
+    bindMounts.push({
+      source: tokenPath,
+      target: hostTokenPath,
+      readOnly: false,
+    });
+  }
+
+  return {
+    level,
+    backendId,
+    accountId,
+    workspaceDir,
+    ...(resolvedConfigDir ? { configDir: resolvedConfigDir } : {}),
+    ...(denyReadPaths.length > 0 ? { denyReadPaths } : {}),
+    ...(bindMounts.length > 0 ? { bindMounts } : {}),
+    ...(stripEnvKeys.length > 0 ? { stripEnvKeys } : {}),
+    ...(gatewayBindings.length > 0 ? { gatewayBindings } : {}),
+  };
 }

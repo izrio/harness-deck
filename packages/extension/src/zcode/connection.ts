@@ -5,7 +5,9 @@
  * 注意：ZCode 的协议校验器拒绝包含 `"jsonrpc": "2.0"` 的信封，
  * 因此客户端发出的请求、通知与反向请求应答均不包含 `jsonrpc` 字段。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
+import type { SessionIsolationSpec } from '../daemon/types.ts';
 import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class ZcodeError extends Error {
@@ -53,6 +55,7 @@ export interface ZcodeConnectionOptions {
   readonly log?: (line: string) => void;
   readonly onStderr?: (line: string) => void;
   readonly trace?: (direction: 'in' | 'out', line: string) => void;
+  readonly isolation?: SessionIsolationSpec;
 }
 
 interface PendingRequest {
@@ -77,13 +80,14 @@ export class ZcodeConnection implements ZcodeLink {
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
       const spec = spawnSpec(this.options.command, this.options.args, process.platform, this.options.env);
-      const child = spawn(spec.file, spec.args, {
+      const child = spawnManagedChild(spec.file, spec.args, {
         cwd: this.options.cwd,
-        env: { ...this.options.env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
+        env: { ...this.options.env, NO_COLOR: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
         ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(this.options.isolation ? { isolation: this.options.isolation } : {}),
       });
       this.child = child;
       trackChild(child);

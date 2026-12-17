@@ -5,7 +5,9 @@
  * - 流式会话事件（`agent_start`、`message_update`、`tool_execution_*`、`agent_end` 等）；
  * - Extension UI 子协议（`extension_ui_request` -> `extension_ui_response`）。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
+import type { SessionIsolationSpec } from '../daemon/types.ts';
 import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class PiError extends Error {
@@ -55,6 +57,7 @@ export interface PiConnectionOptions {
   readonly log?: (line: string) => void;
   readonly onStderr?: (line: string) => void;
   readonly trace?: (direction: 'in' | 'out', line: string) => void;
+  readonly isolation?: SessionIsolationSpec;
 }
 
 interface PendingCommand {
@@ -81,13 +84,14 @@ export class PiConnection implements PiLink {
     return new Promise((resolve, reject) => {
       const cliArgs = ['--mode', 'rpc', ...(this.options.extraArgs ?? [])];
       const spec = spawnSpec(this.options.command, cliArgs, process.platform, this.options.env);
-      const child = spawn(spec.file, spec.args, {
+      const child = spawnManagedChild(spec.file, spec.args, {
         cwd: this.options.cwd,
-        env: { ...this.options.env, NO_COLOR: '1' } as NodeJS.ProcessEnv,
+        env: { ...this.options.env, NO_COLOR: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
         ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(this.options.isolation ? { isolation: this.options.isolation } : {}),
       });
       this.child = child;
       trackChild(child);
