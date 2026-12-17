@@ -85,6 +85,7 @@
   --edge-active: var(--line-strong);
   --danger: var(--red);
   --danger-tint: var(--red-tint);
+  --destructive-foreground: #ffffff;
   --success: var(--green);
   --focus: var(--accent);
   --canvas-ink: var(--ink);
@@ -95,8 +96,8 @@
   --elevation-toast: var(--shadow-overlay);
 
   --k-subtle: color-mix(in srgb, var(--field) 62%, var(--canvas));
-  --k-card-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 8px 24px rgb(0 0 0 / 5%);
-  --k-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 6%), 0 14px 30px rgb(0 0 0 / 9%);
+  --k-card-shadow: 0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px 0 rgb(0 0 0 / 5%);
+  --k-card-shadow-hover: 0 0 0 0.5px rgb(0 0 0 / 10%), 0 2px 6px -1px rgb(0 0 0 / 8%), 0 1px 2px 0 rgb(0 0 0 / 5%);
   --artifact-card-shadow: var(--k-card-shadow);
   --artifact-card-shadow-hover: var(--k-card-shadow-hover);
   --card-shadow: var(--k-card-shadow);
@@ -132,10 +133,10 @@
 
 .dark .k-arts-shell {
   --shell-card: var(--surface);
-  --shell-subtle: color-mix(in srgb, var(--field) 68%, var(--surface));
-  --k-subtle: color-mix(in srgb, var(--field) 72%, var(--surface));
-  --k-card-shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 12px 32px rgb(0 0 0 / 30%);
-  --k-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 45%), 0 16px 36px rgb(0 0 0 / 40%);
+  --shell-subtle: color-mix(in srgb, var(--canvas) 58%, var(--surface));
+  --k-subtle: color-mix(in srgb, var(--canvas) 58%, var(--surface));
+  --k-card-shadow: 0 0 0 0.5px rgb(255 255 255 / 10%), 0 1px 2px rgb(0 0 0 / 40%);
+  --k-card-shadow-hover: 0 0 0 0.5px rgb(255 255 255 / 16%), 0 2px 6px rgb(0 0 0 / 40%);
   --artifact-page-lift:
     0 0 0 0.5px rgb(255 255 255 / 16%), 0 12px 24px -8px rgb(0 0 0 / 70%), 0 2px 4px rgb(0 0 0 / 40%);
   --artifact-card-pressed: inset 0 1px 2px rgb(0 0 0 / 30%);
@@ -297,11 +298,11 @@
 }
 
 .k-arts__empty .k-art__panel {
-  padding: 12px;
+  padding: 0;
 }
 
 .k-arts__empty .k-art__page {
-  border-radius: var(--k-radius-card);
+  border-radius: inherit;
 }
 
 .k-arts__empty h2 {
@@ -371,6 +372,965 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* 对齐 Kettu：顶部类型入口卡片使用细微 0.5px 发丝阴影，不叠加多余 1px 硬边框与位移动效 */
+.k-arts__make-tile {
+  border: 0;
+  cursor: pointer;
+}
+
+.k-arts__make-tile:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 修正卡片元信息点分隔符左右对称间距 */
+.k-arts-shell .k-art__sep {
+  margin: 0 2px;
+}
+
+/* 分组标题、筛选芯片与批量操作栏的交互态对齐 */
+.k-arts__group-head,
+.k-arts__bin,
+.k-arts__bin-action,
+.k-arts__bulk-btn,
+.k-arts__chip button {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.k-arts__bulk-btn {
+  background: color-mix(in srgb, var(--toast-foreground) 12%, transparent);
+}
+
+.k-arts__bulk-btn--accent {
+  background: var(--control-on);
+}
+
+.k-arts__bulk-btn--danger {
+  background: var(--danger);
+}
+
+.k-arts__bulk-btn--ghost {
+  background: transparent;
+}
+
+.k-arts__chip {
+  border: 1px solid var(--line);
+}
+
+/* ── 产物卡片去重嵌套层：外层卡片 + 内凹 16:10 舞台，消除多层盒中盒，保证缩略图居中无裁切 ── */
+.k-art[data-form='tile'] .k-art__open {
+  border-radius: 14px;
+  border-color: color-mix(in srgb, var(--line) 85%, transparent);
+  padding: 6px;
+  cursor: pointer;
+}
+
+.k-art[data-form='tile'] .k-art__head {
+  padding: 6px 34px 8px 8px;
+}
+
+.k-art[data-form='tile'] .k-art__meta[data-tile] {
+  margin-right: -24px;
+  overflow: hidden;
+}
+
+.k-art[data-form='tile'] .k-art__meta[data-tile] > .k-art__host {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.k-art[data-form='tile'] .k-art__panel {
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border-radius: 10px;
+  background: var(--subtle, var(--shell-subtle));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--line) 65%, transparent);
+}
+
+.k-art[data-form='tile'] .k-art__page {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  border-radius: inherit;
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+}
+
+.k-art[data-form='tile']:hover .k-art__page {
+  transform: none;
+  box-shadow: none;
+}
+
+/* 文档：内凹舞台上浮现单张宽幅文档页 */
+.k-arts-shell .k-th--doc {
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  width: 100%;
+  height: 100%;
+  padding: 14px 16px 0;
+  box-sizing: border-box;
+  background: transparent;
+  box-shadow: none;
+}
+
+.k-arts-shell .k-th__page {
+  width: 86%;
+  height: 100%;
+  padding: 12px 14px 10px;
+  box-sizing: border-box;
+  border-radius: 8px 8px 0 0;
+  background: var(--shell-card);
+  box-shadow: var(--card-shadow);
+  transition:
+    transform calc(280ms * var(--motion-scale)) var(--ease),
+    box-shadow calc(280ms * var(--motion-scale)) var(--ease);
+}
+
+.k-arts-shell .k-th__page b {
+  margin-bottom: 5px;
+  font-size: 10.5px;
+  line-height: 15px;
+}
+
+.k-arts-shell .k-th__page b::before {
+  width: 20px;
+  height: 3px;
+  margin-bottom: 6px;
+}
+
+/* 文档微缩页真实摘要内容 */
+.k-th__excerpt {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.k-th__excerpt > span {
+  display: block;
+  overflow: hidden;
+  font-size: 8.5px;
+  line-height: 13px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 网页：内凹舞台上浮现单张迷你浏览器页 */
+.k-arts-shell .k-th--page {
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  height: 100%;
+  padding: 12px 14px 0;
+  box-sizing: border-box;
+  background: transparent;
+  box-shadow: none;
+}
+
+.k-th__window {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 8px 8px 0 0;
+  background: var(--shell-card);
+  box-shadow: var(--card-shadow);
+  transition:
+    transform calc(280ms * var(--motion-scale)) var(--ease),
+    box-shadow calc(280ms * var(--motion-scale)) var(--ease);
+}
+
+/* 网页微缩页真实副标题 */
+.k-th__subline {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 8px;
+  line-height: 12px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 表格（sheet）专属电子表格微缩网格 */
+.k-th--sheet {
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  height: 100%;
+  padding: 12px 14px 0;
+  box-sizing: border-box;
+  background: transparent;
+  box-shadow: none;
+}
+
+.k-th__sheet-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 8px 8px 0 0;
+  background: var(--shell-card);
+  box-shadow: var(--card-shadow);
+  transition:
+    transform calc(280ms * var(--motion-scale)) var(--ease),
+    box-shadow calc(280ms * var(--motion-scale)) var(--ease);
+}
+
+.k-th__sheet-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--kind-sheet) 10%, var(--shell-card));
+  font-size: 8.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.k-th__sheet-bar > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.k-th__sheet-fx {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--kind-sheet);
+}
+
+.k-th__sheet-grid {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+}
+
+.k-th__sheet-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 2px 5px;
+  border-right: 0.5px solid var(--line);
+  border-bottom: 0.5px solid var(--line);
+  overflow: hidden;
+  font-size: 7.5px;
+  line-height: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.k-th__sheet-cell--head {
+  background: color-mix(in srgb, var(--field) 65%, var(--shell-card));
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+/* 幻灯片：居中呈现单张 16:9 幻灯片 */
+.k-arts-shell .k-th--slide {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+  box-sizing: border-box;
+  background: transparent;
+  box-shadow: none;
+}
+
+.k-arts-shell .k-th__slide {
+  transition:
+    transform calc(280ms * var(--motion-scale)) var(--ease),
+    box-shadow calc(280ms * var(--motion-scale)) var(--ease);
+}
+
+/* 无缩略图的画布：点阵直接铺满内凹舞台 */
+.k-arts-shell .k-th--canvas {
+  width: 100%;
+  height: 100%;
+  background-color: transparent;
+  background-image: radial-gradient(color-mix(in srgb, var(--ink-4) 38%, transparent) 0.85px, transparent 0.85px);
+  background-size: 10px 10px;
+  box-shadow: none;
+}
+
+/* SVG / 图片画布缩略图：完整居中展示，绝不裁切偏移 */
+.k-arts-shell .k-th--image[data-canvas] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 18px;
+  box-sizing: border-box;
+  background-color: transparent;
+  background-image: radial-gradient(color-mix(in srgb, var(--ink-4) 38%, transparent) 0.85px, transparent 0.85px);
+  background-size: 10px 10px;
+  box-shadow: none;
+}
+
+.k-arts-shell .k-th--image[data-canvas] img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  object-position: center;
+  transition: transform calc(280ms * var(--motion-scale)) var(--ease);
+}
+
+/* 卡片悬停时仅让舞台内的主体轻抬，避免整块背景容器抖动 */
+.k-art[data-form='tile']:hover .k-th__page,
+.k-art[data-form='tile']:hover .k-th__window,
+.k-art[data-form='tile']:hover .k-th__sheet-card,
+.k-art[data-form='tile']:hover .k-th__slide {
+  transform: translateY(-3px);
+  box-shadow: var(--artifact-page-lift);
+}
+
+.k-art[data-form='tile']:hover .k-th--image[data-canvas] img {
+  transform: scale(1.04);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-art[data-form='tile']:hover .k-th__page,
+  .k-art[data-form='tile']:hover .k-th__window,
+  .k-art[data-form='tile']:hover .k-th__sheet-card,
+  .k-art[data-form='tile']:hover .k-th__slide,
+  .k-art[data-form='tile']:hover .k-th--image[data-canvas] img {
+    transform: none;
+  }
+}
+
+/* ── 产物查看器：对齐 Kettu ArtifactShell / ViewerBar / Floating Dock 边到边无嵌套架构 ── */
+.k-viewer {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+/* 顶部极简栏（对标 Kettu .avs-bar） */
+.k-viewer__bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 44px;
+  padding: 0 12px 0 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: var(--surface);
+}
+
+.k-viewer__lead {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.k-viewer__tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Kettu 彩色类型徽标（.avs-bar__mark） */
+.k-viewer__mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--field);
+  color: var(--ink-3);
+}
+
+.k-viewer__mark[data-kind='document'] {
+  background: var(--kind-document-tint);
+  color: var(--kind-document);
+}
+.k-viewer__mark[data-kind='slides'] {
+  background: var(--kind-slides-tint);
+  color: var(--kind-slides);
+}
+.k-viewer__mark[data-kind='sheet'] {
+  background: var(--kind-sheet-tint);
+  color: var(--kind-sheet);
+}
+.k-viewer__mark[data-kind='web'] {
+  background: var(--kind-web-tint);
+  color: var(--kind-web);
+}
+.k-viewer__mark[data-kind='canvas'] {
+  background: var(--kind-canvas-tint);
+  color: var(--kind-canvas);
+}
+
+/* 标题切换器（.avs-bar__switch） */
+.k-viewer__switcher {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px 0 5px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  transition: background-color var(--duration-fast) ease;
+}
+
+button.k-viewer__switcher {
+  cursor: pointer;
+}
+
+button.k-viewer__switcher:hover,
+button.k-viewer__switcher[aria-expanded='true'] {
+  background: var(--hover);
+}
+
+button.k-viewer__switcher:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.k-viewer__title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.005em;
+  color: var(--ink);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 安静的版本·时间胶囊（.avs-bar__ver），点击展开元数据弹层 */
+.k-viewer__ver {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.k-viewer__ver:hover,
+.k-viewer__ver[aria-expanded='true'] {
+  background: var(--hover);
+  color: var(--ink-2);
+}
+
+.k-viewer__ver:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.k-viewer__bar-rule {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--line);
+}
+
+/* 阅读/源码紧凑分段切换（.avs-mode 风格） */
+.k-viewer__mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--field) 82%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--line) 80%, transparent);
+}
+
+.k-viewer__mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.k-viewer__mode-btn:hover {
+  color: var(--ink);
+}
+
+.k-viewer__mode-btn[data-active] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--line-strong) 80%, transparent);
+}
+
+/* 边到边舞台主体（.avs-body） */
+.k-viewer__body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+/* Kettu 点阵背景地面（.avs-content[data-ground='dots']） */
+.k-viewer__ground--dots {
+  background-color: color-mix(in srgb, var(--canvas) 70%, var(--field));
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in srgb, var(--ink-4) 42%, transparent) 0.85px,
+    transparent 1.15px
+  );
+  background-size: 20px 20px;
+}
+
+.dark .k-viewer__ground--dots {
+  background-color: color-mix(in srgb, var(--canvas) 72%, var(--surface));
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in srgb, var(--ink-4) 36%, transparent) 0.85px,
+    transparent 1.15px
+  );
+}
+
+/* 顶部浮动提示胶囊（如截断提示，对标 .avs-pill） */
+.k-viewer__pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    0 0 0 0.5px var(--line-strong),
+    var(--shadow-overlay);
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.k-viewer__pill-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--orange);
+}
+
+/* 居中空态 / 加载 / 不支持 */
+.k-viewer__empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px 24px 72px;
+  text-align: center;
+}
+
+/* 1. 图片 / SVG 画布：全幅点阵舞台，支持拖拽平移 + 滚轮缩放，无多余外框 */
+.k-viewer__canvas {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 24px 24px 76px;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.k-viewer__canvas[data-dragging] {
+  cursor: grabbing;
+}
+
+.k-viewer__canvas-img {
+  display: block;
+  max-width: min(760px, 84%);
+  max-height: 76%;
+  object-fit: contain;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 140ms var(--ease);
+}
+
+.k-viewer__canvas[data-dragging] .k-viewer__canvas-img {
+  transition: none;
+}
+
+/* 2. 文档（Markdown）：边到边纸面 + 720px 居中阅读栏 + 悬浮左侧大纲卡（对标 document-sheet.css / reader.css） */
+.k-viewer__doc-room {
+  position: absolute;
+  inset: 0;
+  background: var(--surface);
+}
+
+.k-viewer__doc-room::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2;
+  height: 36px;
+  background: linear-gradient(var(--surface) 40%, color-mix(in srgb, var(--surface) 0%, transparent));
+  pointer-events: none;
+}
+
+.k-viewer__doc-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  transition: padding-left 200ms var(--ease);
+}
+
+.k-viewer__doc-scroll[data-outline-open] {
+  padding-left: 252px;
+}
+
+.k-viewer__doc-col {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 36px 44px 108px;
+  font-size: calc(15px * var(--doc-scale, 1));
+  line-height: 1.72;
+}
+
+.k-viewer__code-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  padding: 20px 24px 96px;
+  background: var(--canvas);
+}
+
+.k-viewer__code-col {
+  max-width: 980px;
+  margin: 0 auto;
+}
+
+/* Kettu 左侧悬浮大纲卡（.avs-card[data-side='left']） */
+.k-viewer__outline {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 12px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  width: 236px;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    0 0 0 0.5px var(--line-strong),
+    var(--shadow-overlay);
+}
+
+.dark .k-viewer__outline {
+  box-shadow: 0 0 0 0.5px var(--line-strong);
+}
+
+.k-viewer__outline-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: 38px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+
+.k-viewer__outline-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.k-viewer__outline-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.k-viewer__outline-item {
+  display: block;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--ink-2);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.k-viewer__outline-item:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.k-viewer__outline-item[data-active] {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+/* 3. 网页（HTML）：全幅点阵地面 + 悬浮页面纸张（对标 .avs-paper / .aps-sheet） */
+.k-viewer__web-room {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  padding: 10px 10px 68px;
+  box-sizing: border-box;
+}
+
+.k-viewer__web-sheet {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 0 0 0.5px var(--line-strong);
+  transition: width 220ms var(--ease);
+}
+
+.k-viewer__web-sheet[data-viewport='tablet'] {
+  width: min(768px, 100%);
+}
+
+.k-viewer__web-sheet[data-viewport='mobile'] {
+  width: min(390px, 100%);
+}
+
+/* 4. 表格（CSV/TSV）：边到边电子表格布局（对标 workbook-sheet.css .awb） */
+.k-viewer__sheet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.k-viewer__sheet-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: color-mix(in srgb, var(--field) 42%, var(--surface));
+}
+
+.k-viewer__sheet-grid {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 72px;
+}
+
+/* 底部居中悬浮工具胶囊（对标 Kettu .avs-dock） */
+.k-viewer__dock {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 24px);
+  height: 40px;
+  padding: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    0 0 0 0.5px var(--line-strong),
+    var(--shadow-overlay);
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.dark .k-viewer__dock {
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  box-shadow: 0 0 0 0.5px var(--line-strong);
+}
+
+.k-viewer__dock:empty {
+  display: none;
+}
+
+.k-viewer__dock-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.k-viewer__dock-btn[data-text] {
+  padding: 0 11px;
+  color: var(--ink);
+}
+
+.k-viewer__dock-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.k-viewer__dock-btn[aria-pressed='true'] {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+}
+
+.k-viewer__dock-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.k-viewer__dock-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.k-viewer__dock-pct {
+  min-width: 44px;
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.k-viewer__dock-rule {
+  flex: none;
+  width: 0.5px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--line-strong);
+}
+
+@media (max-width: 760px) {
+  .k-viewer__doc-scroll[data-outline-open] {
+    padding-left: 0;
+  }
+  .k-viewer__doc-col {
+    padding: 28px 20px 104px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-viewer__canvas-img,
+  .k-viewer__web-sheet,
+  .k-viewer__doc-scroll {
+    transition: none;
+  }
+}
+
+/* 触控端（无悬停态）常显卡片右上角更多菜单 */
+@media (hover: none) {
+  .k-art__more {
+    opacity: 1;
+  }
+  .k-art__more-btn {
+    transform: none;
+  }
 }
 
 @media (max-width: 720px) {

@@ -255,7 +255,106 @@ describe('Claude Code 原生接入（claude -p）', () => {
     ]);
     expect(p.todos).toEqual([{ content: '更新端口', status: 'completed' }]);
     expect(p.fileChanges()).toHaveLength(1);
-    expect(p.usage).toEqual({ used: 3_000, size: 200_000 });
+    // 单次请求（message_start）为 1200 + 800 = 2000，不被 result.usage 的整轮累计值（3000）覆盖
+    expect(p.usage).toEqual({ used: 2_000, size: 200_000 });
+  });
+
+  it('多步工具调用轮次：不被 result.usage 累计总量覆盖上下文占用，且 message_delta、主模型窗口与单次请求生成速度均精确', () => {
+    const p = new ClaudeSessionProjection('/repo');
+    p.addUserMessage('检查上下文');
+    p.startTurn(1_000);
+    p.applyEvent(
+      { type: 'system', subtype: 'init', session_id: 'cs-ctx', model: 'gemini-4-neon-cc-format' },
+      1_000,
+    );
+
+    // 第 1 次 API 请求（触发工具调用）
+    p.applyEvent(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'message_start',
+          message: { id: 'msg_1', usage: { input_tokens: 4_000, cache_read_input_tokens: 160_000, output_tokens: 1 } },
+        },
+      },
+      1_000,
+    );
+    p.applyEvent(
+      {
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"cmd":"pnpm test"}' } },
+      },
+      2_000,
+    );
+    // message_delta 只带 output_tokens，不能把 usage.used 砸成 200
+    p.applyEvent(
+      { type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 200 } } },
+      3_000,
+    );
+    expect(p.usage).toEqual({ used: 164_200, size: 200_000 });
+    p.applyEvent({ type: 'stream_event', event: { type: 'message_stop' } }, 3_000);
+
+    // 模拟工具执行耗时 10 分钟（600_000ms），不计入模型生成速度
+    // 第 2 次 API 请求（最终回复）
+    p.applyEvent(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'message_start',
+          message: { id: 'msg_2', usage: { input_tokens: 5_900, cache_read_input_tokens: 178_700, output_tokens: 1 } },
+        },
+      },
+      603_000,
+    );
+    p.applyEvent(
+      { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '修复完成' } } },
+      605_000,
+    );
+    p.applyEvent(
+      { type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 1_000 } } },
+      615_000,
+    );
+    p.applyEvent({ type: 'stream_event', event: { type: 'message_stop' } }, 615_000);
+    p.applyEvent(
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_2',
+          model: 'gemini-4-neon-cc-format',
+          usage: { input_tokens: 5_900, cache_read_input_tokens: 178_700, output_tokens: 1_000 },
+          content: [{ type: 'text', text: '修复完成' }],
+        },
+      },
+      615_050,
+    );
+
+    // result 携带整轮累计 6.8M，以及包含辅助小模型在内的多模型 modelUsage
+    p.applyEvent(
+      {
+        type: 'result',
+        subtype: 'success',
+        session_id: 'cs-ctx',
+        is_error: false,
+        usage: { input_tokens: 200_000, cache_read_input_tokens: 6_500_000, output_tokens: 100_000 },
+        modelUsage: {
+          'claude-haiku-4-5': { contextWindow: 200_000, inputTokens: 500, outputTokens: 50 },
+          'gemini-4-neon-cc-format': { contextWindow: 4_194_304, inputTokens: 200_000, outputTokens: 100_000 },
+        },
+      },
+      615_100,
+    );
+
+    // 1. 当前上下文占用保持最后一次请求的 185,600，而非整轮累计的 6.8M；窗口命中主模型 4,194,304
+    expect(p.usage).toEqual({ used: 185_600, size: 4_194_304 });
+    // 2. 性能按最后一次请求自身耗时（TTFT=2s，生成 10s，1000 tok → 100 tok/s）而非整轮 10 分钟计算
+    const detail = p.contextDetail();
+    expect(detail?.lastRequest).toEqual({ input: 5_900, cacheRead: 178_700, cacheWrite: 0, output: 1_000 });
+    expect(detail?.requests).toBe(2);
+    expect(detail?.performance).toMatchObject({ ttftMs: 2_000, tokensPerSec: 100 });
+
+    // 3. compact_boundary 后清空旧的压缩前上下文占用
+    p.applyEvent({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 185_600 } }, 620_000);
+    expect(p.usage).toBeUndefined();
   });
 
   it('扫描并回放 ~/.claude/projects/<encoded-cwd>/*.jsonl 历史会话', async () => {

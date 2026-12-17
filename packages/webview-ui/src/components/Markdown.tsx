@@ -150,6 +150,8 @@ function MarkdownLink({ href, children }: ComponentProps<'a'>) {
 
   const handleClick = (event: MouseEvent<HTMLAnchorElement>): void => {
     event.preventDefault();
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
     if (!target) return;
     if (target.kind === 'external') {
       openExternalUrl(target.url);
@@ -417,9 +419,13 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
     <span className="inline-flex items-center gap-0.5 align-baseline">
       <button
         type="button"
-        className="inline-code inline-code--link"
+        className="inline-code inline-code--link select-text"
         title={t('file.open', file.path)}
-        onClick={() => postToHost({ type: 'openFile', payload: file })}
+        onClick={() => {
+          const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+          if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+          postToHost({ type: 'openFile', payload: file });
+        }}
       >
         {text}
       </button>

@@ -136,7 +136,7 @@ export function TabBar() {
           />
         ) : null}
         <div
-          className="tabs flex min-w-0 flex-1 touch-pan-x overscroll-x-contain items-center gap-1 overflow-x-auto"
+          className="tabs flex min-w-0 flex-1 touch-pan-x overscroll-x-contain items-center gap-1 overflow-x-auto overflow-y-hidden"
           role="tablist"
           aria-label={t('tabs.label')}
           ref={strip}

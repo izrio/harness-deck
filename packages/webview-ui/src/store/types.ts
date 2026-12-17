@@ -300,8 +300,14 @@ export interface ViewState {
   /**
    * 把一段文字放进输入框；`n` 每次递增，输入框据此更新。
    * replace：「编辑后重发」和示例任务，换掉输入框里的内容；restore：消息没发出去，放回原文，输入框里已经新写的内容保留在后面；append：在现有草稿末尾追加批注内容。
+   * `afterTabChange`：若设为当前 `tabs.active`，则延后到新会话标签到达切换完毕后再填入，避免 `newSession` 切标签时被空白草稿覆盖。
    */
-  readonly prefill: { readonly text: string; readonly n: number; readonly mode: 'replace' | 'restore' | 'append' };
+  readonly prefill: {
+    readonly text: string;
+    readonly n: number;
+    readonly mode: 'replace' | 'restore' | 'append';
+    readonly afterTabChange?: string;
+  };
   /** Host 通过文件选择器传入的图片列表；`n` 每次递增，输入框据此追加。 */
   readonly pendingImages: { readonly images: readonly PromptImage[]; readonly n: number };
   /** Host 通过文件选择器传入的委派附件路径；`n` 每次递增，委派弹窗据此追加 `@path`。 */

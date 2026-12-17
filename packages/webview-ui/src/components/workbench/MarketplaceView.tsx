@@ -978,6 +978,17 @@ export function MarketplaceView() {
                   }),
                 });
               }}
+              onLoadMoreMcp={() => {
+                if (!mcp.market?.nextCursor) return;
+                const q = discoverQuery.trim();
+                postToHost({
+                  type: 'fetchMcpMarket',
+                  payload: {
+                    ...(q ? { query: q } : {}),
+                    cursor: mcp.market.nextCursor,
+                  },
+                });
+              }}
               onOpenSkillDetail={(entry) => requestSkillMarketDetail(entry)}
               onInstallSkill={installSkillFromMarket}
               onOpenMcpDetail={(entry) => requestMcpMarketDetail(entry)}

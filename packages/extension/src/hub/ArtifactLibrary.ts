@@ -28,6 +28,9 @@ const MAX_SCAN_VISITED_PER_PROJECT = 6_000;
 const MAX_SCAN_DEPTH = 5;
 const MAX_PREVIEW_TEXT_BYTES = 500 * 1024;
 const MAX_PREVIEW_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_SNIPPET_READ_BYTES = 2 * 1024;
+const MAX_SNIPPET_CHARS = 220;
+const MAX_SVG_THUMBNAIL_BYTES = 12 * 1024;
 
 const ARTIFACT_EXTENSION_MAP: Readonly<Record<string, ArtifactKind>> = {
   '.md': 'document',
@@ -110,6 +113,8 @@ export interface StoredArtifactRecord {
   readonly deletedAt?: number;
   /** 最近一次扫描/导入时的文件 mtime（毫秒），用于检测外部修改与永久删除后的重现。 */
   readonly mtimeMs: number;
+  readonly snippet?: string;
+  readonly thumbnailDataUrl?: string;
 }
 
 export interface StoredArtifactDismissedEntry {
@@ -131,6 +136,8 @@ export interface ScannedArtifactFile {
   readonly size: number;
   readonly mtimeMs: number;
   readonly createdAt: number;
+  readonly snippet?: string;
+  readonly thumbnailDataUrl?: string;
 }
 
 export interface ArtifactLibraryDeps {
@@ -210,6 +217,14 @@ export function parseStoredArtifactData(raw: unknown, now: number): StoredArtifa
           ...(Number.isFinite(seenAt) ? { seenAt } : {}),
           ...(Number.isFinite(deletedAt) ? { deletedAt } : {}),
           mtimeMs: finiteNumber(r.mtimeMs, updatedAt),
+          ...(typeof r.snippet === 'string' && r.snippet.trim()
+            ? { snippet: r.snippet.slice(0, MAX_SNIPPET_CHARS) }
+            : {}),
+          ...(typeof r.thumbnailDataUrl === 'string' &&
+          r.thumbnailDataUrl.startsWith('data:image/svg+xml;base64,') &&
+          r.thumbnailDataUrl.length <= MAX_SVG_THUMBNAIL_BYTES * 2
+            ? { thumbnailDataUrl: r.thumbnailDataUrl }
+            : {}),
         };
         seenIds.add(record.id);
         seenPaths.add(record.path);
@@ -304,6 +319,8 @@ export function mergeScannedArtifacts(
     const existing = byPath.get(item.path);
     if (existing) {
       const changed = item.mtimeMs > existing.mtimeMs + 1 || item.size !== existing.size;
+      const snippet = item.snippet ?? (changed ? undefined : existing.snippet);
+      const thumbnailDataUrl = item.thumbnailDataUrl ?? (changed ? undefined : existing.thumbnailDataUrl);
       next.push({
         ...existing,
         kind: item.kind,
@@ -314,6 +331,8 @@ export function mergeScannedArtifacts(
         mtimeMs: item.mtimeMs,
         createdAt: existing.createdAt || item.createdAt || now,
         ...(changed ? { updatedAt: Math.max(now, item.mtimeMs), version: existing.version + 1 } : {}),
+        ...(snippet ? { snippet } : {}),
+        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
       });
       continue;
     }
@@ -333,6 +352,8 @@ export function mergeScannedArtifacts(
       updatedAt,
       seenAt: updatedAt,
       mtimeMs: item.mtimeMs,
+      ...(item.snippet ? { snippet: item.snippet } : {}),
+      ...(item.thumbnailDataUrl ? { thumbnailDataUrl: item.thumbnailDataUrl } : {}),
     });
   }
 
@@ -367,7 +388,90 @@ export function toArtifactItem(record: StoredArtifactRecord): ArtifactItem {
     updatedAt: record.updatedAt,
     ...(record.seenAt !== undefined ? { seenAt: record.seenAt } : {}),
     ...(record.deletedAt !== undefined ? { deletedAt: record.deletedAt } : {}),
+    ...(record.snippet ? { snippet: record.snippet } : {}),
+    ...(record.thumbnailDataUrl ? { thumbnailDataUrl: record.thumbnailDataUrl } : {}),
   };
+}
+
+/** 从文本文件头部提取轻量摘要文本，供产物卡片缩略页展示真实内容。 */
+export function extractTextSnippet(raw: string, format: string): string | undefined {
+  const cleaned = raw.replace(/^﻿/u, '');
+  if (format === 'csv' || format === 'tsv') {
+    const lines = cleaned
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    const joined = lines.join('\n').slice(0, MAX_SNIPPET_CHARS).trim();
+    return joined || undefined;
+  }
+  if (format === 'html' || format === 'htm') {
+    const titleMatch = /<title[^>]*>([^<]+)<\/title>/iu.exec(cleaned);
+    const headingMatch = /<h[12][^>]*>([\s\S]*?)<\/h[12]>/iu.exec(cleaned);
+    const pMatch = /<p[^>]*>([\s\S]*?)<\/p>/iu.exec(cleaned);
+    const parts = [titleMatch?.[1], headingMatch?.[1], pMatch?.[1]]
+      .filter((s): s is string => Boolean(s))
+      .map((s) => s.replace(/<[^>]+>/gu, ' ').replace(/\s+/gu, ' ').trim())
+      .filter(Boolean);
+    const unique = [...new Set(parts)];
+    const joined = unique.join('\n').slice(0, MAX_SNIPPET_CHARS).trim();
+    return joined || undefined;
+  }
+  // Markdown / Plain text：去掉 YAML frontmatter、HTML 注释/标签和常见 Markdown 语法符号，取前 4 行可读内容
+  const withoutFrontmatter = cleaned
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/u, '')
+    .replace(/<!--[\s\S]*?-->/gu, '');
+  const lines: string[] = [];
+  for (const rawLine of withoutFrontmatter.split(/\r?\n/u)) {
+    const trimmedRaw = rawLine.trim();
+    if (!trimmedRaw || trimmedRaw.startsWith('```') || /^[-=]{3,}$/u.test(trimmedRaw)) continue;
+    const line = trimmedRaw
+      .replace(/<[^>]+>/gu, ' ')
+      .replace(/&nbsp;/giu, ' ')
+      .replace(/&amp;/giu, '&')
+      .replace(/&lt;/giu, '<')
+      .replace(/&gt;/giu, '>')
+      .replace(/&quot;/giu, '"')
+      .replace(/^\s*#{1,6}\s+/u, '')
+      .replace(/^\s*[-*+]\s+/u, '• ')
+      .replace(/^\s*>\s+/u, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+      .replace(/[`*_~]/gu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+    if (!line || /^[-=|•·\s]+$/u.test(line)) continue;
+    lines.push(line);
+    if (lines.length >= 4) break;
+  }
+  const joined = lines.join('\n').slice(0, MAX_SNIPPET_CHARS).trim();
+  return joined || undefined;
+}
+
+async function readCardPreviewMeta(
+  filePath: string,
+  format: string,
+  size: number,
+): Promise<{ readonly snippet?: string; readonly thumbnailDataUrl?: string }> {
+  try {
+    if (format === 'svg' && size > 0 && size <= MAX_SVG_THUMBNAIL_BYTES) {
+      const text = await readFile(filePath, 'utf8');
+      if (/<svg[\s>]/iu.test(text) && !/<script[\s>]/iu.test(text)) {
+        return {
+          thumbnailDataUrl: `data:image/svg+xml;base64,${Buffer.from(text, 'utf8').toString('base64')}`,
+        };
+      }
+      return {};
+    }
+    if (['md', 'markdown', 'mdx', 'txt', 'csv', 'tsv', 'html', 'htm'].includes(format) && size > 0) {
+      const { text } = await readTextLimited(filePath, MAX_SNIPPET_READ_BYTES);
+      const snippet = extractTextSnippet(text, format);
+      return snippet ? { snippet } : {};
+    }
+  } catch {
+    // 预览提取失败时回退到默认示意图，不阻塞扫描
+  }
+  return {};
 }
 
 export async function scanProjectArtifacts(
@@ -412,6 +516,7 @@ export async function scanProjectArtifacts(
       if (!classified) continue;
       try {
         const info = await stat(fullPath);
+        const meta = await readCardPreviewMeta(fullPath, classified.format, info.size);
         results.push({
           path: fullPath,
           relativePath: relative(normalizedProject, fullPath).replace(/\\/gu, '/'),
@@ -421,6 +526,8 @@ export async function scanProjectArtifacts(
           size: info.size,
           mtimeMs: info.mtimeMs,
           createdAt: info.birthtimeMs && info.birthtimeMs > 0 ? Math.min(info.birthtimeMs, info.mtimeMs) : info.mtimeMs,
+          ...(meta.snippet ? { snippet: meta.snippet } : {}),
+          ...(meta.thumbnailDataUrl ? { thumbnailDataUrl: meta.thumbnailDataUrl } : {}),
         });
       } catch {
         // 忽略扫描期间被删除或不可读取的文件
@@ -553,12 +660,38 @@ export class ArtifactLibrary {
     return true;
   }
 
+  async softDeleteMany(ids: readonly string[]): Promise<number> {
+    const idSet = new Set(ids);
+    const at = this.deps.now();
+    let changed = 0;
+    this.records = this.records.map((record) => {
+      if (!idSet.has(record.id) || record.deletedAt !== undefined) return record;
+      changed++;
+      return { ...record, deletedAt: at };
+    });
+    if (changed > 0) await this.persist();
+    return changed;
+  }
+
   async restore(id: string): Promise<boolean> {
     const record = this.getRecord(id);
     if (!record || record.deletedAt === undefined) return false;
     this.records = restoreArtifactRecord(this.records, id);
     await this.persist();
     return true;
+  }
+
+  async restoreMany(ids: readonly string[]): Promise<number> {
+    const idSet = new Set(ids);
+    let changed = 0;
+    this.records = this.records.map((record) => {
+      if (!idSet.has(record.id) || record.deletedAt === undefined) return record;
+      changed++;
+      const { deletedAt: _deletedAt, ...rest } = record;
+      return rest;
+    });
+    if (changed > 0) await this.persist();
+    return changed;
   }
 
   async erase(id: string): Promise<boolean> {
@@ -572,6 +705,26 @@ export class ArtifactLibrary {
     }
     await this.persist();
     return true;
+  }
+
+  async eraseMany(ids: readonly string[]): Promise<number> {
+    const idSet = new Set(ids);
+    const targets = this.records.filter((record) => idSet.has(record.id));
+    if (targets.length === 0) return 0;
+    this.records = this.records.filter((record) => !idSet.has(record.id));
+    const newlyDismissed: StoredArtifactDismissedEntry[] = [];
+    for (const record of targets) {
+      if (record.origin === 'imported') {
+        this.removeImportedDir(record.id);
+      } else {
+        newlyDismissed.push({ path: record.path, mtimeMs: record.mtimeMs });
+      }
+    }
+    if (newlyDismissed.length > 0) {
+      this.dismissed = [...this.dismissed, ...newlyDismissed].slice(-MAX_DISMISSED);
+    }
+    await this.persist();
+    return targets.length;
   }
 
   async emptyTrash(): Promise<number> {
@@ -626,6 +779,7 @@ export class ArtifactLibrary {
           await copyFile(source, targetPath);
         }
         const finalInfo = this.deps.artifactsDir ? await stat(targetPath) : info;
+        const meta = await readCardPreviewMeta(targetPath, classified.format, finalInfo.size);
         const importedRecord: StoredArtifactRecord = {
           id,
           title: artifactTitleFromPath(source),
@@ -641,6 +795,8 @@ export class ArtifactLibrary {
           updatedAt: now,
           seenAt: now,
           mtimeMs: finalInfo.mtimeMs,
+          ...(meta.snippet ? { snippet: meta.snippet } : {}),
+          ...(meta.thumbnailDataUrl ? { thumbnailDataUrl: meta.thumbnailDataUrl } : {}),
         };
         this.records = [...this.records, importedRecord].slice(-MAX_ARTIFACTS);
         imported++;

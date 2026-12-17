@@ -216,6 +216,8 @@ export interface McpMarketState {
   readonly source: 'online' | 'fallback';
   readonly query?: string;
   readonly total?: number;
+  readonly nextCursor?: string;
+  readonly hasMore?: boolean;
   readonly updatedAt?: number;
   readonly error?: string;
 }

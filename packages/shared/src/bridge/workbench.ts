@@ -29,8 +29,20 @@ export const workbenchMessages = [
     payload: z.object({ id: z.string().min(1).max(100), title: z.string().min(1).max(200) }),
   }),
   z.object({ type: z.literal('deleteArtifact'), payload: z.object({ id: z.string().min(1).max(100) }) }),
+  z.object({
+    type: z.literal('deleteArtifacts'),
+    payload: z.object({ ids: z.array(z.string().min(1).max(100)).min(1).max(600) }),
+  }),
   z.object({ type: z.literal('restoreArtifact'), payload: z.object({ id: z.string().min(1).max(100) }) }),
+  z.object({
+    type: z.literal('restoreArtifacts'),
+    payload: z.object({ ids: z.array(z.string().min(1).max(100)).min(1).max(600) }),
+  }),
   z.object({ type: z.literal('eraseArtifact'), payload: z.object({ id: z.string().min(1).max(100) }) }),
+  z.object({
+    type: z.literal('eraseArtifacts'),
+    payload: z.object({ ids: z.array(z.string().min(1).max(100)).min(1).max(600) }),
+  }),
   z.object({ type: z.literal('emptyArtifactsTrash'), payload: empty }),
   z.object({ type: z.literal('markArtifactSeen'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({

@@ -18,6 +18,7 @@ export {
   inferMcpCategory,
   parseMcpMarketDetailHtml,
   parseMcpMarketHtml,
+  parseMcpRegistryPage,
   parseMcpRegistryPayload,
   parseMcpRegistrySingleEntry,
   type CuratedMcpListing,

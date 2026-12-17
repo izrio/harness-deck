@@ -474,8 +474,12 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     ref.current?.focus();
   }, [focusRequests, session.id]);
 
+  const handledPrefillRef = useRef(0);
   useEffect(() => {
-    if (prefill.n === 0) return;
+    if (prefill.n === 0 || prefill.n === handledPrefillRef.current) return;
+    // 若预填绑定在「新建会话标签切换之后」，需等待 tabs.active 切到新标签再应用，避免把旧草稿覆盖且在新标签变成空串
+    if (prefill.afterTabChange && prefill.afterTabChange === tabKey) return;
+    handledPrefillRef.current = prefill.n;
     if (shouldFoldLargePaste(prefill.text)) {
       if (prefill.mode === 'restore') {
         setPastedTexts((current) => [buildPastedAttachment(prefill.text), ...current]);
@@ -507,7 +511,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
       ref.current?.focus();
       ref.current?.setSelectionRange(next.length, next.length);
     });
-  }, [prefill]);
+  }, [prefill, tabKey]);
 
   const handledPendingImages = useRef(0);
   useEffect(() => {

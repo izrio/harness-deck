@@ -110,6 +110,47 @@ export function costOf(raw: unknown): number | undefined {
   return pick(o, 'total_cost_usd', 'totalCostUsd', 'costUsd', 'cost_usd') ?? pick(cost, 'total', 'amount') ?? num(o.cost);
 }
 
+/**
+ * 从 `result.modelUsage` 映射中挑选当前主模型的上下文窗口大小：
+ * - 优先精确/规范化匹配 `activeModel`，避免被子代理或辅助小模型（如 Haiku）的窗口覆盖；
+ * - 未匹配时选择用量最大的条目（通常是主对话模型），最后兜底第一个合法正数。
+ */
+export function pickModelContextWindow(modelUsage: unknown, activeModel?: string): number | undefined {
+  const map = rec(modelUsage);
+  if (!map) return undefined;
+  const candidates: { readonly key: string; readonly win: number; readonly weight: number }[] = [];
+  for (const [key, entry] of Object.entries(map)) {
+    const obj = rec(entry);
+    const win = obj ? num(obj.contextWindow ?? obj.context_window) : undefined;
+    if (!win || win <= 0) continue;
+    const b = normalizeUsage(obj);
+    const weight = b ? totalOf(b) : 0;
+    candidates.push({ key, win, weight });
+  }
+  if (candidates.length === 0) return undefined;
+
+  const target = activeModel?.trim();
+  if (target) {
+    const exact = candidates.find((c) => c.key === target);
+    if (exact) return exact.win;
+    const lower = target.toLowerCase();
+    const ci = candidates.find((c) => c.key.toLowerCase() === lower);
+    if (ci) return ci.win;
+    const base = lower.replace(/\[[^\]]+\]$/u, '');
+    const fuzzy = candidates.find((c) => {
+      const ck = c.key.toLowerCase().replace(/\[[^\]]+\]$/u, '');
+      return ck === base || ck.endsWith(`/${base}`) || base.endsWith(`/${ck}`);
+    });
+    if (fuzzy) return fuzzy.win;
+  }
+
+  let best = candidates[0]!;
+  for (const c of candidates) {
+    if (c.weight > best.weight) best = c;
+  }
+  return best.win;
+}
+
 const MAX_REASONABLE_TURN_MS = 24 * 60 * 60 * 1_000;
 
 /**

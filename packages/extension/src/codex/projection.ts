@@ -476,10 +476,10 @@ export class CodexSessionProjection {
         const used =
           typeof last?.totalTokens === 'number' && last.totalTokens > 0
             ? last.totalTokens
-            : typeof total?.totalTokens === 'number'
-              ? total.totalTokens
-              : lastBreakdown
-                ? lastBreakdown.input + lastBreakdown.cacheRead + lastBreakdown.output
+            : lastBreakdown
+              ? lastBreakdown.input + lastBreakdown.cacheRead + lastBreakdown.output
+              : this.usageUpdates <= 1 && typeof total?.totalTokens === 'number' && total.totalTokens > 0
+                ? total.totalTokens
                 : undefined;
         if (used !== undefined && windowSize !== undefined && windowSize > 0) {
           this.usage = { used, size: windowSize };

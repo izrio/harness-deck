@@ -381,7 +381,7 @@ function SidebarContent({ className, children, ...props }: React.ComponentProps<
       <div
         data-slot="sidebar-content"
         data-sidebar="content"
-        className={cn("flex flex-col gap-2", className)}
+        className={cn("flex w-full min-w-0 flex-col gap-2", className)}
         {...props}
       >
         {children}

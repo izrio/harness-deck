@@ -169,11 +169,19 @@ export function requestPrefill(
   text: string,
   mode: 'replace' | 'restore' | 'append' = 'replace',
   annotations?: readonly BrowserElementAnnotation[],
+  options?: { readonly afterTabChange?: string },
 ): void {
   if (annotations && annotations.length > 0) {
     restoreBrowserAnnotations(annotations);
   }
-  set({ prefill: { text, n: getState().prefill.n + 1, mode } });
+  set({
+    prefill: {
+      text,
+      n: getState().prefill.n + 1,
+      mode,
+      ...(options?.afterTabChange ? { afterTabChange: options.afterTabChange } : {}),
+    },
+  });
 }
 
 export function setFocusedSubSessionId(id?: string): void {

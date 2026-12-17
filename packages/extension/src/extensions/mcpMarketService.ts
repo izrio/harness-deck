@@ -29,7 +29,10 @@ const MCP_REGISTRY_ENDPOINTS = [
 ] as const;
 const MCP_MARKET_CACHE_TTL_MS = 10 * 60 * 1000;
 const MCP_DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
-const REGISTRY_PARALLEL = 6;
+const REGISTRY_PARALLEL = 10;
+const REGISTRY_PAGE_LIMIT = 48;
+const REGISTRY_MIN_SEARCH_LEN = 3;
+const GENERIC_MCP_SLUGS = new Set(['mcp', 'server', 'mcp-server', 'registry', 'api', 'default', 'app']);
 
 export interface CuratedMcpListing {
   readonly official?: boolean;
@@ -41,7 +44,7 @@ export interface CuratedMcpListing {
   readonly localUrl?: string;
 }
 
-/** 对齐 Kettu `src/agent-host/marketplace/catalog.ts` 的 25 个官方/精选 MCP Registry 条目。 */
+/** 对齐 Kettu `src/agent-host/marketplace/catalog.ts` 并补充官方 MCP 参考与主流云服务（共 43 个精选官方条目）。 */
 export const KETTU_MCP_LISTINGS: Readonly<Record<string, CuratedMcpListing>> = {
   'io.github.github/github-mcp-server': { official: true, brand: 'github', title: 'GitHub', author: 'GitHub', category: 'dev' },
   'com.notion/mcp': { official: true, brand: 'notion', title: 'Notion', author: 'Notion', category: 'collab' },
@@ -91,6 +94,7 @@ export const KETTU_MCP_LISTINGS: Readonly<Record<string, CuratedMcpListing>> = {
   },
   'com.gitlab/mcp': { official: true, brand: 'gitlab', title: 'GitLab', author: 'GitLab', category: 'dev' },
   'io.github.timescale/pg-aiguide': {
+    official: true,
     brand: 'postgresql',
     title: 'Postgres AI Guide',
     author: 'Timescale',
@@ -112,13 +116,66 @@ export const KETTU_MCP_LISTINGS: Readonly<Record<string, CuratedMcpListing>> = {
   'com.canva.mcp/mcp': { official: true, title: 'Canva', author: 'Canva', category: 'collab' },
   'io.github.miroapp/mcp-server': { official: true, brand: 'miro', title: 'Miro', author: 'Miro', category: 'collab' },
   'com.webflow/mcp': { official: true, brand: 'webflow', title: 'Webflow', author: 'Webflow', category: 'collab' },
+  'io.github.modelcontextprotocol/server-filesystem': {
+    official: true,
+    title: 'Filesystem',
+    author: 'Model Context Protocol',
+    category: 'dev',
+  },
+  'io.github.modelcontextprotocol/server-fetch': {
+    official: true,
+    title: 'Fetch',
+    author: 'Model Context Protocol',
+    category: 'web',
+  },
+  'io.github.modelcontextprotocol/server-memory': {
+    official: true,
+    title: 'Memory',
+    author: 'Model Context Protocol',
+    category: 'data',
+  },
+  'io.github.modelcontextprotocol/server-sequential-thinking': {
+    official: true,
+    title: 'Sequential Thinking',
+    author: 'Model Context Protocol',
+    category: 'dev',
+  },
+  'io.github.modelcontextprotocol/server-git': {
+    official: true,
+    title: 'Git',
+    author: 'Model Context Protocol',
+    category: 'dev',
+  },
+  'ai.exa/exa': { official: true, title: 'Exa', author: 'Exa', category: 'web' },
+  'co.huggingface/hf-mcp-server': { official: true, title: 'Hugging Face', author: 'Hugging Face', category: 'data' },
+  'com.microsoft/azure': { official: true, title: 'Azure', author: 'Microsoft', category: 'dev' },
+  'io.github.containers/kubernetes-mcp-server': {
+    official: true,
+    title: 'Kubernetes',
+    author: 'Containers',
+    category: 'dev',
+  },
+  'com.railway/mcp': { official: true, title: 'Railway', author: 'Railway', category: 'dev' },
+  'com.planetscale/mcp': { official: true, title: 'PlanetScale', author: 'PlanetScale', category: 'data' },
+  'com.paypal.mcp/mcp': { official: true, title: 'PayPal', author: 'PayPal', category: 'dev' },
+  'com.amplitude/mcp-server': { official: true, title: 'Amplitude', author: 'Amplitude', category: 'data' },
+  'com.resend/mcp': { official: true, title: 'Resend', author: 'Resend', category: 'collab' },
+  'com.clerk/mcp': { official: true, title: 'Clerk', author: 'Clerk', category: 'dev' },
+  'com.auth0/mcp': { official: true, title: 'Auth0', author: 'Auth0', category: 'dev' },
+  'io.sanity.www/mcp': { official: true, title: 'Sanity', author: 'Sanity', category: 'collab' },
+  'com.monday/monday.com': { official: true, title: 'monday.com', author: 'monday.com', category: 'collab' },
 };
 
 export const KETTU_MCP_CATALOG_IDS: readonly string[] = Object.keys(KETTU_MCP_LISTINGS);
 
 const mcpMarketCache = new Map<string, { readonly expiresAt: number; readonly state: McpMarketState }>();
 let mcpMarketCatalogCache:
-  | { readonly expiresAt: number; readonly items: readonly McpMarketItem[]; readonly total?: number }
+  | {
+      readonly expiresAt: number;
+      readonly items: readonly McpMarketItem[];
+      readonly curated: readonly McpMarketItem[];
+      readonly nextCursor?: string;
+    }
   | undefined;
 const mcpDetailCache = new Map<string, { readonly expiresAt: number; readonly detail: McpMarketDetail }>();
 
@@ -149,6 +206,23 @@ function shortMcpSlug(rawName: string): string {
   return base.replace(/^@[^/]+\//u, '').trim() || trimmed;
 }
 
+/** 当官方 Registry 的 slug 为 `mcp` / `mcp-server` 等泛称且缺少 title 时，从反向域名命名空间派生可读名称。 */
+function readableNamespaceLabel(fullName: string): string {
+  const ns = fullName.split('/')[0]?.trim() ?? '';
+  if (!ns) return fullName;
+  const parts = ns.split('.').filter(Boolean);
+  if (parts.length >= 3 && parts[0] === 'io' && parts[1] === 'github') {
+    return parts.slice(2).join('.');
+  }
+  if (parts.length >= 2) {
+    const clean = parts.filter((part, idx) => !(idx === parts.length - 1 && part.toLowerCase() === 'mcp' && parts.length > 2));
+    if (clean.length >= 2) {
+      return [...clean].reverse().join('.');
+    }
+  }
+  return ns;
+}
+
 function normalizeMarketId(raw: string): string {
   return (
     raw
@@ -173,16 +247,18 @@ export function parseMcpRegistrySingleEntry(
       ? meta['io.modelcontextprotocol.registry/official']
       : undefined;
   if (officialMeta && officialMeta.isLatest === false) return undefined;
+  if (officialMeta && typeof officialMeta.status === 'string' && officialMeta.status !== 'active') return undefined;
 
   const fullName = (typeof server.name === 'string' ? server.name.trim() : '') || (fallbackRegistryId ?? '');
   if (!fullName) return undefined;
   const curated = Object.hasOwn(KETTU_MCP_LISTINGS, fullName) ? KETTU_MCP_LISTINGS[fullName] : undefined;
   const slug = shortMcpSlug(fullName);
-  const id = curated ? fullName : normalizeMarketId(slug);
+  const genericSlug = GENERIC_MCP_SLUGS.has(slug.toLowerCase());
+  const id = curated || genericSlug ? fullName : normalizeMarketId(slug);
   const displayName =
     curated?.title ??
     (typeof server.title === 'string' && server.title.trim() ? server.title.trim() : undefined) ??
-    slug;
+    (genericSlug ? readableNamespaceLabel(fullName) : slug);
 
   const description = curated?.description ?? (typeof server.description === 'string' ? server.description.trim() : '');
   const version = typeof server.version === 'string' ? server.version.trim() : undefined;
@@ -284,7 +360,7 @@ export function parseMcpRegistrySingleEntry(
     BUILTIN_MCP_BY_NAME.get(slug.toLowerCase()) ??
     BUILTIN_MCP_BY_NAME.get(id.toLowerCase());
   const desc = description || builtin?.description || fullName;
-  const author = curated?.author ?? builtin?.author ?? fullName.split('/')[0];
+  const author = curated?.author ?? builtin?.author ?? readableNamespaceLabel(fullName);
 
   return {
     id,
@@ -307,18 +383,43 @@ export function parseMcpRegistrySingleEntry(
   };
 }
 
-/** 解析官方 MCP Registry API 返回的 JSON 为统一的 McpMarketItem 列表。 */
-export function parseMcpRegistryPayload(payload: unknown): McpMarketItem[] {
-  if (!isRecord(payload) || !Array.isArray(payload.servers)) return [];
+/** 解析官方 MCP Registry 分页响应（含 `metadata.nextCursor`）。 */
+export function parseMcpRegistryPage(payload: unknown): {
+  readonly items: McpMarketItem[];
+  readonly nextCursor?: string;
+} {
+  if (!isRecord(payload) || !Array.isArray(payload.servers)) {
+    return { items: [] };
+  }
 
   const deduped = new Map<string, McpMarketItem>();
   for (const rawEntry of payload.servers) {
     const parsed = parseMcpRegistrySingleEntry(rawEntry);
-    if (!parsed || deduped.has(parsed.id)) continue;
-    deduped.set(parsed.id, parsed);
+    if (!parsed) continue;
+    let key = parsed.id;
+    if (deduped.has(key)) {
+      const server = isRecord(rawEntry) && isRecord(rawEntry.server) ? rawEntry.server : rawEntry;
+      const fullName = isRecord(server) && typeof server.name === 'string' ? server.name.trim() : '';
+      if (fullName && !deduped.has(fullName)) {
+        key = fullName;
+        deduped.set(key, { ...parsed, id: fullName });
+      }
+      continue;
+    }
+    deduped.set(key, parsed);
   }
 
-  return [...deduped.values()];
+  const meta = isRecord(payload.metadata) ? payload.metadata : undefined;
+  const rawCursor = typeof meta?.nextCursor === 'string' ? meta.nextCursor.trim() : '';
+  return {
+    items: [...deduped.values()],
+    ...(rawCursor ? { nextCursor: rawCursor } : {}),
+  };
+}
+
+/** 解析官方 MCP Registry API 返回的 JSON 为统一的 McpMarketItem 列表。 */
+export function parseMcpRegistryPayload(payload: unknown): McpMarketItem[] {
+  return parseMcpRegistryPage(payload).items;
 }
 
 function mapMcpMarketCategory(categorySlug: string | undefined, name: string, description: string): McpMarketCategory {
@@ -584,18 +685,26 @@ async function fetchKettuRegistryCatalog(fetchImpl: FetchLike): Promise<McpMarke
   return ordered;
 }
 
-async function fetchMcpRegistrySearch(query: string, fetchImpl: FetchLike): Promise<McpMarketItem[]> {
+async function fetchMcpRegistryPage(
+  query: string,
+  cursor: string | undefined,
+  fetchImpl: FetchLike,
+  limit = REGISTRY_PAGE_LIMIT,
+): Promise<{ readonly items: McpMarketItem[]; readonly nextCursor?: string }> {
   let lastError: unknown;
   for (const endpoint of MCP_REGISTRY_ENDPOINTS) {
     const url = new URL(endpoint);
     url.searchParams.set('version', 'latest');
-    url.searchParams.set('limit', '30');
+    url.searchParams.set('limit', String(limit));
     if (query) {
       url.searchParams.set('search', query);
     }
+    if (cursor) {
+      url.searchParams.set('cursor', cursor);
+    }
     try {
       const raw = await fetchTextCapped(url.toString(), fetchImpl, 'application/json');
-      return parseMcpRegistryPayload(JSON.parse(raw));
+      return parseMcpRegistryPage(JSON.parse(raw));
     } catch (err) {
       lastError = err;
     }
@@ -603,14 +712,26 @@ async function fetchMcpRegistrySearch(query: string, fetchImpl: FetchLike): Prom
   throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'MCP registry unavailable'));
 }
 
+function matchesMcpNameOrId(entry: McpMarketItem, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return (
+    entry.name.toLowerCase().includes(q) ||
+    entry.id.toLowerCase().includes(q) ||
+    (entry.author?.toLowerCase().includes(q) ?? false)
+  );
+}
+
 export async function fetchOnlineMcpMarket(options?: {
   readonly query?: string;
+  readonly cursor?: string;
   readonly force?: boolean;
   readonly fetchImpl?: FetchLike;
   readonly getHttpProxy?: () => string | undefined;
 }): Promise<McpMarketState> {
   const cleanQuery = options?.query?.trim() ?? '';
-  const cacheKey = cleanQuery.toLowerCase();
+  const cleanCursor = options?.cursor?.trim() ?? '';
+  const cacheKey = `${cleanQuery.toLowerCase()}::${cleanCursor}`;
   const now = Date.now();
   if (!options?.force) {
     const cached = mcpMarketCache.get(cacheKey);
@@ -623,47 +744,81 @@ export async function fetchOnlineMcpMarket(options?: {
 
   try {
     let items: McpMarketItem[] = [];
+    let nextCursor: string | undefined;
 
-    if (cleanQuery) {
-      // 对齐 Kettu：搜索直连官方 MCP Registry `/v0.1/servers?search=...&version=latest&limit=30`
-      const searched = await fetchMcpRegistrySearch(cleanQuery, fetchImpl);
+    if (cleanCursor) {
+      // 分页加载官方 MCP Registry 下一页（社区/注册表目录与搜索均支持 cursor 翻页）
+      const page = await fetchMcpRegistryPage(
+        cleanQuery.length >= REGISTRY_MIN_SEARCH_LEN ? cleanQuery : '',
+        cleanCursor,
+        fetchImpl,
+      );
+      items = page.items;
+      nextCursor = page.nextCursor;
+    } else if (cleanQuery) {
+      const curatedSource = mcpMarketCatalogCache?.curated ?? BUILTIN_MCP_MARKET;
+      const curatedAllMatches = filterMcpItemsByQuery(curatedSource, cleanQuery);
+      const curatedPrimary = curatedAllMatches.filter((item) => matchesMcpNameOrId(item, cleanQuery));
+      const curatedSecondary = curatedAllMatches.filter((item) => !matchesMcpNameOrId(item, cleanQuery));
+
       const seen = new Set<string>();
-      for (const item of searched) {
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        items.push(item);
-      }
-      // 同步补充匹配当前缓存精选目录中已被本地精选覆盖的条目（如 Figma Desktop）
-      const curatedSource = mcpMarketCatalogCache?.items ?? BUILTIN_MCP_MARKET;
-      for (const item of filterMcpItemsByQuery(curatedSource, cleanQuery)) {
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        items.push(item);
-      }
-    } else if (!options?.force && mcpMarketCatalogCache && mcpMarketCatalogCache.expiresAt > now) {
-      items = [...mcpMarketCatalogCache.items];
-    } else {
-      // 对齐 Kettu：主目录按官方 MCP Registry 拉取 25 个精选官方服务器，单点不可用时回退官方列表接口
-      try {
-        items = await fetchKettuRegistryCatalog(fetchImpl);
-      } catch {
-        const listed = await fetchMcpRegistrySearch('', fetchImpl);
-        const seen = new Set<string>();
-        for (const item of listed) {
+      const pushUnique = (list: readonly McpMarketItem[]) => {
+        for (const item of list) {
           if (seen.has(item.id)) continue;
           seen.add(item.id);
           items.push(item);
         }
-        for (const builtin of BUILTIN_MCP_MARKET) {
-          if (seen.has(builtin.id)) continue;
-          seen.add(builtin.id);
-          items.push(builtin);
-        }
+      };
+
+      if (cleanQuery.length >= REGISTRY_MIN_SEARCH_LEN) {
+        // 对齐 Kettu：官方精选名称命中置顶，随后衔接官方 MCP Registry 全量在线检索（支持分页加载更多）
+        const searched = await fetchMcpRegistryPage(cleanQuery, undefined, fetchImpl);
+        pushUnique(curatedPrimary);
+        pushUnique(searched.items);
+        pushUnique(curatedSecondary);
+        nextCursor = searched.nextCursor;
+      } else {
+        // 官方 Registry `/v0.1/servers?search=` 要求至少 3 个字符，短关键词在精选与已缓存目录内即时过滤避免 422
+        const pool = mcpMarketCatalogCache?.items ?? BUILTIN_MCP_MARKET;
+        pushUnique(curatedPrimary);
+        pushUnique(filterMcpItemsByQuery(pool, cleanQuery));
+        pushUnique(curatedSecondary);
       }
+    } else if (!options?.force && mcpMarketCatalogCache && mcpMarketCatalogCache.expiresAt > now) {
+      items = [...mcpMarketCatalogCache.items];
+      nextCursor = mcpMarketCatalogCache.nextCursor;
+    } else {
+      // 对齐 Kettu 架构：并发拉取官方精选清单 + 官方 MCP Registry 社区目录首页（支持游标分页无限浏览）
+      const [curatedRes, registryRes] = await Promise.allSettled([
+        fetchKettuRegistryCatalog(fetchImpl),
+        fetchMcpRegistryPage('', undefined, fetchImpl),
+      ]);
+
+      if (curatedRes.status === 'rejected' && registryRes.status === 'rejected') {
+        throw curatedRes.reason ?? registryRes.reason;
+      }
+
+      const curatedItems = curatedRes.status === 'fulfilled' ? curatedRes.value : BUILTIN_MCP_MARKET;
+      const registryPage = registryRes.status === 'fulfilled' ? registryRes.value : { items: [] };
+      nextCursor = registryPage.nextCursor;
+
+      const seen = new Set<string>();
+      for (const item of curatedItems) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+      for (const item of registryPage.items) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+
       mcpMarketCatalogCache = {
         expiresAt: now + MCP_MARKET_CACHE_TTL_MS,
         items,
-        total: items.length,
+        curated: curatedItems,
+        ...(nextCursor ? { nextCursor } : {}),
       };
     }
 
@@ -671,7 +826,8 @@ export async function fetchOnlineMcpMarket(options?: {
       items,
       source: 'online',
       ...(cleanQuery ? { query: cleanQuery } : {}),
-      ...(!cleanQuery ? { total: items.length } : {}),
+      ...(!cleanQuery && !cleanCursor ? { total: items.length } : {}),
+      ...(nextCursor ? { nextCursor, hasMore: true } : { hasMore: false }),
       updatedAt: now,
     };
     mcpMarketCache.set(cacheKey, { expiresAt: now + MCP_MARKET_CACHE_TTL_MS, state });
@@ -682,6 +838,7 @@ export async function fetchOnlineMcpMarket(options?: {
       items: BUILTIN_MCP_MARKET,
       source: 'fallback',
       ...(cleanQuery ? { query: cleanQuery } : {}),
+      hasMore: false,
       updatedAt: now,
       error: detail,
     };

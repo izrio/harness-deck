@@ -157,66 +157,68 @@ export function Header({
 
         <div className="flex shrink-0 items-center gap-1" data-testid="header-actions">
           {startedRuntimes.length > 0 ? (
-            <div
-              className="mr-1 flex max-w-[44vw] touch-pan-x items-center gap-1 overflow-x-auto sm:max-w-none"
-              role="group"
-              aria-label={t('header.runtime.listLabel')}
-              data-testid="header-started-runtimes"
-            >
-              {startedRuntimes.map((backend) => {
-                const isActive = backend.id === backends.active;
-                const isAttention = attentionBackendIds.has(backend.id);
-                const isRunning = Boolean(backend.running || (isActive && sessionRunning));
-                const statusKind = isAttention ? 'attention' : isRunning ? 'running' : 'idle';
-                const statusTitle =
-                  statusKind === 'attention'
-                    ? t('header.runtime.attention', backend.name)
-                    : statusKind === 'running'
-                      ? t('header.runtime.running', backend.name)
-                      : t('header.runtime.idle', backend.name);
-                return (
-                  <Button
-                    key={backend.id}
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    disabled={remoteReadOnly}
-                    data-testid={`header-runtime-${backend.id}`}
-                    data-runtime-status={statusKind}
-                    aria-label={statusTitle}
-                    aria-pressed={isActive}
-                    title={statusTitle}
-                    onClick={() => {
-                      setActiveModule('sessions');
-                      if (backend.id !== backends.active) {
-                        postToHost({ type: 'selectBackend', payload: { id: backend.id } });
-                      }
-                    }}
-                    className={cn(
-                      'relative rounded-full transition-colors',
-                      isActive
-                        ? 'bg-surface shadow-hairline ring-1 ring-brand/45 hover:bg-surface'
-                        : 'bg-field/75 hover:bg-hover',
-                    )}
-                  >
-                    <BackendLogo backend={backend} size="sm" />
-                    <span
-                      aria-hidden="true"
-                      data-testid={`header-runtime-dot-${backend.id}`}
+            <>
+              <div
+                className="tabs -my-1 flex max-w-[44vw] touch-pan-x items-center gap-1 overflow-x-auto overflow-y-hidden px-1 py-1 sm:max-w-none sm:overflow-visible"
+                role="group"
+                aria-label={t('header.runtime.listLabel')}
+                data-testid="header-started-runtimes"
+              >
+                {startedRuntimes.map((backend) => {
+                  const isActive = backend.id === backends.active;
+                  const isAttention = attentionBackendIds.has(backend.id);
+                  const isRunning = Boolean(backend.running || (isActive && sessionRunning));
+                  const statusKind = isAttention ? 'attention' : isRunning ? 'running' : 'idle';
+                  const statusTitle =
+                    statusKind === 'attention'
+                      ? t('header.runtime.attention', backend.name)
+                      : statusKind === 'running'
+                        ? t('header.runtime.running', backend.name)
+                        : t('header.runtime.idle', backend.name);
+                  return (
+                    <Button
+                      key={backend.id}
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      disabled={remoteReadOnly}
+                      data-testid={`header-runtime-${backend.id}`}
+                      data-runtime-status={statusKind}
+                      aria-label={statusTitle}
+                      aria-pressed={isActive}
+                      title={statusTitle}
+                      onClick={() => {
+                        setActiveModule('sessions');
+                        if (backend.id !== backends.active) {
+                          postToHost({ type: 'selectBackend', payload: { id: backend.id } });
+                        }
+                      }}
                       className={cn(
-                        'pointer-events-none absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-[1.5px] ring-sidebar',
-                        statusKind === 'attention'
-                          ? 'bg-orange'
-                          : statusKind === 'running'
-                            ? 'bg-brand animate-pulse'
-                            : 'bg-green',
+                        'relative shrink-0 rounded-full transition-colors',
+                        isActive
+                          ? 'bg-surface shadow-hairline ring-1 ring-brand/45 hover:bg-surface'
+                          : 'bg-field/75 hover:bg-hover',
                       )}
-                    />
-                  </Button>
-                );
-              })}
-              <span aria-hidden="true" className="ml-0.5 h-3.5 w-px bg-line/70" />
-            </div>
+                    >
+                      <BackendLogo backend={backend} size="sm" />
+                      <span
+                        aria-hidden="true"
+                        data-testid={`header-runtime-dot-${backend.id}`}
+                        className={cn(
+                          'pointer-events-none absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-[1.5px] ring-sidebar',
+                          statusKind === 'attention'
+                            ? 'bg-orange'
+                            : statusKind === 'running'
+                              ? 'bg-brand animate-pulse'
+                              : 'bg-green',
+                        )}
+                      />
+                    </Button>
+                  );
+                })}
+              </div>
+              <span aria-hidden="true" className="mr-1 h-3.5 w-px shrink-0 bg-line/70" />
+            </>
           ) : null}
           {clientSurface === 'mobile-web' || transport.mode === 'mobile-web' ? (
             <button

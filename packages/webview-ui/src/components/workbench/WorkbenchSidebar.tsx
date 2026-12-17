@@ -802,7 +802,7 @@ export function WorkbenchSidebar({
           ) : visibleGroups.length === 0 ? (
             <div className="px-2.5 py-6 text-center text-body-sm text-ink-3">{t('header.noMatch')}</div>
           ) : (
-            <div className="flex flex-col gap-2.5" data-testid="kettu-session-groups">
+            <div className="flex min-w-0 w-full flex-col gap-2.5" data-testid="kettu-session-groups">
               {visibleGroups.map(({ key, group, sessions: groupSessions, activeBranch }) => {
                 const folderOpen = isFiltering ? true : !collapsedProjects[key];
                 const showingAll = isFiltering || Boolean(allRowsShown[key]);
@@ -842,7 +842,7 @@ export function WorkbenchSidebar({
                     key={key}
                     aria-label={group.projectName}
                     data-testid={`project-group-${group.projectName}`}
-                    className="flex flex-col gap-0.5"
+                    className="flex min-w-0 w-full flex-col gap-0.5"
                   >
                     {/* 项目文件夹标题行（参考 Kettu：文件夹图标 + 项目名 + 悬停箭头/新建 + 折叠态聚合状态点） */}
                     <div className="group/folder relative flex items-center rounded-control hover:bg-hover/70">
@@ -933,7 +933,7 @@ export function WorkbenchSidebar({
                                 {children.map((sub) => {
                                   const isFocusedSub = focusedSubSessionId === sub.id;
                                   return (
-                                    <SidebarMenuItem key={sub.id} className="pl-5">
+                                    <SidebarMenuItem key={sub.id} className="min-w-0 w-full pl-5">
                                       <SidebarMenuButton
                                         type="button"
                                         isActive={isFocusedSub}
@@ -1234,7 +1234,8 @@ function SessionListItemRow({
       data-testid={`grouped-session-${session.id}`}
       title={tooltipParts.join(' · ')}
       className={cn(
-        'items-center gap-2 rounded-control px-2 py-1.5 transition-colors duration-100 group-has-data-[sidebar=menu-action]/menu-item:pr-2 [&>span:last-child]:overflow-visible',
+        'items-center gap-2 rounded-control px-2 py-1.5 transition-colors duration-100 group-has-data-[sidebar=menu-action]/menu-item:pr-2 [&>span[data-status]]:overflow-visible',
+        canDelete && 'group-focus-within/menu-item:pr-7 group-hover/menu-item:pr-7',
         isActiveRow
           ? 'bg-surface text-ink shadow-hairline hover:bg-surface data-[active=true]:bg-surface data-[active=true]:text-ink dark:bg-white/[0.07] dark:hover:bg-white/[0.08] dark:data-[active=true]:bg-white/[0.07]'
           : 'text-ink-2 hover:bg-hover hover:text-ink',
@@ -1277,7 +1278,7 @@ function SessionListItemRow({
   );
 
   return (
-    <SidebarMenuItem className="group/menu-item relative">
+    <SidebarMenuItem className="group/menu-item relative min-w-0 w-full">
       {isFallback ? (
         buttonNode
       ) : (

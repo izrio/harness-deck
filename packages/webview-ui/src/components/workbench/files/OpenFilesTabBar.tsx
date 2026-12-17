@@ -64,7 +64,7 @@ export function OpenFilesTabBar({
         <FolderTreeIcon className="size-3.5" />
       </Button>
       <div className="h-3.5 w-px shrink-0 bg-sidebar-border" />
-      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+      <div className="tabs flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden">
         {openFileTabs.map((tab) => {
           const isTabActive = tab.key === activeFileTab?.key;
           const tabNormPath = normalizeRelPath(tab.data.path);

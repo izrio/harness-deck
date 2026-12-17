@@ -47,6 +47,7 @@ import {
   fetchOnlineSkillMarket,
   fetchSkillMarketDetail,
   parseMcpMarketHtml,
+  parseMcpRegistryPage,
   parseMcpRegistryPayload,
 } from '../src/extensions/marketService.ts';
 
@@ -1079,6 +1080,117 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
     expect(detail.args).toEqual(['-y', 'firecrawl-mcp']);
     expect(detail.installCommand).toBe('npx -y firecrawl-mcp');
     expect(detail.markdown).toContain('# Firecrawl MCP');
+  });
+
+  it('在线 MCP 市场合并官方精选与 Registry 社区分页目录，避免泛称 slug 冲突并规避短词 422', async () => {
+    clearMarketCacheForTests();
+
+    const parsedPage = parseMcpRegistryPage({
+      servers: [
+        {
+          server: {
+            name: 'ac.inference.sh/mcp',
+            title: 'inference.sh',
+            description: 'Run AI models via MCP',
+            remotes: [{ type: 'streamable-http', url: 'https://api.inference.sh/mcp' }],
+          },
+          _meta: { 'io.modelcontextprotocol.registry/official': { status: 'active', isLatest: true } },
+        },
+        {
+          server: {
+            name: 'ai.clawfetch/mcp',
+            description: 'Fetch web pages cleanly',
+            remotes: [{ type: 'streamable-http', url: 'https://clawfetch.ai/mcp' }],
+          },
+          _meta: { 'io.modelcontextprotocol.registry/official': { status: 'active', isLatest: true } },
+        },
+        {
+          server: {
+            name: 'org.deleted/mcp',
+            description: 'Should be skipped',
+            remotes: [{ type: 'streamable-http', url: 'https://deleted.example.com/mcp' }],
+          },
+          _meta: { 'io.modelcontextprotocol.registry/official': { status: 'deleted', isLatest: true } },
+        },
+      ],
+      metadata: { nextCursor: 'cursor-page-2' },
+    });
+    expect(parsedPage.items.map((item) => item.id)).toEqual(['ac.inference.sh/mcp', 'ai.clawfetch/mcp']);
+    expect(parsedPage.items[1]?.name).toBe('clawfetch.ai');
+    expect(parsedPage.nextCursor).toBe('cursor-page-2');
+
+    const requestedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url.includes('/v0.1/servers/io.github.github%2Fgithub-mcp-server/versions/latest')) {
+        return new Response(
+          JSON.stringify({
+            server: {
+              name: 'io.github.github/github-mcp-server',
+              description: 'Official GitHub MCP',
+              remotes: [{ type: 'streamable-http', url: 'https://api.githubcopilot.com/mcp/' }],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v0.1/servers?') && url.includes('cursor=cursor-page-2')) {
+        return new Response(
+          JSON.stringify({
+            servers: [
+              {
+                server: {
+                  name: 'dev.second/page-tool',
+                  title: 'Second Page Tool',
+                  description: 'Loaded from page 2',
+                  remotes: [{ type: 'streamable-http', url: 'https://second.dev/mcp' }],
+                },
+              },
+            ],
+            metadata: {},
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v0.1/servers?')) {
+        return new Response(
+          JSON.stringify({
+            servers: [
+              {
+                server: {
+                  name: 'ac.inference.sh/mcp',
+                  title: 'inference.sh',
+                  description: 'Community MCP page 1',
+                  remotes: [{ type: 'streamable-http', url: 'https://api.inference.sh/mcp' }],
+                },
+              },
+            ],
+            metadata: { nextCursor: 'cursor-page-2' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const first = await fetchOnlineMcpMarket({ force: true, fetchImpl: mockFetch });
+    expect(first.source).toBe('online');
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toBe('cursor-page-2');
+    expect(first.items.some((item) => item.id === 'io.github.github/github-mcp-server' && item.isOfficial)).toBe(true);
+    expect(first.items.some((item) => item.id === 'ac.inference.sh/mcp' && !item.isOfficial)).toBe(true);
+
+    // 游标加载下一页
+    const page2 = await fetchOnlineMcpMarket({ cursor: 'cursor-page-2', fetchImpl: mockFetch });
+    expect(page2.items.map((item) => item.id)).toEqual(['page-tool']);
+    expect(page2.hasMore).toBe(false);
+
+    // 少于 3 字符的短搜索在本地目录过滤，不向 Registry 发会触发 422 的 search 请求
+    const beforeShortSearch = requestedUrls.length;
+    const shortSearch = await fetchOnlineMcpMarket({ query: 'pg', fetchImpl: mockFetch });
+    expect(requestedUrls.length).toBe(beforeShortSearch);
+    expect(shortSearch.items.some((item) => item.id === 'io.github.timescale/pg-aiguide')).toBe(true);
   });
 
   it('在线技能市场默认对齐 Kettu 12 仓库清单并遵守 read/skip 过滤规则与发布者元信息', async () => {

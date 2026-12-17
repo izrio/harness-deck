@@ -260,6 +260,208 @@ describe('产物模块（ArtifactsView）', () => {
     expect(screen.getByTestId('artifacts-view')).toBeTruthy();
   });
 
+  it('支持按项目分组折叠、搜索命中高亮、多选与底部批量操作栏', async () => {
+    mountArtifacts(makeWorkbench({ deletedArtifacts: SAMPLE_DELETED }));
+    vscode.posted.length = 0;
+
+    // 切换到「按项目」分组并折叠分组
+    const arrangeBtn = screen.getByTestId('artifacts-arrange-btn');
+    arrangeBtn.focus();
+    fireEvent.keyDown(arrangeBtn, { key: 'Enter' });
+    fireEvent.click(await screen.findByTestId('artifacts-arrange-project'));
+    expect(screen.getByTestId('artifacts-group-section-project:/repo/alpha')).toBeTruthy();
+    expect(screen.getByTestId('artifacts-group-section-project:/repo/beta')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('artifact-group-project:/repo/beta'));
+    expect(screen.queryByTestId('artifact-card-a2')).toBeNull();
+    fireEvent.click(screen.getByTestId('artifact-group-project:/repo/beta'));
+    expect(screen.getByTestId('artifact-card-a2')).toBeTruthy();
+
+    // 搜索命中高亮与匹配计数行
+    fireEvent.change(screen.getByTestId('artifacts-search'), { target: { value: '架构' } });
+    expect(screen.getByTestId('artifacts-match-line').textContent).toContain('1');
+    const hitMark = screen.getByTestId('artifact-card-a1').querySelector('mark.k-art__hit');
+    expect(hitMark?.textContent).toBe('架构');
+    fireEvent.click(screen.getByTestId('artifacts-search-clear'));
+
+    // 多选模式 + 底部浮动批量栏 + 批量移到回收站
+    fireEvent.click(screen.getByTestId('artifacts-select-btn'));
+    expect(screen.getByTestId('artifacts-select-hint')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('artifact-card-a1').querySelector('button') as HTMLElement);
+    fireEvent.click(screen.getByTestId('artifact-card-a2').querySelector('button') as HTMLElement);
+    expect(screen.getByTestId('artifacts-bulk-bar')).toBeTruthy();
+    expect(screen.getByTestId('artifacts-bulk-count').textContent).toContain('2');
+    fireEvent.click(screen.getByTestId('artifacts-bulk-delete'));
+    expect(vscode.posted).toContainEqual({ type: 'deleteArtifacts', payload: { ids: ['a1', 'a2'] } });
+  });
+
+  it('HTML 查看器默认沙箱实时预览并支持源码切换、上下份切换与让智能体修改', () => {
+    mountArtifacts();
+    vscode.posted.length = 0;
+
+    // 打开第二份 HTML 产物
+    fireEvent.click(screen.getByTestId('artifact-card-a2').querySelector('button') as HTMLElement);
+    const req = vscode.posted.find(
+      (m): m is { type: 'readArtifactPreview'; payload: { id: string; requestId: number } } =>
+        m.type === 'readArtifactPreview',
+    );
+    act(() => {
+      applyHostMessage({
+        type: 'artifactPreview',
+        payload: {
+          requestId: req?.payload.requestId ?? 0,
+          artifactId: 'a2',
+          format: 'html',
+          previewKind: 'html',
+          content: '<html><body><h1>Landing</h1></body></html>',
+        },
+      });
+    });
+
+    const iframe = screen.getByTestId('artifact-preview-html-frame') as HTMLIFrameElement;
+    expect(iframe.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(iframe.getAttribute('srcdoc')).toContain('Landing');
+
+    // 切换到源码模式
+    fireEvent.click(screen.getByTestId('artifact-viewer-mode-source'));
+    expect(screen.queryByTestId('artifact-preview-html-frame')).toBeNull();
+    expect(screen.getByTestId('artifact-preview-html').textContent).toContain('Landing');
+
+    // 点击「让智能体修改」跳转会话并预填引用路径
+    fireEvent.click(screen.getByTestId('artifact-viewer-ask-agent'));
+    expect(getState().activeModule).toBe('sessions');
+    expect(getState().prefill.text).toContain('@docs/landing.html');
+  });
+
+  it('Kettu 风格查看器支持底部悬浮胶囊缩放画布、Markdown 悬浮大纲与标题切换器', async () => {
+    const svgArtifact = makeArtifact({
+      id: 'a3',
+      title: 'icon-192',
+      kind: 'canvas',
+      format: 'svg',
+      path: '/repo/alpha/icon-192.svg',
+      relativePath: 'icon-192.svg',
+    });
+    mountArtifacts(makeWorkbench({ artifacts: [SAMPLE_ARTIFACTS[0]!, svgArtifact] }));
+    vscode.posted.length = 0;
+
+    // 1. 打开 SVG 画布，验证全幅舞台与底部悬浮胶囊缩放/适应复位
+    fireEvent.click(screen.getByTestId('artifact-card-a3').querySelector('button') as HTMLElement);
+    const svgReq = vscode.posted.find(
+      (m): m is { type: 'readArtifactPreview'; payload: { id: string; requestId: number } } =>
+        m.type === 'readArtifactPreview',
+    );
+    act(() => {
+      applyHostMessage({
+        type: 'artifactPreview',
+        payload: {
+          requestId: svgReq?.payload.requestId ?? 0,
+          artifactId: 'a3',
+          format: 'svg',
+          previewKind: 'image',
+          dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+        },
+      });
+    });
+
+    expect(screen.getByTestId('artifact-viewer-dock')).toBeTruthy();
+    expect(screen.getByTestId('artifact-zoom-reset').textContent).toBe('100%');
+    expect(screen.queryByTestId('artifact-zoom-fit')).toBeNull();
+    fireEvent.click(screen.getByTestId('artifact-zoom-in'));
+    expect(screen.getByTestId('artifact-zoom-reset').textContent).toBe('125%');
+    expect(screen.getByTestId('artifact-zoom-fit')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('artifact-zoom-fit'));
+    expect(screen.getByTestId('artifact-zoom-reset').textContent).toBe('100%');
+
+    // 2. 通过顶部标题切换器切换到 Markdown 文档
+    vscode.posted.length = 0;
+    const switcher = screen.getByTestId('artifact-viewer-switcher');
+    switcher.focus();
+    fireEvent.keyDown(switcher, { key: 'Enter' });
+    fireEvent.click(await screen.findByTestId('artifact-switcher-item-a1'));
+    const mdReq = vscode.posted.find(
+      (m): m is { type: 'readArtifactPreview'; payload: { id: string; requestId: number } } =>
+        m.type === 'readArtifactPreview' && m.payload.id === 'a1',
+    );
+    act(() => {
+      applyHostMessage({
+        type: 'artifactPreview',
+        payload: {
+          requestId: mdReq?.payload.requestId ?? 0,
+          artifactId: 'a1',
+          format: 'md',
+          previewKind: 'markdown',
+          content: '# 概览\n\n第一段\n\n## 细节\n\n第二段',
+        },
+      });
+    });
+
+    // 3. 切换左侧悬浮大纲卡，Esc 优先关闭大纲而非退出查看器
+    fireEvent.click(screen.getByTestId('artifact-viewer-outline-btn'));
+    expect(screen.getByTestId('artifact-viewer-outline-card')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('artifact-viewer-outline-card')).toBeNull();
+    expect(screen.getByTestId('artifacts-viewer')).toBeTruthy();
+  });
+
+  it('点击「让智能体做一份」先建新会话标签，并在标签切换完成后才把提示词填入新会话输入框（不污染旧会话草稿）', () => {
+    render(<App />);
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          tabs: { items: [{ key: 'tab-old', title: '旧会话', running: false }], active: 'tab-old' },
+          workbench: makeWorkbench(),
+        }),
+      });
+    });
+
+    // 先在旧会话输入框里写一段草稿
+    const getComposerTextarea = () =>
+      screen.getByTestId('composer-dock').querySelector('textarea') as HTMLTextAreaElement;
+    fireEvent.change(getComposerTextarea(), { target: { value: '旧会话未发送的草稿' } });
+    expect(getComposerTextarea().value).toBe('旧会话未发送的草稿');
+
+    // 切到产物模块并点击「网页」
+    fireEvent.click(screen.getByTestId('workbench-tab-artifacts'));
+    vscode.posted.length = 0;
+    fireEvent.click(screen.getByTestId('artifact-make-web'));
+
+    expect(getState().activeModule).toBe('sessions');
+    expect(vscode.posted).toContainEqual({ type: 'newSession', payload: {} });
+    // 在宿主尚未回推新标签前，旧标签的草稿不应被覆盖
+    expect(getComposerTextarea().value).toBe('旧会话未发送的草稿');
+
+    // 宿主返回新会话标签后，新标签输入框自动预填 Kettu 风格提示词
+    act(() => {
+      applyHostMessage({
+        type: 'tabs',
+        payload: {
+          items: [
+            { key: 'tab-old', title: '旧会话', running: false },
+            { key: 'tab-new', title: '新会话', running: false },
+          ],
+          active: 'tab-new',
+        },
+      });
+    });
+    expect(getComposerTextarea().value).toBe('做一个网页产物：');
+
+    // 切回旧会话标签，旧草稿完好无损
+    act(() => {
+      applyHostMessage({
+        type: 'tabs',
+        payload: {
+          items: [
+            { key: 'tab-old', title: '旧会话', running: false },
+            { key: 'tab-new', title: '新会话', running: false },
+          ],
+          active: 'tab-old',
+        },
+      });
+    });
+    expect(getComposerTextarea().value).toBe('旧会话未发送的草稿');
+  });
+
   it('CSV 预览解析支持引号转义并限制行列', () => {
     const parsed = parseDelimitedPreview('名称,备注\nA,"含,逗号"\n"多""引号",B\n');
     expect(parsed.rows).toEqual([

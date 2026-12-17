@@ -97,7 +97,7 @@ export function MarketCard({
         'dark:bg-surface/65 dark:hover:bg-surface/90',
       )}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 items-center gap-2.5">
         <MarketItemTile
           kind={kind}
           {...(itemId ? { id: itemId } : {})}
@@ -111,7 +111,7 @@ export function MarketCard({
 
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex min-w-0 items-center gap-1">
-            <span className="truncate text-[14px] leading-5 font-medium text-ink" title={name}>
+            <span className="truncate text-[13.5px] leading-5 font-medium text-ink" title={name}>
               {name}
             </span>
             {verified ? (
@@ -157,7 +157,7 @@ export function MarketCard({
               disabled={disabled || installing}
               data-testid={actionTestId}
               onClick={onAction}
-              className="gap-1"
+              className="gap-1 px-2"
             >
               {installing ? (
                 <SpinnerIcon className="size-3" />

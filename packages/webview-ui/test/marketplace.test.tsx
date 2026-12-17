@@ -399,4 +399,59 @@ describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
       .querySelector('[data-testid="market-item-tile"]');
     expect(vercelSkillTile?.getAttribute('data-tile-kind')).toBe('brand');
   });
+
+  it('MCP 发现页分区展示「官方精选」与「MCP 注册表与社区」，并支持游标分页加载更多', () => {
+    render(createElement(App));
+    host({ type: 'snapshot', payload: baseSnapshot() });
+    fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    fireEvent.click(screen.getByTestId('market-kind-chip-mcp'));
+
+    host({
+      type: 'extensions',
+      payload: {
+        skills: { items: [] },
+        mcp: {
+          servers: [],
+          market: {
+            source: 'online',
+            hasMore: true,
+            nextCursor: 'cursor-next-48',
+            items: [
+              {
+                id: 'io.github.github/github-mcp-server',
+                name: 'GitHub',
+                brand: 'github',
+                author: 'GitHub',
+                isOfficial: true,
+                transport: 'http',
+                url: 'https://api.githubcopilot.com/mcp/',
+                category: 'dev',
+                description: 'Official GitHub MCP',
+              },
+              {
+                id: 'ac.inference.sh/mcp',
+                name: 'inference.sh',
+                author: 'inference.sh',
+                transport: 'http',
+                url: 'https://api.inference.sh/mcp',
+                category: 'dev',
+                description: 'Run AI models via MCP',
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    expect(screen.getByTestId('mcp-section-official')).toBeTruthy();
+    expect(screen.getByTestId('mcp-section-registry')).toBeTruthy();
+    expect(screen.getByTestId('mcp-market-card-ac.inference.sh/mcp')).toBeTruthy();
+
+    posted.length = 0;
+    fireEvent.click(screen.getByTestId('mcp-market-load-more'));
+    expect(posted).toContainEqual({
+      type: 'fetchMcpMarket',
+      payload: { cursor: 'cursor-next-48' },
+    });
+  });
 });

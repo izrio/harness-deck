@@ -9,6 +9,7 @@ import {
 } from './store.ts';
 import { cn } from './lib/utils.ts';
 import { installEmptyAreaContextMenuGuard } from './lib/contextMenuGuard.ts';
+import { installSelectionCopyHandler } from './lib/selectionCopy.ts';
 import { applyHighContrast, applyThemeMode, applyThemePreset } from './theme.ts';
 import {
   consumePendingDeepLinkSession,
@@ -108,6 +109,9 @@ export function App() {
     if (isMobileRemote) return;
     return installEmptyAreaContextMenuGuard();
   }, [isMobileRemote]);
+
+  // IDE Webview 下兜底 Ctrl/Cmd+C 与右键复制，将选中文本可靠同步至宿主系统剪贴板
+  useEffect(() => installSelectionCopyHandler(), []);
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     try {

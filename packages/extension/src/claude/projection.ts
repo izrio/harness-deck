@@ -11,7 +11,7 @@ import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
 import { displayPath } from '../vm/paths.ts';
 import { canonicalTool } from '../vm/toolNames.ts';
 import { activityLabel, parseArguments, summarizeExplore, toolVariant } from '../vm/toolRows.ts';
-import { addUsage, normalizeUsage, TurnTimingTracker } from '../vm/usage.ts';
+import { addUsage, normalizeUsage, pickModelContextWindow, TurnTimingTracker } from '../vm/usage.ts';
 
 const OUTPUT_LIMIT = 4_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -46,6 +46,7 @@ export class ClaudeSessionProjection {
   private currentMessageId?: string;
   private lastMessageId?: string;
   private turnSeq = 0;
+  private requestSeq = 0;
   private turnRecordedUsage = false;
   /** `result.total_cost_usd` 是进程内累计值：记下上一次，进程重启（值变小）时重新累加。 */
   private lastResultCost?: number;
@@ -130,6 +131,7 @@ export class ClaudeSessionProjection {
     this.currentMessageId = undefined;
     this.lastMessageId = undefined;
     this.turnSeq = 0;
+    this.requestSeq = 0;
     this.turnRecordedUsage = false;
     this.timing.reset();
     this.changed();
@@ -153,8 +155,8 @@ export class ClaudeSessionProjection {
     };
   }
 
-  private recordMessageUsage(id: string | undefined, raw: unknown): void {
-    if (!raw || typeof raw !== 'object') return;
+  private recordMessageUsage(id: string | undefined, raw: unknown): Record<string, unknown> | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
     const key = id ?? this.currentMessageId ?? `anon:${this.messageUsage.size}`;
     const prev = this.messageUsage.get(key) ?? {};
     const merged: Record<string, unknown> = { ...prev };
@@ -167,6 +169,7 @@ export class ClaudeSessionProjection {
     this.turnRecordedUsage = true;
     const b = normalizeUsage(merged);
     if (b && b.output > 0) this.timing.attachOutputTokens(b.output);
+    return merged;
   }
 
   addUserMessage(text: string, images: readonly ImageView[] = []): void {
@@ -200,6 +203,7 @@ export class ClaudeSessionProjection {
     this.timing.finish(last?.output, now);
     this.streamedText = false;
     this.streamedThinking = false;
+    this.currentMessageId = undefined;
     this.items = this.items.map((item) =>
       item.kind === 'assistant' && item.streaming
         ? { ...item, streaming: false, ...(outcome === 'cancelled' ? { interrupted: true } : {}) }
@@ -284,6 +288,8 @@ export class ClaudeSessionProjection {
             typeof meta?.pre_tokens === 'number' && meta.pre_tokens > 0
               ? Math.round(meta.pre_tokens)
               : undefined;
+          // 压缩完成后清空旧的压缩前上下文占用，避免高水位预警横幅残留，待下一次请求刷新真实占用
+          this.usage = undefined;
           this.items.push({
             kind: 'notice',
             id: `n:${++this.counter}`,
@@ -307,11 +313,13 @@ export class ClaudeSessionProjection {
         if (evType === 'message_start') {
           this.streamedText = false;
           this.streamedThinking = false;
+          if (!isReplay) this.timing.start(now);
           const msg = event.message && typeof event.message === 'object' ? (event.message as Record<string, unknown>) : undefined;
-          this.currentMessageId = typeof msg?.id === 'string' && msg.id ? msg.id : undefined;
+          this.currentMessageId =
+            typeof msg?.id === 'string' && msg.id ? msg.id : `req:${this.turnSeq}:${++this.requestSeq}`;
           if (msg?.usage) {
-            this.applyUsageObject(msg.usage);
-            this.recordMessageUsage(this.currentMessageId, msg.usage);
+            const merged = this.recordMessageUsage(this.currentMessageId, msg.usage);
+            if (merged) this.applyUsageObject(merged);
           }
         } else if (evType === 'content_block_start') {
           const cb =
@@ -337,11 +345,19 @@ export class ClaudeSessionProjection {
           } else if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
             this.appendAssistant(delta.thinking, 'reasoning', true, now);
             this.streamedThinking = true;
+          } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string' && delta.partial_json) {
+            if (!isReplay) this.timing.markFirstToken(now);
           }
         } else if (evType === 'message_delta') {
           if (event.usage) {
-            this.applyUsageObject(event.usage);
-            this.recordMessageUsage(this.currentMessageId, event.usage);
+            const merged = this.recordMessageUsage(this.currentMessageId, event.usage);
+            if (merged) this.applyUsageObject(merged);
+          }
+        } else if (evType === 'message_stop') {
+          if (!isReplay) {
+            const key = this.currentMessageId ?? this.lastMessageId;
+            const b = key ? normalizeUsage(this.messageUsage.get(key)) : undefined;
+            this.timing.finish(b?.output, now);
           }
         } else if (evType === 'error') {
           const errText = extractClaudeErrorText(event.error ?? event) ?? t('notice.errorUnknown');
@@ -359,8 +375,9 @@ export class ClaudeSessionProjection {
         if (parentToolId) return;
         const msg = raw.message && typeof raw.message === 'object' ? (raw.message as Record<string, unknown>) : raw;
         if (msg.usage) {
-          this.applyUsageObject(msg.usage);
-          this.recordMessageUsage(typeof msg.id === 'string' && msg.id ? msg.id : undefined, msg.usage);
+          const msgId = typeof msg.id === 'string' && msg.id ? msg.id : this.currentMessageId;
+          const merged = this.recordMessageUsage(msgId, msg.usage);
+          if (merged) this.applyUsageObject(merged);
         }
         if (typeof msg.model === 'string' && msg.model) this.model = msg.model;
 
@@ -459,11 +476,11 @@ export class ClaudeSessionProjection {
 
       case 'result': {
         this.applyModelUsageWindow(raw.modelUsage);
-        if (raw.usage) {
-          this.applyUsageObject(raw.usage);
-          if (!this.turnRecordedUsage) {
-            this.recordMessageUsage(`turn:${this.turnSeq}`, raw.usage);
-          }
+        // `result.usage` 是本轮全部工具调用子请求的累计总量（非单次请求的上下文窗口占用），
+        // 仅当本轮未收到任何逐条 message usage 时才兜底采用。
+        if (!this.turnRecordedUsage && raw.usage) {
+          const merged = this.recordMessageUsage(`turn:${this.turnSeq}`, raw.usage);
+          if (merged) this.applyUsageObject(merged);
         }
         if (!isReplay && typeof raw.total_cost_usd === 'number' && Number.isFinite(raw.total_cost_usd) && raw.total_cost_usd >= 0) {
           const cost = raw.total_cost_usd;
@@ -508,17 +525,11 @@ export class ClaudeSessionProjection {
   }
 
   private applyModelUsageWindow(modelUsage: unknown): void {
-    if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return;
-    for (const entry of Object.values(modelUsage as Record<string, unknown>)) {
-      if (entry && typeof entry === 'object') {
-        const win = (entry as { contextWindow?: unknown }).contextWindow;
-        if (typeof win === 'number' && win > 0) {
-          this.contextWindow = win;
-          if (this.usage) {
-            this.usage = { used: this.usage.used, size: win };
-          }
-          break;
-        }
+    const win = pickModelContextWindow(modelUsage, this.model);
+    if (win) {
+      this.contextWindow = win;
+      if (this.usage) {
+        this.usage = { used: this.usage.used, size: win };
       }
     }
   }

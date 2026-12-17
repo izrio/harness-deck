@@ -8,6 +8,7 @@ import {
   artifactTitleFromPath,
   classifyArtifactFile,
   eraseArtifactRecord,
+  extractTextSnippet,
   markArtifactSeenRecord,
   mergeScannedArtifacts,
   parseStoredArtifactData,
@@ -325,5 +326,49 @@ describe('产物库宿主集成（扫描 / 预览 / 导入 / 删除）', () => {
     await library.softDelete(imported.id);
     expect(await library.emptyTrash()).toBe(1);
     expect(library.listState().deletedArtifacts).toEqual([]);
+  });
+
+  it('扫描提取文档/表格摘要与安全 SVG 缩略图，并支持批量软删除、批量恢复与批量永久删除', async () => {
+    const project = await makeTempDir('halo-artifact-batch-');
+    await writeFile(join(project, 'spec.md'), '---\ntitle: Spec\n---\n# 架构设计\n\n核心流程说明\n');
+    await writeFile(join(project, 'metrics.csv'), '指标,数值\nQPS,1200\n延迟,12ms\n');
+    await writeFile(join(project, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>');
+    await writeFile(join(project, 'unsafe.svg'), '<svg><script>alert(1)</script></svg>');
+
+    expect(extractTextSnippet('<html><head><title>落地页</title></head><body><h1>欢迎</h1></body></html>', 'html')).toBe('落地页\n欢迎');
+    expect(
+      extractTextSnippet(
+        '<p align="center"><img src="logo.png" width="72" /></p>\n<h1 align="center">Halo</h1>\n<p align="center">编程代理工作台</p>\n',
+        'md',
+      ),
+    ).toBe('Halo\n编程代理工作台');
+
+    const store = new MemoryStore();
+    const library = new ArtifactLibrary({
+      globalState: store,
+      getKnownProjectPaths: () => [project],
+      now: () => 1_700_000_000_000,
+    });
+    await library.refresh();
+    const items = library.listState().artifacts;
+    const spec = items.find((a) => a.relativePath === 'spec.md')!;
+    const metrics = items.find((a) => a.relativePath === 'metrics.csv')!;
+    const icon = items.find((a) => a.relativePath === 'icon.svg')!;
+    const unsafe = items.find((a) => a.relativePath === 'unsafe.svg')!;
+
+    expect(spec.snippet).toContain('架构设计');
+    expect(spec.snippet).toContain('核心流程说明');
+    expect(metrics.snippet).toContain('指标,数值');
+    expect(icon.thumbnailDataUrl?.startsWith('data:image/svg+xml;base64,')).toBe(true);
+    expect(unsafe.thumbnailDataUrl).toBeUndefined();
+
+    // 批量软删除 -> 批量恢复 -> 批量永久删除
+    expect(await library.softDeleteMany([spec.id, metrics.id])).toBe(2);
+    expect(library.listState().deletedArtifacts.map((a) => a.id).sort()).toEqual([spec.id, metrics.id].sort());
+    expect(await library.restoreMany([spec.id, metrics.id])).toBe(2);
+    expect(library.listState().deletedArtifacts).toHaveLength(0);
+    expect(await library.softDeleteMany([spec.id, metrics.id])).toBe(2);
+    expect(await library.eraseMany([spec.id, metrics.id])).toBe(2);
+    expect(library.listState().deletedArtifacts).toHaveLength(0);
   });
 });

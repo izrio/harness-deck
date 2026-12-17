@@ -23,6 +23,7 @@ const LOCAL_ONLY_IN_CLOUD_MODE: ReadonlySet<WebviewToHost['type']> = new Set([
   'openSettings',
   'showLogs',
   'openExternal',
+  'copyToClipboard',
   'setPreferences',
   'setAppearance',
   'setRemoteEnabled',

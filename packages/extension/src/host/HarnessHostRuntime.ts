@@ -130,8 +130,11 @@ const WORKBENCH_MESSAGE_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'importArtifacts',
   'renameArtifact',
   'deleteArtifact',
+  'deleteArtifacts',
   'restoreArtifact',
+  'restoreArtifacts',
   'eraseArtifact',
+  'eraseArtifacts',
   'emptyArtifactsTrash',
   'markArtifactSeen',
   'readArtifactPreview',
@@ -3167,6 +3170,10 @@ export function createHarnessHostRuntime(
     }
     if (message.type === 'openExternal') {
       openExternalVoid(message.payload.url);
+      return;
+    }
+    if (message.type === 'copyToClipboard') {
+      void platform.writeClipboard(message.payload.text).catch(() => undefined);
       return;
     }
     if (message.type === 'showLogs') {

@@ -34,6 +34,10 @@ export interface ArtifactItem {
   /** 最近一次在面板中打开时的更新时间；`updatedAt > seenAt` 表示上次打开后又有改动。 */
   readonly seenAt?: number;
   readonly deletedAt?: number;
+  /** 卡片缩略预览文本摘要（文档首段、CSV 首几行或 HTML 标题），用于丰富卡片示意图。 */
+  readonly snippet?: string;
+  /** 轻量内联缩略图（如小型 SVG 画布的 data URL），用于卡片直接渲染真实图形。 */
+  readonly thumbnailDataUrl?: string;
 }
 
 /** 产物内容预览类型：Markdown 渲染、代码/表格/图片或暂不支持。 */

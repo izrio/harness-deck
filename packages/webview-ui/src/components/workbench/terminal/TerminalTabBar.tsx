@@ -88,7 +88,7 @@ export function TerminalTabBar({
 
   return (
     <div className="flex shrink-0 items-center justify-between gap-1 border-b border-sidebar-border bg-sidebar px-2 py-1">
-      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+      <div className="tabs flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden">
         {sessions.map((session) => {
           const isActive = session.id === activeId;
           const isSecondary = session.id === splitSessionId;

@@ -1,10 +1,31 @@
 /**
  * 跨环境安全剪贴板复制工具：
+ * - 在 VS Code / JetBrains IDE Webview 中同步通过 `copyToClipboard` 消息委托宿主写入系统剪贴板
+ *   （`vscode.env.clipboard.writeText` / JetBrains `CopyPasteManager`），彻底规避嵌套 Webview iframe
+ *   剪贴板权限拒绝、焦点丢失或 Remote-WSL 剪贴板未同步到宿主机的问题；
  * - 优先使用 `navigator.clipboard.writeText`（HTTPS / localhost / IDE Webview）；
  * - 在移动端局域网非 HTTPS（`http://192.168.x.x`）等 `window.isSecureContext === false` 场景下，
  *   `navigator.clipboard` 为 `undefined` 或被浏览器拒绝，自动无缝回退到 `textarea + document.execCommand('copy')`
  *   （兼容 Android Chrome 与 iOS Safari，且通过 `fontSize: 16px` 防止 iOS 自动缩放页面，复制后恢复滚动与焦点）。
  */
+import { getState } from '../store/core.ts';
+import { isIdeWebviewEnvironment } from '../transport.ts';
+import { postToHost } from '../vscode.ts';
+
+export const CLIPBOARD_HELPER_ATTR = 'data-hd-clipboard-helper';
+
+/** 仅在桌面 IDE Webview（排除 mobile-web 远程客户端）中将文本转发给宿主写入系统剪贴板。 */
+export function writeHostClipboardIfIde(text: string): boolean {
+  if (!text) return false;
+  if (!isIdeWebviewEnvironment()) return false;
+  if (getState().clientSurface === 'mobile-web') return false;
+  try {
+    postToHost({ type: 'copyToClipboard', payload: { text } });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function fallbackExecCommandCopy(text: string, doc: Document): boolean {
   if (!doc.body || typeof doc.execCommand !== 'function') return false;
@@ -16,6 +37,7 @@ function fallbackExecCommandCopy(text: string, doc: Document): boolean {
   textarea.value = text;
   textarea.setAttribute('readonly', '');
   textarea.setAttribute('aria-hidden', 'true');
+  textarea.setAttribute(CLIPBOARD_HELPER_ATTR, 'true');
   textarea.style.position = 'fixed';
   textarea.style.top = '0';
   textarea.style.left = '-9999px';
@@ -84,9 +106,11 @@ function fallbackExecCommandCopy(text: string, doc: Document): boolean {
   return copied;
 }
 
-/** 将文本复制到系统剪贴板，自动兼容 HTTPS 与移动端局域网 HTTP。 */
+/** 将文本复制到系统剪贴板，自动兼容 VS Code/JetBrains IDE Webview、HTTPS 与移动端局域网 HTTP。 */
 export async function copyTextToClipboard(text: string, doc: Document = document): Promise<boolean> {
   if (!text) return false;
+
+  const bridgedToHost = writeHostClipboardIfIde(text);
 
   const canUseAsyncClipboard =
     typeof navigator !== 'undefined' &&
@@ -102,5 +126,5 @@ export async function copyTextToClipboard(text: string, doc: Document = document
     }
   }
 
-  return fallbackExecCommandCopy(text, doc);
+  return fallbackExecCommandCopy(text, doc) || bridgedToHost;
 }

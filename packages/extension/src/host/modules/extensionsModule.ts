@@ -802,16 +802,24 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
     if (message.type === 'fetchMcpMarket') {
       void (async () => {
         const seq = ++mcpMarketSeq;
+        const query = message.payload.query?.trim() || undefined;
+        const cursor = message.payload.cursor?.trim() || undefined;
+        const isAppendPage = Boolean(cursor) && (mcpMarket?.query ?? '') === (query ?? '');
+        const baseItems = isAppendPage ? (mcpMarket?.items ?? []) : [];
         mcpMarket = {
-          items: mcpMarket?.items ?? [],
+          items: isAppendPage ? baseItems : (mcpMarket?.items ?? []),
           source: mcpMarket?.source ?? 'fallback',
           loading: true,
-          ...(message.payload.query ? { query: message.payload.query } : {}),
+          ...(query ? { query } : {}),
+          ...(mcpMarket?.total !== undefined && isAppendPage ? { total: mcpMarket.total } : {}),
+          ...(mcpMarket?.nextCursor && isAppendPage ? { nextCursor: mcpMarket.nextCursor } : {}),
+          ...(mcpMarket?.hasMore !== undefined && isAppendPage ? { hasMore: mcpMarket.hasMore } : {}),
           ...(mcpMarket?.updatedAt ? { updatedAt: mcpMarket.updatedAt } : {}),
         };
         push();
         const next = await fetchOnlineMcpMarket({
-          query: message.payload.query,
+          query,
+          cursor,
           force: message.payload.force,
           getHttpProxy: () => platform.settings.getHttpProxy(),
         });
@@ -819,7 +827,33 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
         if (next.source === 'fallback' && next.error) {
           log(`在线 MCP 市场请求失败，已回退离线精选：${next.error}`);
         }
-        mcpMarket = next;
+        if (isAppendPage && next.source === 'online') {
+          const seen = new Set(baseItems.map((item) => item.id.toLowerCase()));
+          const appended = [...baseItems];
+          for (const item of next.items) {
+            const key = item.id.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            appended.push(item);
+          }
+          mcpMarket = {
+            ...next,
+            items: appended,
+            total: appended.length,
+          };
+        } else if (isAppendPage && next.source === 'fallback') {
+          mcpMarket = {
+            items: baseItems,
+            source: 'online',
+            ...(query ? { query } : {}),
+            total: baseItems.length,
+            hasMore: false,
+            ...(mcpMarket?.updatedAt ? { updatedAt: mcpMarket.updatedAt } : {}),
+            ...(next.error ? { error: next.error } : {}),
+          };
+        } else {
+          mcpMarket = next;
+        }
         push();
       })();
       return true;

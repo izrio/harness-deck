@@ -541,12 +541,24 @@ export class WorkbenchHub {
         void this.artifacts.softDelete(message.payload.id).then(() => this.pushNow());
         return true;
 
+      case 'deleteArtifacts':
+        void this.artifacts.softDeleteMany(message.payload.ids).then(() => this.pushNow());
+        return true;
+
       case 'restoreArtifact':
         void this.artifacts.restore(message.payload.id).then(() => this.pushNow());
         return true;
 
+      case 'restoreArtifacts':
+        void this.artifacts.restoreMany(message.payload.ids).then(() => this.pushNow());
+        return true;
+
       case 'eraseArtifact':
         void this.artifacts.erase(message.payload.id).then(() => this.pushNow());
+        return true;
+
+      case 'eraseArtifacts':
+        void this.artifacts.eraseMany(message.payload.ids).then(() => this.pushNow());
         return true;
 
       case 'emptyArtifactsTrash':

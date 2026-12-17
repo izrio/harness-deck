@@ -117,6 +117,7 @@ export const extensionsMessages = [
     type: z.literal('fetchMcpMarket'),
     payload: z.object({
       query: z.string().max(200).optional(),
+      cursor: z.string().max(300).optional(),
       force: z.boolean().optional(),
     }),
   }),

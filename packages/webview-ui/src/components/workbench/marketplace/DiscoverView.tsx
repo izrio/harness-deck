@@ -84,6 +84,7 @@ export interface DiscoverViewProps {
   readonly onRefreshSkills: () => void;
   readonly onRefreshMcp: () => void;
   readonly onLoadMoreSkills: () => void;
+  readonly onLoadMoreMcp: () => void;
   readonly onOpenSkillDetail: (entry: SkillMarketEntry) => void;
   readonly onInstallSkill: (entry: SkillMarketEntry) => void;
   readonly onOpenMcpDetail: (entry: McpMarketEntry) => void;
@@ -116,6 +117,7 @@ export function DiscoverView(props: DiscoverViewProps) {
     onRefreshSkills,
     onRefreshMcp,
     onLoadMoreSkills,
+    onLoadMoreMcp,
     onOpenSkillDetail,
     onInstallSkill,
     onOpenMcpDetail,
@@ -402,6 +404,21 @@ export function DiscoverView(props: DiscoverViewProps) {
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="mcp-market-grid">
                   {mcpServers.map((entry) => renderMcpCard(entry, false))}
                 </div>
+                {mcpMarket?.hasMore && mcpMarket.nextCursor ? (
+                  <div className="flex justify-center pt-1">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={Boolean(mcpMarket.loading)}
+                      data-testid="mcp-market-load-more"
+                      onClick={onLoadMoreMcp}
+                    >
+                      {mcpMarket.loading ? <SpinnerIcon className="size-3.5" /> : null}
+                      <span>{t('wb.market.loadMoreMcp')}</span>
+                    </Button>
+                  </div>
+                ) : null}
               </section>
             ) : null}
           </div>
@@ -463,6 +480,7 @@ export function DiscoverView(props: DiscoverViewProps) {
                     {t('wb.market.sectionMcp')}
                     <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">
                       {mcpServers.length}
+                      {mcpMarket?.hasMore ? '+' : ''}
                     </span>
                   </h2>
                   <p className="mt-0.5 mb-0 text-caption text-ink-3">{t('wb.market.sectionMcpSub')}</p>
@@ -513,17 +531,75 @@ export function DiscoverView(props: DiscoverViewProps) {
           ) : null}
         </div>
       ) : (
-        <div className="flex flex-col gap-4">
-          {mcpServers.length === 0 ? (
-            <div className="rounded-2xl bg-field/45 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
-              {t('settings.mcp.market.empty')}
+        (() => {
+          const officialMcp = mcpServers.filter((entry) => entry.isOfficial === true);
+          const registryMcp = mcpServers.filter((entry) => entry.isOfficial !== true);
+          const showSplitSections = officialMcp.length > 0 && (registryMcp.length > 0 || Boolean(mcpMarket?.hasMore));
+          return (
+            <div className="flex flex-col gap-7" data-testid="mcp-market-grid">
+              {mcpServers.length === 0 ? (
+                <div className="rounded-2xl bg-field/45 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
+                  {t('settings.mcp.market.empty')}
+                </div>
+              ) : showSplitSections ? (
+                <>
+                  <section className="flex flex-col gap-3" data-testid="mcp-section-official">
+                    <div>
+                      <h2 className="m-0 text-[15px] leading-5 font-medium text-ink">
+                        {t('wb.market.mcpSectionOfficial')}
+                        <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">
+                          {officialMcp.length}
+                        </span>
+                      </h2>
+                      <p className="mt-0.5 mb-0 text-caption text-ink-3">{t('wb.market.mcpSectionOfficialSub')}</p>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {officialMcp.map((entry) => renderMcpCard(entry, false))}
+                    </div>
+                  </section>
+
+                  {registryMcp.length > 0 ? (
+                    <section className="flex flex-col gap-3" data-testid="mcp-section-registry">
+                      <div>
+                        <h2 className="m-0 text-[15px] leading-5 font-medium text-ink">
+                          {t('wb.market.mcpSectionRegistry')}
+                          <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">
+                            {registryMcp.length}
+                            {mcpMarket?.hasMore ? '+' : ''}
+                          </span>
+                        </h2>
+                        <p className="mt-0.5 mb-0 text-caption text-ink-3">{t('wb.market.mcpSectionRegistrySub')}</p>
+                      </div>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                        {registryMcp.map((entry) => renderMcpCard(entry, false))}
+                      </div>
+                    </section>
+                  ) : null}
+                </>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {mcpServers.map((entry) => renderMcpCard(entry, false))}
+                </div>
+              )}
+
+              {mcpMarket?.hasMore && mcpMarket.nextCursor ? (
+                <div className="flex justify-center pt-1">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={Boolean(mcpMarket.loading)}
+                    data-testid="mcp-market-load-more"
+                    onClick={onLoadMoreMcp}
+                  >
+                    {mcpMarket.loading ? <SpinnerIcon className="size-3.5" /> : null}
+                    <span>{t('wb.market.loadMoreMcp')}</span>
+                  </Button>
+                </div>
+              ) : null}
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="mcp-market-grid">
-              {mcpServers.map((entry) => renderMcpCard(entry, false))}
-            </div>
-          )}
-        </div>
+          );
+        })()
       )}
     </div>
   );

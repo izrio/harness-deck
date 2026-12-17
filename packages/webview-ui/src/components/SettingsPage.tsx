@@ -155,7 +155,7 @@ export function SettingsPage() {
             aria-label={t('settings.title')}
             data-testid="settings-tabs"
             onKeyDown={onKeyDown}
-            className="flex shrink-0 items-center gap-1 overflow-x-auto px-3 py-2"
+            className="tabs flex shrink-0 items-center gap-1 overflow-x-auto overflow-y-hidden px-3 py-2"
           >
             {flatItems.map((item, index) => {
               const selected = activeTab === item.id;

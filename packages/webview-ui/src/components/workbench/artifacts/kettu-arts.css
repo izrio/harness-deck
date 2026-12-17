@@ -662,3 +662,9 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+@container k-arts (max-width: 440px) {
+  .k-arts__make-row,
+  .k-arts__empty-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
