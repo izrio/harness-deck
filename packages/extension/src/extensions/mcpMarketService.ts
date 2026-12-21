@@ -79,7 +79,7 @@ export const KETTU_MCP_LISTINGS: Readonly<Record<string, CuratedMcpListing>> = {
   },
   'com.atlassian/atlassian-mcp-server': {
     official: true,
-    brand: 'jira',
+    brand: 'atlassian',
     title: 'Atlassian',
     author: 'Atlassian',
     category: 'collab',

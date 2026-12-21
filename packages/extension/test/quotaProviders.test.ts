@@ -416,6 +416,87 @@ describe('Antigravity 订阅额度查询', () => {
     expect(failed).toBeUndefined();
     expect(errReasons).toEqual(['cli-error-ENOENT']);
   });
+
+  it('CLI 遇瞬态退出码 1 自动重试一次成功；支持带前置日志的多行 JSON；局部清缓存保留同目录在途请求', async () => {
+    const prettyPayload = JSON.stringify(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.88 }],
+              },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    );
+
+    // 1. 前置告警行 + 多行 pretty JSON 正确解析
+    const parsedMulti = parseAntigravityUsageCliOutput(`WARNING: transient notice\n${prettyPayload}\n`, NOW);
+    expect(parsedMulti?.windows[0]?.remainingPercent).toBe(88);
+
+    // 2. 首次执行返回退出码 1，自动重试一次并成功返回
+    clearAntigravityQuotaCache();
+    const home = await emptyHome();
+    await mkdir(join(home.HOME!, '.gemini', 'antigravity-cli'), { recursive: true });
+    let attempts = 0;
+    const recovered = await queryAntigravityQuota({
+      env: home,
+      cliCommand: '/fake/agy',
+      runCliUsage: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          const err = new Error('transient exit 1') as NodeJS.ErrnoException;
+          err.code = '1';
+          throw err;
+        }
+        return prettyPayload;
+      },
+      now: () => NOW,
+    });
+    expect(attempts).toBe(2);
+    expect(recovered?.windows[0]?.remainingPercent).toBe(88);
+
+    // 3. 局部 clearAntigravityQuotaCache(targetGeminiDir) 仅清缓存不作废同目录在途请求，避免双进程并发争抢 token 文件
+    clearAntigravityQuotaCache();
+    let concurrentCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const p1 = queryAntigravityQuota({
+      env: home,
+      cliCommand: '/fake/agy',
+      runCliUsage: async () => {
+        concurrentCalls += 1;
+        await gate;
+        return prettyPayload;
+      },
+      now: () => NOW,
+    });
+    await Promise.resolve();
+    clearAntigravityQuotaCache(join(home.HOME!, '.gemini'));
+    const p2 = queryAntigravityQuota({
+      env: home,
+      cliCommand: '/fake/agy',
+      runCliUsage: async () => {
+        concurrentCalls += 1;
+        return prettyPayload;
+      },
+      now: () => NOW,
+    });
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(concurrentCalls).toBe(1);
+    expect(r1?.windows[0]?.remainingPercent).toBe(88);
+    expect(r2?.windows[0]?.remainingPercent).toBe(88);
+  });
 });
 
 describe('CodeBuddy 订阅额度查询', () => {

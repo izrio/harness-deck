@@ -139,12 +139,18 @@ importers:
       '@harness-deck/shared':
         specifier: workspace:*
         version: link:../shared
+      '@iconify-icons/logos':
+        specifier: ^2.0.8
+        version: 2.0.8
       '@iconify-icons/lucide':
         specifier: ^2.0.32
         version: 2.0.32
       '@iconify-icons/material-icon-theme':
         specifier: ^2.0.10
         version: 2.0.10
+      '@iconify-icons/simple-icons':
+        specifier: ^2.0.14
+        version: 2.0.14
       '@iconify-icons/vscode-icons':
         specifier: ^2.0.27
         version: 2.0.27
@@ -837,11 +843,17 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
+  '@iconify-icons/logos@2.0.8':
+    resolution: {integrity: sha512-bSyN4dgRCQl70JTY9uRjl+YHhTJNhq9JGltGJmhf7rAce3GMAU1JZwLYJiZuoB1YAwVOGDHTbtARZhgd7v7ERg==}
+
   '@iconify-icons/lucide@2.0.32':
     resolution: {integrity: sha512-7tW2yypBZwd+4YNCeDWiO6PCwTlVsTQBX4u1MdeMI8vHU4c/P8/lgdqmmkdPARtlIT2cjExw7bfsG0NsTjuIhA==}
 
   '@iconify-icons/material-icon-theme@2.0.10':
     resolution: {integrity: sha512-BA5f4iDRfp8tIdJTEdMqEpyw9Kdq8ax9V2hn1iKCyETvq79ajc6+ycbGxkM5xwreTSJmBrLgyY/5DSqZYupctg==}
+
+  '@iconify-icons/simple-icons@2.0.14':
+    resolution: {integrity: sha512-UT55PW/4Mu0DI1UHxhxy/ddplfvKcN+y1xUZz99l2N7vewTZTtscS/PvTcAhCJvmfVwhEkCm2Lx5RnlksRUxyw==}
 
   '@iconify-icons/vscode-icons@2.0.27':
     resolution: {integrity: sha512-mNzZWMumworKSqgMWmWw7UxsvhCHsl2FlZRIZTvwBycUVbwvlAwEcSILT+TVbGbnDzigrzBGlYWTu4PIKoRQjw==}
@@ -5719,11 +5731,19 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
+  '@iconify-icons/logos@2.0.8':
+    dependencies:
+      '@iconify/types': 2.0.0
+
   '@iconify-icons/lucide@2.0.32':
     dependencies:
       '@iconify/types': 2.0.0
 
   '@iconify-icons/material-icon-theme@2.0.10':
+    dependencies:
+      '@iconify/types': 2.0.0
+
+  '@iconify-icons/simple-icons@2.0.14':
     dependencies:
       '@iconify/types': 2.0.0
 

@@ -221,6 +221,14 @@ let nextRequestId = 0;
 export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => void } = {}) {
   const session = useView((s) => s.session);
   const connected = useView((s) => s.connection === 'connected');
+  const runtimeKind = useView((s) => s.runtime.kind);
+  // 乐观就绪：只要底层不是明确不可用的终态，输入框/发送/工具栏默认可用；消息交由宿主在冷启动完成后自动发出
+  const runtimeBlocked =
+    runtimeKind === 'notInstalled' ||
+    runtimeKind === 'unsupportedVersion' ||
+    runtimeKind === 'untrusted' ||
+    runtimeKind === 'failed';
+  const composerInteractive = !runtimeBlocked;
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
   const focusRequests = useView((s) => s.focusRequests);
@@ -529,14 +537,14 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const fileQuery = trigger?.kind === 'file' ? trigger.token.query : undefined;
 
   useEffect(() => {
-    if (fileQuery === undefined || !connected) return;
+    if (fileQuery === undefined || !composerInteractive) return;
     const id = ++nextRequestId;
     setRequestId(id);
     const timer = setTimeout(() => {
       postToHost({ type: 'searchFiles', payload: { requestId: id, query: fileQuery } });
     }, SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [fileQuery, connected]);
+  }, [fileQuery, composerInteractive]);
 
   const items: CompletionItem[] = useMemo(() => {
     if (trigger?.kind === 'command') {
@@ -620,7 +628,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const readOnly = session.subagentOf !== undefined || remoteReadOnly;
   const hasText = text.length > 0 && /\S/u.test(text);
   const canSend =
-    connected &&
+    composerInteractive &&
     !readOnly &&
     (delegateTarget
       ? hasText || pastedTexts.length > 0 || effectiveBrowserAnnotations.length > 0
@@ -970,7 +978,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
                 ? remoteReadOnly
                   ? t('mobile.readOnlyBanner')
                   : t('subagent.readOnlyHint')
-                : connected
+                : composerInteractive
                   ? delegateTarget
                     ? t('composer.delegatePlaceholder', delegateTarget.label)
                     : session.running
@@ -989,7 +997,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           <div className="relative flex items-center">
             <AttachMenuButton
               mode={clientSurface === 'mobile-web' ? 'mobile' : 'ide'}
-              disabled={!connected || readOnly}
+              disabled={!composerInteractive || readOnly}
               testId="composer-attach-btn"
               menuTestId="composer-attach-menu"
               onPick={(kind) => postToHost({ type: 'pickFiles', payload: { kind } })}
@@ -1011,13 +1019,13 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
               }}
             />
           </div>
-          <ModelPicker disabled={!connected || readOnly} />
+          <ModelPicker disabled={!composerInteractive || readOnly} />
           <AgentDelegatePicker
             selected={delegateTarget}
             onSelect={selectDelegateTarget}
             open={delegateOpen}
             onOpenChange={setDelegateOpen}
-            disabled={!connected || readOnly}
+            disabled={!composerInteractive || readOnly}
           />
           {session.planMode ? (
             <button
@@ -1049,7 +1057,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
             />
           ) : null}
           <span className="composer__spacer min-w-0 flex-1!" />
-          <PermissionPicker disabled={!connected || readOnly} />
+          <PermissionPicker disabled={!composerInteractive || readOnly} />
           {showStop ? (
             <button
               type="button"

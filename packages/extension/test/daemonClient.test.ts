@@ -249,7 +249,11 @@ describe('HaloDaemonClient & ProcessSpawner (Rust isolation bridge)', () => {
 
     expect(spec.level).toBe('workspace');
     expect(spec.workspaceDir).toBe('/repo/demo');
-    expect(spec.denyReadPaths).toEqual(['/data/halo/accounts/antigravity/acct-personal']);
+    expect(spec.writablePaths).toEqual(['/data/halo/accounts/antigravity/acct-work', '/home/tester/.gemini']);
+    expect(spec.denyReadPaths).toEqual([
+      '/data/halo/accounts/antigravity/acct-personal',
+      '/home/tester/.gemini/jetski-standalone-oauth-token',
+    ]);
     expect(spec.bindMounts).toEqual([
       {
         source: '/data/halo/accounts/antigravity/acct-work/.gemini/antigravity-cli/antigravity-oauth-token',

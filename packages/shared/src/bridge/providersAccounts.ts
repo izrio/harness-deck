@@ -61,10 +61,15 @@ export const providersAccountsMessages = [
       openaiResponsesUrl: z.string().max(2_000).optional(),
     }),
   }),
-  /** 悬浮上下文旁的用量标识或回合结束时查询官方订阅额度；force=true 时跳过宿主缓存实时刷新。 */
+  /** 悬浮上下文旁的用量标识或回合结束时查询官方订阅额度；force=true 时跳过宿主缓存实时刷新；可显式指定目标底层/账号，避免切标签并发期间查错账号。 */
   z.object({
     type: z.literal('fetchQuota'),
-    payload: z.object({ requestId: z.number().int(), force: z.boolean().optional() }),
+    payload: z.object({
+      requestId: z.number().int(),
+      force: z.boolean().optional(),
+      backendId: z.string().min(1).max(100).optional(),
+      accountId: z.string().min(1).max(120).optional(),
+    }),
   }),
   /** 设置 -> Agent -> 账号：官方渠道多账号管理与智能体渠道路由切换（官方 ↔ 服务商）。 */
   z.object({

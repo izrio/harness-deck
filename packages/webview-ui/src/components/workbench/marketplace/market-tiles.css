@@ -44,6 +44,10 @@
   --mkt-brand-discord: #5865f2;
   --mkt-brand-zapier: #ff4f00;
   --mkt-brand-canva: #00c4cc;
+  --mkt-brand-auth0: #eb5424;
+  --mkt-brand-sanity: #f03e2f;
+  --mkt-brand-sqlite: #0f80cc;
+  --mkt-brand-light-surface: #ffffff;
   --mkt-brand-figma-blue: #1abcfe;
   --mkt-brand-figma-green: #0acf83;
   --mkt-brand-figma-coral: #ff7262;
@@ -77,6 +81,12 @@
 
 .mkt-tile[data-filled='true'] {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+.mkt-tile[data-light-surface='true'] {
+  background: var(--mkt-brand-light-surface);
+  color: #111111;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.1);
 }
 
 .mkt-tile__svg {

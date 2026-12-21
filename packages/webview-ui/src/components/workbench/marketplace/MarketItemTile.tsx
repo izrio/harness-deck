@@ -8,6 +8,7 @@
  *   按关键词/分类匹配离线 Iconify 图标 + 名称哈希色块。
  */
 import type { CSSProperties, ReactNode } from 'react';
+import { Icon as OfflineIcon } from '@iconify/react/offline';
 import { cn } from '../../../lib/utils.ts';
 import {
   BeakerIcon,
@@ -252,6 +253,7 @@ function renderBrandTile(
   const filled = Boolean(mark.tile);
   const style = {
     ...(filled && mark.tile ? { background: mark.tile } : {}),
+    ...(mark.color ? { color: mark.color } : {}),
     '--mkt-icon-px': `${sizing.iconPx}px`,
     '--mkt-mark-scale': mark.scale ?? 1,
   } as CSSProperties;
@@ -261,14 +263,11 @@ function renderBrandTile(
       data-testid="market-item-tile"
       data-tile-kind="brand"
       data-filled={filled ? 'true' : undefined}
+      data-light-surface={mark.lightSurface ? 'true' : undefined}
       style={style}
       className={cn('mkt-tile', sizing.box, className)}
     >
-      <svg viewBox={mark.viewBox ?? '0 0 24 24'} fill={mark.ink} className="mkt-tile__svg">
-        {mark.paths.map((p) => (
-          <path key={p.d} d={p.d} fill={p.fill} />
-        ))}
-      </svg>
+      <OfflineIcon icon={mark.icon} className="mkt-tile__svg" aria-hidden="true" />
     </span>
   );
 }

@@ -6,6 +6,7 @@ import { App } from '../src/App.tsx';
 import { ItemView } from '../src/components/Items.tsx';
 import { InteractionCard } from '../src/components/Interactions.tsx';
 import { ModelPicker } from '../src/components/ModelPicker.tsx';
+import { TurnDone } from '../src/components/RunStatus.tsx';
 import { applyHostMessage, resetStoreForTests } from '../src/store.ts';
 import { makeSnapshot, mockVsCodeApi } from './setup.ts';
 
@@ -149,5 +150,52 @@ describe('AGENTS.md UI 合规', () => {
     const viewport = list.closest('[data-slot="scroll-area-viewport"]');
     expect(scrollArea).toBeTruthy();
     expect(viewport).toBeTruthy();
+  });
+
+  it('跨底层上下文交接浮层使用双列单选网格并正确提交目标与说明', () => {
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          backends: {
+            active: 'claude',
+            items: [
+              { id: 'claude', name: 'Claude Code', kind: 'claude' },
+              { id: 'codex', name: 'Codex', kind: 'codex' },
+              { id: 'dsh', name: 'DeepSeek', kind: 'dsh' },
+            ],
+          },
+        }),
+      }),
+    );
+    render(
+      <TurnDone
+        item={{ kind: 'turnDone', id: 'td-9', durationMs: 4200, completed: true }}
+        turnSeq={9}
+        canFork
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('turn-handoff-9'));
+    const popover = screen.getByTestId('turn-handoff-popover');
+    expect(popover.querySelector('[role="radiogroup"]')).toBeTruthy();
+    expect(screen.getByTestId('turn-handoff-target-codex').getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('turn-handoff-target-claude').textContent).toContain('当前');
+
+    fireEvent.click(screen.getByTestId('turn-handoff-target-dsh'));
+    expect(screen.getByTestId('turn-handoff-target-dsh').getAttribute('aria-checked')).toBe('true');
+
+    fireEvent.change(screen.getByTestId('turn-handoff-note'), { target: { value: '请补充测试' } });
+    fireEvent.click(screen.getByTestId('turn-handoff-send'));
+
+    expect(vscode.posted).toContainEqual({
+      type: 'forkSessionAtTurn',
+      payload: {
+        turnSeq: 9,
+        targetBackendId: 'dsh',
+        mode: 'send',
+        note: '请补充测试',
+      },
+    });
   });
 });

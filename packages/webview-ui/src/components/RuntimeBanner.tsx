@@ -98,16 +98,14 @@ interface BannerView {
   readonly actions?: boolean;
 }
 
-export function describe(status: RuntimeStatus, connection: ConnectionState, t: Translate): BannerView | undefined {
+export function describe(status: RuntimeStatus, _connection: ConnectionState, t: Translate): BannerView | undefined {
   switch (status.kind) {
     case 'idle':
-      return undefined;
     case 'locating':
-      return { title: t('runtime.locating'), tone: 'info' };
     case 'starting':
-      return { title: t('runtime.starting'), ...(status.version ? { detail: t('runtime.version', status.version) } : {}), tone: 'info' };
+      // 正常冷启动/查找/连接在后台静默进行，不阻塞对话界面（仅保留状态栏与终态告警）
+      return undefined;
     case 'connected':
-      if (connection !== 'connected') return { title: t('runtime.connecting'), tone: 'info' };
       return status.newerThanTested
         ? { title: t('runtime.newer', status.version), detail: t('runtime.newerDetail'), tone: 'info' }
         : undefined;

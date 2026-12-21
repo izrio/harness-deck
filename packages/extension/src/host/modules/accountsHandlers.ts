@@ -638,13 +638,19 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
         } else {
           const targetAccountId = accountId?.trim() || systemAccountId(backendId);
           nextBinding = { mode: 'official', accountId: targetAccountId };
-          const prevInsp = deps.accountInspections.get(targetAccountId);
-          if (prevInsp?.quota) {
-            const { quota: _staleQuota, ...restInsp } = prevInsp;
-            deps.accountInspections.set(targetAccountId, restInsp);
+          // 仅全局切换账号（非单标签会话隔离切换）时清掉该账号缓存额度；
+          // 单标签并发多账号切换时保留各账号已有最近额度，避免来回切标签时剩余用量反复闪没。
+          if (!isSessionScope) {
+            const prevInsp = deps.accountInspections.get(targetAccountId);
+            if (prevInsp?.quota) {
+              const { quota: _staleQuota, ...restInsp } = prevInsp;
+              deps.accountInspections.set(targetAccountId, restInsp);
+            }
           }
         }
-        clearQuotaCacheFor(quotaProviderFor(profile));
+        if (!isSessionScope) {
+          clearQuotaCacheFor(quotaProviderFor(profile));
+        }
 
         const switchSlotIfNeeded = async (): Promise<void> => {
           if (nextBinding.mode !== 'official') return;
@@ -727,9 +733,6 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
             post({ type: 'models', payload: snap.models });
           }
         } else {
-          deps.pushAccounts();
-          deps.pushProviders();
-          deps.pushBackends();
           const curTabMatches =
             (ref.tabKey && curTab?.key === ref.tabKey) ||
             (ref.sessionId && curTab?.sessionId === ref.sessionId);
@@ -737,12 +740,19 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
           if (isSessionScope && !needsSlotSwitch && deps.switchSessionToChannel) {
             if (shouldSwitchControllerNow) {
               const targetWorkspace = curTabMatches ? (curTab?.worktreePath ?? curTab?.projectPath) : undefined;
-              void deps.switchSessionToChannel(backendId, nextBinding, {
+              // 先让热池切换完成并切到目标账号进程，再广播 accounts/backends，避免前端在旧进程上过早触发 quota 探测
+              await deps.switchSessionToChannel(backendId, nextBinding, {
                 ...(ref.sessionId ? { targetSessionId: ref.sessionId } : { openBlank: true }),
                 ...(targetWorkspace ? { workspacePath: targetWorkspace } : {}),
               });
             }
+            deps.pushAccounts();
+            deps.pushProviders();
+            deps.pushBackends();
           } else if (existingManaged || needsSlotSwitch) {
+            deps.pushAccounts();
+            deps.pushProviders();
+            deps.pushBackends();
             void deps.enqueueBackendTransition(async () => {
               const currentManaged = deps.getManagedBackend(backendId);
               if (currentManaged && deps.isBackendRunningTurn(currentManaged)) {
@@ -769,8 +779,13 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
                 deps.pushBackends();
               }
             });
-          } else if (!isSessionScope) {
-            deps.syncManagedBackendsForChannelChange(backendId);
+          } else {
+            deps.pushAccounts();
+            deps.pushProviders();
+            deps.pushBackends();
+            if (!isSessionScope) {
+              deps.syncManagedBackendsForChannelChange(backendId);
+            }
           }
         }
 

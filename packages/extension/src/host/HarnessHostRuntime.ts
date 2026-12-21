@@ -19,7 +19,10 @@ import {
   type ExtensionsState,
   type HostSnapshot,
   type HostToWebview,
+  type Item,
   type McpServerConfig,
+  type ModelState,
+  type PermissionState,
   type ProjectsState,
   type RecentProject,
   type RemoteQuickTunnelView,
@@ -104,9 +107,37 @@ const FOLDER_KEY = 'harnessDeck.folder';
 const BACKEND_KEY = 'harnessDeck.backend';
 const RECENT_PROJECTS_KEY = 'harnessDeck.recentProjects';
 const UNIFIED_TABS_KEY = 'harnessDeck.unifiedTabs';
+const WARM_CATALOG_CACHE_KEY = 'harnessDeck.warmCatalogCache';
 /** 改名前保存的键：读取时兼容，写入只写新键。 */
 const LEGACY_FOLDER_KEY = 'dsh.folder';
 const LEGACY_BACKEND_KEY = 'dsh.backend';
+
+interface CachedBackendCatalog {
+  readonly models?: ModelState;
+  readonly permissions?: PermissionState;
+}
+
+interface QueuedColdSend {
+  readonly id: string;
+  readonly message: Extract<WebviewToHost, { type: 'sendMessage' }>;
+  readonly createdAt: number;
+  readonly sessionKey: string;
+  readonly tabKey?: string;
+}
+
+function isBlockingRuntimeStatus(status: RuntimeStatus): boolean {
+  return (
+    status.kind === 'failed' ||
+    status.kind === 'notInstalled' ||
+    status.kind === 'unsupportedVersion' ||
+    status.kind === 'untrusted'
+  );
+}
+
+function supportsCrossWorkspaceSingleProcess(kind: BackendProfile['kind']): boolean {
+  // Codex / ACP / dsh 每次新建或恢复会话都会显式传入 cwd，单进程可按账号/渠道跨项目复用，无需切项目就重起整个底层进程
+  return kind === 'acp' || kind === 'codex' || kind === 'dsh';
+}
 
 const BUILTIN_HINTS: Readonly<Record<BuiltinHintId, HostMessageKey>> = {
   pi: 'pi.hint',
@@ -298,6 +329,7 @@ export function createHarnessHostRuntime(
 
   // 常驻 Rust `halo-daemon` 隔离与原生 PTY 底座（后台惰性拉起，无二进制时自动无感降级到 Node）
   const daemonBridge = new HaloDaemonRuntimeBridge({
+    ...(platform.extensionDir ? { extensionDir: platform.extensionDir } : {}),
     getHttpProxy: () => platform.settings.getHttpProxy(),
     log,
   });
@@ -434,7 +466,209 @@ export function createHarnessHostRuntime(
     workspacePath: string;
     poolKey?: string;
     pinnedChannel?: BackendChannelBinding;
+    /** 底层冷启动完成前用户先发出的待发消息队列与最近一次选择，连上后自动 flush。 */
+    pendingColdSends?: QueuedColdSend[];
+    flushingColdSends?: boolean;
+    pendingModelSelection?: Extract<WebviewToHost, { type: 'selectModel' }>['payload'];
+    pendingPermissionSelection?: Extract<WebviewToHost, { type: 'selectPermission' }>['payload'];
   }
+
+  /** 冷启动前仍允许在 UI 中先看到上次的模型/权限选项，待底层就绪后无缝覆盖。 */
+  const warmCatalogCache = new Map<string, CachedBackendCatalog>();
+  const rawWarmCatalog = platform.globalState.get<unknown>(WARM_CATALOG_CACHE_KEY);
+  if (rawWarmCatalog && typeof rawWarmCatalog === 'object' && !Array.isArray(rawWarmCatalog)) {
+    for (const [k, v] of Object.entries(rawWarmCatalog as Record<string, unknown>)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        warmCatalogCache.set(k, v as CachedBackendCatalog);
+      }
+    }
+  }
+  const persistWarmCatalog = (): void => {
+    const out: Record<string, CachedBackendCatalog> = {};
+    for (const [k, v] of warmCatalogCache.entries()) {
+      out[k] = v;
+    }
+    void platform.globalState.update(WARM_CATALOG_CACHE_KEY, out).catch(() => undefined);
+  };
+  const rememberWarmCatalog = (
+    backendId: string,
+    patch: { readonly models?: ModelState; readonly permissions?: PermissionState },
+  ): void => {
+    const prev = warmCatalogCache.get(backendId) ?? {};
+    let changed = false;
+    let nextModels = prev.models;
+    let nextPermissions = prev.permissions;
+    if (patch.models && patch.models.options.length > 0 && !patch.models.needsApiKey) {
+      if (JSON.stringify(prev.models) !== JSON.stringify(patch.models)) {
+        nextModels = patch.models;
+        changed = true;
+      }
+    }
+    if (patch.permissions && patch.permissions.options.length > 0) {
+      if (JSON.stringify(prev.permissions) !== JSON.stringify(patch.permissions)) {
+        nextPermissions = patch.permissions;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    warmCatalogCache.set(backendId, {
+      ...(nextModels ? { models: nextModels } : {}),
+      ...(nextPermissions ? { permissions: nextPermissions } : {}),
+    });
+    persistWarmCatalog();
+  };
+
+  let coldSendSeq = 0;
+  /** 尚未创建 active 控制器前收到的冷发消息，待默认底层激活后转交给目标 ManagedBackend。 */
+  const preActiveColdSends: QueuedColdSend[] = [];
+  let preActiveModelSelection: Extract<WebviewToHost, { type: 'selectModel' }>['payload'] | undefined;
+  let preActivePermissionSelection: Extract<WebviewToHost, { type: 'selectPermission' }>['payload'] | undefined;
+
+  const isEntryConnected = (entry: ManagedBackend | undefined): boolean => {
+    if (!entry) return false;
+    const snap = entry.backend.controller.peekSnapshot?.();
+    if (snap) return snap.connection === 'connected';
+    return entry.backend.currentStatus().kind === 'connected';
+  };
+
+  const coldSendItemsFor = (sends: readonly QueuedColdSend[] | undefined): Item[] =>
+    (sends ?? []).map((entry) => ({
+      kind: 'user',
+      id: entry.id,
+      text: entry.message.payload.text,
+      ...(entry.message.payload.images?.length
+        ? {
+            images: entry.message.payload.images.map((img) => ({
+              localId: img.localId,
+              mediaType: img.mediaType,
+              ...(img.name ? { name: img.name } : {}),
+            })),
+          }
+        : {}),
+      pending: 'sending',
+    }));
+
+  const applyWarmCatalogAndColdOverlay = (
+    snap: HostSnapshot,
+    backendId: string,
+    entry?: ManagedBackend,
+  ): HostSnapshot => {
+    const cached = warmCatalogCache.get(backendId);
+    const pendingModel = entry?.pendingModelSelection ?? preActiveModelSelection;
+    const pendingPerm = entry?.pendingPermissionSelection ?? preActivePermissionSelection;
+    let models = snap.models;
+    if (models.options.length === 0 && !models.needsApiKey && cached?.models && cached.models.options.length > 0) {
+      models = cached.models;
+    }
+    if (pendingModel && models.options.length > 0 && snap.connection !== 'connected') {
+      models = { ...models, current: pendingModel };
+    }
+    let permissions = snap.permissions;
+    if (permissions.options.length === 0 && cached?.permissions && cached.permissions.options.length > 0) {
+      permissions = cached.permissions;
+    }
+    if (pendingPerm && permissions.options.length > 0 && snap.connection !== 'connected') {
+      permissions = { ...permissions, current: pendingPerm.preset };
+    }
+
+    const sends = entry ? entry.pendingColdSends : preActiveColdSends;
+    if (!sends || sends.length === 0) {
+      if (models === snap.models && permissions === snap.permissions) return snap;
+      return { ...snap, models, permissions };
+    }
+    const curSessionKey = snap.session.id ?? '';
+    const curTabKey = unifiedTabs.current?.key;
+    const matchingSends = sends.filter((s) =>
+      s.tabKey && curTabKey ? s.tabKey === curTabKey : s.sessionKey === curSessionKey,
+    );
+    if (matchingSends.length === 0) {
+      if (models === snap.models && permissions === snap.permissions) return snap;
+      return { ...snap, models, permissions };
+    }
+    const extraItems = coldSendItemsFor(matchingSends);
+    const firstSend = matchingSends[0]!;
+    return {
+      ...snap,
+      models,
+      permissions,
+      session: {
+        ...snap.session,
+        running: true,
+        runningSince: snap.session.runningSince ?? firstSend.createdAt,
+      },
+      items: [...snap.items, ...extraItems],
+    };
+  };
+
+  const abortColdSends = (entry: ManagedBackend, notifyFailureText?: string): void => {
+    const queued = entry.pendingColdSends?.splice(0) ?? [];
+    if (queued.length === 0) return;
+    const combinedText = queued
+      .map((q) => q.message.payload.text)
+      .filter((txt) => txt.trim().length > 0)
+      .join('\n\n');
+    const restoreTabKey = queued[0]?.tabKey ?? unifiedTabs.current?.key;
+    if (combinedText) {
+      post({
+        type: 'restoreDraft',
+        payload: { text: combinedText, ...(restoreTabKey ? { tabKey: restoreTabKey } : {}) },
+      });
+    }
+    if (notifyFailureText) {
+      post({ type: 'toast', payload: { level: 'error', text: notifyFailureText } });
+    }
+    if (active === entry && isAnyClientVisible()) {
+      const snap = applyWarmCatalogAndColdOverlay(
+        withUnifiedTabs(entry.backend.controller.snapshot()),
+        entry.backend.profile.id,
+        entry,
+      );
+      lastPostedTabsJson = JSON.stringify(snap.tabs);
+      post({ type: 'snapshot', payload: snap });
+    }
+  };
+
+  const flushColdSendsForEntry = async (entry: ManagedBackend): Promise<void> => {
+    if (entry.flushingColdSends || !isEntryConnected(entry)) return;
+    if (
+      !entry.pendingModelSelection &&
+      !entry.pendingPermissionSelection &&
+      (!entry.pendingColdSends || entry.pendingColdSends.length === 0)
+    ) {
+      return;
+    }
+    entry.flushingColdSends = true;
+    try {
+      const pendingModel = entry.pendingModelSelection;
+      if (pendingModel) {
+        entry.pendingModelSelection = undefined;
+        await entry.backend.controller.handle({ type: 'selectModel', payload: pendingModel }).catch(() => undefined);
+      }
+      const pendingPerm = entry.pendingPermissionSelection;
+      if (pendingPerm) {
+        entry.pendingPermissionSelection = undefined;
+        await entry.backend.controller.handle({ type: 'selectPermission', payload: pendingPerm }).catch(() => undefined);
+      }
+      while (entry.pendingColdSends && entry.pendingColdSends.length > 0) {
+        if (!isEntryConnected(entry)) break;
+        const next = entry.pendingColdSends.shift()!;
+        await entry.backend.controller.handle(next.message).catch((error: unknown) => {
+          log(`发送冷启动排队消息失败：${error instanceof Error ? error.message : String(error)}`);
+          if (next.message.payload.text.trim()) {
+            post({
+              type: 'restoreDraft',
+              payload: {
+                text: next.message.payload.text,
+                ...(next.tabKey ? { tabKey: next.tabKey } : {}),
+              },
+            });
+          }
+        });
+      }
+    } finally {
+      entry.flushingColdSends = false;
+    }
+  };
 
   const managedBackends = new Map<string, ManagedBackend>();
   /** 独立 worktree / 作用域并行控制器池：按 `${backendId}::${normalizedWorktreePath}` 或渠道后缀索引，让同底层的多个 worktree/渠道真正并行执行。 */
@@ -442,8 +676,13 @@ export function createHarnessHostRuntime(
   const splitTabKeys = new Set<string>();
   const worktreePoolKey = (backendId: string, cwd: string): string =>
     `${backendId}::${normalizeProjectPath(cwd) || cwd}`;
-  const scopedChannelPoolKey = (backendId: string, cwd: string, channelSig: string): string =>
-    `${worktreePoolKey(backendId, cwd)}::ch::${channelSig}`;
+  const scopedChannelPoolKey = (backendId: string, cwd: string, channelSig: string): string => {
+    const profile = profiles().find((p) => p.id === backendId);
+    if (profile && supportsCrossWorkspaceSingleProcess(profile.kind)) {
+      return `${backendId}::ch::${channelSig}`;
+    }
+    return `${worktreePoolKey(backendId, cwd)}::ch::${channelSig}`;
+  };
   const allLiveManagedBackends = (): ManagedBackend[] => [
     ...managedBackends.values(),
     ...worktreeBackends.values(),
@@ -623,6 +862,7 @@ export function createHarnessHostRuntime(
   };
 
   const isBackendRunningTurn = (entry: ManagedBackend): boolean => {
+    if (entry.pendingColdSends && entry.pendingColdSends.length > 0) return true;
     const controller = entry.backend.controller;
     if (controller.hasRunningSession) return controller.hasRunningSession();
     const snap = controller.peekSnapshot?.();
@@ -960,7 +1200,12 @@ export function createHarnessHostRuntime(
     const liveTitle = activeBackendTab.title && activeBackendTab.title !== t('session.new') ? activeBackendTab.title : undefined;
     const activeProject = active?.workspacePath ?? workspacePath;
     if (!cur.sessionId && reportedSessionId) {
-      sessionChannels.commitDraftToSession(backendId, reportedSessionId, cur.key, channelFor(backendId));
+      sessionChannels.commitDraftToSession(
+        backendId,
+        reportedSessionId,
+        cur.key,
+        sourceEntry?.pinnedChannel ?? active?.pinnedChannel ?? channelFor(backendId),
+      );
       unifiedTabs.bindCurrentSession(backendId, reportedSessionId, liveTitle, activeProject);
       orchestratorRef?.rebindParentKey(`tab:${cur.key}`, `${backendId}:${reportedSessionId}`, reportedSessionId);
       orchestratorRef?.rebindParentKey(`draft:${backendId}`, `${backendId}:${reportedSessionId}`, reportedSessionId);
@@ -1290,44 +1535,48 @@ export function createHarnessHostRuntime(
     pushAccounts();
   };
 
-  const idleSnapshot = (): HostSnapshot => ({
-    hostKind: platform.hostKind,
-    runtime: backendEnvModule.isBusy(targetBackendId) ? { kind: 'starting' } : { kind: 'idle' },
-    connection: 'idle',
-    sessions: [],
-    tabs: buildUnifiedTabsState(),
-    session: {
-      title: t('session.new'),
-      running: false,
-      hasOlder: false,
-      loadingOlder: false,
-      sync: 'idle',
-      channel: effectiveChannelFor(targetBackendId),
-    },
-    items: [],
-    models: { options: [] },
-    interactions: [],
-    permissions: { options: [] },
-    workspace: { dirtyFiles: platform.workbench.dirtyFiles().length },
-    context: {
-      includeActiveByDefault: platform.settings.get<boolean>('context.includeActiveEditor', true),
-      pinned: [],
-    },
-    commands: [],
-    locale: getLocale(),
-    appearance: readAppearance(),
-    preferences: readPreferences(),
-    backends: backendsState(),
-    providers: providersState(),
-    accounts: accountsState(),
-    projects: projectsState(),
-    extensions: extensionsState(),
-    ...(hub ? { workbench: hub.state() } : {}),
-    ...(currentRemoteState() ? { remote: currentRemoteState() } : {}),
-    terminal: terminalManager.getState(),
-    browser: terminalBrowserModule.browserManager.getState(),
-    subSessions: orchestratorRef?.getState() ?? { items: [] },
-  });
+  const idleSnapshot = (): HostSnapshot =>
+    applyWarmCatalogAndColdOverlay(
+      {
+        hostKind: platform.hostKind,
+        runtime: backendEnvModule.isBusy(targetBackendId) ? { kind: 'starting' } : { kind: 'idle' },
+        connection: 'idle',
+        sessions: [],
+        tabs: buildUnifiedTabsState(),
+        session: {
+          title: t('session.new'),
+          running: false,
+          hasOlder: false,
+          loadingOlder: false,
+          sync: 'idle',
+          channel: effectiveChannelFor(targetBackendId),
+        },
+        items: [],
+        models: { options: [] },
+        interactions: [],
+        permissions: { options: [] },
+        workspace: { dirtyFiles: platform.workbench.dirtyFiles().length },
+        context: {
+          includeActiveByDefault: platform.settings.get<boolean>('context.includeActiveEditor', true),
+          pinned: [],
+        },
+        commands: [],
+        locale: getLocale(),
+        appearance: readAppearance(),
+        preferences: readPreferences(),
+        backends: backendsState(),
+        providers: providersState(),
+        accounts: accountsState(),
+        projects: projectsState(),
+        extensions: extensionsState(),
+        ...(hub ? { workbench: hub.state() } : {}),
+        ...(currentRemoteState() ? { remote: currentRemoteState() } : {}),
+        terminal: terminalManager.getState(),
+        browser: terminalBrowserModule.browserManager.getState(),
+        subSessions: orchestratorRef?.getState() ?? { items: [] },
+      },
+      targetBackendId,
+    );
 
   const selectFolderCommand = async (): Promise<void> => {
     const list = folders();
@@ -1348,7 +1597,28 @@ export function createHarnessHostRuntime(
   };
 
   const postForBackend = (backendId: string, message: HostToWebview, sourceEntry?: ManagedBackend): void => {
+    const resolvedEntry = sourceEntry ?? (active?.backend.profile.id === backendId ? active : managedBackends.get(backendId));
     const isSourceActive = sourceEntry !== undefined ? active === sourceEntry : active?.backend.profile.id === backendId;
+    if (message.type === 'snapshot') {
+      rememberWarmCatalog(backendId, { models: message.payload.models, permissions: message.payload.permissions });
+      if (resolvedEntry && message.payload.connection === 'connected') {
+        void flushColdSendsForEntry(resolvedEntry);
+      } else if (resolvedEntry && isBlockingRuntimeStatus(message.payload.runtime)) {
+        abortColdSends(resolvedEntry);
+      }
+    } else if (message.type === 'models') {
+      rememberWarmCatalog(backendId, { models: message.payload });
+    } else if (message.type === 'permissions') {
+      rememberWarmCatalog(backendId, { permissions: message.payload });
+    } else if (message.type === 'connection') {
+      if (resolvedEntry && message.payload === 'connected') {
+        void flushColdSendsForEntry(resolvedEntry);
+      }
+    } else if (message.type === 'runtimeStatus') {
+      if (resolvedEntry && isBlockingRuntimeStatus(message.payload)) {
+        abortColdSends(resolvedEntry);
+      }
+    }
     if (message.type === 'tabs') {
       syncUnifiedTabsFromBackendTabs(backendId, message.payload, sourceEntry);
       pushUnifiedTabs();
@@ -1356,7 +1626,7 @@ export function createHarnessHostRuntime(
     }
     if (message.type === 'snapshot') {
       if (isSourceActive) {
-        const patched = withUnifiedTabs(message.payload);
+        const patched = applyWarmCatalogAndColdOverlay(withUnifiedTabs(message.payload), backendId, resolvedEntry);
         lastPostedTabsJson = JSON.stringify(patched.tabs);
         post({ type: 'snapshot', payload: patched });
         const sid = patched.session.id;
@@ -1382,12 +1652,21 @@ export function createHarnessHostRuntime(
           backendId,
           sid ? { sessionId: sid } : curTab?.backendId === backendId ? { tabKey: curTab.key } : undefined,
         );
+        const pendingForView = (resolvedEntry?.pendingColdSends ?? []).filter((s) =>
+          s.tabKey && curTab?.key ? s.tabKey === curTab.key : s.sessionKey === (sid ?? ''),
+        );
         post({
           type: 'session',
           backendId,
           ...(message.sessionKey !== undefined ? { sessionKey: message.sessionKey } : sid ? { sessionKey: sid } : {}),
           payload: {
             ...message.payload,
+            ...(pendingForView.length > 0
+              ? {
+                  running: true,
+                  runningSince: message.payload.runningSince ?? pendingForView[0]!.createdAt,
+                }
+              : {}),
             channel: sessionChannel,
             ...(ckpts && ckpts.length > 0 ? { checkpoints: ckpts } : {}),
             ...(curTab?.worktreePath ? { worktreePath: curTab.worktreePath } : {}),
@@ -1418,10 +1697,48 @@ export function createHarnessHostRuntime(
       return;
     }
     if (isSourceActive || message.type === 'toast') {
-      if (
-        message.type === 'models' ||
+      if (message.type === 'items' && resolvedEntry?.pendingColdSends?.length) {
+        const curTab = unifiedTabs.current;
+        const matchingSends = resolvedEntry.pendingColdSends.filter((s) =>
+          s.tabKey && curTab?.key ? s.tabKey === curTab.key : s.sessionKey === message.payload.sessionKey,
+        );
+        if (matchingSends.length > 0) {
+          const extra = coldSendItemsFor(matchingSends);
+          const extraIds = extra.map((item) => item.id);
+          post({
+            type: 'items',
+            payload: {
+              ...message.payload,
+              upsert: [...message.payload.upsert, ...extra],
+              order: [...message.payload.order.filter((id) => !extraIds.includes(id)), ...extraIds],
+            },
+          });
+          emitSplitUpdatesForBackend(backendId, sourceEntry);
+          return;
+        }
+      }
+      if (message.type === 'models') {
+        const cached = warmCatalogCache.get(backendId)?.models;
+        const payload =
+          message.payload.options.length === 0 && !message.payload.needsApiKey && cached && cached.options.length > 0
+            ? {
+                ...cached,
+                ...(resolvedEntry?.pendingModelSelection ? { current: resolvedEntry.pendingModelSelection } : {}),
+              }
+            : message.payload;
+        post({ ...message, payload, backendId });
+      } else if (message.type === 'permissions') {
+        const cached = warmCatalogCache.get(backendId)?.permissions;
+        const payload =
+          message.payload.options.length === 0 && cached && cached.options.length > 0
+            ? {
+                ...cached,
+                ...(resolvedEntry?.pendingPermissionSelection ? { current: resolvedEntry.pendingPermissionSelection.preset } : {}),
+              }
+            : message.payload;
+        post({ ...message, payload, backendId });
+      } else if (
         message.type === 'interactions' ||
-        message.type === 'permissions' ||
         message.type === 'workspace' ||
         message.type === 'context'
       ) {
@@ -1579,7 +1896,25 @@ export function createHarnessHostRuntime(
               void enqueueBackendTransition(async () => {
                 if (active !== entry) return;
                 targetBackendId = id;
-                await activateBackend(id, false);
+                const curNow = unifiedTabs.current;
+                const desiredCh = resolveSessionEffectiveChannel(
+                  id,
+                  curNow?.backendId === id
+                    ? (curNow.sessionId ? { sessionId: curNow.sessionId } : { tabKey: curNow.key })
+                    : undefined,
+                );
+                const opts =
+                  curNow?.backendId === id
+                    ? {
+                        ...(curNow.sessionId ? { targetSessionId: curNow.sessionId } : { openBlank: true }),
+                        ...(curNow.worktreePath || curNow.projectPath
+                          ? { workspacePath: curNow.worktreePath ?? curNow.projectPath }
+                          : {}),
+                      }
+                    : undefined;
+                if (!(await reloadSingleProcessBackendForChannel(id, desiredCh, opts))) {
+                  await activateBackend(id, false, opts);
+                }
                 pushBackends();
               });
             } else {
@@ -1816,6 +2151,17 @@ export function createHarnessHostRuntime(
       }
       active = entry;
       targetBackendId = entry.backend.profile.id;
+      if (preActiveColdSends.length > 0) {
+        entry.pendingColdSends = [...(entry.pendingColdSends ?? []), ...preActiveColdSends.splice(0)];
+      }
+      if (preActiveModelSelection) {
+        entry.pendingModelSelection = preActiveModelSelection;
+        preActiveModelSelection = undefined;
+      }
+      if (preActivePermissionSelection) {
+        entry.pendingPermissionSelection = preActivePermissionSelection;
+        preActivePermissionSelection = undefined;
+      }
       if (desiredBlank) {
         await entry.backend.controller.handle({ type: 'newSession', payload: {} });
       } else if (desiredSessionId) {
@@ -1825,13 +2171,23 @@ export function createHarnessHostRuntime(
         });
       }
       updateStatusBar();
-      if (isAnyClientVisible()) {
+      // 工作区受信任时在宿主激活阶段后台静默预热默认底层，无需等到 Webview 打开才开始启动
+      if (isAnyClientVisible() || platform.isWorkspaceTrusted() || (entry.pendingColdSends && entry.pendingColdSends.length > 0)) {
         startIfNeeded();
-        const snap = withUnifiedTabs(entry.backend.controller.snapshot());
+      }
+      if (isAnyClientVisible()) {
+        const snap = applyWarmCatalogAndColdOverlay(
+          withUnifiedTabs(entry.backend.controller.snapshot()),
+          entry.backend.profile.id,
+          entry,
+        );
         lastPostedTabsJson = JSON.stringify(snap.tabs);
         post({ type: 'snapshot', payload: snap });
       } else {
         pushBackends();
+      }
+      if (isEntryConnected(entry)) {
+        void flushColdSendsForEntry(entry);
       }
     });
 
@@ -1909,11 +2265,18 @@ export function createHarnessHostRuntime(
     updateStatusBar();
     if (isAnyClientVisible()) {
       startIfNeeded();
-      const snap = withUnifiedTabs(pooled.backend.controller.snapshot());
+      const snap = applyWarmCatalogAndColdOverlay(
+        withUnifiedTabs(pooled.backend.controller.snapshot()),
+        pooled.backend.profile.id,
+        pooled,
+      );
       lastPostedTabsJson = JSON.stringify(snap.tabs);
       post({ type: 'snapshot', payload: snap });
     } else if (switchedController) {
       pushBackends();
+    }
+    if (isEntryConnected(pooled)) {
+      void flushColdSendsForEntry(pooled);
     }
   };
 
@@ -1932,16 +2295,17 @@ export function createHarnessHostRuntime(
       return true;
     }
     const existing = managedBackends.get(backendId);
-    if (!existing) return false;
-    if (existing.boundProviderSignature === nextSig) {
+    if (existing && existing.boundProviderSignature === nextSig) {
       if (active !== existing) {
         await activateBackend(backendId, false, options);
         return true;
       }
       return false;
     }
-    // 单进程 ACP/RPC 底层（含 L1 目录隔离的 Antigravity）按账号/渠道保活并行池，不打断也不重启原渠道热进程
-    const profile = profiles().find((p) => p.id === backendId) ?? existing.backend.profile;
+    // 单进程 ACP/RPC 底层（含 L1 目录隔离 + Rust mount-ns 的 Antigravity）按账号/渠道保活并行池：
+    // 即使主 entry 已被提升/移入池中，也能直接为新账号起独立热进程，不打断也不串用原渠道热进程。
+    const profile = profiles().find((p) => p.id === backendId) ?? existing?.backend.profile;
+    if (!profile) return false;
     await evictExcessIdlePooledBackends(poolKey);
     const pooled = createPooledEntry(poolKey, profile, effectiveCwd, targetChannel);
     pooled.backend.start();
@@ -1951,10 +2315,15 @@ export function createHarnessHostRuntime(
 
   const pushBlankSessionView = (entry: ManagedBackend): void => {
     if (!isAnyClientVisible()) return;
-    const snap = withUnifiedTabs(entry.backend.controller.peekSnapshot?.() ?? entry.backend.controller.snapshot());
     const bid = entry.backend.profile.id;
+    const snap = applyWarmCatalogAndColdOverlay(
+      withUnifiedTabs(entry.backend.controller.peekSnapshot?.() ?? entry.backend.controller.snapshot()),
+      bid,
+      entry,
+    );
     post({ type: 'session', backendId: bid, sessionKey: '', payload: snap.session });
     post({ type: 'models', backendId: bid, sessionKey: '', payload: snap.models });
+    post({ type: 'permissions', backendId: bid, sessionKey: '', payload: snap.permissions });
   };
 
   const openNewTabInActive = (): Promise<void> =>
@@ -2056,11 +2425,19 @@ export function createHarnessHostRuntime(
         });
       }
       updateStatusBar();
-      if (switchedController && isAnyClientVisible()) {
+      if (isAnyClientVisible()) {
         startIfNeeded();
-        const snap = withUnifiedTabs(active.backend.controller.snapshot());
-        lastPostedTabsJson = JSON.stringify(snap.tabs);
-        post({ type: 'snapshot', payload: snap });
+        if (switchedController) {
+          const snap = applyWarmCatalogAndColdOverlay(
+            withUnifiedTabs(active.backend.controller.snapshot()),
+            active.backend.profile.id,
+            active,
+          );
+          lastPostedTabsJson = JSON.stringify(snap.tabs);
+          post({ type: 'snapshot', payload: snap });
+        } else if (!tab.sessionId && !curSid) {
+          pushBlankSessionView(active);
+        }
       }
       if (tab.sessionId) void refreshSessionCheckpoints(targetWorkspace ?? workspacePath, tab.backendId, tab.sessionId);
       pushUnifiedTabs(true);
@@ -3003,8 +3380,16 @@ export function createHarnessHostRuntime(
     },
     pinManagedEntryChannel: (backendId, channel) => {
       const entry = managedBackends.get(backendId);
-      if (entry && !entry.pinnedChannel) {
-        entry.pinnedChannel = channel;
+      if (!entry) return;
+      const pinned = entry.pinnedChannel ?? channel;
+      const sig = channelSignatureFor(backendId, pinned);
+      entry.pinnedChannel = pinned;
+      entry.boundProviderSignature = sig;
+      const promoKey = scopedChannelPoolKey(backendId, entry.workspacePath, sig);
+      if (!worktreeBackends.has(promoKey)) {
+        managedBackends.delete(backendId);
+        entry.poolKey = promoKey;
+        worktreeBackends.set(promoKey, entry);
       }
     },
     switchSessionToChannel: async (backendId, targetChannel, opts) => {
@@ -3015,6 +3400,19 @@ export function createHarnessHostRuntime(
           if (!existing || active?.backend.profile.id !== backendId) {
             await activateBackend(backendId, false, opts);
           } else {
+            // 同一热进程复用到当前会话/草稿标签时仍需推送最新 session.channel，避免前端滞留在旧账号视图
+            if (isAnyClientVisible()) {
+              const snap = withUnifiedTabs(
+                active.backend.controller.peekSnapshot?.() ?? active.backend.controller.snapshot(),
+              );
+              const bid = active.backend.profile.id;
+              post({
+                type: 'session',
+                backendId: bid,
+                sessionKey: snap.session.id ?? '',
+                payload: snap.session,
+              });
+            }
             pushUnifiedTabs(true);
           }
         }
@@ -3304,6 +3702,124 @@ export function createHarnessHostRuntime(
         }
       });
       return;
+    }
+    if (message.type === 'sendMessage') {
+      const currentEntry = active;
+      if (!currentEntry) {
+        const queued: QueuedColdSend = {
+          id: `cold-send-${++coldSendSeq}`,
+          message,
+          createdAt: Date.now(),
+          sessionKey: '',
+          ...(unifiedTabs.current?.key ? { tabKey: unifiedTabs.current.key } : {}),
+        };
+        preActiveColdSends.push(queued);
+        if (isAnyClientVisible()) {
+          post({ type: 'snapshot', payload: idleSnapshot() });
+        }
+        return;
+      }
+      const status = currentEntry.backend.currentStatus();
+      if (isBlockingRuntimeStatus(status)) {
+        if (message.payload.text.trim()) {
+          const curTabKey = unifiedTabs.current?.key;
+          post({
+            type: 'restoreDraft',
+            payload: { text: message.payload.text, ...(curTabKey ? { tabKey: curTabKey } : {}) },
+          });
+        }
+        void currentEntry.backend.controller.handle(message);
+        return;
+      }
+      if (!isEntryConnected(currentEntry)) {
+        startIfNeeded();
+        const curSnap = currentEntry.backend.controller.peekSnapshot?.();
+        const queued: QueuedColdSend = {
+          id: `cold-send-${++coldSendSeq}`,
+          message,
+          createdAt: Date.now(),
+          sessionKey: curSnap?.session.id ?? '',
+          ...(unifiedTabs.current?.key ? { tabKey: unifiedTabs.current.key } : {}),
+        };
+        currentEntry.pendingColdSends = [...(currentEntry.pendingColdSends ?? []), queued];
+        if (isAnyClientVisible()) {
+          const snap = applyWarmCatalogAndColdOverlay(
+            withUnifiedTabs(currentEntry.backend.controller.snapshot()),
+            currentEntry.backend.profile.id,
+            currentEntry,
+          );
+          lastPostedTabsJson = JSON.stringify(snap.tabs);
+          post({ type: 'snapshot', payload: snap });
+        }
+        return;
+      }
+      void currentEntry.backend.controller.handle(message);
+      return;
+    }
+    if (message.type === 'selectModel') {
+      const currentEntry = active;
+      if (!currentEntry) {
+        preActiveModelSelection = message.payload;
+        if (isAnyClientVisible()) {
+          const cached = warmCatalogCache.get(targetBackendId)?.models;
+          if (cached && cached.options.length > 0) {
+            post({ type: 'models', backendId: targetBackendId, payload: { ...cached, current: message.payload } });
+          }
+        }
+        return;
+      }
+      if (!isEntryConnected(currentEntry)) {
+        currentEntry.pendingModelSelection = message.payload;
+        const cached = warmCatalogCache.get(currentEntry.backend.profile.id)?.models;
+        if (cached && cached.options.length > 0) {
+          post({
+            type: 'models',
+            backendId: currentEntry.backend.profile.id,
+            payload: { ...cached, current: message.payload },
+          });
+        }
+        return;
+      }
+      void currentEntry.backend.controller.handle(message);
+      return;
+    }
+    if (message.type === 'selectPermission') {
+      const currentEntry = active;
+      if (!currentEntry) {
+        preActivePermissionSelection = message.payload;
+        if (isAnyClientVisible()) {
+          const cached = warmCatalogCache.get(targetBackendId)?.permissions;
+          if (cached && cached.options.length > 0) {
+            post({
+              type: 'permissions',
+              backendId: targetBackendId,
+              payload: { ...cached, current: message.payload.preset },
+            });
+          }
+        }
+        return;
+      }
+      if (!isEntryConnected(currentEntry)) {
+        currentEntry.pendingPermissionSelection = message.payload;
+        const cached = warmCatalogCache.get(currentEntry.backend.profile.id)?.permissions;
+        if (cached && cached.options.length > 0) {
+          post({
+            type: 'permissions',
+            backendId: currentEntry.backend.profile.id,
+            payload: { ...cached, current: message.payload.preset },
+          });
+        }
+        return;
+      }
+      void currentEntry.backend.controller.handle(message);
+      return;
+    }
+    if (message.type === 'interrupt') {
+      const currentEntry = active;
+      if (currentEntry && !isEntryConnected(currentEntry) && currentEntry.pendingColdSends?.length) {
+        abortColdSends(currentEntry);
+        return;
+      }
     }
     if (
       (message.type === 'respondApproval' ||

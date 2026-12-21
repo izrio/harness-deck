@@ -1,7 +1,7 @@
 /**
  * 运行状态（Beautiful UI Loading State Orbit 模式 + 等宽计时器）。
  */
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { Item } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import {
@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { Textarea } from '@/components/ui/textarea';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { requestPrefill, useView } from '../store.ts';
@@ -180,7 +181,22 @@ export const TurnDone = memo(function TurnDone({
     return other?.id ?? backends.active;
   });
   const [handoffNote, setHandoffNote] = useState('');
+  const handoffNoteId = useId();
   const hasActions = copyText !== undefined;
+  const submitHandoff = (mode: 'prefill' | 'send') => {
+    if (turnSeq === undefined || !handoffTarget) return;
+    postToHost({
+      type: 'forkSessionAtTurn',
+      payload: {
+        turnSeq,
+        targetBackendId: handoffTarget,
+        mode,
+        ...(handoffNote.trim() ? { note: handoffNote.trim() } : {}),
+      },
+    });
+    setHandoffOpen(false);
+    setHandoffNote('');
+  };
   return (
     <div className={cn('turn-done flex flex-wrap items-center gap-2 text-body-sm leading-4 text-ink-3', hasActions ? '-mt-2' : '-mt-1')} data-testid="turn-done">
       {hasActions ? <AssistantActions text={copyText} inline /> : null}
@@ -256,81 +272,112 @@ export const TurnDone = memo(function TurnDone({
                   <span>{t('turn.handoff')}</span>
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-80 space-y-2.5 p-3">
-                <div className="space-y-1">
-                  <div className="text-caption font-semibold text-ink">{t('turn.handoffDialogTitle')}</div>
-                  <p className="text-micro text-ink-3">{t('turn.handoffDialogDesc', turnSeq)}</p>
+              <PopoverContent
+                align="start"
+                sideOffset={6}
+                collisionPadding={12}
+                data-testid="turn-handoff-popover"
+                className="w-[340px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-0 shadow-overlay"
+              >
+                <div className="border-b border-line/60 px-4 pt-3.5 pb-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-body font-semibold leading-5 text-ink">{t('turn.handoffDialogTitle')}</div>
+                    <span className="shrink-0 rounded-full bg-field px-2 py-0.5 text-micro font-medium leading-4 text-ink-2 tabular-nums">
+                      {t('run.turn', turnSeq)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-caption leading-[18px] text-ink-3">{t('turn.handoffDialogDesc', turnSeq)}</p>
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  {backends.items.map((b) => {
-                    const selected = b.id === handoffTarget;
-                    return (
-                      <Button
-                        key={b.id}
-                        type="button"
-                        size="xs"
-                        variant={selected ? 'secondary' : 'ghost'}
-                        data-testid={`turn-handoff-target-${b.id}`}
-                        className={cn(
-                          'gap-1.5 border',
-                          selected ? 'border-accent/60 bg-accent-tint/60 text-ink' : 'border-transparent text-ink-2',
-                        )}
-                        onClick={() => setHandoffTarget(b.id)}
+
+                <div className="flex flex-col gap-3.5 px-4 py-3.5">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-caption font-medium text-ink-2">{t('turn.handoffTargetLabel')}</span>
+                    <ScrollArea className="max-h-[188px]" viewportClassName="[&>div]:!min-w-0 [&>div]:w-full">
+                      <div
+                        role="radiogroup"
+                        aria-label={t('turn.handoffTargetLabel')}
+                        className="grid grid-cols-2 gap-1.5"
                       >
-                        <BackendLogo backend={b} size="sm" />
-                        <span>{b.name}</span>
-                      </Button>
-                    );
-                  })}
+                        {backends.items.map((b) => {
+                          const selected = b.id === handoffTarget;
+                          const isCurrent = b.id === backends.active;
+                          return (
+                            <button
+                              key={b.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              data-testid={`turn-handoff-target-${b.id}`}
+                              className={cn(
+                                'flex h-ctl-sm min-w-0 items-center gap-2 rounded-lg border px-2.5 text-left transition-colors duration-100 outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40',
+                                selected
+                                  ? 'border-accent bg-accent-tint/70 font-medium text-ink'
+                                  : 'border-line/60 bg-field/40 text-ink-2 hover:border-line hover:bg-hover hover:text-ink',
+                                isCurrent && !selected && 'opacity-75',
+                              )}
+                              onClick={() => setHandoffTarget(b.id)}
+                            >
+                              <BackendLogo backend={b} size="sm" />
+                              <span className="min-w-0 flex-1 truncate text-body-sm leading-4">{b.name}</span>
+                              {selected ? (
+                                <CheckIcon className="size-3.5 shrink-0 text-accent-ink" strokeWidth={2.2} />
+                              ) : isCurrent ? (
+                                <span className="shrink-0 text-micro leading-none text-ink-3">
+                                  {t('turn.handoffCurrentTag')}
+                                </span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </ScrollArea>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <label htmlFor={handoffNoteId} className="text-caption font-medium text-ink-2">
+                        {t('turn.handoffNoteLabel')}
+                      </label>
+                      <span className="text-micro text-ink-3">{t('turn.handoffOptional')}</span>
+                    </div>
+                    <Textarea
+                      id={handoffNoteId}
+                      rows={2}
+                      value={handoffNote}
+                      onChange={(e) => setHandoffNote(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          submitHandoff('send');
+                        }
+                      }}
+                      placeholder={t('turn.handoffNotePlaceholder')}
+                      aria-label={t('turn.handoffNoteLabel')}
+                      data-testid="turn-handoff-note"
+                      className="min-h-15 resize-none rounded-lg border-line/70 bg-field/40 px-2.5 py-2 text-body-sm leading-5 placeholder:text-ink-3/75 md:text-body-sm"
+                    />
+                  </div>
                 </div>
-                <Textarea
-                  rows={2}
-                  value={handoffNote}
-                  onChange={(e) => setHandoffNote(e.target.value)}
-                  placeholder={t('turn.handoffNotePlaceholder')}
-                  aria-label={t('turn.handoffNotePlaceholder')}
-                  data-testid="turn-handoff-note"
-                  className="resize-none text-body-sm"
-                />
-                <div className="flex items-center justify-end gap-1.5">
+
+                <div className="flex items-center justify-end gap-2 border-t border-line/60 bg-field/25 px-4 py-2.5">
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
+                    disabled={!handoffTarget}
                     data-testid="turn-handoff-prefill"
-                    onClick={() => {
-                      postToHost({
-                        type: 'forkSessionAtTurn',
-                        payload: {
-                          turnSeq,
-                          targetBackendId: handoffTarget,
-                          mode: 'prefill',
-                          ...(handoffNote.trim() ? { note: handoffNote.trim() } : {}),
-                        },
-                      });
-                      setHandoffOpen(false);
-                      setHandoffNote('');
-                    }}
+                    className="text-body-sm"
+                    onClick={() => submitHandoff('prefill')}
                   >
                     {t('turn.handoffPrefill')}
                   </Button>
                   <Button
                     type="button"
                     size="sm"
+                    disabled={!handoffTarget}
                     data-testid="turn-handoff-send"
-                    onClick={() => {
-                      postToHost({
-                        type: 'forkSessionAtTurn',
-                        payload: {
-                          turnSeq,
-                          targetBackendId: handoffTarget,
-                          mode: 'send',
-                          ...(handoffNote.trim() ? { note: handoffNote.trim() } : {}),
-                        },
-                      });
-                      setHandoffOpen(false);
-                      setHandoffNote('');
-                    }}
+                    className="text-body-sm"
+                    onClick={() => submitHandoff('send')}
                   >
                     <SendIcon className="size-3.5" />
                     <span>{t('turn.handoffSend')}</span>

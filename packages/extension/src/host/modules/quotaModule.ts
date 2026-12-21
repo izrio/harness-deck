@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type {
   AccountAutomationConfig,
   AccountConfig,
@@ -27,6 +29,9 @@ import {
 } from '../../accounts/AccountStore.ts';
 import type { BackendProfile } from '../../backend/types.ts';
 import { t } from '../../i18n.ts';
+import {
+  clearAntigravityQuotaCache,
+} from '../../quota/antigravity.ts';
 import {
   clearQuotaCacheFor,
   queryAntigravityQuota,
@@ -68,7 +73,7 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
   const { platform, post, log } = deps;
 
   return (message) => {
-    const { requestId, force } = message.payload;
+    const { requestId, force, backendId: requestedBackendId, accountId: requestedAccountId } = message.payload;
     void (async () => {
       if (!deps.isQuotaFetchEnabled()) {
         post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
@@ -77,14 +82,19 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
 
       const resolveTarget = () => {
         const activeProfile = deps.getActiveProfile();
-        const backendId = activeProfile?.id ?? deps.getTargetBackendId();
-        const profile = activeProfile ?? deps.getProfiles().find((p) => p.id === backendId);
+        const explicitBackendId = requestedBackendId?.trim();
+        const backendId = explicitBackendId || activeProfile?.id || deps.getTargetBackendId();
+        const profile =
+          (explicitBackendId ? deps.getProfiles().find((p) => p.id === explicitBackendId) : undefined) ??
+          (activeProfile?.id === backendId ? activeProfile : undefined) ??
+          deps.getProfiles().find((p) => p.id === backendId);
         const providerId = quotaProviderFor(profile);
         return { backendId, profile, providerId };
       };
 
       let { backendId, profile, providerId } = resolveTarget();
-      if (!providerId || (providerId !== 'antigravity' && deps.effectiveProviderFor(backendId))) {
+      const explicitAccId = requestedAccountId?.trim() || undefined;
+      if (!providerId || (providerId !== 'antigravity' && !explicitAccId && deps.effectiveProviderFor(backendId))) {
         post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
         return;
       }
@@ -96,18 +106,19 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
           return;
         }
         ({ backendId, profile, providerId } = resolveTarget());
-        if (!providerId || (providerId !== 'antigravity' && deps.effectiveProviderFor(backendId))) {
+        if (!providerId || (providerId !== 'antigravity' && !explicitAccId && deps.effectiveProviderFor(backendId))) {
           post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
           return;
         }
       }
 
-      if (force) {
+      if (force && providerId !== 'antigravity') {
         clearQuotaCacheFor(providerId);
       }
 
       try {
         const activeAccId =
+          explicitAccId ??
           deps.activeOfficialAccountIdForSession(backendId) ??
           activeOfficialAccountId(backendId, deps.readBackendChannels(), deps.readProviders(), deps.readAccounts()) ??
           systemAccountId(backendId);
@@ -125,6 +136,11 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
           const envNow = deps.processEnv();
           const quotaEnv = antigravityQuotaEnvForAccount(envNow, deps.storageRoot, backendId, activeAccId);
           antigravityQuotaEnv = quotaEnv;
+          if (force) {
+            // 仅清除当前账号对应的 `.gemini` 缓存条目，不清空其他账号的热缓存，也不递增全局代次作废并发中的查询
+            const targetGeminiDir = join(quotaEnv.HOME ?? quotaEnv.USERPROFILE ?? homedir(), '.gemini');
+            clearAntigravityQuotaCache(targetGeminiDir);
+          }
           const storedSlot = (await platform.secrets.get(accountSlotSecretKey(activeAccId)))?.trim();
           if (!isSystemAccountId(activeAccId)) {
             const hydrated = (
@@ -144,47 +160,34 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
             antigravityDiskMatchedSlot = Boolean(diskPrimary && storedSlot && antigravityTokensSameAccount(storedSlot, diskPrimary));
             canUseAntigravityCli = true;
           } else {
+            // L1 目录隔离后自定义账号拥有独立的 `<storageRoot>/accounts/antigravity/<id>/.gemini`，
+            // 不再覆写 `~/.gemini`；`system:antigravity` 启动 `agy acp` 时始终以 `~/.gemini` 为准，
+            // 与 `AccountInspector` / `AccountIsolation` 保持单一事实来源，避免同邮箱或终端重新登录后误报 cli-unavailable。
             const diskPrimary = (await readAntigravityPrimaryTokenRaw(quotaEnv))?.trim();
             const diskCandidate =
               diskPrimary && isAntigravityTokenUsable(diskPrimary)
                 ? diskPrimary
                 : ((await readAntigravityDiskTokenRaw(quotaEnv))?.trim() ?? diskPrimary);
-            let diskBelongsToCustomAccount = false;
-            if (diskCandidate) {
-              const otherAccounts = deps.readAccounts().filter((a) => a.backendId === backendId);
-              for (const other of otherAccounts) {
-                const otherSlot = (await platform.secrets.get(accountSlotSecretKey(other.id)))?.trim();
-                if (otherSlot && antigravityTokensSameAccount(otherSlot, diskCandidate)) {
-                  diskBelongsToCustomAccount = true;
-                  break;
-                }
-              }
-            }
             if (storedSlot) {
               if (
                 diskCandidate &&
-                !diskBelongsToCustomAccount &&
                 antigravityTokensSameAccount(storedSlot, diskCandidate) &&
                 isNotOlderAntigravityToken(diskCandidate, storedSlot)
               ) {
                 antigravityRawToken = diskCandidate;
                 antigravityDiskMatchedSlot = true;
-              } else if (
-                !isAntigravityTokenUsable(storedSlot) &&
-                diskCandidate &&
-                isAntigravityTokenUsable(diskCandidate) &&
-                !diskBelongsToCustomAccount
-              ) {
+              } else if (diskCandidate && isAntigravityTokenUsable(diskCandidate)) {
                 antigravityRawToken = diskCandidate;
                 antigravityDiskMatchedSlot = true;
                 staleSystemSlotReplaced = true;
               } else {
                 antigravityRawToken = storedSlot;
               }
-              canUseAntigravityCli = !diskBelongsToCustomAccount;
-            } else {
-              canUseAntigravityCli = !diskBelongsToCustomAccount;
+            } else if (diskCandidate) {
+              antigravityRawToken = diskCandidate;
+              antigravityDiskMatchedSlot = true;
             }
+            canUseAntigravityCli = true;
           }
         }
 

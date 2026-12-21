@@ -224,11 +224,12 @@ describe('订阅用量标识', () => {
       }),
     );
 
-    // 切换瞬间隐藏旧 0% 额度并发起新的 force fetchQuota
+    // 切换瞬间隐藏旧 0% 额度，并显式指定目标账号重新请求额度（复用宿主按账号隔离的热缓存，不强制清空其他账号缓存）
     expect(screen.queryByTestId('usage-badge')).toBeNull();
     const secondReq = vscode.posted.find((m) => m.type === 'fetchQuota');
     expect(secondReq).toBeTruthy();
-    expect(secondReq && secondReq.type === 'fetchQuota' ? secondReq.payload.force : undefined).toBe(true);
+    expect(secondReq && secondReq.type === 'fetchQuota' ? secondReq.payload.backendId : undefined).toBe('antigravity');
+    expect(secondReq && secondReq.type === 'fetchQuota' ? secondReq.payload.accountId : undefined).toBe('agy-2');
     const secondId = secondReq && secondReq.type === 'fetchQuota' ? secondReq.payload.requestId : -1;
     act(() =>
       store.applyHostMessage({
@@ -896,5 +897,275 @@ describe('订阅用量标识', () => {
     );
     expect(screen.queryByTestId('usage-badge')).toBeNull();
     expect(vscode.posted.filter((m) => m.type === 'fetchQuota')).toHaveLength(0);
+  });
+
+  it('在已缓存额度的两个 Antigravity 账号标签之间切换时，秒切目标账号剩余用量且不闪烁消失', () => {
+    const now = Date.now();
+    const quotaA: QuotaView = {
+      windows: [{ kind: 'session', label: 'gemini', usedPercent: 30, remainingPercent: 70 }],
+      queriedAt: now,
+    };
+    const quotaB: QuotaView = {
+      windows: [{ kind: 'session', label: 'gemini', usedPercent: 10, remainingPercent: 90 }],
+      queriedAt: now,
+    };
+
+    act(() =>
+      store.applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          connection: 'connected',
+          backends: { items: [{ id: 'antigravity', name: 'Antigravity', kind: 'acp' }], active: 'antigravity' },
+          session: {
+            title: 'Tab A',
+            running: false,
+            hasOlder: false,
+            loadingOlder: false,
+            sync: 'live',
+            channel: { mode: 'official', accountId: 'agy-a' },
+          },
+          accounts: {
+            items: [
+              { id: 'agy-a', backendId: 'antigravity', label: 'a@gmail.com', isSystemDefault: false, status: 'authenticated', quota: quotaA },
+              { id: 'agy-b', backendId: 'antigravity', label: 'b@gmail.com', isSystemDefault: false, status: 'authenticated', quota: quotaB },
+            ],
+            channels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
+          },
+        }),
+      }),
+    );
+
+    render(createElement(UsageBadge));
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('70%');
+
+    // 切到使用账号 B 的标签：立即展示 B 的 90%，不闪烁消失，也不必重复发 fetchQuota
+    vscode.reset();
+    act(() =>
+      store.applyHostMessage({
+        type: 'session',
+        payload: {
+          title: 'Tab B',
+          running: false,
+          hasOlder: false,
+          loadingOlder: false,
+          sync: 'live',
+          channel: { mode: 'official', accountId: 'agy-b' },
+        },
+      }),
+    );
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('90%');
+    expect(vscode.posted.filter((m) => m.type === 'fetchQuota')).toHaveLength(0);
+
+    // 再切回账号 A 的标签：立即恢复 A 的 70%
+    act(() =>
+      store.applyHostMessage({
+        type: 'session',
+        payload: {
+          title: 'Tab A',
+          running: false,
+          hasOlder: false,
+          loadingOlder: false,
+          sync: 'live',
+          channel: { mode: 'official', accountId: 'agy-a' },
+        },
+      }),
+    );
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('70%');
+  });
+
+  it('切到新账号标签后若宿主稍晚广播了早于切换时间戳但仍在缓存期内的该账号额度，立即展示不留空', () => {
+    const now = Date.now();
+    const quotaA: QuotaView = {
+      windows: [{ kind: 'session', label: 'gemini', usedPercent: 30, remainingPercent: 70 }],
+      queriedAt: now - 10_000,
+    };
+    const quotaB: QuotaView = {
+      windows: [{ kind: 'session', label: 'gemini', usedPercent: 15, remainingPercent: 85 }],
+      queriedAt: now - 5_000,
+    };
+
+    act(() =>
+      store.applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          connection: 'connected',
+          backends: { items: [{ id: 'antigravity', name: 'Antigravity', kind: 'acp' }], active: 'antigravity' },
+          session: {
+            title: 'Tab A',
+            running: false,
+            hasOlder: false,
+            loadingOlder: false,
+            sync: 'live',
+            channel: { mode: 'official', accountId: 'agy-a' },
+          },
+          accounts: {
+            items: [
+              { id: 'agy-a', backendId: 'antigravity', label: 'a@gmail.com', isSystemDefault: false, status: 'authenticated', quota: quotaA },
+              { id: 'agy-b', backendId: 'antigravity', label: 'b@gmail.com', isSystemDefault: false, status: 'authenticated' },
+            ],
+            channels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
+          },
+        }),
+      }),
+    );
+
+    render(createElement(UsageBadge));
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('70%');
+
+    // 先切到标签 B（此时 accounts 里尚未同步到 B 的额度）
+    vscode.reset();
+    act(() =>
+      store.applyHostMessage({
+        type: 'session',
+        payload: {
+          title: 'Tab B',
+          running: false,
+          hasOlder: false,
+          loadingOlder: false,
+          sync: 'live',
+          channel: { mode: 'official', accountId: 'agy-b' },
+        },
+      }),
+    );
+    expect(screen.queryByTestId('usage-badge')).toBeNull();
+
+    // 宿主稍后广播 accounts，带回 B 的新鲜缓存额度（queriedAt 略早于切换瞬间）
+    act(() =>
+      store.applyHostMessage({
+        type: 'accounts',
+        payload: {
+          items: [
+            { id: 'agy-a', backendId: 'antigravity', label: 'a@gmail.com', isSystemDefault: false, status: 'authenticated', quota: quotaA },
+            { id: 'agy-b', backendId: 'antigravity', label: 'b@gmail.com', isSystemDefault: false, status: 'authenticated', quota: quotaB },
+          ],
+          channels: { antigravity: { mode: 'official', accountId: 'agy-b' } },
+        },
+      }),
+    );
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('85%');
+  });
+
+  it('切到缓存已过 5 分钟的目标账号时先展示旧额度并后台静默刷新；刷新或悬浮偶发失败绝不隐藏徽标', async () => {
+    const staleAt = Date.now() - 400_000;
+    const staleQuotaB: QuotaView = {
+      windows: [{ kind: 'session', label: 'gemini', usedPercent: 18, remainingPercent: 82 }],
+      queriedAt: staleAt,
+    };
+
+    act(() =>
+      store.applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          connection: 'connected',
+          backends: { items: [{ id: 'antigravity', name: 'Antigravity', kind: 'acp' }], active: 'antigravity' },
+          session: {
+            title: 'Tab A',
+            running: false,
+            hasOlder: false,
+            loadingOlder: false,
+            sync: 'live',
+            channel: { mode: 'official', accountId: 'agy-a' },
+          },
+          accounts: {
+            items: [
+              { id: 'agy-a', backendId: 'antigravity', label: 'a@gmail.com', isSystemDefault: false, status: 'authenticated', quota: { windows: [{ kind: 'session', label: 'gemini', usedPercent: 30, remainingPercent: 70 }], queriedAt: Date.now() } },
+              { id: 'agy-b', backendId: 'antigravity', label: 'b@gmail.com', isSystemDefault: false, status: 'authenticated', quota: staleQuotaB },
+            ],
+            channels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
+          },
+        }),
+      }),
+    );
+
+    render(createElement(UsageBadge));
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('70%');
+
+    // 切到账号 B（缓存已超过 5 分钟）：立即展示 B 的 82% 不闪烁空白，同时后台发起静默刷新
+    vscode.reset();
+    act(() =>
+      store.applyHostMessage({
+        type: 'session',
+        payload: {
+          title: 'Tab B',
+          running: false,
+          hasOlder: false,
+          loadingOlder: false,
+          sync: 'live',
+          channel: { mode: 'official', accountId: 'agy-b' },
+        },
+      }),
+    );
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('82%');
+    const bgReq = vscode.posted.find((m) => m.type === 'fetchQuota');
+    expect(bgReq).toBeTruthy();
+    const bgId = bgReq && bgReq.type === 'fetchQuota' ? bgReq.payload.requestId : -1;
+
+    // 后台刷新遇临时失败时，仍保留 B 的 82% 而不闪烁消失
+    act(() => store.applyHostMessage({ type: 'quotaFetched', payload: { requestId: bgId, error: 'unavailable' } }));
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('82%');
+
+    // 悬浮触发的过期刷新若也遇临时失败，同样保留 82% 而不从鼠标下消失
+    vscode.reset();
+    fireEvent.pointerEnter(screen.getByTestId('usage-badge'));
+    const hoverReq = vscode.posted.find((m) => m.type === 'fetchQuota');
+    expect(hoverReq).toBeTruthy();
+    const hoverId = hoverReq && hoverReq.type === 'fetchQuota' ? hoverReq.payload.requestId : -1;
+    act(() => store.applyHostMessage({ type: 'quotaFetched', payload: { requestId: hoverId, error: 'unavailable' } }));
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('82%');
+  });
+
+  it('冷启动尚未 connected 时首次查额度遇临时失败，仍按退避自动重试并在成功后展示', async () => {
+    vi.useFakeTimers();
+    act(() =>
+      store.applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          connection: 'connecting',
+          backends: { items: [{ id: 'antigravity', name: 'Antigravity', kind: 'acp' }], active: 'antigravity' },
+          accounts: {
+            items: [
+              { id: 'system:antigravity', backendId: 'antigravity', label: '本机默认账号', isSystemDefault: true, status: 'authenticated' },
+            ],
+            channels: { antigravity: { mode: 'official', accountId: 'system:antigravity' } },
+          },
+        }),
+      }),
+    );
+
+    render(createElement(UsageBadge));
+    const req1 = vscode.posted.find((m) => m.type === 'fetchQuota');
+    const id1 = req1 && req1.type === 'fetchQuota' ? req1.payload.requestId : -1;
+
+    // 连接尚未就绪时首次失败：应安排 3s 后第一次自动重试
+    vscode.reset();
+    act(() => store.applyHostMessage({ type: 'quotaFetched', payload: { requestId: id1, error: 'unavailable' } }));
+    expect(screen.queryByTestId('usage-badge')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100);
+    });
+    const req2 = vscode.posted.find((m) => m.type === 'fetchQuota');
+    expect(req2).toBeTruthy();
+    const id2 = req2 && req2.type === 'fetchQuota' ? req2.payload.requestId : -1;
+
+    // 第一次重试再失败：10s 后第二次自动重试并成功展示
+    vscode.reset();
+    act(() => store.applyHostMessage({ type: 'quotaFetched', payload: { requestId: id2, error: 'unavailable' } }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_100);
+    });
+    const req3 = vscode.posted.find((m) => m.type === 'fetchQuota');
+    expect(req3).toBeTruthy();
+    const id3 = req3 && req3.type === 'fetchQuota' ? req3.payload.requestId : -1;
+    act(() =>
+      store.applyHostMessage({
+        type: 'quotaFetched',
+        payload: {
+          requestId: id3,
+          quota: { windows: [{ kind: 'session', label: 'gemini', usedPercent: 12, remainingPercent: 88 }], queriedAt: Date.now() },
+        },
+      }),
+    );
+    expect(screen.getByTestId('usage-badge').getAttribute('aria-label')).toContain('88%');
   });
 });

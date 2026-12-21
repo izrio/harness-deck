@@ -839,14 +839,18 @@ export async function prepareAccountLaunchPatch(params: {
 
   // 7. Antigravity: L1 原生目录隔离（--gemini-dir / --app-data-dir），绝不覆盖 HOME 也不改写系统全局凭据槽位
   if (normalizedBackend === 'antigravity') {
+    const userGeminiDir = join(userHome, '.gemini');
     if (isSystem) {
-      return { env: nextEnv };
+      // 显式传入绝对路径 `--gemini-dir`，避免 agy 1.6+ 解析默认相对值 `.gemini` 时报错并落盘不稳
+      return {
+        env: nextEnv,
+        extraArgs: ['--gemini-dir', userGeminiDir, '--app-data-dir', 'antigravity-cli'],
+      };
     }
     const { geminiDir, appDataDir } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
     await Promise.all([ensureDirPrivate(geminiDir), ensureDirPrivate(appDataDir)]);
     await ensureAntigravityIsolatedTokenHydrated({ storageRoot, backendId, accountId, secrets });
 
-    const userGeminiDir = join(userHome, '.gemini');
     await Promise.all([
       ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'settings.json'), join(appDataDir, 'settings.json'), false),
       ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'skills'), join(appDataDir, 'skills'), true),
@@ -1066,15 +1070,63 @@ export function buildAccountIsolationSpec(
   }
 
   // Linux/WSL2 下通过私有 mount namespace 为 Antigravity 独立账号并发挂载专属 OAuth token，
-  // 即使 CLI 内部回落读取 `~/.gemini/antigravity-cli/antigravity-oauth-token` 也不会踩踏宿主机或其他会话。
-  if (platform === 'linux' && normalizedBackend === 'antigravity' && !isSystem) {
-    const { tokenPath } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
-    const hostTokenPath = antigravityPrimaryTokenPath(baseEnv);
-    bindMounts.push({
-      source: tokenPath,
-      target: hostTokenPath,
-      readOnly: false,
-    });
+  // 即使 CLI 内部回落读取 `~/.gemini/antigravity-cli/antigravity-oauth-token` 或
+  // `~/.gemini/jetski-standalone-oauth-token` 也不会踩踏宿主机或其他会话。
+  const writablePaths: string[] = [];
+  if (normalizedBackend === 'antigravity') {
+    const hostGeminiDir = join(resolveUserHome(baseEnv), '.gemini');
+    if (isSystem) {
+      writablePaths.push(hostGeminiDir);
+    } else {
+      const { accountHome, tokenPath } = antigravityAccountIsolationPaths(storageRoot, backendId, accountId);
+      writablePaths.push(accountHome, hostGeminiDir);
+      if (platform === 'linux') {
+        const hostTokenPath = antigravityPrimaryTokenPath(baseEnv);
+        const hostFallbackTokenPath = antigravityFallbackTokenPath(baseEnv);
+        bindMounts.push({
+          source: tokenPath,
+          target: hostTokenPath,
+          readOnly: false,
+        });
+        // 屏蔽宿主机 IDE 备用 token，避免独立账号回落串读到系统账号凭据
+        denyReadPaths.push(hostFallbackTokenPath);
+      }
+    }
+  } else if (normalizedBackend === 'claude') {
+    if (isSystem) {
+      writablePaths.push(
+        baseEnv?.CLAUDE_CONFIG_DIR?.trim()
+          ? resolve(baseEnv.CLAUDE_CONFIG_DIR.trim())
+          : join(resolveUserHome(baseEnv), '.claude'),
+      );
+    }
+  } else if (normalizedBackend === 'codex') {
+    if (isSystem) {
+      writablePaths.push(
+        baseEnv?.CODEX_HOME?.trim()
+          ? resolve(baseEnv.CODEX_HOME.trim())
+          : join(resolveUserHome(baseEnv), '.codex'),
+      );
+    }
+  } else if (normalizedBackend === 'codebuddy') {
+    if (isSystem) {
+      writablePaths.push(
+        baseEnv?.CODEBUDDY_CONFIG_DIR?.trim()
+          ? resolve(baseEnv.CODEBUDDY_CONFIG_DIR.trim())
+          : join(resolveUserHome(baseEnv), '.codebuddy'),
+      );
+    }
+    writablePaths.push(codebuddyAuthDir(baseEnv, platform));
+  } else if (normalizedBackend === 'pi' || normalizedBackend === 'oh-my-pi') {
+    if (isSystem) {
+      writablePaths.push(
+        baseEnv?.PI_CODING_AGENT_DIR?.trim()
+          ? resolve(baseEnv.PI_CODING_AGENT_DIR.trim())
+          : join(resolveUserHome(baseEnv), '.pi'),
+      );
+    }
+  } else if (normalizedBackend === 'zcode') {
+    writablePaths.push(join(resolveUserHome(baseEnv), '.zcode'));
   }
 
   return {
@@ -1083,6 +1135,7 @@ export function buildAccountIsolationSpec(
     accountId,
     workspaceDir,
     ...(resolvedConfigDir ? { configDir: resolvedConfigDir } : {}),
+    ...(writablePaths.length > 0 ? { writablePaths } : {}),
     ...(denyReadPaths.length > 0 ? { denyReadPaths } : {}),
     ...(bindMounts.length > 0 ? { bindMounts } : {}),
     ...(stripEnvKeys.length > 0 ? { stripEnvKeys } : {}),

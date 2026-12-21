@@ -17,6 +17,8 @@ const GROUP_MODELS_PREFIX = /^Models within this group:\s*/iu;
 export const ANTIGRAVITY_CACHE_MS = 300_000;
 const CLI_TIMEOUT_MS = 30_000;
 const CLI_MAX_BUFFER = 2 * 1024 * 1024;
+const CLI_TRANSIENT_RETRY_DELAY_MS = 600;
+const PERMANENT_CLI_ERROR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'EISDIR', 'ABORT_ERR']);
 
 interface InFlightQuotaResult {
   readonly view?: QuotaView;
@@ -28,7 +30,15 @@ const cache = new Map<string, { readonly at: number; readonly value: QuotaView }
 const inFlight = new Map<string, Promise<InFlightQuotaResult>>();
 let cacheGeneration = 0;
 
-export function clearAntigravityQuotaCache(): void {
+export function clearAntigravityQuotaCache(targetGeminiDir?: string): void {
+  if (targetGeminiDir) {
+    // 局部强刷仅清新鲜缓存，保留在途 inFlight：避免同 `.gemini` 目录并发起两个 agy 进程竞争 OAuth token 文件导致 cli-error-1。
+    const suffix = `\0${targetGeminiDir}`;
+    for (const key of [...cache.keys()]) {
+      if (key.endsWith(suffix)) cache.delete(key);
+    }
+    return;
+  }
   cacheGeneration += 1;
   cache.clear();
   inFlight.clear();
@@ -155,6 +165,21 @@ export function parseAntigravityUsageCliOutput(stdout: string, now = Date.now())
         // ignore non-JSON line
       }
     }
+    // 兼容前置警告日志 + 多行 pretty-printed JSON 的混合输出
+    if (!root) {
+      const firstBrace = trimmed.indexOf('{');
+      const lastBrace = trimmed.lastIndexOf('}');
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        try {
+          const candidate = rec(JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)));
+          if (candidate && (candidate.command !== undefined || candidate.groups !== undefined || candidate.data !== undefined)) {
+            root = candidate;
+          }
+        } catch {
+          // ignore unparseable block
+        }
+      }
+    }
   }
   if (!root) return undefined;
   if (typeof root.status === 'string' && root.status.toUpperCase() === 'ERROR') {
@@ -181,6 +206,18 @@ async function hasAntigravityStateOnDisk(
   }
 }
 
+function sanitizeCliStderr(stderr: string | Buffer | undefined): string | undefined {
+  if (!stderr) return undefined;
+  const text = (typeof stderr === 'string' ? stderr : stderr.toString('utf8')).trim();
+  if (!text) return undefined;
+  const firstLine = text.split(/\r?\n/u).find((line) => line.trim().length > 0)?.trim();
+  if (!firstLine) return undefined;
+  const redacted = firstLine
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/giu, 'Bearer ***')
+    .replace(/\bya29\.[A-Za-z0-9._-]+\b/gu, 'ya29.***');
+  return redacted.length > 160 ? `${redacted.slice(0, 160)}…` : redacted;
+}
+
 function defaultRunAgyUsageCli(options: {
   readonly command: string;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -190,7 +227,8 @@ function defaultRunAgyUsageCli(options: {
   return new Promise<string | undefined>((resolve, reject) => {
     execFile(
       options.command,
-      ['-p', '/usage', '--output-format', 'json'],
+      // 显式使用 `--no-server`，防止多账号并发查额度时误连共享 CLI server 导致跨账号串号或偶发失败
+      ['--no-server', '-p', '/usage', '--output-format', 'json'],
       {
         cwd: tmpdir(),
         env,
@@ -199,14 +237,43 @@ function defaultRunAgyUsageCli(options: {
         windowsHide: true,
         ...(options.signal ? { signal: options.signal } : {}),
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (error) {
+          const detail = sanitizeCliStderr(stderr);
+          if (detail) {
+            (error as Error & { stderrSummary?: string }).stderrSummary = detail;
+          }
           reject(error);
           return;
         }
         resolve(typeof stdout === 'string' ? stdout : String(stdout));
       },
     );
+  });
+}
+
+function isPermanentCliError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  if (PERMANENT_CLI_ERROR_CODES.has(code)) return true;
+  if ('name' in err && (err as { name?: unknown }).name === 'AbortError') return true;
+  return false;
+}
+
+function formatCliErrorReason(err: unknown): string {
+  const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  const stderrSummary =
+    err && typeof err === 'object' && 'stderrSummary' in err && typeof (err as { stderrSummary?: unknown }).stderrSummary === 'string'
+      ? (err as { stderrSummary: string }).stderrSummary
+      : undefined;
+  const base = code ? `cli-error-${code}` : 'cli-failed';
+  return stderrSummary ? `${base} (${stderrSummary})` : base;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
   });
 }
 
@@ -226,29 +293,40 @@ async function queryViaCli(params: {
   if (!pending) {
     const generation = cacheGeneration;
     const runner = runCliUsage ?? defaultRunAgyUsageCli;
+    const retryDelayMs = runCliUsage ? 0 : CLI_TRANSIENT_RETRY_DELAY_MS;
     let created: Promise<InFlightQuotaResult>;
-    const run = async (): Promise<InFlightQuotaResult> => {
-      const reasons: string[] = [];
+    const attemptOnce = async (): Promise<{ readonly view?: QuotaView; readonly reason?: string; readonly retryable?: boolean }> => {
       try {
         const stdout = await runner({ command: cliCommand, env });
         if (!stdout?.trim()) {
-          reasons.push('cli-empty-output');
-          return { reasons };
+          return { reason: 'cli-empty-output', retryable: true };
         }
         const view = parseAntigravityUsageCliOutput(stdout, now());
         if (!view) {
-          reasons.push('cli-empty-windows');
-          return { reasons };
+          return { reason: 'cli-empty-windows', retryable: true };
         }
-        if (generation === cacheGeneration) {
-          cache.set(cliCacheKey, { at: now(), value: view });
-        }
-        return { view, reasons };
+        return { view };
       } catch (err) {
-        const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : undefined;
-        reasons.push(code ? `cli-error-${code}` : 'cli-failed');
-        return { reasons };
+        return { reason: formatCliErrorReason(err), retryable: !isPermanentCliError(err) };
       }
+    };
+    const run = async (): Promise<InFlightQuotaResult> => {
+      const reasons: string[] = [];
+      let outcome = await attemptOnce();
+      if (!outcome.view && outcome.retryable && generation === cacheGeneration) {
+        if (retryDelayMs > 0) await sleep(retryDelayMs);
+        if (generation === cacheGeneration) {
+          outcome = await attemptOnce();
+        }
+      }
+      if (outcome.view) {
+        if (generation === cacheGeneration) {
+          cache.set(cliCacheKey, { at: now(), value: outcome.view });
+        }
+        return { view: outcome.view, reasons };
+      }
+      if (outcome.reason) reasons.push(outcome.reason);
+      return { reasons };
     };
     created = run().finally(() => {
       if (inFlight.get(cliCacheKey) === created) {

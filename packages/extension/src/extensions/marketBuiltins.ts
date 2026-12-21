@@ -333,7 +333,7 @@ export const BUILTIN_MCP_MARKET: readonly McpMarketItem[] = [
   {
     id: 'com.atlassian/atlassian-mcp-server',
     name: 'Atlassian',
-    brand: 'jira',
+    brand: 'atlassian',
     author: 'Atlassian',
     isOfficial: true,
     transport: 'http',

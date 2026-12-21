@@ -212,7 +212,7 @@ export function createBackendHostForProfile(
               profile.id,
               obs.sessionId,
               cur.key,
-              accountsProviders.channelFor(profile.id),
+              entry?.pinnedChannel ?? accountsProviders.channelFor(profile.id),
             );
             deps.unifiedTabs.bindCurrentSession(
               profile.id,

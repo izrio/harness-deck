@@ -12,7 +12,7 @@ import { cn } from '../lib/utils.ts';
 import { useView } from '../store.ts';
 import { BackendLogo } from './BackendLogo.tsx';
 import { GlideMenu, MenuItem } from './beautifului/index.ts';
-import { AgentIcon, ChevronDownIcon, SearchIcon } from './icons.tsx';
+import { AgentIcon, CheckIcon, ChevronDownIcon, SearchIcon } from './icons.tsx';
 
 export interface DelegateTarget {
   readonly kind: 'agent' | 'backend';
@@ -114,7 +114,7 @@ export function AgentDelegatePicker({
         sideOffset={6}
         aria-label={t('composer.delegateAction')}
         data-testid="composer-delegate-popover"
-        className="w-72 rounded-xl p-1.5 shadow-overlay"
+        className="w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-1.5 shadow-overlay"
       >
         <div className="relative px-1 pt-0.5 pb-1.5">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-3" />
@@ -135,27 +135,36 @@ export function AgentDelegatePicker({
         ) : filteredAgents.length === 0 && filteredBackends.length === 0 ? (
           <div className="px-2.5 py-3 text-center text-caption text-ink-3">{t('composer.delegateEmpty')}</div>
         ) : (
-          <ScrollArea className="max-h-[min(42vh,260px)]">
-            <div className="flex flex-col gap-1 pr-1" role="menu">
+          <ScrollArea className="max-h-[min(42vh,280px)]" viewportClassName="[&>div]:!min-w-0 [&>div]:w-full">
+            <div className="flex min-w-0 flex-col gap-1.5 pr-1.5" role="menu">
               {filteredAgents.length > 0 ? (
-                <div className="flex flex-col gap-0.5">
+                <div className="flex min-w-0 flex-col gap-0.5">
                   <div className="px-2 py-0.5 text-caption font-medium text-ink-3">
                     {t('composer.delegateAgentsGroup')}
                   </div>
-                  <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
+                  <GlideMenu className="flex min-w-0 flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
                     {filteredAgents.map((agent) => {
                       const runtimeAvailable =
                         backends.find((b) => b.id === agent.backendId)?.available !== false;
                       const isCurrent = selected?.kind === 'agent' && selected.agentId === agent.id;
+                      const subtitle = agent.specialty || agent.backendId;
                       return (
-                        <MenuItem
+                        <button
                           key={agent.id}
+                          type="button"
+                          role="menuitem"
+                          data-menu-row
                           data-testid={`delegate-agent-${agent.id}`}
-                          active={isCurrent}
-                          className={cn(!runtimeAvailable && 'pointer-events-none opacity-45')}
-                          icon={<AgentIcon className="size-3.5 text-accent-ink" />}
-                          hint={agent.specialty || agent.backendId}
-                          onSelect={() => {
+                          aria-current={isCurrent ? 'true' : undefined}
+                          disabled={!runtimeAvailable}
+                          className={cn(
+                            'menu-item relative z-10 flex w-full min-w-0 items-start gap-2 rounded-control px-2 py-1.5 text-left transition-colors duration-100',
+                            isCurrent
+                              ? 'menu-item--active bg-field text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+                              : 'text-ink',
+                            !runtimeAvailable && 'pointer-events-none opacity-45',
+                          )}
+                          onClick={() => {
                             if (!runtimeAvailable) return;
                             pickTarget({
                               kind: 'agent',
@@ -167,8 +176,23 @@ export function AgentDelegatePicker({
                             });
                           }}
                         >
-                          {agent.name}
-                        </MenuItem>
+                          <span className="mt-0.5 inline-flex shrink-0 text-accent-ink">
+                            <AgentIcon className="size-3.5" />
+                          </span>
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span className="menu-item__label min-w-0 flex-1 truncate text-body-sm leading-snug font-medium text-ink">
+                                {agent.name}
+                              </span>
+                              {isCurrent ? (
+                                <CheckIcon className="size-3.5 shrink-0 text-accent-ink" strokeWidth={2.2} />
+                              ) : null}
+                            </span>
+                            {subtitle ? (
+                              <span className="truncate text-caption leading-4 text-ink-3">{subtitle}</span>
+                            ) : null}
+                          </span>
+                        </button>
                       );
                     })}
                   </GlideMenu>
@@ -176,11 +200,11 @@ export function AgentDelegatePicker({
               ) : null}
 
               {filteredBackends.length > 0 ? (
-                <div className="flex flex-col gap-0.5">
+                <div className="flex min-w-0 flex-col gap-0.5">
                   <div className="px-2 py-0.5 text-caption font-medium text-ink-3">
                     {t('composer.delegateRuntimesGroup')}
                   </div>
-                  <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
+                  <GlideMenu className="flex min-w-0 flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
                     {filteredBackends.map((backend) => {
                       const unavailable = backend.available === false;
                       const isCurrent = selected?.kind === 'backend' && selected.backendId === backend.id;

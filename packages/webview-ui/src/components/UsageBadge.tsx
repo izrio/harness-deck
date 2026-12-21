@@ -20,8 +20,8 @@ import { CoinsIcon } from './icons.tsx';
 const QUOTA_CACHE_MS = 300_000;
 const OPEN_DELAY = 250;
 const CLOSE_DELAY = 250;
-/** 底层刚连上或切换账号初期遇到临时 unavailable 时，延迟补查一次以覆盖 CLI 后台续期落盘窗口。 */
-const TRANSIENT_RETRY_MS = 3_000;
+/** 底层刚连上或查额度遇到瞬态失败时，按退避间隔自动补查，避免单次 CLI/网络抖动导致余额徽标永久消失。 */
+const TRANSIENT_RETRY_DELAYS_MS = [3_000, 10_000, 30_000] as const;
 /** 切回窗口/面板可见时自动补查的最小间隔，避免高频切换焦点制造重复请求。 */
 const FOCUS_RETRY_COOLDOWN_MS = 15_000;
 /** 额度数字平滑插值动画时长（ms）。 */
@@ -691,7 +691,7 @@ export function UsageBadge() {
   const prevRunningRef = useRef(running);
   const unavailableAtRef = useRef(0);
   const lastProbeAtRef = useRef(0);
-  const retriedForScopeRef = useRef(false);
+  const retryAttemptRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -699,13 +699,28 @@ export function UsageBadge() {
   const requestQuota = (force = false, keepOnError = false) => {
     clearTimeout(retryTimerRef.current);
     retryTimerRef.current = undefined;
+    const state = getState();
     const requestId = ++nextQuotaRequestId;
     requestIdRef.current = requestId;
     requestKeepOnErrorRef.current = keepOnError;
-    fetchedForScope.current = quotaScopeOf(getState());
+    fetchedForScope.current = quotaScopeOf(state);
     lastProbeAtRef.current = Date.now();
     inFlightRef.current = true;
-    postToHost({ type: 'fetchQuota', payload: force ? { requestId, force: true } : { requestId } });
+    const backendId = state.backends.active?.trim() || undefined;
+    const channel = activeChannelOf(state);
+    const accountId =
+      backendId && channel?.mode !== 'provider'
+        ? (channel?.accountId?.trim() || `system:${backendId}`)
+        : undefined;
+    postToHost({
+      type: 'fetchQuota',
+      payload: {
+        requestId,
+        ...(force ? { force: true } : {}),
+        ...(backendId ? { backendId } : {}),
+        ...(accountId ? { accountId } : {}),
+      },
+    });
   };
 
   useEffect(() => {
@@ -721,9 +736,9 @@ export function UsageBadge() {
       if (!supportsQuotaOf(state) || state.connection !== 'connected') return;
       const now = Date.now();
       if (now - lastProbeAtRef.current < FOCUS_RETRY_COOLDOWN_MS) return;
-      if (!quotaRef.current || now - quotaRef.current.queriedAt >= QUOTA_CACHE_MS) {
+      if (!inFlightRef.current && (!quotaRef.current || now - quotaRef.current.queriedAt >= QUOTA_CACHE_MS)) {
         setUnavailable(false);
-        requestQuota();
+        requestQuota(false, Boolean(quotaRef.current));
       }
     };
     const onVisibility = () => {
@@ -764,20 +779,36 @@ export function UsageBadge() {
     prevRunningRef.current = running;
     prevAccountStatusRef.current = accountStatus;
 
-    // 切换底层、切换官方账号/服务商渠道后先清空旧额度，强制跳过宿主缓存重新探测。
+    // 切换底层、切换官方账号/服务商渠道：
+    // - 绝不沿用上一个账号的旧额度；
+    // - 若宿主 accounts 缓存里已有目标账号的新鲜额度（5 分钟内），直接秒切展示并静默后台校验，
+    //   避免多标签多账号来回切换时「剩余用量一会有一会没有」闪烁；
+    // - 否则清空并走宿主缓存/实时查询（不强行清空其他账号缓存）。
     if (scopeChanged) {
       const wasEmptyScope = prevScope === '' || prevScope === '|official:';
       lastScope.current = quotaScope;
       scopeChangedAtRef.current = Date.now();
       needsReconnectRefreshRef.current = !wasEmptyScope;
-      retriedForScopeRef.current = false;
+      retryAttemptRef.current = 0;
       unavailableAtRef.current = 0;
       inFlightRef.current = false;
-      quotaRef.current = undefined;
-      setQuota(undefined);
+      const targetCached = supportsQuota ? activeAccountQuota : undefined;
+      const targetFresh = Boolean(targetCached && Date.now() - targetCached.queriedAt < QUOTA_CACHE_MS);
+      quotaRef.current = targetCached;
+      setQuota(targetCached);
       setUnavailable(false);
       if (supportsQuota) {
-        requestQuota(!wasEmptyScope, false);
+        if (targetCached && targetFresh) {
+          fetchedForScope.current = quotaScope;
+        } else if (targetCached) {
+          // Stale-While-Revalidate：目标账号有旧额度但已超过 5 分钟时先立即展示避免闪烁空白，同时后台静默刷新。
+          fetchedForScope.current = quotaScope;
+          requestQuota(false, true);
+        } else {
+          // 切到尚无前端缓存的账号/标签时优先命中宿主按账号隔离的热缓存（不传 force），
+          // 避免每次来回切换都清空该账号缓存并重跑外部 CLI 导致空白闪烁。
+          requestQuota(false, false);
+        }
       } else {
         requestIdRef.current = 0;
       }
@@ -796,7 +827,7 @@ export function UsageBadge() {
         setUnavailable(false);
         return;
       }
-      retriedForScopeRef.current = false;
+      retryAttemptRef.current = 0;
       unavailableAtRef.current = 0;
       setUnavailable(false);
       requestQuota(false, false);
@@ -818,6 +849,7 @@ export function UsageBadge() {
         accountStatus === 'authenticated' &&
         (prevStatus === 'unauthenticated' || prevStatus === 'expired' || prevStatus === 'logging-in')
       ) {
+        retryAttemptRef.current = 0;
         setUnavailable(false);
         if (!quotaRef.current && !inFlightRef.current) {
           requestQuota(true, false);
@@ -834,16 +866,20 @@ export function UsageBadge() {
     }
 
     // 切换账号或重启底层初期，旧 access_token 可能尚未被新进程刷新，首次探测会返回 unavailable；
-    // 待底层重新连上或拉回模型列表后强制补查一次，确保展示新账号续期后的实时额度；
-    // 冷启动首次探测仍在途时（inFlightRef.current === true）不作废在途请求。
+    // 待底层重新连上或拉回模型列表后补查一次，确保展示新账号续期后的实时额度；
+    // 已有在途请求（如 5 秒冷查）时不覆盖 requestId，避免打断正在返回的合法结果。
     if (supportsQuota && (becameConnected || loadedModels)) {
       if (needsReconnectRefreshRef.current) {
-        needsReconnectRefreshRef.current = false;
-        setUnavailable(false);
-        requestQuota(true, Boolean(quotaRef.current));
+        if (!inFlightRef.current) {
+          needsReconnectRefreshRef.current = false;
+          if (!quotaRef.current || Date.now() - quotaRef.current.queriedAt >= QUOTA_CACHE_MS) {
+            setUnavailable(false);
+            requestQuota(false, Boolean(quotaRef.current));
+          }
+        }
       } else if (!quotaRef.current && !inFlightRef.current) {
         setUnavailable(false);
-        requestQuota(true, false);
+        requestQuota(false, false);
       }
     }
   }, [quotaScope, accountStatus, active, connected, hasModels, running, supportsQuota]);
@@ -851,11 +887,12 @@ export function UsageBadge() {
   // 若宿主已通过账号巡检 / 登录完成 / 其他视图刷新并广播了当前激活账号的额度，直接同步展示。
   useEffect(() => {
     if (!supportsQuota || !activeAccountQuota) return;
-    if (activeAccountQuota.queriedAt <= scopeChangedAtRef.current) return;
+    const isFresh = Date.now() - activeAccountQuota.queriedAt < QUOTA_CACHE_MS;
+    if (activeAccountQuota.queriedAt <= scopeChangedAtRef.current && (!isFresh || quotaRef.current)) return;
     const current = quotaRef.current;
     const shouldAdopt = current
       ? activeAccountQuota.queriedAt > current.queriedAt
-      : !unavailable || activeAccountQuota.queriedAt > unavailableAtRef.current;
+      : !unavailable || activeAccountQuota.queriedAt > unavailableAtRef.current || isFresh;
     if (!shouldAdopt) return;
     clearTimeout(retryTimerRef.current);
     retryTimerRef.current = undefined;
@@ -874,11 +911,12 @@ export function UsageBadge() {
     if (matched.quota && matched.quota.windows.length > 0) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = undefined;
+      retryAttemptRef.current = 0;
       quotaRef.current = matched.quota;
       setQuota(matched.quota);
       setUnavailable(false);
     } else {
-      // 回合结束后的静默刷新若遇临时失败，保留上一次有效额度避免闪烁消失；切换账号触发的刷新绝不保留旧账号额度
+      // 回合结束 / 悬浮 / 焦点回切 / stale 后台刷新遇临时失败时保留上一次有效额度，避免闪烁消失；切换账号无缓存时绝不保留旧账号额度
       if (requestKeepOnErrorRef.current && quotaRef.current) {
         return;
       }
@@ -886,15 +924,16 @@ export function UsageBadge() {
       unavailableAtRef.current = Date.now();
       setQuota(undefined);
       setUnavailable(true);
-      if (supportsQuota && connected && !retriedForScopeRef.current) {
-        retriedForScopeRef.current = true;
+      const retryDelay = TRANSIENT_RETRY_DELAYS_MS[retryAttemptRef.current];
+      if (supportsQuota && retryDelay !== undefined) {
+        retryAttemptRef.current += 1;
         retryTimerRef.current = setTimeout(() => {
           retryTimerRef.current = undefined;
-          if (!quotaRef.current && supportsQuotaOf(getState()) && getState().connection === 'connected') {
+          if (!quotaRef.current && !inFlightRef.current && supportsQuotaOf(getState())) {
             setUnavailable(false);
             requestQuota(true, false);
           }
-        }, TRANSIENT_RETRY_MS);
+        }, retryDelay);
       }
     }
   }, [fetchResults, supportsQuota, connected]);
@@ -947,8 +986,10 @@ export function UsageBadge() {
   };
   const enter = () => {
     clearTimeout(closeTimer.current);
-    // 缓存没过期时直接用宿主侧缓存；悬浮只读，不制造额外请求。
-    if (supportsQuotaOf(getState()) && Date.now() - quota.queriedAt >= QUOTA_CACHE_MS) requestQuota();
+    // 缓存没过期时直接用宿主侧缓存；过期后静默后台刷新且遇临时失败保留当前额度，避免悬浮时徽标突然消失。
+    if (supportsQuotaOf(getState()) && !inFlightRef.current && Date.now() - quota.queriedAt >= QUOTA_CACHE_MS) {
+      requestQuota(false, true);
+    }
     openTimer.current = setTimeout(() => setOpen(true), OPEN_DELAY);
   };
   const leave = () => {

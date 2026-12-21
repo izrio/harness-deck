@@ -224,3 +224,46 @@ describe('RuntimeSetupView 首页无运行时初始化引导', () => {
     expect(vscode.posted).toContainEqual({ type: 'selectBackend', payload: { id: 'claude' } });
   });
 });
+
+describe('乐观就绪解耦（对标 Kettu：底层冷启动不阻断输入与发送，也不弹启动横幅）', () => {
+  it('runtime=starting 且 connection=idle 时隐藏启动横幅，输入框可直接发送消息；仅失败态弹出告警横幅并拦截发送', () => {
+    closeSettingsPage();
+    setActiveModule('sessions');
+    render(<App />);
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          runtime: { kind: 'starting', version: '1.6.1' },
+          connection: 'idle',
+          backends: {
+            active: 'antigravity',
+            items: [{ id: 'antigravity', name: 'Antigravity', kind: 'acp', available: true }],
+          },
+        }),
+      });
+    });
+
+    // 正常冷启动期间不弹「正在启动…」阻塞横幅
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // 输入框与发送按钮默认可用，直接发出 sendMessage
+    const textarea = screen.getByLabelText('消息') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '直接开聊' } });
+    const sendBtn = screen.getByRole('button', { name: '发送' }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(false);
+    fireEvent.click(sendBtn);
+    expect(vscode.posted.find((m) => m.type === 'sendMessage')).toMatchObject({
+      type: 'sendMessage',
+      payload: { text: '直接开聊', includeActive: true },
+    });
+
+    // 真正启动失败时弹出警告横幅并禁用发送
+    act(() => {
+      applyHostMessage({ type: 'runtimeStatus', payload: { kind: 'failed', message: '启动超时' } });
+    });
+    expect(screen.getByRole('status').textContent).toContain('启动超时');
+    fireEvent.change(textarea, { target: { value: '失败态不能发' } });
+    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});

@@ -70,10 +70,9 @@ export function ModelPicker({
       : false,
   );
   const effort = option?.efforts.find((e) => e.id === current?.reasoningEffort);
-  const connected = useView((s) => s.connection === 'connected');
   const loading = isControlled
     ? controlledLoading && options.length === 0
-    : (!connected || options.length === 0) && !storeModels.needsApiKey;
+    : options.length === 0 && !storeModels.needsApiKey;
   const label = option
     ? `${option.name}${effort && option.efforts.length > 1 ? ` · ${effort.name}` : ''}`
     : loading

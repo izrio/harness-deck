@@ -93,6 +93,8 @@ export interface HostPlatform {
   readonly storageRoot: string;
   /** 宿主 IDE 应用根目录（如 VS Code `vscode.env.appRoot`，供内置终端复用宿主预编译 `node-pty`）。 */
   readonly appRoot?: string;
+  /** 扩展安装根目录（供定位随扩展打包的原生二进制，如 `halo-daemon`）。 */
+  readonly extensionDir?: string;
   /** Webview 构建产物目录（dist/webview），供 RemoteBridgeServer 托管静态壳与 PWA 资源。 */
   readonly webviewDistRoot?: string;
   /** 后台无头调度单实例锁目录（仅 Sidecar / 无头宿主提供；VS Code 宿主不启用后台进程）。 */

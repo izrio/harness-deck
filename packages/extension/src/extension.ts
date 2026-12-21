@@ -155,6 +155,7 @@ export function activate(context: vscode.ExtensionContext): void {
     extensionVersion: String(context.extension.packageJSON.version ?? '0.4.0'),
     storageRoot: context.globalStorageUri.fsPath,
     appRoot: vscode.env.appRoot,
+    extensionDir: context.extensionPath,
     webviewDistRoot: join(context.extensionPath, 'dist', 'webview'),
     globalState: {
       get: <T>(key: string) => context.globalState.get<T>(key),

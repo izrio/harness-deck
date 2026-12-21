@@ -1004,7 +1004,7 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     unregisterPanel?.();
   });
 
-  it('系统默认账号槽位过期且本机磁盘凭据有效（且不属于其他自定义账号）时通过官方 CLI 自动恢复并回写槽位；若属于自定义账号则绝不串用', async () => {
+  it('L1 隔离下系统默认账号槽位过期且本机 ~/.gemini 凭据有效时通过官方 CLI 自动自愈并回写槽位（即使同邮箱也存在于 L1 自定义账号）', async () => {
     clearAntigravityQuotaCache();
     const home = await emptyTempHome();
     vi.stubEnv('HOME', home);
@@ -1083,7 +1083,8 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(await env.platform.secrets.get(accountSlotSecretKey(systemAccountId('antigravity')))).toBe(freshDiskSysToken);
 
-    // 2. 若系统槽位再次过期且磁盘上残留的是自定义账号凭据，绝不串用
+    // 2. L1 目录隔离后自定义账号有独立 .gemini 目录；若系统槽位过期且用户本机 ~/.gemini 登录了与自定义账号同邮箱的有效凭据，
+    //    `system:antigravity` 仍以 `~/.gemini` 为准正常调用官方 CLI 查询并自愈槽位，不再误判 cli-unavailable
     clearAntigravityQuotaCache();
     await env.platform.secrets.store(accountSlotSecretKey(systemAccountId('antigravity')), staleSysToken);
     await writeFile(antigravityPrimaryTokenPath({ HOME: home }), customAccountToken, 'utf8');
@@ -1091,14 +1092,15 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     runtime.handleWebviewMessage({ type: 'fetchQuota', payload: { requestId: 102, force: true } });
     await flushAsync();
 
-    const blocked = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 102);
-    expect(blocked).toBeTruthy();
-    if (blocked?.type === 'quotaFetched') {
-      expect(blocked.payload.quota).toBeUndefined();
-      expect(blocked.payload.error).toBeTruthy();
+    const healed = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 102);
+    expect(healed).toBeTruthy();
+    if (healed?.type === 'quotaFetched') {
+      expect(healed.payload.quota?.windows[0]?.remainingPercent).toBe(91);
+      expect(healed.payload.error).toBeUndefined();
     }
-    expect(cliCalls).toBe(1);
+    expect(cliCalls).toBe(2);
     expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await env.platform.secrets.get(accountSlotSecretKey(systemAccountId('antigravity')))).toBe(customAccountToken);
 
     clearAntigravityQuotaCache();
     await rm(home, { recursive: true, force: true });
@@ -1812,6 +1814,109 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     expect(factory.byId.get('antigravity')).toHaveLength(2);
   });
 
+  it('Antigravity 标签 A 用账号 A、标签 B 用账号 B 并发切换并显式按账号查询额度时，双方进程与额度完全隔离不串号', async () => {
+    const env = createFakePlatform({
+      initialSettings: {
+        defaultBackend: 'antigravity',
+        accounts: [
+          { id: 'agy-a', backendId: 'antigravity', label: '账号 A', createdAt: 1 },
+          { id: 'agy-b', backendId: 'antigravity', label: '账号 B', createdAt: 2 },
+        ],
+        backendChannels: { antigravity: { mode: 'official', accountId: 'agy-a' } },
+      },
+    });
+    const tokenA = JSON.stringify({
+      email: 'a@example.com',
+      token: { access_token: 'tok-a', refresh_token: 'ref-a', expiry: '2099-01-01T00:00:00Z' },
+    });
+    const tokenB = JSON.stringify({
+      email: 'b@example.com',
+      token: { access_token: 'tok-b', refresh_token: 'ref-b', expiry: '2099-01-01T00:00:00Z' },
+    });
+    await env.platform.secrets.store(accountSlotSecretKey('agy-a'), tokenA);
+    await env.platform.secrets.store(accountSlotSecretKey('agy-b'), tokenB);
+
+    const quotaCalls: string[] = [];
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, {
+      createBackend: factory.createBackend,
+      runAntigravityUsageCli: async ({ env: cliEnv }) => {
+        const home = cliEnv.HOME ?? '';
+        quotaCalls.push(home);
+        const remaining = home.includes('agy-b') ? 0.9 : 0.4;
+        return JSON.stringify({
+          groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: remaining }] }],
+        });
+      },
+    });
+    runtimes.push(runtime);
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    // 标签 A 绑定账号 A（冷启动 snapshot 中包含初始空白标签）
+    const initSnap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    const tabAKey = initSnap?.type === 'snapshot' ? initSnap.payload.tabs.active : '';
+    expect(tabAKey).toBeTruthy();
+
+    // 新建标签 B 并在输入框切到账号 B
+    runtime.handleWebviewMessage({ type: 'newSession', payload: {} });
+    await flushAsync();
+    const tabBMsg = [...env.posted].reverse().find((m) => m.type === 'tabs');
+    const tabBKey = tabBMsg?.type === 'tabs' ? tabBMsg.payload.active : '';
+    expect(tabBKey).toBeTruthy();
+    expect(tabBKey).not.toBe(tabAKey);
+
+    runtime.handleWebviewMessage({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: 'antigravity',
+        mode: 'official',
+        accountId: 'agy-b',
+        scope: 'session',
+        tabKey: tabBKey,
+      },
+    });
+    await flushAsync();
+
+    // 两个独立进程均被保留，且主 entry（账号 A）没有被销毁或覆写签名
+    expect(factory.byId.get('antigravity')).toHaveLength(2);
+    const [instA, instB] = factory.byId.get('antigravity')!;
+    expect(instA!.stopCount).toBe(0);
+    expect(instB!.stopCount).toBe(0);
+
+    // 标签 B 发消息产生 sess-b，再切回标签 A 应精确回到账号 A 进程（instA）与账号 A channel
+    instB!.observe({ sessionId: 'sess-b', title: 'B 会话', running: false });
+    await flushAsync();
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'activateTab', payload: { key: tabAKey } });
+    await flushAsync();
+    const snapA = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(snapA?.type).toBe('snapshot');
+    if (snapA?.type === 'snapshot') {
+      expect(snapA.payload.session.channel).toEqual({ mode: 'official', accountId: 'agy-a' });
+    }
+
+    // 切回标签 A 后显式按账号 A 与账号 B 并发查询额度，各自命中专属隔离 HOME 与额度且不互相覆盖
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({
+      type: 'fetchQuota',
+      payload: { requestId: 101, backendId: 'antigravity', accountId: 'agy-a' },
+    });
+    runtime.handleWebviewMessage({
+      type: 'fetchQuota',
+      payload: { requestId: 102, backendId: 'antigravity', accountId: 'agy-b' },
+    });
+    await flushAsync();
+
+    const qA = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 101);
+    const qB = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 102);
+    expect(qA?.type === 'quotaFetched' ? qA.payload.quota?.windows[0]?.remainingPercent : undefined).toBe(40);
+    expect(qB?.type === 'quotaFetched' ? qB.payload.quota?.windows[0]?.remainingPercent : undefined).toBe(90);
+    expect(quotaCalls.some((h) => h.includes('agy-a'))).toBe(true);
+    expect(quotaCalls.some((h) => h.includes('agy-b'))).toBe(true);
+  });
+
   it('同账号下切换多个 Antigravity 会话时直接复用单个常驻底层进程而零重启', async () => {
     const env = createFakePlatform({
       initialSettings: {
@@ -2257,5 +2362,201 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     expect(latestProjects()?.currentPath).toBe('/repo/next');
     const activeTabAfterSwitch = latestTabs()?.items.find((t) => t.key === latestTabs()?.active);
     expect(activeTabAfterSwitch?.projectPath).toBe('/repo/next');
+  });
+
+  it('底层尚在启动（connection=idle/starting）时直接发消息，立即乐观渲染并排队，待连接就绪后自动 flush', async () => {
+    const env = createFakePlatform({ initialSettings: { defaultBackend: 'antigravity' } });
+    const receivedMessages: string[] = [];
+    const selectedModels: string[] = [];
+    let backendHost!: BackendHost;
+    let connected = false;
+    let runtimeStatus: RuntimeStatus = { kind: 'idle' };
+    let currentModels: HostSnapshot['models'] = { options: [] };
+    let currentPermissions: HostSnapshot['permissions'] = { options: [] };
+    let startCalls = 0;
+
+    const runtime = createHarnessHostRuntime(env.platform, {
+      createBackend: (profile, host) => {
+        backendHost = host;
+        const makeSnap = (includeBackends = true): HostSnapshot => ({
+          ...makeSnapshot(profile.id),
+          runtime: runtimeStatus,
+          connection: connected ? 'connected' : 'idle',
+          models: currentModels,
+          permissions: currentPermissions,
+          backends: includeBackends
+            ? (host.controllerOptions().backends?.() ?? { items: [], active: profile.id })
+            : { items: [], active: profile.id },
+        });
+        const makeController = (
+          onHandle: (msg: Parameters<ChatBackendController['handle']>[0]) => Promise<void>,
+        ): ChatBackendController => ({
+          handle: onHandle,
+          snapshot: () => makeSnap(true),
+          peekSnapshot: () => makeSnap(false),
+          modelState: () => currentModels,
+          askAboutSelection: async () => undefined,
+          pinActiveEditor: () => undefined,
+          renameSession: async () => undefined,
+          configureApiKey: async () => undefined,
+          setRuntimeStatus: (status) => {
+            runtimeStatus = status;
+          },
+          workspaceChanged: () => undefined,
+          setWorkspace: () => undefined,
+          localeChanged: () => undefined,
+          appearanceChanged: () => undefined,
+          preferencesChanged: () => undefined,
+          backendsChanged: () => undefined,
+          providersChanged: () => undefined,
+          accountsChanged: () => undefined,
+          projectsChanged: () => undefined,
+          extensionsChanged: () => undefined,
+          dispose: () => undefined,
+        });
+        return {
+          profile,
+          controller: makeController(async (msg) => {
+            if (msg.type === 'ready') {
+              host.controllerOptions().post({ type: 'snapshot', payload: makeSnap() });
+            } else if (msg.type === 'sendMessage') {
+              receivedMessages.push(msg.payload.text);
+            } else if (msg.type === 'selectModel') {
+              selectedModels.push(msg.payload.model);
+            }
+          }),
+          start: () => {
+            startCalls += 1;
+            runtimeStatus = { kind: 'starting' };
+            host.onStatus(runtimeStatus);
+          },
+          restart: () => undefined,
+          currentStatus: () => runtimeStatus,
+          stop: async () => undefined,
+        };
+      },
+    });
+    runtimes.push(runtime);
+    await flushAsync();
+    // 宿主激活在受信任工作区下已后台预热默认底层，无需等 Webview 打开
+    expect(startCalls).toBe(1);
+
+    // Webview ready 拿到尚未 connected 的快照，用户立刻发出消息与模型选择
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({
+      type: 'selectModel',
+      payload: { provider: 'antigravity', model: 'gemini-helium' },
+    });
+    runtime.handleWebviewMessage({
+      type: 'sendMessage',
+      payload: { text: '打开即发的第一条消息' },
+    });
+    await flushAsync();
+
+    // 尚未连上底层，控制器不应过早收到 sendMessage，但前端立即收到乐观用户气泡与 running=true
+    expect(receivedMessages).toEqual([]);
+    const optimisticSnap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(optimisticSnap?.type).toBe('snapshot');
+    if (optimisticSnap?.type === 'snapshot') {
+      expect(optimisticSnap.payload.session.running).toBe(true);
+      expect(optimisticSnap.payload.items.some((i) => i.kind === 'user' && i.text === '打开即发的第一条消息')).toBe(true);
+    }
+
+    // 底层启动完成并广播 connected：自动按序 flush 模型选择与排队消息，并写入热缓存供下次冷启动复用
+    connected = true;
+    runtimeStatus = { kind: 'connected', version: '1.6.1', newerThanTested: false };
+    currentModels = {
+      current: { provider: 'antigravity', model: 'gemini-helium' },
+      options: [{ provider: 'antigravity', model: 'gemini-helium', name: 'Gemini Helium', group: 'Gemini', efforts: [] }],
+    };
+    currentPermissions = {
+      current: 'default',
+      options: ['default'],
+    };
+    backendHost.onStatus(runtimeStatus);
+    backendHost.controllerOptions().post({ type: 'models', payload: currentModels });
+    backendHost.controllerOptions().post({ type: 'permissions', payload: currentPermissions });
+    backendHost.controllerOptions().post({ type: 'connection', payload: 'connected' });
+    await flushAsync();
+
+    expect(selectedModels).toEqual(['gemini-helium']);
+    expect(receivedMessages).toEqual(['打开即发的第一条消息']);
+    const warmCache = env.platform.globalState.get<Record<string, { models?: HostSnapshot['models'] }>>(
+      'harnessDeck.warmCatalogCache',
+    );
+    expect(warmCache?.antigravity?.models?.options[0]?.model).toBe('gemini-helium');
+  });
+
+  it('冷启动排队发消息期间若底层启动失败，自动回填草稿并不卡死 running 状态', async () => {
+    const env = createFakePlatform({ initialSettings: { defaultBackend: 'antigravity' } });
+    let backendHost!: BackendHost;
+    let runtimeStatus: RuntimeStatus = { kind: 'starting' };
+
+    const runtime = createHarnessHostRuntime(env.platform, {
+      createBackend: (profile, host) => {
+        backendHost = host;
+        const makeSnap = (includeBackends = true): HostSnapshot => ({
+          ...makeSnapshot(profile.id),
+          runtime: runtimeStatus,
+          connection: 'idle',
+          backends: includeBackends
+            ? (host.controllerOptions().backends?.() ?? { items: [], active: profile.id })
+            : { items: [], active: profile.id },
+        });
+        return {
+          profile,
+          controller: {
+            handle: async () => undefined,
+            snapshot: () => makeSnap(true),
+            peekSnapshot: () => makeSnap(false),
+            modelState: () => ({ options: [] }),
+            askAboutSelection: async () => undefined,
+            pinActiveEditor: () => undefined,
+            renameSession: async () => undefined,
+            configureApiKey: async () => undefined,
+            setRuntimeStatus: (status) => {
+              runtimeStatus = status;
+            },
+            workspaceChanged: () => undefined,
+            setWorkspace: () => undefined,
+            localeChanged: () => undefined,
+            appearanceChanged: () => undefined,
+            preferencesChanged: () => undefined,
+            backendsChanged: () => undefined,
+            providersChanged: () => undefined,
+            accountsChanged: () => undefined,
+            projectsChanged: () => undefined,
+            extensionsChanged: () => undefined,
+            dispose: () => undefined,
+          },
+          start: () => {
+            runtimeStatus = { kind: 'starting' };
+            host.onStatus(runtimeStatus);
+          },
+          restart: () => undefined,
+          currentStatus: () => runtimeStatus,
+          stop: async () => undefined,
+        };
+      },
+    });
+    runtimes.push(runtime);
+    await flushAsync();
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'sendMessage', payload: { text: '失败时需回填的草稿' } });
+    await flushAsync();
+
+    runtimeStatus = { kind: 'failed', message: 'boom' };
+    backendHost.controllerOptions().post({ type: 'runtimeStatus', payload: runtimeStatus });
+    await flushAsync();
+
+    const restored = env.posted.find((m) => m.type === 'restoreDraft');
+    expect(restored?.type === 'restoreDraft' ? restored.payload.text : undefined).toBe('失败时需回填的草稿');
+    const latestSnap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(latestSnap?.type === 'snapshot' ? latestSnap.payload.session.running : true).toBe(false);
   });
 });
