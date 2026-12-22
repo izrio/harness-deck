@@ -192,11 +192,10 @@ describe('Antigravity 内置 ACP 底层', () => {
     const snap1 = controller.snapshot();
     expect(snap1.models.current).toEqual({ provider: 'acp', model: 'gemini-4-neon', reasoningEffort: 'xhigh' });
     expect(snap1.models.options.map((m) => m.model)).toEqual(['gemini-4-neon', 'gemini-3.8-flash']);
-    expect(snap1.permissions.current).toBe('auto');
-    expect(calls).toContainEqual({
-      method: 'session/set_config_option',
-      params: { sessionId: 'ses_agy_1', configId: 'mode', value: 'auto' },
-    });
+    expect(snap1.permissions.current).toBe('default');
+    expect(
+      calls.some((c) => c.method === 'session/set_config_option' && (c.params as { configId: string }).configId === 'mode'),
+    ).toBe(false);
 
     // 若代理同时推送旧版 current_model_update（组合 ID），不应破坏 configOptions 的 model 值
     controller.onSessionUpdate({

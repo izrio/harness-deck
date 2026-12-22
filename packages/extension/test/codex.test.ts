@@ -315,6 +315,24 @@ describe('CodexSessionProjection 与 unified diff 解析', () => {
       { kind: 'assistant', reasoning: '思考中', markdown: '你好！有什么可以帮你？', streaming: false },
     ]);
   });
+
+  it('主动中断后服务端晚到的 turn/completed(interrupted) 不会重复追加第二条「已停止生成」', () => {
+    const p = new CodexSessionProjection('/w');
+    p.addUserMessage('停止测试');
+    p.startTurn(10_000, 'turn_stop');
+    p.endTurn(15_000, 'cancelled');
+
+    // 模拟服务端异步补发 turn/completed(status=interrupted)
+    const lateRes = p.applyNotification(
+      'turn/completed',
+      { threadId: 't1', turn: { id: 'turn_stop', status: 'interrupted' } },
+      15_050,
+    );
+    expect(lateRes.turnEnded).toBeUndefined();
+    const notices = p.snapshotItems().filter((item) => item.kind === 'notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ kind: 'notice', level: 'info', text: '已停止生成' });
+  });
 });
 
 describe('CodexController 交互、模型切换、插队与审批/提问', () => {

@@ -1,5 +1,6 @@
 mod gateway;
 mod ipc;
+mod privacy;
 mod supervisor;
 
 use halo_pty::PtyManager;

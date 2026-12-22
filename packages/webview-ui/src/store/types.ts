@@ -8,8 +8,10 @@ import type {
   BrowserDomTreeNode,
   BrowserElementAnnotation,
   BrowserState,
+  CircleState,
   ClientSurface,
   CommandView,
+  ConfigSyncConfig,
   ConnectionState,
   ContextState,
   DiffContentData,
@@ -38,6 +40,8 @@ import type {
   RuntimeStatus,
   SessionHeader,
   SessionListItem,
+  SessionRelocationPlan,
+  SessionRelocationRecord,
   SkillMarketDetail,
   SourceControlCommitDetailView,
   SourceControlCommitFileView,
@@ -46,6 +50,7 @@ import type {
   SubSessionsState,
   TabsState,
   TerminalState,
+  UsageSummaryView,
   WorkbenchModule,
   WorkbenchState,
   WorkspaceContentMatch,
@@ -70,6 +75,14 @@ export interface RightPanelTabItem {
   readonly id: string;
   readonly kind: RightPanelTab;
   readonly terminalSessionId?: string;
+}
+
+export type WorkbenchTabModule = 'overview' | 'artifacts' | 'schedules' | 'marketplace' | 'agents' | 'circle';
+
+export interface WorkbenchTabItem {
+  readonly id: string;
+  readonly module: WorkbenchTabModule;
+  readonly inspectScheduleRuleId?: string;
 }
 
 export interface PanelDirState {
@@ -256,6 +269,40 @@ export interface ViewState {
     readonly count: number;
     readonly includesSecrets: boolean;
   };
+  /** 最近一次主动查询的本地用量与费用汇总。 */
+  readonly usageSummaryResult?: {
+    readonly requestId: number;
+    readonly summary: UsageSummaryView;
+  };
+  /** 最近一次导出的本地用量 CSV 内容。 */
+  readonly usageCsvExportResult?: {
+    readonly requestId: number;
+    readonly csv: string;
+    readonly count: number;
+  };
+  /** 最近一次加密配置同步（推送/拉取）结果。 */
+  readonly configSyncResult?: {
+    readonly requestId: number;
+    readonly direction: 'push' | 'pull';
+    readonly ok: boolean;
+    readonly message: string;
+    readonly syncedAt?: number;
+    readonly config?: ConfigSyncConfig;
+  };
+  /** 最近一次项目会话搬迁预览结果。 */
+  readonly sessionRelocationPreview?: {
+    readonly requestId: number;
+    readonly plan?: SessionRelocationPlan;
+    readonly error?: string;
+  };
+  /** 最近一次项目会话搬迁执行/回滚结果。 */
+  readonly sessionRelocationResult?: {
+    readonly requestId: number;
+    readonly action: 'execute' | 'rollback';
+    readonly ok: boolean;
+    readonly message: string;
+    readonly record?: SessionRelocationRecord;
+  };
   /** 最近一次官方订阅额度查询结果；`quota` 缺失表示不可用。 */
   readonly quotaFetchResult?: QuotaFetchResult;
   /** 按 requestId 索引的近期订阅额度查询结果，防止并发或乱序回包互相覆盖。 */
@@ -332,6 +379,12 @@ export interface ViewState {
   readonly subSessions: SubSessionsState;
   readonly focusedSubSessionId?: string;
   readonly activeModule: WorkbenchModule;
+  /** 顶部标签栏中已打开的多实例工作台模块页签（与会话页签同栏展示）。 */
+  readonly workbenchTabs: readonly WorkbenchTabItem[];
+  /** 当前激活的工作台模块页签 ID；未设置时表示激活会话页签。 */
+  readonly activeWorkbenchTabId?: string;
+  /** 顶部标签栏中会话页签 key 与工作台模块页签 id 的统一排序。 */
+  readonly tabOrder: readonly string[];
   readonly moduleExplicit: boolean;
   readonly pendingCreateSchedule: boolean;
   readonly inspectScheduleRuleId?: string;
@@ -357,6 +410,7 @@ export interface ViewState {
   /** 代码审阅行级批注集合（参考 Kettu FileReviewDock，支持跨多文件汇总后一次发给智能体）。 */
   readonly fileReviews: readonly FileReviewNote[];
   readonly remote?: RemoteState;
+  readonly circle?: CircleState;
   readonly terminal: TerminalState;
   /** 后台未选中终端的新输出未读标记（切到该终端时清除）。 */
   readonly terminalUnreadIds: Readonly<Record<string, boolean>>;

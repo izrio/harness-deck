@@ -176,6 +176,7 @@ describe('AGENTS.md UI 合规', () => {
       />,
     );
 
+    fireEvent.click(screen.getByTestId('turn-more-9'));
     fireEvent.click(screen.getByTestId('turn-handoff-9'));
     const popover = screen.getByTestId('turn-handoff-popover');
     expect(popover.querySelector('[role="radiogroup"]')).toBeTruthy();

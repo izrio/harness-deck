@@ -11,8 +11,10 @@ import type {
   BrowserDomElement,
   BrowserDomTreeNode,
   BrowserState,
+  CircleState,
   ClientSurface,
   CommandView,
+  ConfigSyncConfig,
   ConnectionState,
   ContextState,
   DiffContentData,
@@ -38,6 +40,8 @@ import type {
   RemoteStoragesState,
   SessionHeader,
   SessionListItem,
+  SessionRelocationPlan,
+  SessionRelocationRecord,
   SkillMarketDetail,
   SourceControlCommitDetailView,
   SourceControlCommitFileView,
@@ -45,6 +49,7 @@ import type {
   SubSessionsState,
   TabsState,
   TerminalState,
+  UsageSummaryView,
   WorkbenchModule,
   WorkbenchState,
   WorkspaceContentSearchResult,
@@ -85,6 +90,7 @@ export interface HostSnapshot {
   readonly remoteStorages?: RemoteStoragesState;
   readonly terminal?: TerminalState;
   readonly browser?: BrowserState;
+  readonly circle?: CircleState;
 }
 
 /**
@@ -130,6 +136,43 @@ export type HostToWebview =
   | {
       readonly type: 'providerModelsFetched';
       readonly payload: { readonly requestId: number; readonly models: readonly ProviderModelItem[]; readonly error?: string };
+    }
+  | {
+      readonly type: 'usageSummaryFetched';
+      readonly payload: { readonly requestId: number; readonly summary: UsageSummaryView };
+    }
+  | {
+      readonly type: 'usageCsvExported';
+      readonly payload: { readonly requestId: number; readonly csv: string; readonly count: number };
+    }
+  | {
+      readonly type: 'configSyncDone';
+      readonly payload: {
+        readonly requestId: number;
+        readonly direction: 'push' | 'pull';
+        readonly ok: boolean;
+        readonly message: string;
+        readonly syncedAt?: number;
+        readonly config?: ConfigSyncConfig;
+      };
+    }
+  | {
+      readonly type: 'sessionRelocationPreviewed';
+      readonly payload: {
+        readonly requestId: number;
+        readonly plan?: SessionRelocationPlan;
+        readonly error?: string;
+      };
+    }
+  | {
+      readonly type: 'sessionRelocationDone';
+      readonly payload: {
+        readonly requestId: number;
+        readonly action: 'execute' | 'rollback';
+        readonly ok: boolean;
+        readonly message: string;
+        readonly record?: SessionRelocationRecord;
+      };
     }
   /** 官方订阅额度查询结果；`quota` 缺失表示查不到（非官方订阅、凭据失效或请求失败），前端应隐藏标识。 */
   | {
@@ -325,6 +368,7 @@ export type HostToWebview =
     }
   | { readonly type: 'skillMarketDetail'; readonly payload: SkillMarketDetail }
   | { readonly type: 'mcpMarketDetail'; readonly payload: McpMarketDetail }
+  | { readonly type: 'circle'; readonly payload: CircleState }
   | {
       readonly type: 'sessionCheckpoints';
       readonly payload: { readonly sessionId: string; readonly turns: readonly number[]; readonly backendId?: string };

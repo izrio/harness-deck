@@ -23,7 +23,7 @@ export function formatCompactCount(count: number): string {
 }
 
 export interface MarketCardProps {
-  readonly kind: 'skill' | 'mcp';
+  readonly kind: 'skill' | 'mcp' | 'plugin';
   readonly itemId?: string;
   readonly name: string;
   readonly brand?: string;
@@ -44,6 +44,8 @@ export interface MarketCardProps {
   readonly actionTestId?: string;
   readonly onOpen: () => void;
   readonly onAction: () => void;
+  readonly actionLabel?: string;
+  readonly installedLabel?: string;
   readonly extraBadge?: ReactNode;
 }
 
@@ -67,6 +69,8 @@ export function MarketCard({
   actionTestId,
   onOpen,
   onAction,
+  actionLabel,
+  installedLabel,
 }: MarketCardProps) {
   const t = useT();
 
@@ -147,7 +151,7 @@ export function MarketCard({
               className="inline-flex h-6 items-center gap-1 px-1.5 text-caption font-medium text-ink-3"
             >
               <CheckIcon className="size-3.5 text-green" />
-              <span>{t('wb.market.installed')}</span>
+              <span>{installedLabel ?? t('wb.market.installed')}</span>
             </span>
           ) : (
             <Button
@@ -166,7 +170,7 @@ export function MarketCard({
               ) : (
                 <DownloadIcon className="size-3" />
               )}
-              <span>{needsConfig ? t('wb.market.configure') : t('wb.market.install')}</span>
+              <span>{actionLabel ?? (needsConfig ? t('wb.market.configure') : t('wb.market.install'))}</span>
             </Button>
           )}
         </div>

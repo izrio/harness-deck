@@ -10,6 +10,7 @@ import { ClaudeSessionProjection } from '../../claude/projection.ts';
 import { CodebuddyConnection } from '../../codebuddy/connection.ts';
 import { locateCodebuddy } from '../../codebuddy/locate.ts';
 import { CodebuddySessionProjection } from '../../codebuddy/projection.ts';
+import { materializeTempMcpJson, type StoredSharedMcpServer } from '../../circle/hub/botExecutor.ts';
 import { canonicalTool } from '../../vm/toolNames.ts';
 import { parseArguments, toolVariant } from '../../vm/toolRows.ts';
 import {
@@ -139,10 +140,33 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
   const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
   const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
+  const extraMcpFile =
+    req.extraMcpServers && req.extraMcpServers.length > 0
+      ? await materializeTempMcpJson(
+          req.extraMcpServers.map(
+            (s): StoredSharedMcpServer => ({
+              id: s.id,
+              name: s.name,
+              transport: s.transport,
+              ...(s.url ? { url: s.url } : {}),
+              ...(s.headers ? { headers: s.headers } : {}),
+              ...(s.command ? { command: s.command } : {}),
+              ...(s.args ? { args: s.args } : {}),
+              ...(s.env ? { env: s.env } : {}),
+              enabled: s.enabled,
+              updatedAt: 0,
+            }),
+          ),
+        ).catch(() => undefined)
+      : undefined;
+
+  const modelArgs = req.model?.trim() ? ['--model', req.model.trim()] : [];
+  const mcpArgs = extraMcpFile ? ['--mcp-config', extraMcpFile.filePath] : [];
+
   const conn = spec.createConnection({
     command: located.command,
     permissionMode: req.permission === 'read-only' ? 'plan' : 'default',
-    extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? [])],
+    extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? []), ...modelArgs, ...mcpArgs],
     cwd: req.projectPath,
     env: launchCtx?.env ?? cfg.env,
     log: host.log,
@@ -214,6 +238,7 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
     await conn.dispose().catch(() => undefined);
     await prepared?.cleanup?.().catch(() => undefined);
     await launchCtx?.cleanup?.().catch(() => undefined);
+    await extraMcpFile?.cleanup().catch(() => undefined);
   }
 }
 

@@ -16,6 +16,7 @@ import {
   PencilIcon,
   FolderIcon,
   FolderOpenIcon,
+  FolderTreeIcon,
   GitBranchIcon,
   MoreIcon,
   PlusIcon,
@@ -23,6 +24,7 @@ import {
   TrashIcon,
 } from '../icons.tsx';
 import { CloudEnvironmentDialog } from '../CloudEnvironmentDialog.tsx';
+import { SessionRelocationDialog } from './SessionRelocationDialog.tsx';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -75,6 +77,7 @@ export function ProjectSettings() {
   const [removeWtOpen, setRemoveWtOpen] = useState(false);
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false);
   const [editingCloudEnv, setEditingCloudEnv] = useState<CloudEnvironmentView | null>(null);
+  const [relocationOpen, setRelocationOpen] = useState(false);
   const cloudEnvironments = projects.cloudEnvironments ?? [];
   const activeCloud = projects.activeEnvironment?.kind === 'cloud' ? projects.activeEnvironment : undefined;
 
@@ -142,6 +145,16 @@ export function ProjectSettings() {
         actions={
           !remoteReadOnly ? (
             <>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="project-relocate-sessions-btn"
+                onClick={() => setRelocationOpen(true)}
+              >
+                <FolderTreeIcon className="size-3" />
+                <span>{t('settings.relocation.trigger')}</span>
+              </Button>
               {!isMobileRemote && folder ? (
                 <Button
                   type="button"
@@ -695,6 +708,11 @@ export function ProjectSettings() {
         open={cloudDialogOpen}
         onOpenChange={setCloudDialogOpen}
         editing={editingCloudEnv}
+      />
+      <SessionRelocationDialog
+        open={relocationOpen}
+        onOpenChange={setRelocationOpen}
+        initialOldPath={activePath}
       />
     </div>
   );

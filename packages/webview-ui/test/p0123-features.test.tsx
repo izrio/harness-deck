@@ -94,7 +94,7 @@ describe('P0 / P1 / P2 UI Enhancements', () => {
     expect(screen.getByTestId('diff-split-view')).toBeTruthy();
   });
 
-  it('renders cross-backend checkpoint rollback & fork buttons on TurnDone (P0-3)', () => {
+  it('renders cross-backend checkpoint rollback & fork buttons inside TurnDone overflow menu (P0-3)', () => {
     render(
       <TurnDone
         item={{ kind: 'turnDone', id: 'td-1', durationMs: 1200, completed: true }}
@@ -103,6 +103,7 @@ describe('P0 / P1 / P2 UI Enhancements', () => {
         canFork
       />,
     );
+    fireEvent.click(screen.getByTestId('turn-more-2'));
     expect(screen.getByTestId('turn-checkpoint-rollback-2')).toBeTruthy();
     expect(screen.getByTestId('turn-fork-2')).toBeTruthy();
   });

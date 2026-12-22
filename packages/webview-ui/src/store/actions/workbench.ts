@@ -8,8 +8,102 @@ import type {
 } from '@harness-deck/shared';
 import { postToHost, saveState } from '../../vscode.ts';
 import { getState, set } from '../core.ts';
-import type { OverviewDoneEntry, OverviewTab, SettingsTab, ViewState } from '../types.ts';
+import type {
+  OverviewDoneEntry,
+  OverviewTab,
+  SettingsTab,
+  ViewState,
+  WorkbenchTabItem,
+  WorkbenchTabModule,
+} from '../types.ts';
 import { setRightPanelOpen } from './rightPanel.ts';
+
+export const VALID_WORKBENCH_TAB_MODULES: ReadonlySet<WorkbenchTabModule> = new Set([
+  'overview',
+  'artifacts',
+  'schedules',
+  'marketplace',
+  'agents',
+  'circle',
+]);
+
+export function isWorkbenchTabModule(mod: string | undefined): mod is WorkbenchTabModule {
+  return typeof mod === 'string' && VALID_WORKBENCH_TAB_MODULES.has(mod as WorkbenchTabModule);
+}
+
+export function allocateWorkbenchTabId(
+  existing: readonly WorkbenchTabItem[],
+  module: WorkbenchTabModule,
+): string {
+  const used = new Set(existing.map((item) => item.id));
+  let seq = 1;
+  while (used.has(`wbtab:${module}:${seq}`)) seq += 1;
+  return `wbtab:${module}:${seq}`;
+}
+
+export function normalizeWorkbenchTabs(raw: unknown): readonly WorkbenchTabItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WorkbenchTabItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as { id?: unknown; module?: unknown };
+    if (!isWorkbenchTabModule(typeof obj.module === 'string' ? obj.module : undefined)) continue;
+    const mod = obj.module as WorkbenchTabModule;
+    const id = typeof obj.id === 'string' && obj.id.trim() && !seen.has(obj.id) ? obj.id : allocateWorkbenchTabId(out, mod);
+    seen.add(id);
+    out.push({ id, module: mod });
+  }
+  return out;
+}
+
+/** 合并会话页签 key 与工作台模块页签 id 的统一排序：保留已有顺序，新增项按原序追加。 */
+export function mergeTabOrder(
+  sessionKeys: readonly string[],
+  wbIds: readonly string[],
+  existingOrder: readonly string[],
+): readonly string[] {
+  const valid = new Set<string>([...sessionKeys, ...wbIds]);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const key of existingOrder) {
+    if (valid.has(key) && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  for (const key of sessionKeys) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  for (const id of wbIds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function persistWorkbenchTabState(
+  activeModule: WorkbenchModule,
+  workbenchTabs: readonly WorkbenchTabItem[],
+  activeWorkbenchTabId: string | undefined,
+  tabOrder: readonly string[],
+): void {
+  try {
+    saveState({
+      activeModule,
+      workbenchTabs: workbenchTabs.map((item) => ({ id: item.id, module: item.module })),
+      activeWorkbenchTabId,
+      tabOrder,
+    });
+  } catch {
+    // 测试环境中 acquireVsCodeApi 未必已就绪，忽略本地持久化异常
+  }
+}
 
 /** 字体设置先在本地生效，Host 写完设置后会再推送一次。 */
 export function setAppearanceLocal(appearance: ViewState['appearance']): void {
@@ -41,42 +135,278 @@ export function setExtensionsLocal(extensions: ExtensionsState): void {
   set({ extensions });
 }
 
-export function setActiveModule(activeModule: WorkbenchModule, inspectScheduleRuleId?: string): void {
-  if (activeModule === 'changes') {
-    setRightPanelOpen(true, 'git');
-    return;
-  }
+/** 在顶部标签栏新开一个工作台模块页签实例（支持同模块多开）并立即激活。 */
+export function openWorkbenchTab(
+  module: WorkbenchTabModule,
+  options?: {
+    readonly inspectScheduleRuleId?: string;
+    readonly pendingCreateSchedule?: boolean;
+  },
+): WorkbenchTabItem {
+  const state = getState();
+  const created: WorkbenchTabItem = {
+    id: allocateWorkbenchTabId(state.workbenchTabs, module),
+    module,
+    ...(options?.inspectScheduleRuleId ? { inspectScheduleRuleId: options.inspectScheduleRuleId } : {}),
+  };
+  const nextTabs = [...state.workbenchTabs, created];
+  const nextOrder = mergeTabOrder(
+    state.tabs.items.map((t) => t.key),
+    nextTabs.map((t) => t.id),
+    [...state.tabOrder, created.id],
+  );
   set({
-    activeModule,
+    activeModule: module,
+    workbenchTabs: nextTabs,
+    activeWorkbenchTabId: created.id,
+    tabOrder: nextOrder,
+    moduleExplicit: true,
+    pendingCreateSchedule: Boolean(options?.pendingCreateSchedule),
+    settingsOpen: false,
+    markdownPreview: undefined,
+    diffContent: undefined,
+    inspectScheduleRuleId: options?.inspectScheduleRuleId,
+  });
+  persistWorkbenchTabState(module, nextTabs, created.id, nextOrder);
+  return created;
+}
+
+/** 激活已打开的某个工作台模块页签实例。 */
+export function activateWorkbenchTab(tabId: string): void {
+  const state = getState();
+  const target = state.workbenchTabs.find((item) => item.id === tabId);
+  if (!target) return;
+  set({
+    activeModule: target.module,
+    activeWorkbenchTabId: target.id,
     moduleExplicit: true,
     pendingCreateSchedule: false,
     settingsOpen: false,
     markdownPreview: undefined,
     diffContent: undefined,
-    inspectScheduleRuleId,
+    inspectScheduleRuleId: target.inspectScheduleRuleId,
   });
-  try {
-    saveState({ activeModule });
-  } catch {
-    // 测试环境中 acquireVsCodeApi 未必已就绪，忽略本地持久化异常
-  }
+  persistWorkbenchTabState(target.module, state.workbenchTabs, target.id, state.tabOrder);
 }
 
-export function requestCreateSchedule(): void {
+/** 切回会话页签（若传入 key 且不同于当前激活会话标签，则通知 Host 切换）。 */
+export function activateSessionTab(sessionTabKey?: string): void {
+  const state = getState();
   set({
-    activeModule: 'schedules',
+    activeModule: 'sessions',
+    activeWorkbenchTabId: undefined,
     moduleExplicit: true,
-    pendingCreateSchedule: true,
+    pendingCreateSchedule: false,
     settingsOpen: false,
     markdownPreview: undefined,
     diffContent: undefined,
     inspectScheduleRuleId: undefined,
   });
-  try {
-    saveState({ activeModule: 'schedules' });
-  } catch {
-    // ignore in test env
+  persistWorkbenchTabState('sessions', state.workbenchTabs, undefined, state.tabOrder);
+  if (sessionTabKey && sessionTabKey !== state.tabs.active) {
+    postToHost({ type: 'activateTab', payload: { key: sessionTabKey } });
   }
+}
+
+/** 关闭单个工作台模块页签；若关闭的是当前激活页签，优先切到右侧或左侧相邻页签。 */
+export function closeWorkbenchTab(tabId: string): void {
+  const state = getState();
+  if (!state.workbenchTabs.some((item) => item.id === tabId)) return;
+  const sessionKeys = state.tabs.items.map((t) => t.key);
+  const unifiedBefore = mergeTabOrder(
+    sessionKeys,
+    state.workbenchTabs.map((t) => t.id),
+    state.tabOrder,
+  );
+  const closingIndex = unifiedBefore.indexOf(tabId);
+  const nextTabs = state.workbenchTabs.filter((item) => item.id !== tabId);
+  const nextOrder = unifiedBefore.filter((key) => key !== tabId);
+
+  const wasActive = state.activeModule !== 'sessions' && state.activeWorkbenchTabId === tabId;
+  if (!wasActive) {
+    set({ workbenchTabs: nextTabs, tabOrder: nextOrder });
+    persistWorkbenchTabState(state.activeModule, nextTabs, state.activeWorkbenchTabId, nextOrder);
+    return;
+  }
+
+  const neighborKey =
+    closingIndex >= 0 ? (nextOrder[closingIndex] ?? nextOrder[closingIndex - 1]) : nextOrder[nextOrder.length - 1];
+  const neighborWb = neighborKey ? nextTabs.find((item) => item.id === neighborKey) : undefined;
+  if (neighborWb) {
+    set({
+      activeModule: neighborWb.module,
+      workbenchTabs: nextTabs,
+      activeWorkbenchTabId: neighborWb.id,
+      tabOrder: nextOrder,
+      moduleExplicit: true,
+      pendingCreateSchedule: false,
+      inspectScheduleRuleId: neighborWb.inspectScheduleRuleId,
+    });
+    persistWorkbenchTabState(neighborWb.module, nextTabs, neighborWb.id, nextOrder);
+    return;
+  }
+
+  set({
+    activeModule: 'sessions',
+    workbenchTabs: nextTabs,
+    activeWorkbenchTabId: undefined,
+    tabOrder: nextOrder,
+    moduleExplicit: true,
+    pendingCreateSchedule: false,
+    inspectScheduleRuleId: undefined,
+  });
+  persistWorkbenchTabState('sessions', nextTabs, undefined, nextOrder);
+  if (neighborKey && neighborKey !== state.tabs.active && sessionKeys.includes(neighborKey)) {
+    postToHost({ type: 'activateTab', payload: { key: neighborKey } });
+  }
+}
+
+/** 批量关闭多个工作台模块页签（用于右键菜单关闭左侧/右侧/其他/全部）。 */
+export function closeWorkbenchTabs(
+  tabIds: readonly string[],
+  options?: { readonly activateKey?: string },
+): void {
+  const state = getState();
+  const removeSet = new Set(tabIds);
+  if (removeSet.size === 0) return;
+  const sessionKeys = state.tabs.items.map((t) => t.key);
+  const nextTabs = state.workbenchTabs.filter((item) => !removeSet.has(item.id));
+  const nextOrder = mergeTabOrder(
+    sessionKeys,
+    nextTabs.map((t) => t.id),
+    state.tabOrder.filter((key) => !removeSet.has(key)),
+  );
+
+  const activeWasRemoved =
+    state.activeModule !== 'sessions' &&
+    state.activeWorkbenchTabId !== undefined &&
+    removeSet.has(state.activeWorkbenchTabId);
+
+  if (!activeWasRemoved) {
+    set({ workbenchTabs: nextTabs, tabOrder: nextOrder });
+    persistWorkbenchTabState(state.activeModule, nextTabs, state.activeWorkbenchTabId, nextOrder);
+    return;
+  }
+
+  const preferredKey = options?.activateKey;
+  const preferredWb = preferredKey ? nextTabs.find((item) => item.id === preferredKey) : undefined;
+  if (preferredWb) {
+    set({
+      activeModule: preferredWb.module,
+      workbenchTabs: nextTabs,
+      activeWorkbenchTabId: preferredWb.id,
+      tabOrder: nextOrder,
+      moduleExplicit: true,
+      pendingCreateSchedule: false,
+      inspectScheduleRuleId: preferredWb.inspectScheduleRuleId,
+    });
+    persistWorkbenchTabState(preferredWb.module, nextTabs, preferredWb.id, nextOrder);
+    return;
+  }
+
+  set({
+    activeModule: 'sessions',
+    workbenchTabs: nextTabs,
+    activeWorkbenchTabId: undefined,
+    tabOrder: nextOrder,
+    moduleExplicit: true,
+    pendingCreateSchedule: false,
+    inspectScheduleRuleId: undefined,
+  });
+  persistWorkbenchTabState('sessions', nextTabs, undefined, nextOrder);
+  if (preferredKey && preferredKey !== state.tabs.active && sessionKeys.includes(preferredKey)) {
+    postToHost({ type: 'activateTab', payload: { key: preferredKey } });
+  }
+}
+
+/** 移除某模块全部已打开页签（例如关闭协作圈插件后自动清理协作圈页签）。 */
+export function closeWorkbenchTabsByModule(
+  module: WorkbenchTabModule,
+  fallbackModule: WorkbenchModule = 'sessions',
+): void {
+  const state = getState();
+  const ids = state.workbenchTabs.filter((item) => item.module === module).map((item) => item.id);
+  const activeMatches = state.activeModule === module;
+  if (ids.length === 0 && !activeMatches) return;
+  if (ids.length > 0) {
+    closeWorkbenchTabs(ids);
+  }
+  if (activeMatches) {
+    setActiveModule(fallbackModule);
+  }
+}
+
+/** 拖动重排统一标签栏中的任意页签（会话页签或工作台模块页签），并在会话页签相对次序变化时同步给 Host。 */
+export function moveUnifiedTab(key: string, toIndex: number): void {
+  const state = getState();
+  const sessionKeys = state.tabs.items.map((t) => t.key);
+  const wbIds = state.workbenchTabs.map((t) => t.id);
+  const unified = [...mergeTabOrder(sessionKeys, wbIds, state.tabOrder)];
+  const fromIndex = unified.indexOf(key);
+  if (fromIndex < 0 || toIndex < 0 || toIndex >= unified.length || fromIndex === toIndex) return;
+
+  unified.splice(fromIndex, 1);
+  unified.splice(toIndex, 0, key);
+
+  set({ tabOrder: unified });
+  persistWorkbenchTabState(state.activeModule, state.workbenchTabs, state.activeWorkbenchTabId, unified);
+
+  const oldSessionIndex = sessionKeys.indexOf(key);
+  if (oldSessionIndex >= 0) {
+    const sessionSet = new Set(sessionKeys);
+    const nextSessionOrder = unified.filter((k) => sessionSet.has(k));
+    const newSessionIndex = nextSessionOrder.indexOf(key);
+    if (newSessionIndex >= 0 && newSessionIndex !== oldSessionIndex) {
+      postToHost({ type: 'moveTab', payload: { key, toIndex: newSessionIndex } });
+    }
+  }
+}
+
+export function setActiveModule(activeModule: WorkbenchModule, inspectScheduleRuleId?: string): void {
+  if (activeModule === 'changes') {
+    setRightPanelOpen(true, 'git');
+    return;
+  }
+  if (activeModule === 'sessions') {
+    activateSessionTab();
+    return;
+  }
+  const state = getState();
+  const currentActive =
+    state.activeWorkbenchTabId !== undefined
+      ? state.workbenchTabs.find((item) => item.id === state.activeWorkbenchTabId && item.module === activeModule)
+      : undefined;
+  const existing =
+    currentActive ??
+    [...state.workbenchTabs].reverse().find((item) => item.module === activeModule);
+
+  if (existing) {
+    const nextTabs =
+      inspectScheduleRuleId !== undefined
+        ? state.workbenchTabs.map((item) =>
+            item.id === existing.id ? { ...item, inspectScheduleRuleId } : item,
+          )
+        : state.workbenchTabs;
+    set({
+      activeModule,
+      workbenchTabs: nextTabs,
+      activeWorkbenchTabId: existing.id,
+      moduleExplicit: true,
+      pendingCreateSchedule: false,
+      settingsOpen: false,
+      markdownPreview: undefined,
+      diffContent: undefined,
+      inspectScheduleRuleId,
+    });
+    persistWorkbenchTabState(activeModule, nextTabs, existing.id, state.tabOrder);
+    return;
+  }
+
+  openWorkbenchTab(activeModule, inspectScheduleRuleId ? { inspectScheduleRuleId } : undefined);
+}
+
+export function requestCreateSchedule(): void {
+  openWorkbenchTab('schedules', { pendingCreateSchedule: true });
 }
 
 export function consumePendingCreateSchedule(): void {

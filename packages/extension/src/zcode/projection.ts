@@ -162,7 +162,12 @@ export class ZcodeSessionProjection {
     if (outcome === 'failed' && errorText) {
       this.items.push({ kind: 'notice', id, level: 'error', text: t('notice.error', errorText) });
     } else if (outcome === 'cancelled') {
-      this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      const lastItem = this.items.at(-1);
+      const alreadyStopped =
+        lastItem?.kind === 'notice' && lastItem.level === 'info' && lastItem.text === t('notice.stopped');
+      if (!alreadyStopped) {
+        this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      }
     }
     if (startedAt !== undefined && now - startedAt >= 1_000) {
       this.items.push({
@@ -275,6 +280,7 @@ export class ZcodeSessionProjection {
       case 'turn.completed':
       case 'turn/end': {
         this.applyMetadata(payload, { source: 'turnEnd' });
+        if (this.runningSince === undefined) return;
         const aborted =
           payload.aborted === true ||
           payload.stopReason === 'cancelled' ||
@@ -468,7 +474,7 @@ export class ZcodeSessionProjection {
             ? usageObj.maxContextTokens
             : undefined;
     if (used !== undefined && size !== undefined && size > 0) {
-      this.usage = { used, size };
+      this.usage = used > 0 ? { used, size } : undefined;
     }
     const breakdown = normalizeUsage(usageObj);
     if (breakdown) {

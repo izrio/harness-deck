@@ -65,9 +65,36 @@ export function GatewayLogsDialog({
                         ? t('settings.providers.gatewayLogsConverted')
                         : t('settings.providers.gatewayLogsDirect')}
                     </ValuePill>
+                    {entry.maskedCount && entry.maskedCount > 0 ? (
+                      <ValuePill
+                        tone="accent"
+                        className="text-micro"
+                        data-testid={`provider-gateway-log-masked-${entry.id}`}
+                      >
+                        {t('settings.providers.gatewayLogsMasked', entry.maskedCount)}
+                      </ValuePill>
+                    ) : null}
+                    {entry.continuedCount && entry.continuedCount > 0 ? (
+                      <ValuePill
+                        tone="neutral"
+                        className="text-micro"
+                        data-testid={`provider-gateway-log-continued-${entry.id}`}
+                      >
+                        {t('settings.providers.gatewayLogsContinued', entry.continuedCount)}
+                      </ValuePill>
+                    ) : null}
+                    {entry.usage?.costUsd ? (
+                      <ValuePill
+                        tone="green"
+                        className="font-mono text-micro tabular-nums"
+                        data-testid={`provider-gateway-log-cost-${entry.id}`}
+                      >
+                        {t('settings.providers.gatewayLogsCost', `$${entry.usage.costUsd.toFixed(4)}`)}
+                      </ValuePill>
+                    ) : null}
                     <span className="font-medium text-ink">{entry.providerName ?? entry.providerId}</span>
                     {entry.durationMs !== undefined ? (
-                      <span className="ml-auto font-mono text-micro text-ink-3">{entry.durationMs}ms</span>
+                      <span className="ml-auto font-mono text-micro text-ink-3 tabular-nums">{entry.durationMs}ms</span>
                     ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-caption text-ink-2">
@@ -84,6 +111,56 @@ export function GatewayLogsDialog({
                   <div className={cn('text-caption leading-snug', entry.level === 'error' ? 'text-destructive' : 'text-ink')}>
                     {entry.message}
                   </div>
+                  {entry.attempts && entry.attempts.length > 1 ? (
+                    <div
+                      data-testid={`provider-gateway-log-attempts-${entry.id}`}
+                      className="mt-1 flex flex-col gap-1 rounded-lg bg-canvas/75 px-2.5 py-2 dark:bg-page/55"
+                    >
+                      <span className="text-micro font-medium text-ink-3">
+                        {t('settings.providers.gatewayLogsAttempts', entry.attempts.length)}
+                      </span>
+                      <ol className="m-0 flex list-none flex-col gap-1 p-0">
+                        {entry.attempts.map((attempt, idx) => {
+                          const attemptTone = attempt.skippedCooldown
+                            ? 'orange'
+                            : attempt.error || (attempt.status !== undefined && attempt.status >= 400)
+                              ? 'red'
+                              : attempt.status !== undefined && attempt.status < 400
+                                ? 'green'
+                                : 'neutral';
+                          const statusLabel = attempt.skippedCooldown
+                            ? 'COOLDOWN'
+                            : attempt.status !== undefined
+                              ? `HTTP ${attempt.status}`
+                              : attempt.error
+                                ? 'ERR'
+                                : 'OK';
+                          return (
+                            <li
+                              key={`${attempt.providerId}-${idx}`}
+                              className="flex flex-wrap items-center gap-1.5 font-mono text-micro"
+                            >
+                              <span className="text-ink-3 tabular-nums">#{idx + 1}</span>
+                              <span className="font-sans font-medium text-ink">
+                                {attempt.providerName ?? attempt.providerId}
+                              </span>
+                              <ValuePill tone={attemptTone} className="px-1.5 py-0 text-micro">
+                                {statusLabel}
+                              </ValuePill>
+                              {attempt.error ? (
+                                <span className="truncate font-sans text-destructive" title={attempt.error}>
+                                  {attempt.error}
+                                </span>
+                              ) : null}
+                              {attempt.durationMs !== undefined ? (
+                                <span className="ml-auto text-ink-3 tabular-nums">{attempt.durationMs}ms</span>
+                              ) : null}
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    </div>
+                  ) : null}
                   {entry.detail ? (
                     <pre className="m-0 max-h-24 overflow-auto rounded bg-inset px-2 py-1 font-mono text-micro whitespace-pre-wrap break-all text-ink-2">
                       {entry.detail}

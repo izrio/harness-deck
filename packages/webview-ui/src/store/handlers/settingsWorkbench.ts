@@ -15,6 +15,11 @@ export type SettingsWorkbenchHostMessage = Extract<
       | 'accountsExported'
       | 'extensions'
       | 'providerModelsFetched'
+      | 'usageSummaryFetched'
+      | 'usageCsvExported'
+      | 'configSyncDone'
+      | 'sessionRelocationPreviewed'
+      | 'sessionRelocationDone'
       | 'quotaFetched'
       | 'appearance'
       | 'preferences'
@@ -26,6 +31,7 @@ export type SettingsWorkbenchHostMessage = Extract<
       | 'artifactPreview'
       | 'skillMarketDetail'
       | 'mcpMarketDetail'
+      | 'circle'
       | 'remote'
       | 'taskFilesPicked'
       | 'backendModelsFetched';
@@ -57,6 +63,32 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       return;
     case 'providerModelsFetched':
       set({ providerFetchResult: message.payload });
+      return;
+    case 'usageSummaryFetched':
+      set({
+        usageSummaryResult: message.payload,
+        providers: {
+          ...state.providers,
+          usageSummary: message.payload.summary,
+        },
+      });
+      return;
+    case 'usageCsvExported':
+      set({ usageCsvExportResult: message.payload });
+      return;
+    case 'configSyncDone':
+      set({
+        configSyncResult: message.payload,
+        ...(message.payload.config
+          ? { providers: { ...state.providers, configSync: message.payload.config } }
+          : {}),
+      });
+      return;
+    case 'sessionRelocationPreviewed':
+      set({ sessionRelocationPreview: message.payload });
+      return;
+    case 'sessionRelocationDone':
+      set({ sessionRelocationResult: message.payload });
       return;
     case 'quotaFetched': {
       const payload = message.payload;
@@ -118,6 +150,9 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       if (state.mcpMarketDetail?.id === message.payload.id) {
         set({ mcpMarketDetail: { ...message.payload, loading: false } });
       }
+      return;
+    case 'circle':
+      set({ circle: message.payload });
       return;
     case 'remote':
       set({ remote: message.payload });

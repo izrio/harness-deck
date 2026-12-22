@@ -129,7 +129,10 @@ describe('Single-session multi-agent collaboration UI', () => {
       },
     });
 
-    fireEvent.click(screen.getByTestId('composer-delegate-btn'));
+    // 委派入口收进 `+` 附件菜单，不占用工具栏常驻宽度
+    expect(screen.queryByTestId('composer-delegate-btn')).toBeNull();
+    fireEvent.click(screen.getByTestId('composer-attach-btn'));
+    fireEvent.click(screen.getByTestId('composer-attach-menu-delegate'));
     const searchInput = screen.getByTestId('composer-delegate-search');
     fireEvent.change(searchInput, { target: { value: 'Reviewer' } });
     fireEvent.click(screen.getByTestId('delegate-agent-reviewer'));

@@ -191,7 +191,12 @@ export class PiSessionProjection {
     if (outcome === 'failed' && errorText) {
       this.items.push({ kind: 'notice', id, level: 'error', text: t('notice.error', errorText) });
     } else if (outcome === 'cancelled') {
-      this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      const lastItem = this.items.at(-1);
+      const alreadyStopped =
+        lastItem?.kind === 'notice' && lastItem.level === 'info' && lastItem.text === t('notice.stopped');
+      if (!alreadyStopped) {
+        this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      }
     }
     if (startedAt !== undefined && now - startedAt >= 1_000) {
       this.items.push({
@@ -350,6 +355,7 @@ export class PiSessionProjection {
       }
 
       case 'agent_end': {
+        if (this.runningSince === undefined) return;
         const aborted = raw.aborted === true;
         if (aborted) {
           this.endTurn(now, 'cancelled');

@@ -22,6 +22,8 @@ export const ItemView = memo(function ItemView({
   canRollback = false,
   hasCheckpoint = false,
   canFork = false,
+  isLatestTurn = true,
+  timeline = false,
 }: {
   item: Item;
   hideAssistantActions?: boolean;
@@ -30,17 +32,19 @@ export const ItemView = memo(function ItemView({
   canRollback?: boolean;
   hasCheckpoint?: boolean;
   canFork?: boolean;
+  isLatestTurn?: boolean;
+  timeline?: boolean;
 }) {
   switch (item.kind) {
     case 'user':
       return <UserBubble item={item} {...(turnSeq !== undefined ? { turnSeq } : {})} />;
     case 'assistant':
-      return <AssistantMessage item={item} hideActions={hideAssistantActions} />;
+      return <AssistantMessage item={item} hideActions={hideAssistantActions} timeline={timeline} />;
     case 'activity':
       if (item.variant === 'subagent' && item.subagent) return <SubagentRow item={item} />;
-      return item.variant === 'edit' ? <EditRow item={item} /> : <ActivityRow item={item} />;
+      return item.variant === 'edit' ? <EditRow item={item} timeline={timeline} /> : <ActivityRow item={item} timeline={timeline} />;
     case 'explore':
-      return <ExploreRow item={item} />;
+      return <ExploreRow item={item} timeline={timeline} />;
     case 'changes':
       return <ChangesCard item={item} />;
     case 'notice':
@@ -54,6 +58,7 @@ export const ItemView = memo(function ItemView({
           {...(canRollback ? { canRollback } : {})}
           {...(hasCheckpoint ? { hasCheckpoint } : {})}
           {...(canFork ? { canFork } : {})}
+          isLatest={isLatestTurn}
         />
       );
   }

@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { ConfigSyncSection } from './ConfigSyncSection.tsx';
 import { SettingsSection } from './SettingsSection.tsx';
 
 const DEFAULT_ADVANCED: AdvancedPreferences = {
@@ -326,7 +327,10 @@ export function AdvancedSettings() {
         </label>
       </section>
 
-      {/* 3. 快捷操作（直接落在画布上，无外框） */}
+      {/* 3. 跨设备零知识加密配置同步 */}
+      <ConfigSyncSection />
+
+      {/* 4. 快捷操作（直接落在画布上，无外框） */}
       {!remoteReadOnly ? (
         <div className="flex flex-wrap items-center gap-2 px-1">
           <Button type="button" variant="secondary" size="sm" onClick={() => postToHost({ type: 'restartRuntime', payload: {} })}>

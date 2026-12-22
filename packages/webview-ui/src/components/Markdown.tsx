@@ -416,7 +416,7 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
   };
 
   return (
-    <span className="inline-flex items-center gap-0.5 align-baseline">
+    <span className="inline">
       <button
         type="button"
         className="inline-code inline-code--link select-text"
@@ -432,7 +432,7 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
       {isMd ? (
         <button
           type="button"
-          className="inline-flex size-4.5 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
+          className="ml-0.5 inline-flex size-4.5 align-middle items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
           title={t('markdown.preview', file.path)}
           aria-label={t('markdown.preview', file.path)}
           data-testid={`preview-md-${file.path}`}
@@ -444,7 +444,7 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
       {isImage ? (
         <button
           type="button"
-          className="inline-flex size-4.5 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
+          className="ml-0.5 inline-flex size-4.5 align-middle items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
           title={t('markdown.imagePreview', file.path)}
           aria-label={t('markdown.imagePreview', file.path)}
           data-testid={`preview-img-${file.path}`}

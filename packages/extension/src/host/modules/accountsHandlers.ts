@@ -341,6 +341,7 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
             ? { autoSwitchThresholdPercent: patch.autoSwitchThresholdPercent }
             : {}),
           ...(patch.autoSwitchStrategy !== undefined ? { autoSwitchStrategy: patch.autoSwitchStrategy } : {}),
+          ...(patch.cacheStickySession !== undefined ? { cacheStickySession: patch.cacheStickySession } : {}),
           ...(patch.autoRefreshIntervalMin !== undefined
             ? { autoRefreshIntervalMin: patch.autoRefreshIntervalMin }
             : {}),

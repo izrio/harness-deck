@@ -676,7 +676,7 @@ describe('CodebuddyController 多标签并发会话', () => {
     controller.dispose();
   });
 
-  it('新建会话默认选中 auto 时，首条消息收到 init 的 permissionMode=default 不会被回退为默认权限', async () => {
+  it('新建会话默认使用 default；用户主动选择 auto 时，首条消息收到 init 的 permissionMode=default 不会被回退', async () => {
     const spawned: FakeCodebuddyLink[] = [];
     const controller = new CodebuddyController({
       workspacePath: '/w',
@@ -699,6 +699,8 @@ describe('CodebuddyController 多标签并发会话', () => {
       return link;
     });
 
+    expect(controller.snapshot().permissions.current).toBe('default');
+    await controller.handle({ type: 'selectPermission', payload: { preset: 'auto' } });
     expect(controller.snapshot().permissions.current).toBe('auto');
     expect(await controller.send('帮我检查')).toBe(true);
     const link = spawned[0]!;

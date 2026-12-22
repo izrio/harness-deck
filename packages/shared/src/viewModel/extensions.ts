@@ -298,7 +298,10 @@ export interface McpState {
   readonly market?: McpMarketState;
 }
 
+import type { PluginsState } from './circle.ts';
+
 export interface ExtensionsState {
   readonly skills: SkillsState;
   readonly mcp: McpState;
+  readonly plugins?: PluginsState;
 }

@@ -143,6 +143,7 @@ export function BrowserAnnotationChips({
   onToggleActive,
   onPinActive,
   onClearActive,
+  className,
 }: {
   readonly pinned: readonly BrowserElementAnnotation[];
   readonly active?: BrowserElementAnnotation;
@@ -151,6 +152,7 @@ export function BrowserAnnotationChips({
   readonly onToggleActive: () => void;
   readonly onPinActive: (annotation: BrowserElementAnnotation) => void;
   readonly onClearActive: () => void;
+  readonly className?: string;
 }) {
   const t = useT();
   const pinnedKeys = new Set(pinned.map(browserAnnotationKey));
@@ -163,7 +165,7 @@ export function BrowserAnnotationChips({
       role="list"
       aria-label={t('browserAnnotations.label')}
       data-testid="browser-annotation-chips"
-      className="flex flex-wrap items-center gap-1.5 px-2 pt-1.5"
+      className={cn('flex flex-wrap items-center gap-1.5 px-2 pt-1.5', className)}
     >
       {pinned.map((item) => {
         const label = browserAnnotationLabel(item);

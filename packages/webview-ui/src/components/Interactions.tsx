@@ -274,69 +274,76 @@ function ApprovalCard({
     );
   return (
     <section
-      className="interaction interaction--approval animate-fade-up-lg overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
+      className="interaction interaction--approval animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/90 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
       aria-label={t('approval.label')}
       data-testid="approval-card"
     >
-      <div className="primitive-card-pad flex flex-col gap-2.5">
-        <header className="interaction__header flex items-center gap-2 text-heading-sm font-medium text-ink">
-          <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-orange-tint text-orange">
+      <div className="flex flex-col gap-2 px-3.5 pt-3 pb-2.5">
+        <header className="interaction__header flex items-center gap-2 text-body-sm font-medium text-ink">
+          <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-orange-tint/75 text-orange">
             {approvalIcon}
           </span>
-          <span>{title}</span>
+          <span className="min-w-0 truncate">{title}</span>
         </header>
         {item.subjectKind === 'command' && item.subject ? (
-          <pre className="interaction__command terminal-surface m-0 max-h-40 overflow-auto rounded-control bg-field px-3 py-2 whitespace-pre-wrap text-ink shadow-hairline [overflow-wrap:anywhere]">
-            {item.subject}
-          </pre>
+          <div className="interaction__command flex max-h-40 items-start gap-2 overflow-auto rounded-lg bg-inset/90 px-3 py-2 ring-1 ring-inset ring-line/55">
+            <span aria-hidden="true" className="terminal-surface shrink-0 font-semibold text-ink-4 select-none">
+              $
+            </span>
+            <pre className="terminal-surface m-0 min-w-0 flex-1 whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
+              {item.subject}
+            </pre>
+          </div>
         ) : null}
         {item.subjectKind === 'file' && item.subject ? (
           <button
             type="button"
-            className="self-start rounded-chip bg-field px-2 py-1 font-mono text-body-sm text-accent-ink shadow-hairline hover:underline [overflow-wrap:anywhere]"
+            className="self-start rounded-md bg-inset/90 px-2 py-1 font-mono text-caption text-ink ring-1 ring-inset ring-line/60 transition-colors hover:bg-hover hover:underline [overflow-wrap:anywhere]"
             onClick={() => postToHost({ type: 'openFile', payload: { path: item.subject ?? '' } })}
           >
             {item.subject}
           </button>
         ) : null}
-        {item.reason && item.reason !== item.subject ? <p className="interaction__reason m-0 text-body text-ink">{item.reason}</p> : null}
-        {showApprovalHint ? <p className="m-0 text-body-sm text-ink-2">{t('approval.hint')}</p> : null}
+        {item.reason && item.reason !== item.subject ? (
+          <p className="interaction__reason m-0 text-caption leading-relaxed text-ink-2">{item.reason}</p>
+        ) : null}
+        {showApprovalHint ? <p className="m-0 text-caption leading-relaxed text-ink-3">{t('approval.hint')}</p> : null}
         {blocked ? (
-          <div className="flex flex-wrap items-center gap-2 rounded-control bg-orange-tint px-2.5 py-2 text-body-sm text-orange shadow-[0_0_0_1px_color-mix(in_srgb,var(--orange)_28%,transparent)]" role="alert">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-orange-tint/70 px-2.5 py-1.5 text-caption text-orange ring-1 ring-inset ring-orange/25" role="alert">
             <span>{t('approval.dirty', item.dirtyFiles.join(', '))}</span>
-            <button type="button" className="inline-flex items-center gap-1 font-medium text-accent-ink hover:underline" onClick={() => postToHost({ type: 'saveAll', payload: {} })}>
-              <SaveIcon className="size-3.5" />
+            <button type="button" className="inline-flex items-center gap-1 font-medium text-ink hover:underline" onClick={() => postToHost({ type: 'saveAll', payload: {} })}>
+              <SaveIcon className="size-3" />
               {t('dirty.saveAll')}
             </button>
           </div>
         ) : null}
       </div>
-      <div className="interaction__actions primitive-card-footer flex flex-wrap items-center gap-1.5 border-t border-line">
+      <div className="interaction__actions flex flex-wrap items-center gap-1.5 border-t border-line/55 bg-inset/40 px-3 py-2">
         {item.previewable ? (
-          <Button type="button" variant="ghost" size="sm" className="interaction__preview mr-auto text-ink-2" onClick={() => postToHost({ type: 'previewApproval', payload: { id: item.id, ...(backendId ? { backendId } : {}) } })}>
-            <EyeIcon className="size-3.5" />
+          <Button type="button" variant="ghost" size="xs" className="interaction__preview mr-auto rounded-lg text-ink-2 hover:text-ink" onClick={() => postToHost({ type: 'previewApproval', payload: { id: item.id, ...(backendId ? { backendId } : {}) } })}>
+            <EyeIcon className="size-3" />
             <span>{t('approval.preview')}</span>
-            {showKbd ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">P</kbd> : null}
+            {showKbd ? <kbd className="hidden font-mono text-micro text-ink-4 sm:inline">P</kbd> : null}
           </Button>
         ) : (
           <span className="mr-auto" />
         )}
-        <Button type="button" variant="ghost" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || remoteReadOnly} onClick={() => respond('reject')}>
-          {sent === 'reject' ? <SpinnerIcon className="size-3.5" /> : <CloseIcon className="size-3.5" />}
+        <Button type="button" variant="ghost" size="xs" className="rounded-lg text-ink-3 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => respond('reject')}>
+          {sent === 'reject' ? <SpinnerIcon className="size-3" /> : <CloseIcon className="size-3" />}
           <span>{t('approval.reject')}</span>
-          {showKbd ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">Esc</kbd> : null}
+          {showKbd ? <kbd className="hidden font-mono text-micro text-ink-4 sm:inline">Esc</kbd> : null}
         </Button>
         {item.allowAlways ? (
-          <Button type="button" variant="outline" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || blocked} title={t('approval.allowAlwaysTitle')} onClick={() => respond('allowAlways')}>
-            {sent === 'allowAlways' ? <SpinnerIcon className="size-3.5" /> : null}
+          <Button type="button" variant="secondary" size="xs" className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || blocked} title={t('approval.allowAlwaysTitle')} onClick={() => respond('allowAlways')}>
+            {sent === 'allowAlways' ? <SpinnerIcon className="size-3" /> : null}
             <span>{item.allowAlways}</span>
-            {showKbd && !blocked ? <kbd className="hidden rounded border border-line/80 bg-inset px-1 font-mono text-micro text-ink-3 sm:inline">A</kbd> : null}
+            {showKbd && !blocked ? <kbd className="hidden font-mono text-micro text-ink-4 sm:inline">A</kbd> : null}
           </Button>
         ) : null}
-        <Button type="button" size="sm" className="max-md:min-h-11 bg-brand text-brand-foreground hover:opacity-90" disabled={sent !== undefined || blocked} onClick={() => respond('allow')}>
-          {sent === 'allow' ? <SpinnerIcon className="size-3.5" /> : <CheckIcon className="size-3.5" />}
+        <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={sent !== undefined || blocked} onClick={() => respond('allow')}>
+          {sent === 'allow' ? <SpinnerIcon className="size-3" /> : <CheckIcon className="size-3" />}
           <span>{t('approval.allow')}</span>
-          {showKbd && !blocked ? <kbd className="hidden rounded border border-brand-foreground/25 bg-brand-foreground/15 px-1 font-mono text-micro text-brand-foreground sm:inline">↵</kbd> : null}
+          {showKbd && !blocked ? <kbd className="hidden font-mono text-micro text-brand-foreground/70 sm:inline">↵</kbd> : null}
         </Button>
       </div>
     </section>
@@ -374,19 +381,19 @@ function PlanReviewCard({
   const keep = intent.keepPlanning ?? question.options.find((o) => o.label !== intent.approve)?.label ?? t('plan.keep');
   return (
     <section
-      className="interaction animate-fade-up-lg overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
+      className="interaction animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/90 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
       aria-label={t('plan.label')}
       data-testid="plan-review-card"
     >
-      <div className="primitive-card-pad flex flex-col gap-2.5">
-        <header className="flex items-center gap-2 text-heading-sm font-medium text-ink">
-          <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-accent-tint text-accent-ink">
+      <div className="flex flex-col gap-2.5 px-3.5 pt-3 pb-2.5">
+        <header className="flex items-center gap-2 text-body-sm font-medium text-ink">
+          <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-accent-tint/75 text-accent-ink">
             <PlanIcon className="size-3.5" />
           </span>
           <span>{t('plan.title')}</span>
         </header>
         {question.detail ? (
-          <div className="max-h-80 overflow-auto rounded-control bg-inset/60 p-3 shadow-hairline">
+          <div className="max-h-80 overflow-auto rounded-lg bg-inset/75 p-3 ring-1 ring-inset ring-line/55">
             <SelectionAnnotationWrapper
               sourceTitle={t('plan.title')}
               actionLabel={t('annotation.addToPlanFeedback')}
@@ -412,12 +419,12 @@ function PlanReviewCard({
           />
         ) : null}
       </div>
-      <div className="interaction__actions primitive-card-footer flex flex-wrap items-center gap-1.5 border-t border-line">
+      <div className="interaction__actions flex flex-wrap items-center gap-1.5 border-t border-line/55 bg-inset/40 px-3 py-2">
         <Button
           type="button"
           variant="ghost"
-          size="sm"
-          className="interaction__skip mr-auto text-ink-2"
+          size="xs"
+          className="interaction__skip mr-auto rounded-lg text-ink-3 hover:text-ink"
           disabled={sent !== undefined || remoteReadOnly}
           title={t('plan.replyTitle')}
           onClick={() => {
@@ -430,28 +437,28 @@ function PlanReviewCard({
             onAnswered?.(t('plan.reply'));
           }}
         >
-          {sent === 'reply' ? <SpinnerIcon className="size-3.5" /> : <ChatIcon className="size-3.5" />}
+          {sent === 'reply' ? <SpinnerIcon className="size-3" /> : <ChatIcon className="size-3" />}
           {t('plan.reply')}
         </Button>
         {feedback === undefined ? (
           <>
-            <Button type="button" variant="ghost" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback('')}>
-              <PencilIcon className="size-3.5" />
+            <Button type="button" variant="secondary" size="xs" className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback('')}>
+              <PencilIcon className="size-3" />
               {t('plan.keep')}
             </Button>
-            <Button type="button" size="sm" className="max-md:min-h-11 bg-brand text-brand-foreground hover:opacity-90" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(intent.approve)}>
-              {sent === 'approve' ? <SpinnerIcon className="size-3.5" /> : <CheckIcon className="size-3.5" />}
+            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(intent.approve)}>
+              {sent === 'approve' ? <SpinnerIcon className="size-3" /> : <CheckIcon className="size-3" />}
               {t('plan.approve')}
             </Button>
           </>
         ) : (
           <>
-            <Button type="button" variant="ghost" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback(undefined)}>
-              <ReplyIcon className="size-3.5" />
+            <Button type="button" variant="ghost" size="xs" className="rounded-lg text-ink-3 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback(undefined)}>
+              <ReplyIcon className="size-3" />
               {t('plan.back')}
             </Button>
-            <Button type="button" size="sm" className="max-md:min-h-11 bg-brand text-brand-foreground hover:opacity-90" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(keep, feedback.trim() || undefined)}>
-              {sent === 'keep' ? <SpinnerIcon className="size-3.5" /> : <SendIcon className="size-3.5" />}
+            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(keep, feedback.trim() || undefined)}>
+              {sent === 'keep' ? <SpinnerIcon className="size-3" /> : <SendIcon className="size-3" />}
               {t('plan.sendFeedback')}
             </Button>
           </>
@@ -558,11 +565,11 @@ function QuestionCard({
 
   return (
     <section
-      className="interaction interaction--question animate-fade-up-lg overflow-hidden rounded-xl border border-line/85 bg-surface shadow-xs"
+      className="interaction interaction--question animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/90 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
       aria-label={t('question.label')}
       data-testid="question-card"
     >
-      <div className="primitive-card-pad">
+      <div className="px-3.5 pt-3 pb-2.5">
         <header className="interaction__header question-card__header mb-2 flex items-center gap-2 text-body-sm font-medium text-ink-2">
           <QuestionIcon className="size-3.5 shrink-0 text-accent-ink" />
           <span className="question-card__title min-w-0 flex-1">{t('question.title')}</span>
@@ -662,27 +669,27 @@ function QuestionCard({
           </label>
         </fieldset>
       </div>
-      <div className="interaction__actions question-card__actions primitive-card-footer flex items-center justify-between gap-2 border-t border-line">
-        <Button type="button" variant="ghost" size="sm" className="question-card__skip max-md:min-h-11" disabled={sent !== undefined || remoteReadOnly} onClick={skip}>
-          {sent === 'skip' ? <SpinnerIcon className="size-3.5" /> : <FastForwardIcon className="size-3.5" />}
+      <div className="interaction__actions question-card__actions flex items-center justify-between gap-2 border-t border-line/55 bg-inset/40 px-3 py-2">
+        <Button type="button" variant="ghost" size="xs" className="question-card__skip rounded-lg text-ink-3 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={skip}>
+          {sent === 'skip' ? <SpinnerIcon className="size-3" /> : <FastForwardIcon className="size-3" />}
           {total > 1 ? t('question.skipAll') : t('question.skip')}
         </Button>
         <div className="flex items-center gap-1.5">
           {total > 1 && index > 0 ? (
-            <Button type="button" variant="outline" size="sm" className="max-md:min-h-11" disabled={sent !== undefined || remoteReadOnly} onClick={() => goTo(index - 1)}>
-              <ArrowLeftIcon className="size-3.5" />
+            <Button type="button" variant="secondary" size="xs" className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => goTo(index - 1)}>
+              <ArrowLeftIcon className="size-3" />
               {t('question.prev')}
             </Button>
           ) : null}
           {last ? (
-            <Button type="button" size="sm" className="max-md:min-h-11 bg-brand text-brand-foreground hover:opacity-90" disabled={!complete || sent !== undefined || remoteReadOnly} onClick={submit}>
-              {sent === 'submit' ? <SpinnerIcon className="size-3.5" /> : <SendIcon className="size-3.5" />}
+            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={!complete || sent !== undefined || remoteReadOnly} onClick={submit}>
+              {sent === 'submit' ? <SpinnerIcon className="size-3" /> : <SendIcon className="size-3" />}
               {t('question.submit')}
             </Button>
           ) : (
-            <Button type="button" size="sm" className="max-md:min-h-11 bg-brand text-brand-foreground hover:opacity-90" disabled={!answered(q) || sent !== undefined || remoteReadOnly} onClick={next}>
+            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={!answered(q) || sent !== undefined || remoteReadOnly} onClick={next}>
               {t('question.next')}
-              <ArrowRightIcon className="size-3.5" />
+              <ArrowRightIcon className="size-3" />
             </Button>
           )}
         </div>

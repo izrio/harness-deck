@@ -61,6 +61,12 @@ export interface PersistedState {
   readonly changesDismissed?: string;
   /** 工作台当前选中的顶层模块。 */
   readonly activeModule?: WorkbenchModule;
+  /** 顶部标签栏已打开的多实例工作台模块页签（与会话页签同栏展示）。 */
+  readonly workbenchTabs?: readonly { readonly id: string; readonly module: 'overview' | 'artifacts' | 'schedules' | 'marketplace' | 'agents' | 'circle' }[];
+  /** 当前激活的工作台模块页签 ID（未设置时激活会话页签）。 */
+  readonly activeWorkbenchTabId?: string;
+  /** 顶部标签栏会话页签与模块页签的统一排序。 */
+  readonly tabOrder?: readonly string[];
   /** 会话模块左侧按项目分组面板是否展开。 */
   readonly sessionsSidebarOpen?: boolean;
   /** 左侧「项目」大菜单下的项目列表是否展开（默认首次收起）。 */

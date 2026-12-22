@@ -5,6 +5,7 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { cleanReplayUserText } from '../vm/context.ts';
 
 export interface ClaudeDiskSession {
   readonly id: string;
@@ -186,7 +187,12 @@ async function readSessionSummary(
       customTitle = rec.customTitle.trim();
     } else if (rec.type === 'summary' && typeof rec.summary === 'string' && rec.summary.trim()) {
       summaryTitle = rec.summary.trim();
-    } else if (rec.type === 'user' && rec.isMeta !== true) {
+    } else if (
+      rec.type === 'user' &&
+      rec.isMeta !== true &&
+      rec.isCompactSummary !== true &&
+      rec.isVisibleInTranscriptOnly !== true
+    ) {
       const promptText = extractUserPromptTitle(rec.message);
       if (promptText) {
         hasConversation = true;
@@ -233,13 +239,10 @@ function extractUserPromptTitle(message: unknown): string | undefined {
       }
     }
   }
-  const cleaned = text
-    .replace(/<ide_opened_file>[\s\S]*?<\/ide_opened_file>/gu, '')
-    .replace(/<ide_selection>[\s\S]*?<\/ide_selection>/gu, '')
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gu, '')
-    .replace(/<harness-deck-context>[\s\S]*?<\/harness-deck-context>/gu, '')
-    .replace(/<available_skills>[\s\S]*?<\/available_skills>/gu, '')
-    .replace(/<command-[a-z-]+>[\s\S]*?<\/command-[a-z-]+>/gu, '')
-    .trim();
+  const cleaned = cleanReplayUserText(
+    text
+      .replace(/<harness-deck-context>[\s\S]*?<\/harness-deck-context>/gu, '')
+      .replace(/<ide_context>[\s\S]*?<\/ide_context>/gu, ''),
+  );
   return cleaned || undefined;
 }

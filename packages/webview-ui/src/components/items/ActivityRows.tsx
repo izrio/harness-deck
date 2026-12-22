@@ -10,6 +10,55 @@ import { useT } from '../../i18n.ts';
 import type { Of } from './types.ts';
 import { FilePath, Stats, openDiff, useDiffOpening } from './ChangesCard.tsx';
 
+export type TimelineNodeKind = 'reasoning' | 'command' | 'edit' | 'explore' | 'tool';
+
+/** 时间轴语义节点圆点：采用低饱和矿物色系区分步骤类型，错误态标红，运行中带外扩柔光脉冲高亮点。 */
+const TIMELINE_DOT_VAR: Record<TimelineNodeKind, string> = {
+  reasoning: 'var(--timeline-reasoning)',
+  command: 'var(--timeline-command)',
+  edit: 'var(--timeline-edit)',
+  explore: 'var(--timeline-explore)',
+  tool: 'var(--timeline-tool)',
+};
+
+export function TimelineNode({
+  kind,
+  status,
+}: {
+  readonly kind: TimelineNodeKind;
+  readonly status: 'running' | 'ok' | 'error';
+}) {
+  const isRunning = status === 'running';
+  const isError = status === 'error';
+  const dotClass = isError
+    ? 'bg-red'
+    : isRunning
+      ? 'bg-brand shadow-[0_0_8px_var(--accent)]'
+      : undefined;
+
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="timeline-node"
+      data-node-kind={kind}
+      data-node-status={status}
+      className="pointer-events-none absolute top-[14px] -left-4 z-10 flex size-[7px] -translate-y-1/2 items-center justify-center"
+    >
+      {isRunning ? (
+        <span className="timeline-dot__halo absolute -inset-[3px] rounded-full" />
+      ) : null}
+      <span
+        className={cn(
+          'relative block rounded-full ring-[3px] ring-canvas transition-[background-color,transform,box-shadow] duration-200',
+          isRunning ? 'size-[8px]' : 'size-[6px]',
+          dotClass,
+        )}
+        style={!isError && !isRunning ? { backgroundColor: TIMELINE_DOT_VAR[kind] } : undefined}
+      />
+    </span>
+  );
+}
+
 export function StatusIcon({ status, icon, expandable }: { status: 'running' | 'ok' | 'error'; icon: ReactNode; expandable?: boolean }) {
   return (
     <span
@@ -24,8 +73,8 @@ export function StatusIcon({ status, icon, expandable }: { status: 'running' | '
   );
 }
 
-/** 对齐 Beautiful UI ToolChips：悬停图标变箭头、内联 bg-field 芯片、border-l 输出抽屉。 */
-export function ActivityRow({ item }: { item: Of<'activity'> }) {
+/** 对齐 Beautiful UI ToolChips：悬停图标变箭头、内联 bg-field 芯片、border-l 输出抽屉；在轨迹内切换为时间轴彩色节点模式。 */
+export function ActivityRow({ item, timeline = false }: { item: Of<'activity'>; timeline?: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const { name, detail } = splitLabel(item.label);
@@ -34,7 +83,8 @@ export function ActivityRow({ item }: { item: Of<'activity'> }) {
   const commandVerb = item.status === 'running' ? t('command.running') : item.status === 'error' ? t('command.failed') : t('command.done');
   const chipText = command ? detail || name : detail;
   return (
-    <div className={cn('activity -my-1.5 text-body-sm', `activity--${item.status}`, command && 'activity--command')}>
+    <div className={cn('activity relative -my-1.5 text-body-sm', `activity--${item.status}`, command && 'activity--command')}>
+      {timeline ? <TimelineNode kind={command ? 'command' : 'tool'} status={item.status} /> : null}
       <button
         type="button"
         className="activity__row group/row -mx-1 flex h-row w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60 disabled:cursor-default disabled:hover:bg-transparent"
@@ -43,38 +93,52 @@ export function ActivityRow({ item }: { item: Of<'activity'> }) {
         onClick={() => setOpen(!open)}
         title={item.label}
       >
-        <span className="relative flex size-4 shrink-0 items-center justify-center">
-          <StatusIcon status={item.status} icon={command ? <TerminalIcon className="size-3.5" /> : <GenericToolIcon tool={item.tool} />} expandable={expandable} />
-          {expandable ? (
-            <ChevronDownIcon
- width={12}
- height={12}
- strokeWidth={2}
- className={cn(
-                'chevron absolute text-ink-3 transition-[opacity,transform] duration-150 group-hover/row:opacity-100',
-                open ? 'chevron--open opacity-100' : 'opacity-0',
-              )}
- style={{ transform: open ? 'rotate(0deg)' : 'rotate(-90deg)' }}
- />
-          ) : null}
-        </span>
+        {!timeline ? (
+          <span className="relative flex size-4 shrink-0 items-center justify-center">
+            <StatusIcon status={item.status} icon={command ? <TerminalIcon className="size-3.5" /> : <GenericToolIcon tool={item.tool} />} expandable={expandable} />
+            {expandable ? (
+              <ChevronDownIcon
+                width={12}
+                height={12}
+                strokeWidth={2}
+                className={cn(
+                  'chevron absolute text-ink-3 transition-[opacity,transform] duration-150 group-hover/row:opacity-100',
+                  open ? 'chevron--open opacity-100' : 'opacity-0',
+                )}
+                style={{ transform: open ? 'rotate(0deg)' : 'rotate(-90deg)' }}
+              />
+            ) : null}
+          </span>
+        ) : null}
         <span
           className={cn(
             'activity__name shrink-0 leading-4 font-medium',
-            item.status === 'error' ? 'text-red' : item.status === 'running' ? 'text-accent-ink' : 'text-ink-2',
+            item.status === 'error' ? 'text-red' : item.status === 'running' ? 'text-ink' : 'text-ink-2',
           )}
         >
           {command ? commandVerb : name}
         </span>
         {chipText ? (
-          <span className="activity__detail inline-flex h-5 min-w-0 items-center truncate rounded-chip bg-field px-1.5 font-mono text-caption leading-none text-ink-2 shadow-hairline">
-            {chipText}
+          <span className="activity__detail inline-flex h-5 min-w-0 max-w-full items-center rounded-md bg-field/60 px-1.5 font-mono text-caption leading-none text-ink-2">
+            <span className="min-w-0 truncate">{chipText}</span>
           </span>
+        ) : null}
+        {timeline && expandable ? (
+          <ChevronDownIcon
+            width={12}
+            height={12}
+            strokeWidth={2}
+            className={cn(
+              'chevron ml-auto shrink-0 text-ink-3 transition-[opacity,transform] duration-150',
+              open ? 'chevron--open opacity-100' : 'opacity-0 group-hover/row:opacity-100 [@media(hover:none)]:opacity-60',
+            )}
+            style={{ transform: open ? 'rotate(180deg)' : 'rotate(0deg)' }}
+          />
         ) : null}
       </button>
       <CollapsibleDrawer open={Boolean(open && item.output)}>
           {open && item.output ? (
-            <pre className="activity__output terminal-surface m-0 mt-0.5 mb-1.5 ml-2 max-h-60 overflow-auto rounded-control bg-field px-3 py-2 whitespace-pre-wrap text-ink-2 shadow-hairline [overflow-wrap:anywhere]">
+            <pre className={cn('activity__output terminal-surface m-0 mt-1 mb-1.5 max-h-60 overflow-auto rounded-lg bg-inset/90 px-3 py-2 whitespace-pre-wrap text-ink-2 ring-1 ring-inset ring-line/55 [overflow-wrap:anywhere]', !timeline && 'ml-2')}>
               {item.output}
             </pre>
           ) : null}
@@ -91,8 +155,8 @@ export function GenericToolIcon({ tool }: { tool: string }) {
   return <ToolIcon className="size-3.5" />;
 }
 
-/** 文件编辑行（Beautiful UI ToolChips 风格）。 */
-export function EditRow({ item }: { item: Of<'activity'> }) {
+/** 文件编辑行（Beautiful UI ToolChips 风格；在轨迹内切换为时间轴绿色节点）。 */
+export function EditRow({ item, timeline = false }: { item: Of<'activity'>; timeline?: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const verb = item.status === 'running' ? t('edit.running') : item.status === 'error' ? t('edit.failed') : item.created ? t('edit.created') : t('edit.done');
@@ -101,7 +165,8 @@ export function EditRow({ item }: { item: Of<'activity'> }) {
   const opening = useDiffOpening(diff);
   const onClick = () => (diff ? openDiff(diff) : item.output ? setOpen(!open) : undefined);
   return (
-    <div className={cn('activity activity--edit -my-1.5 text-body-sm', `activity--${item.status}`)}>
+    <div className={cn('activity activity--edit relative -my-1.5 text-body-sm', `activity--${item.status}`)}>
+      {timeline ? <TimelineNode kind="edit" status={opening ? 'running' : item.status} /> : null}
       <button
         type="button"
         className="activity__row group/row -mx-1 flex h-row w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60 disabled:cursor-default disabled:hover:bg-transparent"
@@ -110,25 +175,27 @@ export function EditRow({ item }: { item: Of<'activity'> }) {
         onClick={onClick}
         title={diff ? t('edit.view', item.label) : item.label}
       >
-        <span className="relative flex size-4 shrink-0 items-center justify-center">
-          <StatusIcon status={opening ? 'running' : item.status} icon={<FileEditIcon className="size-3.5" />} expandable={expandable} />
-          {expandable ? (
-            <ChevronDownIcon
- width={12}
- height={12}
- strokeWidth={2}
- className={cn(
-                'chevron absolute text-ink-3 transition-[opacity,transform] duration-150 group-hover/row:opacity-100',
-                open ? 'chevron--open opacity-100' : 'opacity-0',
-              )}
- style={{ transform: open ? 'rotate(0deg)' : 'rotate(-90deg)' }}
- />
-          ) : null}
-        </span>
+        {!timeline ? (
+          <span className="relative flex size-4 shrink-0 items-center justify-center">
+            <StatusIcon status={opening ? 'running' : item.status} icon={<FileEditIcon className="size-3.5" />} expandable={expandable} />
+            {expandable ? (
+              <ChevronDownIcon
+                width={12}
+                height={12}
+                strokeWidth={2}
+                className={cn(
+                  'chevron absolute text-ink-3 transition-[opacity,transform] duration-150 group-hover/row:opacity-100',
+                  open ? 'chevron--open opacity-100' : 'opacity-0',
+                )}
+                style={{ transform: open ? 'rotate(0deg)' : 'rotate(-90deg)' }}
+              />
+            ) : null}
+          </span>
+        ) : null}
         <span
           className={cn(
             'activity__name shrink-0 leading-4 font-medium',
-            item.status === 'error' ? 'text-red' : item.status === 'running' ? 'text-accent-ink' : 'text-ink-2',
+            item.status === 'error' ? 'text-red' : item.status === 'running' ? 'text-ink' : 'text-ink-2',
           )}
         >
           {verb}
@@ -136,15 +203,15 @@ export function EditRow({ item }: { item: Of<'activity'> }) {
         <FilePath
           path={item.label}
           className={cn(
-            'activity__detail activity__file inline-flex h-5 min-w-0 items-center rounded-chip bg-field px-1.5 font-mono text-caption leading-none shadow-hairline',
-            diff ? 'activity__file--link text-accent-ink group-hover/row:underline' : 'text-ink-2',
+            'activity__detail activity__file inline-flex h-5 min-w-0 items-center rounded-md bg-field/60 px-1.5 font-mono text-caption leading-none transition-colors',
+            diff ? 'activity__file--link text-ink group-hover/row:bg-hover' : 'text-ink-2',
           )}
         />
         {item.stats ? <Stats stats={item.stats} /> : null}
       </button>
       <CollapsibleDrawer open={Boolean(open && item.output)}>
           {open && item.output ? (
-            <pre className="activity__output terminal-surface m-0 mt-0.5 mb-1.5 ml-2 max-h-60 overflow-auto rounded-control bg-field px-3 py-2 whitespace-pre-wrap text-ink-2 shadow-hairline [overflow-wrap:anywhere]">
+            <pre className={cn('activity__output terminal-surface m-0 mt-1 mb-1.5 max-h-60 overflow-auto rounded-lg bg-inset/90 px-3 py-2 whitespace-pre-wrap text-ink-2 ring-1 ring-inset ring-line/55 [overflow-wrap:anywhere]', !timeline && 'ml-2')}>
               {item.output}
             </pre>
           ) : null}
@@ -153,43 +220,58 @@ export function EditRow({ item }: { item: Of<'activity'> }) {
   );
 }
 
-export function ExploreRow({ item }: { item: Of<'explore'> }) {
+export function ExploreRow({ item, timeline = false }: { item: Of<'explore'>; timeline?: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   return (
-    <div className={cn('activity -my-1.5 text-body-sm', `activity--${item.status}`)}>
+    <div className={cn('activity relative -my-1.5 text-body-sm', `activity--${item.status}`)}>
+      {timeline ? <TimelineNode kind="explore" status={item.status} /> : null}
       <button
         type="button"
         className="activity__row group/row -mx-1 flex h-row w-[calc(100%+0.5rem)] min-w-0 items-center gap-2 rounded-md px-1 text-left transition-colors duration-100 hover:bg-hover/60"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <span className="relative flex size-4 shrink-0 items-center justify-center">
-          <StatusIcon status={item.status} icon={<SearchIcon className="size-3.5" />} expandable />
-          <ChevronDownIcon
- width={12}
- height={12}
- strokeWidth={2}
- className={cn(
-              'chevron absolute text-ink-3 transition-[opacity,transform] duration-150 group-hover/row:opacity-100',
-              open ? 'chevron--open opacity-100' : 'opacity-0',
-            )}
- style={{ transform: open ? 'rotate(0deg)' : 'rotate(-90deg)' }}
- />
-        </span>
+        {!timeline ? (
+          <span className="relative flex size-4 shrink-0 items-center justify-center">
+            <StatusIcon status={item.status} icon={<SearchIcon className="size-3.5" />} expandable />
+            <ChevronDownIcon
+              width={12}
+              height={12}
+              strokeWidth={2}
+              className={cn(
+                'chevron absolute text-ink-3 transition-[opacity,transform] duration-150 group-hover/row:opacity-100',
+                open ? 'chevron--open opacity-100' : 'opacity-0',
+              )}
+              style={{ transform: open ? 'rotate(0deg)' : 'rotate(-90deg)' }}
+            />
+          </span>
+        ) : null}
         <span
           className={cn(
             'activity__name shrink-0 font-medium',
-            item.status === 'error' ? 'text-red' : item.status === 'running' ? 'text-accent-ink' : 'text-ink-2',
+            item.status === 'error' ? 'text-red' : item.status === 'running' ? 'text-ink' : 'text-ink-2',
           )}
         >
           {item.status === 'running' ? t('explore.running') : t('explore.done')}
         </span>
         <span className="activity__detail activity__detail--plain min-w-0 truncate text-ink-2">{item.summary}</span>
+        {timeline ? (
+          <ChevronDownIcon
+            width={12}
+            height={12}
+            strokeWidth={2}
+            className={cn(
+              'chevron ml-auto shrink-0 text-ink-3 transition-[opacity,transform] duration-150',
+              open ? 'chevron--open opacity-100' : 'opacity-0 group-hover/row:opacity-100 [@media(hover:none)]:opacity-60',
+            )}
+            style={{ transform: open ? 'rotate(180deg)' : 'rotate(0deg)' }}
+          />
+        ) : null}
       </button>
       <CollapsibleDrawer open={open}>
           {open ? (
-            <ul className="mt-0.5 mb-1.5 ml-2 flex list-none flex-col gap-0.5 border-l border-line py-0.5 pl-3.5 text-body-sm text-ink-2">
+            <ul className={cn('mt-0.5 mb-1.5 flex list-none flex-col gap-0.5 border-l border-line/65 py-0.5 pl-3.5 text-body-sm text-ink-2', !timeline && 'ml-2')}>
               {item.entries.map((entry) => {
                 const { name, detail } = splitLabel(entry.label);
                 const path = entry.path;

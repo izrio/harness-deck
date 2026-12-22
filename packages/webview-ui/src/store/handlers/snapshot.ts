@@ -7,8 +7,15 @@ import {
   normalizeRightPanelTabs,
   VALID_RIGHT_PANEL_TABS,
 } from '../actions/rightPanel.ts';
+import {
+  allocateWorkbenchTabId,
+  isWorkbenchTabModule,
+  mergeTabOrder,
+  normalizeWorkbenchTabs,
+} from '../actions/workbench.ts';
 import { computeWorkspaceBucketSwap, getState, set } from '../core.ts';
 import { persistActiveBackend } from '../initialState.ts';
+import type { WorkbenchTabItem } from '../types.ts';
 
 export type SnapshotHostMessage = Extract<
   HostToWebview,
@@ -31,6 +38,9 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
     case 'snapshot': {
       const p = message.payload;
       let resolvedModule = state.activeModule;
+      let resolvedWorkbenchTabs: readonly WorkbenchTabItem[] = state.workbenchTabs;
+      let resolvedActiveWorkbenchTabId = state.activeWorkbenchTabId;
+      let resolvedTabOrder: readonly string[] = state.tabOrder;
       let resolvedRightPanelOpen = state.rightPanelOpen;
       let resolvedRightPanelTabs = state.rightPanelTabs;
       let resolvedRightPanelTabItems = state.rightPanelTabItems;
@@ -40,7 +50,17 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
       if (!state.moduleExplicit) {
         let savedMod: WorkbenchModule | undefined;
         try {
-          savedMod = loadState().activeModule;
+          const persisted = loadState();
+          savedMod = persisted.activeModule;
+          if (Array.isArray(persisted.workbenchTabs)) {
+            resolvedWorkbenchTabs = normalizeWorkbenchTabs(persisted.workbenchTabs);
+          }
+          if (typeof persisted.activeWorkbenchTabId === 'string') {
+            resolvedActiveWorkbenchTabId = persisted.activeWorkbenchTabId;
+          }
+          if (Array.isArray(persisted.tabOrder)) {
+            resolvedTabOrder = persisted.tabOrder.filter((k): k is string => typeof k === 'string');
+          }
         } catch {
           savedMod = undefined;
         }
@@ -58,6 +78,27 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         } else {
           resolvedModule = p.workbench !== undefined ? 'overview' : 'sessions';
         }
+      }
+      if (isWorkbenchTabModule(resolvedModule)) {
+        const matchedActive = resolvedActiveWorkbenchTabId
+          ? resolvedWorkbenchTabs.find(
+              (item) => item.id === resolvedActiveWorkbenchTabId && item.module === resolvedModule,
+            )
+          : undefined;
+        const matchedAny =
+          matchedActive ?? resolvedWorkbenchTabs.find((item) => item.module === resolvedModule);
+        if (matchedAny) {
+          resolvedActiveWorkbenchTabId = matchedAny.id;
+        } else {
+          const created: WorkbenchTabItem = {
+            id: allocateWorkbenchTabId(resolvedWorkbenchTabs, resolvedModule),
+            module: resolvedModule,
+          };
+          resolvedWorkbenchTabs = [...resolvedWorkbenchTabs, created];
+          resolvedActiveWorkbenchTabId = created.id;
+        }
+      } else {
+        resolvedActiveWorkbenchTabId = undefined;
       }
       if (!state.rightPanelExplicit) {
         try {
@@ -93,6 +134,11 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
       const resolvedBackends = p.backends ?? state.backends;
       persistActiveBackend(p.backends);
       const nextTabs = p.tabs ?? { items: [], active: '' };
+      resolvedTabOrder = mergeTabOrder(
+        nextTabs.items.map((t) => t.key),
+        resolvedWorkbenchTabs.map((t) => t.id),
+        resolvedTabOrder,
+      );
       const reconciledSplit = reconcileSplitState(nextTabs, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
       const workspaceSwap = computeWorkspaceBucketSwap(p.projects ?? state.projects, nextTabs, p.session);
       set({
@@ -104,6 +150,9 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         connection: p.connection,
         sessions: p.sessions,
         tabs: nextTabs,
+        workbenchTabs: resolvedWorkbenchTabs,
+        activeWorkbenchTabId: resolvedActiveWorkbenchTabId,
+        tabOrder: resolvedTabOrder,
         splitSlotKeys: reconciledSplit.splitSlotKeys,
         paneSnapshots: reconciledSplit.paneSnapshots,
         backends: resolvedBackends,
@@ -135,6 +184,7 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         ...(p.remote !== undefined ? { remote: p.remote } : {}),
         ...(p.remoteStorages ? { remoteStorages: p.remoteStorages } : {}),
         ...(p.terminal ? { terminal: p.terminal } : {}),
+        ...(p.circle ? { circle: p.circle } : {}),
         ...(p.browser
           ? {
               browser: p.browser,
@@ -162,8 +212,14 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
     case 'tabs': {
       const reconciled = reconcileSplitState(message.payload, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
       const workspaceSwap = computeWorkspaceBucketSwap(state.projects, message.payload, state.session);
+      const nextOrder = mergeTabOrder(
+        message.payload.items.map((t) => t.key),
+        state.workbenchTabs.map((t) => t.id),
+        state.tabOrder,
+      );
       set({
         tabs: message.payload,
+        tabOrder: nextOrder,
         splitSlotKeys: reconciled.splitSlotKeys,
         paneSnapshots: reconciled.paneSnapshots,
         ...(workspaceSwap ?? {}),

@@ -44,26 +44,29 @@ export function ChangesCard({ item }: { item: Of<'changes'> }) {
     { additions: 0, deletions: 0 },
   );
   return (
-    <section className="changes overflow-hidden rounded-xl border border-line/80 bg-surface shadow-xs" aria-label={t('changes.label')}>
-      <header className="changes__header primitive-card-bar flex items-center gap-2 border-b border-line/70 text-body-sm leading-4 font-medium text-ink">
+    <section
+      className="changes overflow-hidden rounded-xl border border-line/70 bg-surface/85 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
+      aria-label={t('changes.label')}
+    >
+      <header className="changes__header flex h-9 items-center gap-2 border-b border-line/55 bg-inset/40 px-3 text-caption leading-4 font-medium text-ink-2">
         <DiffIcon className="size-3.5 shrink-0 text-ink-3" />
-        <span className="min-w-0 flex-1">{t('changes.title', item.total)}</span>
+        <span className="min-w-0 flex-1 text-ink">{t('changes.title', item.total)}</span>
         <Stats stats={total} />
       </header>
-      <GlideMenu className="p-1.5" highlightClassName="inset-x-1.5 rounded-chip bg-hover">
+      <GlideMenu className="p-1.5" highlightClassName="inset-x-1.5 rounded-lg bg-hover/85">
         <ul className="changes__list m-0 flex list-none flex-col gap-0.5 p-0">
           {item.files.map((file) => (
             <li key={`${file.path}:${JSON.stringify(file.ref)}`}>
               <ChangedFileButton
                 file={file}
-                className="changes__file relative z-10 flex w-full items-center gap-2 rounded-chip px-2 py-1.5 text-left text-body-sm leading-4 transition-colors duration-100"
+                className="changes__file relative z-10 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-body-sm leading-4 transition-colors duration-100"
               />
             </li>
           ))}
         </ul>
       </GlideMenu>
-      {item.source === 'tools' ? <p className="changes__note m-0 border-t border-line px-3 py-1.5 text-caption text-ink-3">{t('changes.toolsOnly')}</p> : null}
-      {item.total > item.files.length ? <p className="changes__note m-0 border-t border-line px-3 py-1.5 text-caption text-ink-3">{t('changes.more', item.total - item.files.length)}</p> : null}
+      {item.source === 'tools' ? <p className="changes__note m-0 border-t border-line/55 px-3 py-1.5 text-caption text-ink-3">{t('changes.toolsOnly')}</p> : null}
+      {item.total > item.files.length ? <p className="changes__note m-0 border-t border-line/55 px-3 py-1.5 text-caption text-ink-3">{t('changes.more', item.total - item.files.length)}</p> : null}
     </section>
   );
 }
@@ -83,12 +86,11 @@ export function ChangedFileButton({ file, className }: { file: ChangedFileView; 
       title={t('edit.view', file.path)}
       aria-busy={opening}
     >
-      <span className="changes__icon inline-flex shrink-0 text-ink-3">{opening ? <SpinnerIcon className="size-3.5 text-brand" /> : <FileIcon className="size-3.5" />}</span>
+      <span className="changes__icon inline-flex shrink-0 text-ink-3 transition-colors group-hover/file:text-ink-2">{opening ? <SpinnerIcon className="size-3.5 text-brand" /> : <FileIcon className="size-3.5" />}</span>
       <span className="changes__path min-w-0 flex-1 truncate text-left">
-        <span className="changes__name font-medium text-ink group-hover/file:text-accent-ink group-hover/file:underline">{name}</span>
-        {dir ? <span className="changes__dir ml-1.5 font-mono text-caption text-ink-3">{dir}</span> : null}
+        <span className="changes__name font-medium text-ink">{name}</span>
+        {dir ? <span className="changes__dir ml-1.5 font-mono text-caption text-ink-4">{dir}</span> : null}
       </span>
-      {file.created ? <ValuePill tone="green" className="changes__flag text-micro">{t('changes.created')}</ValuePill> : null}
       {file.flags?.includes('binary') ? <ValuePill className="changes__flag text-micro">{t('changes.binary')}</ValuePill> : null}
       {file.flags?.includes('oversized') ? <ValuePill tone="orange" className="changes__flag text-micro">{t('changes.oversized')}</ValuePill> : null}
       <Stats stats={file} />

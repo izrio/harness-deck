@@ -33,8 +33,10 @@ import {
   GitForkIcon,
   PlusIcon,
   RefreshIcon,
+  SearchIcon,
   TrashIcon,
 } from './icons.tsx';
+import { GlideMenu } from './beautifului/index.ts';
 import { CloudEnvironmentDialog } from './CloudEnvironmentDialog.tsx';
 import { DeleteBranchDialog } from './DeleteBranchDialog.tsx';
 import { UsageBadge } from './UsageBadge.tsx';
@@ -104,11 +106,19 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   const currentBranch = sourceControl?.available
     ? (sourceControl.branch ?? 'HEAD')
     : activeTab?.worktreeBranch;
+  const changesCount = sourceControl?.available ? sourceControl.files.length : 0;
   const branches = useMemo(() => {
     const list = sourceControl?.branches ?? [];
     if (list.length > 0) return list;
     return currentBranch ? [currentBranch] : [];
   }, [sourceControl?.branches, currentBranch]);
+  const branchQuery = newBranchName.trim();
+  const filteredBranches = useMemo(() => {
+    if (!branchQuery) return branches;
+    const q = branchQuery.toLowerCase();
+    return branches.filter((b) => b.toLowerCase().includes(q));
+  }, [branches, branchQuery]);
+  const canCreateNewBranch = Boolean(branchQuery) && !branches.includes(branchQuery);
 
   useEffect(() => {
     const at = sourceControl?.lastAction?.at;
@@ -169,6 +179,8 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
     setBranchOpen(open);
     if (open) {
       postToHost({ type: 'refreshSourceControl', payload: {} });
+    } else {
+      setNewBranchName('');
     }
   };
 
@@ -227,14 +239,13 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   return (
     <div
       className={cn(
-        // 与上方输入工具条用极细线分层：工具条是「输入操作」，本条是「工作区上下文」（项目 / 分支 / 订阅额度），
-        // 避免两条栏视觉上连成一条厚栏，也避免 28% 上下文与 58% 额度被误读为同一指标。
-        'composer-footer flex min-w-0 items-center justify-between gap-2 border-t border-line/60 px-1 pt-1.5 pb-2 max-md:pt-2 max-md:pb-3',
-        isMobileRemote && 'pt-2 pb-3',
+        // 输入舱外侧的极简工作区微状态条（项目 / 分支 / 订阅额度），去横线轻量化处理，避免与输入工具条连成双层厚栏。
+        'composer-footer flex min-w-0 items-center justify-between gap-2 px-1 pt-0.5 pb-1.5 max-md:gap-1.5 max-md:px-0.5 max-md:pt-1 max-md:pb-0.5',
+        isMobileRemote && 'gap-1.5 px-0.5 pt-1 pb-0.5',
       )}
       data-testid="composer-footer"
     >
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+      <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden max-md:gap-0.5">
         {showProject ? (
           <Popover open={projectOpen} onOpenChange={setProjectOpen}>
             <PopoverTrigger asChild>
@@ -246,7 +257,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                 data-testid="composer-project-trigger"
                 title={triggerTitle}
                 className={cn(
-                  'w-auto gap-1.5 px-2 leading-4 text-ink-2 hover:bg-hover hover:text-ink',
+                  'w-auto min-w-0 shrink gap-1.5 px-2 leading-4 text-ink-2 hover:bg-hover hover:text-ink max-md:gap-1 max-md:px-1.5',
                   activeCloud && 'text-ink',
                 )}
               >
@@ -264,191 +275,191 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                 ) : (
                   <FolderIcon className="size-3.5 shrink-0 text-ink-3" />
                 )}
-                <span className="leading-4 whitespace-nowrap">{triggerLabel ?? t('composer.switchProject')}</span>
-                {!remoteReadOnly ? <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" /> : null}
+                <span className="min-w-0 leading-4 whitespace-nowrap max-md:truncate">{triggerLabel ?? t('composer.switchProject')}</span>
+                {!remoteReadOnly ? <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3 max-sm:hidden" /> : null}
               </Button>
             </PopoverTrigger>
             <PopoverContent
               side="top"
               align="start"
               sideOffset={6}
-              className="w-max min-w-60 max-w-[calc(100vw-24px)] p-1.5"
+              className="w-max min-w-64 max-w-[calc(100vw-24px)] p-1.5"
               data-testid="composer-project-popover"
             >
               <ScrollArea className="max-h-72">
                 <div className="flex flex-col gap-1">
-                  <div className="px-2 pt-0.5 text-caption font-medium text-ink-3">
+                  <div className="px-2.5 pt-1 pb-0.5 text-micro font-medium tracking-wider uppercase text-ink-4">
                     {t('composer.localProjects')}
                   </div>
                   {projectOptions.length > 0 ? (
-                    <div className="flex flex-col gap-0.5">
+                    <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
                       {projectOptions.map(([path, name]) => {
                         const isCurrent = !activeCloud && path === currentProjectPath;
                         return (
                           <button
                             key={path}
                             type="button"
+                            data-menu-row
                             data-testid={`composer-project-item-${name}`}
                             title={path}
                             onClick={() => handleSelectProject(path)}
                             className={cn(
-                              'flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left text-body-sm transition-colors hover:bg-hover',
-                              isCurrent ? 'bg-field font-medium text-ink' : 'text-ink-2',
+                              'relative z-10 flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-body-sm transition-colors duration-100',
+                              isCurrent
+                                ? 'bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+                                : 'text-ink-2 hover:text-ink',
                             )}
                           >
+                            {isCurrent ? (
+                              <span aria-hidden="true" className="absolute top-1/2 left-0.5 h-3.5 w-0.5 -translate-y-1/2 rounded-full bg-ink/80" />
+                            ) : null}
                             <span className="flex min-w-0 flex-1 items-center gap-2">
-                              <FolderIcon className="size-3.5 shrink-0 text-ink-3" />
+                              <FolderIcon className={cn('size-3.5 shrink-0', isCurrent ? 'text-ink' : 'text-ink-3')} />
                               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                                 <span className="block leading-4 break-words">{name}</span>
-                                <span className="block font-mono text-micro leading-3.5 break-all text-ink-3">
+                                <span className="block font-mono text-micro leading-3.5 break-all text-ink-4">
                                   {path}
                                 </span>
                               </span>
                             </span>
-                            {isCurrent ? <CheckIcon className="size-3.5 shrink-0 text-accent-ink" /> : null}
+                            {isCurrent ? <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
                           </button>
                         );
                       })}
-                    </div>
+                    </GlideMenu>
                   ) : (
-                    <div className="px-2 py-1 text-caption text-ink-3">{t('composer.noProjects')}</div>
+                    <div className="px-2.5 py-1.5 text-caption text-ink-4">{t('composer.noProjects')}</div>
                   )}
 
-                  {canManageCloud || cloudEnvironments.length > 0 ? (
-                    <div className="mt-1 border-t border-line pt-1.5" data-testid="composer-cloud-section">
-                      <div className="mb-1 flex items-center justify-between gap-2 px-2 text-caption font-medium text-ink-3">
+                  {cloudEnvironments.length > 0 ? (
+                    <div className="mt-1 border-t border-line/60 pt-1.5" data-testid="composer-cloud-section">
+                      <div className="mb-1 flex items-center justify-between gap-2 px-2.5 pt-0.5 text-micro font-medium tracking-wider uppercase text-ink-4">
                         <span>{t('composer.cloudEnvironments')}</span>
                         {activeCloud ? (
-                          <span className="text-micro font-normal text-ink-2">
+                          <span className="font-normal tracking-normal normal-case text-ink-3">
                             {cloudStatusLabel(activeCloud.status)}
                           </span>
                         ) : null}
                       </div>
 
-                      {cloudEnvironments.length > 0 ? (
-                        <div className="flex flex-col gap-0.5">
-                          {cloudEnvironments.map((env) => {
-                            const isCurrent = activeCloud?.envId === env.id;
-                            const subtitle = env.error
-                              ? env.error
-                              : (env.remoteProjectPath ?? env.endpointUrl);
-                            return (
-                              <div key={env.id} className="flex flex-col gap-0.5">
-                                <div
-                                  className={cn(
-                                    'group flex w-full items-center gap-1 rounded-control px-2 py-1.5 text-left text-body-sm transition-colors hover:bg-hover',
-                                    isCurrent ? 'bg-field font-medium text-ink' : 'text-ink-2',
-                                  )}
+                      <div className="flex flex-col gap-0.5">
+                        {cloudEnvironments.map((env) => {
+                          const isCurrent = activeCloud?.envId === env.id;
+                          const subtitle = env.error
+                            ? env.error
+                            : (env.remoteProjectPath ?? env.endpointUrl);
+                          return (
+                            <div key={env.id} className="flex flex-col gap-0.5">
+                              <div
+                                className={cn(
+                                  'group relative flex w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-body-sm transition-colors hover:bg-hover/85',
+                                  isCurrent ? 'bg-field/80 font-medium text-ink' : 'text-ink-2 hover:text-ink',
+                                )}
+                              >
+                                <button
+                                  type="button"
+                                  data-testid={`composer-cloud-item-${env.id}`}
+                                  title={`${env.name} · ${env.endpointUrl}`}
+                                  onClick={() => handleSelectCloudEnv(env)}
+                                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
                                 >
-                                  <button
-                                    type="button"
-                                    data-testid={`composer-cloud-item-${env.id}`}
-                                    title={`${env.name} · ${env.endpointUrl}`}
-                                    onClick={() => handleSelectCloudEnv(env)}
-                                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                                  >
-                                    <span className="relative inline-flex shrink-0 items-center">
-                                      <CloudIcon
-                                        className={cn(
-                                          'size-3.5',
-                                          isCurrent ? 'text-accent-ink' : 'text-ink-3',
-                                        )}
-                                      />
-                                      <span
-                                        aria-hidden="true"
-                                        className={cn(
-                                          'absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-1 ring-surface',
-                                          cloudStatusDotClass(env.status),
-                                        )}
-                                      />
+                                  <span className="relative inline-flex shrink-0 items-center">
+                                    <CloudIcon
+                                      className={cn(
+                                        'size-3.5',
+                                        isCurrent ? 'text-ink' : 'text-ink-3',
+                                      )}
+                                    />
+                                    <span
+                                      aria-hidden="true"
+                                      className={cn(
+                                        'absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-1 ring-surface',
+                                        cloudStatusDotClass(env.status),
+                                      )}
+                                    />
+                                  </span>
+                                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                    <span className="block leading-4 break-words">
+                                      {env.remoteProjectName ? `${env.name} · ${env.remoteProjectName}` : env.name}
                                     </span>
-                                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                      <span className="block leading-4 break-words">
-                                        {env.remoteProjectName ? `${env.name} · ${env.remoteProjectName}` : env.name}
-                                      </span>
-                                      <span
+                                    <span
+                                      className={cn(
+                                        'block font-mono text-micro leading-3.5 break-all',
+                                        env.error ? 'text-err' : 'text-ink-4',
+                                      )}
+                                    >
+                                      {subtitle}
+                                    </span>
+                                  </span>
+                                </button>
+                                {canManageCloud ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    data-testid={`composer-cloud-edit-${env.id}`}
+                                    aria-label={t('composer.editCloud')}
+                                    title={t('composer.editCloud')}
+                                    onClick={() => openEditCloudDialog(env)}
+                                    className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+                                  >
+                                    <PencilIcon className="size-3" />
+                                  </Button>
+                                ) : null}
+                                {isCurrent ? <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
+                              </div>
+
+                              {isCurrent && cloudRecent.length > 1 ? (
+                                <div className="ml-4 flex flex-col gap-0.5 border-l border-line/60 pl-2">
+                                  <div className="px-1.5 pt-0.5 text-micro font-medium text-ink-4">
+                                    {t('composer.cloudFolders')}
+                                  </div>
+                                  {cloudRecent.map((remoteProj) => {
+                                    const isRemoteCurrent = remoteProj.path === activeCloud.remoteProjectPath;
+                                    return (
+                                      <button
+                                        key={remoteProj.path}
+                                        type="button"
+                                        onClick={() => handleSwitchCloudFolder(remoteProj.path)}
+                                        title={remoteProj.path}
                                         className={cn(
-                                          'block font-mono text-micro leading-3.5 break-all',
-                                          env.error ? 'text-err' : 'text-ink-3',
+                                          'flex w-full items-center justify-between gap-1.5 rounded-lg px-1.5 py-1 text-left text-caption transition-colors hover:bg-hover/85',
+                                          isRemoteCurrent ? 'bg-field/70 font-medium text-ink' : 'text-ink-2',
                                         )}
                                       >
-                                        {subtitle}
-                                      </span>
-                                    </span>
-                                  </button>
-                                  {canManageCloud ? (
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="icon-xs"
-                                      data-testid={`composer-cloud-edit-${env.id}`}
-                                      aria-label={t('composer.editCloud')}
-                                      title={t('composer.editCloud')}
-                                      onClick={() => openEditCloudDialog(env)}
-                                      className="shrink-0 text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-                                    >
-                                      <PencilIcon className="size-3" />
-                                    </Button>
-                                  ) : null}
-                                  {isCurrent ? <CheckIcon className="size-3.5 shrink-0 text-accent-ink" /> : null}
+                                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                          <FolderIcon className="size-3 shrink-0 text-ink-3" />
+                                          <span className="break-words">{remoteProj.name}</span>
+                                        </span>
+                                        {isRemoteCurrent ? (
+                                          <CheckIcon className="size-3 shrink-0 text-ink" strokeWidth={2} />
+                                        ) : null}
+                                      </button>
+                                    );
+                                  })}
                                 </div>
-
-                                {isCurrent && cloudRecent.length > 1 ? (
-                                  <div className="ml-4 flex flex-col gap-0.5 border-l border-line pl-2">
-                                    <div className="px-1.5 pt-0.5 text-micro font-medium text-ink-3">
-                                      {t('composer.cloudFolders')}
-                                    </div>
-                                    {cloudRecent.map((remoteProj) => {
-                                      const isRemoteCurrent = remoteProj.path === activeCloud.remoteProjectPath;
-                                      return (
-                                        <button
-                                          key={remoteProj.path}
-                                          type="button"
-                                          onClick={() => handleSwitchCloudFolder(remoteProj.path)}
-                                          title={remoteProj.path}
-                                          className={cn(
-                                            'flex w-full items-center justify-between gap-1.5 rounded-control px-1.5 py-1 text-left text-caption transition-colors hover:bg-hover',
-                                            isRemoteCurrent ? 'bg-field/70 font-medium text-ink' : 'text-ink-2',
-                                          )}
-                                        >
-                                          <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                            <FolderIcon className="size-3 shrink-0 text-ink-3" />
-                                            <span className="break-words">{remoteProj.name}</span>
-                                          </span>
-                                          {isRemoteCurrent ? (
-                                            <CheckIcon className="size-3 shrink-0 text-accent-ink" />
-                                          ) : null}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                ) : null}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="px-2 py-1 text-caption text-ink-3">
-                          {t('composer.noCloudEnvironments')}
-                        </div>
-                      )}
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   ) : null}
                 </div>
               </ScrollArea>
 
               {canManageCloud || activeCloud ? (
-                <div className="mt-1.5 flex flex-col gap-0.5 border-t border-line pt-1.5">
+                <div className="mt-1.5 flex flex-col gap-0.5 border-t border-line/60 pt-1.5">
                   {activeCloud ? (
                     <Button
                       type="button"
                       variant="ghost"
                       size="xs"
                       data-testid="composer-disconnect-cloud"
-                      className="w-full justify-start gap-2 px-2 text-ink-2 hover:text-ink"
+                      className="w-full justify-start gap-2 rounded-lg px-2.5 text-ink-2 hover:text-ink"
                       onClick={handleDisconnectCloud}
                     >
-                      <CloudOffIcon className="size-3.5 shrink-0" />
+                      <CloudOffIcon className="size-3.5 shrink-0 text-ink-3" />
                       <span>{t('composer.disconnectCloud')}</span>
                     </Button>
                   ) : null}
@@ -458,7 +469,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                       variant="ghost"
                       size="xs"
                       data-testid="composer-add-project"
-                      className="w-full justify-start gap-2 px-2 text-ink-2 hover:text-ink"
+                      className="w-full justify-start gap-2 rounded-lg px-2.5 text-ink-2 hover:text-ink"
                       onClick={() => {
                         setProjectOpen(false);
                         if (isMobileRemote) {
@@ -469,7 +480,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                         }
                       }}
                     >
-                      <PlusIcon className="size-3.5 shrink-0" />
+                      <PlusIcon className="size-3.5 shrink-0 text-ink-3" />
                       <span>{t('wb.sessions.addProject')}</span>
                     </Button>
                   ) : null}
@@ -479,11 +490,15 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                       variant="ghost"
                       size="xs"
                       data-testid="composer-add-cloud-env"
-                      className="w-full justify-start gap-2 px-2 text-accent-ink hover:text-accent-ink"
+                      title={t('composer.noCloudEnvironments')}
+                      className="w-full justify-between gap-3 rounded-lg px-2.5 text-ink-2 hover:text-ink"
                       onClick={openAddCloudDialog}
                     >
-                      <CloudIcon className="size-3.5 shrink-0" />
-                      <span>{t('composer.connectCloud')}</span>
+                      <span className="inline-flex items-center gap-2">
+                        <CloudIcon className="size-3.5 shrink-0 text-ink-3" />
+                        <span>{t('composer.connectCloud')}</span>
+                      </span>
+                      <span className="font-mono text-micro text-ink-4">{t('composer.connectCloudHint')}</span>
                     </Button>
                   ) : null}
                 </div>
@@ -526,73 +541,125 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                   size="xs"
                   data-testid="composer-branch-trigger"
                   title={`${t('wb.changes.branch')}: ${currentBranch}`}
-                  className="w-auto gap-1.5 px-2 font-mono leading-4 text-ink-2 hover:bg-hover hover:text-ink"
+                  className="w-auto min-w-0 shrink gap-1.5 px-2 font-mono leading-4 text-ink-2 hover:bg-hover hover:text-ink max-md:gap-1 max-md:px-1.5"
                 >
                   <GitBranchIcon className="size-3.5 shrink-0 text-ink-3" />
-                  <span className="leading-4 whitespace-nowrap">{currentBranch}</span>
-                  <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" />
+                  <span className="min-w-0 leading-4 whitespace-nowrap max-md:truncate">{currentBranch}</span>
+                  {changesCount > 0 ? (
+                    <span
+                      data-testid="composer-branch-changes"
+                      className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-orange-tint px-1.5 py-0.5 font-sans text-micro leading-none font-semibold text-orange tabular-nums max-md:px-1"
+                    >
+                      {changesCount}
+                    </span>
+                  ) : null}
+                  <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3 max-sm:hidden" />
                 </Button>
               </PopoverTrigger>
               <PopoverContent
                 side="top"
                 align="start"
                 sideOffset={6}
-                className="w-max min-w-56 max-w-[calc(100vw-24px)] overflow-hidden p-1.5"
+                className="w-max min-w-60 max-w-[calc(100vw-24px)] overflow-hidden p-1.5"
                 data-testid="composer-branch-popover"
               >
                 <div className="mb-1 flex items-center justify-between gap-2 px-2 pt-0.5">
-                  <span className="whitespace-nowrap text-caption font-medium text-ink-3">
+                  <span className="whitespace-nowrap text-micro font-medium tracking-wider uppercase text-ink-4">
                     {t('wb.changes.switchBranch')}
                   </span>
                   {sourceControl?.remote ? (
                     <Button
                       type="button"
                       variant="ghost"
-                      size="xs"
+                      size="icon-xs"
                       data-testid="composer-branch-fetch-btn"
                       disabled={branchBusy}
-                      className="shrink-0 text-ink-2 hover:text-ink"
+                      aria-label={t('wb.changes.fetch')}
+                      title={t('wb.changes.fetch')}
+                      className="shrink-0 text-ink-3 hover:text-ink"
                       onClick={() => {
                         setBranchOpen(false);
                         setBranchBusy(true);
                         postToHost({ type: 'sourceControlFetch', payload: {} });
                       }}
                     >
-                      <RefreshIcon className="size-3" />
-                      <span>{t('wb.changes.fetch')}</span>
+                      <RefreshIcon className={cn('size-3', branchBusy && 'spin')} />
                     </Button>
                   ) : null}
                 </div>
+
+                {/* 筛选与新建分支合一输入条 */}
+                <div className="relative mb-1.5 px-0.5">
+                  <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3 -translate-y-1/2 text-ink-4" />
+                  <Input
+                    size="xs"
+                    value={newBranchName}
+                    data-testid="composer-new-branch-input"
+                    onChange={(e) => setNewBranchName(e.target.value)}
+                    placeholder={t('composer.branchFilterPlaceholder')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        if (filteredBranches.length === 1 && !canCreateNewBranch) {
+                          checkoutBranch(filteredBranches[0]!);
+                        } else if (branchQuery) {
+                          createNewBranch();
+                        }
+                      }
+                    }}
+                    className="w-full rounded-lg border-line/70 bg-field/55 pr-7 pl-7 font-mono text-caption"
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    data-testid="composer-create-branch-btn"
+                    aria-label={t('wb.changes.createBranch')}
+                    title={t('wb.changes.createBranch')}
+                    disabled={!branchQuery || branchBusy}
+                    onClick={createNewBranch}
+                    className={cn(
+                      'absolute top-1/2 right-0.5 -translate-y-1/2 rounded-md transition-colors',
+                      branchQuery
+                        ? 'text-ink hover:bg-hover'
+                        : 'text-ink-4 opacity-50',
+                    )}
+                  >
+                    <PlusIcon className="size-3" />
+                  </Button>
+                </div>
+
                 <ScrollArea className="max-h-44">
-                  <div className="flex flex-col gap-0.5">
-                    {branches.map((branch) => {
+                  <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
+                    {filteredBranches.map((branch) => {
                       const isCurrent = branch === currentBranch;
                       if (isCurrent) {
                         return (
                           <button
                             key={branch}
                             type="button"
+                            data-menu-row
                             data-testid={`composer-branch-item-${branch}`}
                             disabled={branchBusy}
                             onClick={() => checkoutBranch(branch)}
-                            className="flex w-full items-center justify-between gap-2 rounded-control bg-field px-2 py-1.5 text-left text-body-sm leading-4 font-medium text-ink transition-colors hover:bg-hover"
+                            className="relative z-10 flex w-full items-center justify-between gap-2 rounded-lg bg-field/80 px-2.5 py-1.5 text-left text-body-sm leading-4 font-medium text-ink transition-colors group-data-[gliding=true]/glide-menu:bg-transparent"
                           >
                             <span className="font-mono text-caption leading-4 break-all">{branch}</span>
-                            <CheckIcon className="size-3.5 shrink-0 text-accent-ink" />
+                            <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} />
                           </button>
                         );
                       }
                       return (
                         <div
                           key={branch}
-                          className="group/branch flex items-center gap-0.5 rounded-control transition-colors hover:bg-hover"
+                          data-menu-row
+                          className="group/branch relative z-10 flex items-center gap-0.5 rounded-lg transition-colors"
                         >
                           <button
                             type="button"
                             data-testid={`composer-branch-item-${branch}`}
                             disabled={branchBusy}
                             onClick={() => checkoutBranch(branch)}
-                            className="flex min-w-0 flex-1 items-center rounded-control px-2 py-1.5 text-left text-body-sm leading-4 text-ink-2 transition-colors hover:text-ink"
+                            className="flex min-w-0 flex-1 items-center rounded-lg px-2.5 py-1.5 text-left text-body-sm leading-4 text-ink-2 transition-colors hover:text-ink"
                           >
                             <span className="font-mono text-caption leading-4 break-all">{branch}</span>
                           </button>
@@ -605,47 +672,37 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                             aria-label={t('wb.changes.deleteBranchNamed', branch)}
                             title={t('wb.changes.deleteBranch')}
                             onClick={() => requestDeleteBranch(branch)}
-                            className="shrink-0 text-ink-3/65 transition-colors hover:bg-red-tint hover:text-red group-hover/branch:text-ink-2"
+                            className="mr-0.5 shrink-0 text-ink-3/65 opacity-0 transition-opacity hover:bg-red-tint hover:text-red group-hover/branch:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
                           >
                             <TrashIcon className="size-3" />
                           </Button>
                         </div>
                       );
                     })}
-                  </div>
+                    {canCreateNewBranch ? (
+                      <button
+                        type="button"
+                        data-menu-row
+                        disabled={branchBusy}
+                        onClick={createNewBranch}
+                        className="relative z-10 flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-caption font-medium text-ink transition-colors"
+                      >
+                        <PlusIcon className="size-3 shrink-0 text-ink-3" />
+                        <span className="break-all">{t('composer.branchCreateInline', branchQuery)}</span>
+                      </button>
+                    ) : null}
+                  </GlideMenu>
                 </ScrollArea>
-                <div className="mt-1.5 flex items-center gap-1 border-t border-line pt-1.5">
-                  <Input
-                    size="xs"
-                    value={newBranchName}
-                    data-testid="composer-new-branch-input"
-                    onChange={(e) => setNewBranchName(e.target.value)}
-                    placeholder={t('wb.changes.newBranchPlaceholder')}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') createNewBranch();
-                    }}
-                    className="min-w-0 flex-1"
-                  />
-                  <Button
-                    type="button"
-                    size="icon-xs"
-                    data-testid="composer-create-branch-btn"
-                    aria-label={t('wb.changes.createBranch')}
-                    title={t('wb.changes.createBranch')}
-                    disabled={!newBranchName.trim() || branchBusy}
-                    onClick={createNewBranch}
-                  >
-                    <PlusIcon className="size-3" />
-                  </Button>
-                </div>
-                <div className="mt-1.5 border-t border-line pt-1.5">
+
+                <div className="mt-1.5 border-t border-line/60 pt-1.5">
                   <Button
                     type="button"
                     variant="ghost"
                     size="xs"
                     data-testid="new-worktree-session"
                     disabled={branchBusy || remoteReadOnly}
-                    className="w-full justify-start gap-2 px-2 text-ink-2 hover:text-ink"
+                    title={t('wb.sessions.worktreeSession')}
+                    className="w-full justify-start gap-2 rounded-lg px-2.5 text-ink-2 hover:text-ink"
                     onClick={() => {
                       setBranchOpen(false);
                       if (onNewWorktree) {
@@ -655,8 +712,8 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                       }
                     }}
                   >
-                    <GitForkIcon className="size-3.5 shrink-0" />
-                    <span>{t('wb.sessions.worktreeSession')}</span>
+                    <GitForkIcon className="size-3.5 shrink-0 text-ink-3" />
+                    <span>{t('composer.worktreeShort')}</span>
                   </Button>
                 </div>
               </PopoverContent>
@@ -665,10 +722,10 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
             <span
               data-testid="composer-branch-readonly"
               title={`${t('wb.changes.branch')}: ${currentBranch}`}
-              className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 font-mono text-xs leading-4 whitespace-nowrap text-ink-3"
+              className="inline-flex h-6 min-w-0 shrink items-center gap-1.5 rounded-md px-2 font-mono text-xs leading-4 text-ink-3 max-md:gap-1 max-md:px-1.5"
             >
               <GitBranchIcon className="size-3.5 shrink-0" />
-              <span className="leading-4">{currentBranch}</span>
+              <span className="min-w-0 leading-4 whitespace-nowrap max-md:truncate">{currentBranch}</span>
             </span>
           )
         ) : null}

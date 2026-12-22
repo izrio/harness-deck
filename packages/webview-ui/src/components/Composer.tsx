@@ -16,6 +16,9 @@ import {
 import type { CommandView, PromptImage, SubSessionPermissionPreset } from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { focusActiveMenuRow, GlideMenu } from './beautifului/index.ts';
 import {
   addBrowserAnnotation,
   clearActiveBrowserSelection,
@@ -42,13 +45,16 @@ import { BackendLogo } from './BackendLogo.tsx';
 import { BrowserAnnotationChips } from './BrowserAnnotationChips.tsx';
 import { Completion, type CompletionItem } from './Completion.tsx';
 import { ContextChips } from './ContextChips.tsx';
-import { ContextRing } from './ContextRing.tsx';
+import { ContextRing, hasContextUsage } from './ContextRing.tsx';
 import {
   AgentIcon,
   ArrowUpIcon,
+  CheckIcon,
+  ChevronDownIcon,
   CloseIcon,
   CornerDownLeftIcon,
   FileIcon,
+  ImageIcon,
   PlanIcon,
   ShieldIcon,
   StopIcon,
@@ -65,6 +71,7 @@ export const LARGE_PASTE_LINE_THRESHOLD = 200;
 const DRAFT_SAVE_DEBOUNCE_MS = 250;
 const SPELLCHECK_MAX_CHARS = 4_000;
 const HIGHLIGHT_MAX_CHARS = 4_000;
+const PASTED_PREVIEW_MAX_CHARS = 2_000;
 
 interface PastedTextAttachment {
   readonly id: string;
@@ -218,7 +225,15 @@ function renderSegmentWithComposing(
 
 let nextRequestId = 0;
 
-export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => void } = {}) {
+export function Composer({
+  onNewWorktree,
+  variant = 'dock',
+  afterComposer,
+}: {
+  readonly onNewWorktree?: () => void;
+  readonly variant?: 'dock' | 'hero';
+  readonly afterComposer?: ReactNode;
+} = {}) {
   const session = useView((s) => s.session);
   const connected = useView((s) => s.connection === 'connected');
   const runtimeKind = useView((s) => s.runtime.kind);
@@ -283,6 +298,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const [requestId, setRequestId] = useState(-1);
   const [toggledKey, setToggledKey] = useState<string | undefined>();
   const [delegateOpen, setDelegateOpen] = useState(false);
+  const [backendMenuOpen, setBackendMenuOpen] = useState(false);
   const [delegateTarget, setDelegateTarget] = useState<DelegateTarget | undefined>();
   const [delegatePermission, setDelegatePermission] = useState<SubSessionPermissionPreset>('workspace-write');
   const [delegateAutoReport, setDelegateAutoReport] = useState(true);
@@ -306,6 +322,8 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const imageInputRef = useRef<HTMLInputElement>(null);
   const [composition, setComposition] = useState<CompositionState | undefined>(undefined);
   const [inputHeight, setInputHeight] = useState<number | undefined>(() => loadState().inputHeight);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
 
   const highlightParts = useMemo(
     () => (text && text.length <= HIGHLIGHT_MAX_CHARS ? splitMentions(text, skillNames) : []),
@@ -403,7 +421,11 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     const el = ref.current;
     if (!el) return;
     const composerEl = composerRef.current;
-    const max = Math.max(MAX_HEIGHT, inputHeight ?? 0);
+    const isNarrowViewport = typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 768;
+    const max = isNarrowViewport
+      ? Math.max(96, Math.min(MAX_HEIGHT, Math.round((window.visualViewport?.height ?? window.innerHeight) * 0.28)))
+      : Math.max(MAX_HEIGHT, inputHeight ?? 0);
+    const minFromDrag = isNarrowViewport ? 0 : (inputHeight ?? 0);
     el.style.maxHeight = `${max}px`;
     // 大文本必然超出最大可视高度：直接钳位到 max，跳过 height:auto 触发的 Blink 全量重排
     if (exceedsMaxHeightFast(text, max)) {
@@ -422,7 +444,7 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
     }
     try {
       el.style.height = 'auto';
-      const nextHeight = Math.min(Math.max(el.scrollHeight, inputHeight ?? 0), max);
+      const nextHeight = Math.min(Math.max(el.scrollHeight, minFromDrag), max);
       el.style.height = `${nextHeight}px`;
       if (el.scrollTop !== prevTextareaScrollTop) {
         el.scrollTop = prevTextareaScrollTop;
@@ -737,18 +759,48 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
   const showStop = session.running && !readOnly;
   const showSend =
     !showStop || hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0;
+  const isQueueSend = showStop && showSend && canSend && !delegateTarget;
+  const isHero = variant === 'hero';
 
   const isMobileRemote = useView((s) => s.clientSurface === 'mobile-web');
-  const activeBackend = useView((s) => s.backends.items.find((b) => b.id === s.backends.active));
+  const backends = useView((s) => s.backends);
+  const activeBackend = backends.items.find((b) => b.id === backends.active);
+  const installedBackends = useMemo(
+    () => backends.items.filter((b) => b.available !== false),
+    [backends.items],
+  );
   const canCompact = canBackendCompact(activeBackend, commands);
   const compactDisabled = !connected || readOnly || !session.id || session.running || session.compacting === true;
+
+  const hasBrowserChips =
+    pinnedBrowserAnnotations.length > 0 ||
+    (activeBrowserSelection !== undefined &&
+      !pinnedBrowserAnnotations.some((p) => browserAnnotationKey(p) === browserAnnotationKey(activeBrowserSelection)));
+  const hasChipTray = Boolean(active || context.pinned.length > 0 || hasBrowserChips || pastedTexts.length > 0);
+
+  const expandPastedText = (item: PastedTextAttachment) => {
+    setPastedTexts((current) => current.filter((p) => p.id !== item.id));
+    setText((prev) => {
+      const next = prev.trim() ? `${prev.trimEnd()}\n\n${item.text}` : item.text;
+      requestAnimationFrame(() => {
+        const el = ref.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+      });
+      setCaret(next.length);
+      return next;
+    });
+  };
 
   return (
     <div
       data-testid="composer-dock"
+      data-variant={variant}
       className={cn(
-        'content-column relative shrink-0 pb-[env(safe-area-inset-bottom,0px)] max-md:pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)]',
-        isMobileRemote && 'pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)]',
+        'content-column relative z-10 flex flex-col pb-[env(safe-area-inset-bottom,0px)] max-md:pb-[calc(env(safe-area-inset-bottom,0px)+0.375rem)]',
+        isHero ? 'min-h-0 flex-[1.15]' : 'shrink-0',
+        isMobileRemote && 'pb-[calc(env(safe-area-inset-bottom,0px)+0.375rem)]',
       )}
     >
       <StatusDock />
@@ -765,332 +817,556 @@ export function Composer({ onNewWorktree }: { readonly onNewWorktree?: () => voi
           </button>
         </div>
       ) : null}
-      {menuOpen && trigger ? (
-        <Completion
-          items={items}
-          selected={selected}
-          onSelect={accept}
-          onHover={setSelected}
-          label={trigger.kind === 'command' ? t('completion.commands') : t('completion.files')}
-          {...(trigger.kind === 'file' ? { empty: t('completion.noFiles') } : {})}
-          {...(trigger.kind === 'file' && requestId !== candidates.requestId ? { loading: t('completion.searching') } : {})}
-        />
-      ) : null}
-      <div
-        ref={composerRef}
-        className="composer surface-glass relative mb-1.5 flex flex-col rounded-2xl border border-black/8 p-1.5 shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] duration-150 focus-within:border-ring/45 focus-within:shadow-[0_0_0_1px_color-mix(in_oklch,var(--accent)_30%,transparent),var(--shadow-composer)] dark:border-white/[0.07] dark:inset-shadow-[0_1px_rgb(255_255_255/3%)]"
-        onDragOver={(event) => {
-          if (event.dataTransfer.types.includes('Files')) event.preventDefault();
-        }}
-        onDrop={(event) => {
-          const files = extractImageFiles(event.dataTransfer.files);
-          if (files.length === 0) return;
-          event.preventDefault();
-          void addImages(files);
-        }}
-      >
+      <div className="relative">
+        {menuOpen && trigger ? (
+          <Completion
+            items={items}
+            selected={selected}
+            onSelect={accept}
+            onHover={setSelected}
+            label={trigger.kind === 'command' ? t('completion.commands') : t('completion.files')}
+            {...(trigger.kind === 'file' ? { empty: t('completion.noFiles') } : {})}
+            {...(trigger.kind === 'file' && requestId !== candidates.requestId ? { loading: t('completion.searching') } : {})}
+          />
+        ) : null}
         <div
-          className="composer__resize"
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label={t('composer.resize')}
-          title={t('composer.resize')}
-          tabIndex={0}
-          onPointerDown={startResize}
-          onDoubleClick={() => commitHeight(undefined)}
-          onKeyDown={resizeByKey}
-          data-testid="composer-resize"
-        />
-        <ContextChips active={active} included={includeActive} onToggle={() => active && setToggledKey(toggledKey === active.key ? undefined : active.key)} pinned={context.pinned} />
-        <BrowserAnnotationChips
-          pinned={pinnedBrowserAnnotations}
-          {...(activeBrowserSelection ? { active: activeBrowserSelection } : {})}
-          activeIncluded={activeBrowserIncluded}
-          onRemovePinned={(id) => removeBrowserAnnotation(id, draftAnnotationKey)}
-          onToggleActive={toggleActiveBrowserSelectionExcluded}
-          onPinActive={(annotation) => addBrowserAnnotation(annotation, { tabKey: draftAnnotationKey })}
-          onClearActive={() => clearActiveBrowserSelection(true)}
-        />
-        {delegateTarget ? (
-          <div
-            className="mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 rounded-xl bg-accent-tint/55 px-2.5 py-1 text-caption"
-            data-testid="composer-delegate-bar"
-          >
-            <BackendLogo backend={{ id: delegateTarget.backendId, name: delegateTarget.label }} size="sm" />
-            <span className="font-medium text-accent-ink">
-              {t('composer.delegateTargetBadge', delegateTarget.label)}
-            </span>
-            <div className="ml-auto flex items-center gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                data-testid="composer-delegate-permission"
-                onClick={cycleDelegatePermission}
-              >
-                <ShieldIcon className="size-3" />
-                <span>
-                  {delegatePermission === 'read-only'
-                    ? t('composer.delegatePermReadOnly')
-                    : delegatePermission === 'danger-full-access'
-                      ? t('composer.delegatePermFull')
-                      : t('composer.delegatePermWrite')}
-                </span>
-              </Button>
-              <Button
-                type="button"
-                variant={delegateAutoReport ? 'secondary' : 'ghost'}
-                size="xs"
-                aria-pressed={delegateAutoReport}
-                title={t('composer.delegateAutoReportTitle')}
-                data-testid="composer-delegate-autoreport"
-                onClick={() => setDelegateAutoReport((prev) => !prev)}
-              >
-                <CornerDownLeftIcon className="size-3" />
-                <span>{t('composer.delegateAutoReport')}</span>
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t('composer.delegateClear')}
-                title={t('composer.delegateClear')}
-                data-testid="composer-delegate-clear"
-                onClick={() => setDelegateTarget(undefined)}
-              >
-                <CloseIcon className="size-3" />
-              </Button>
-            </div>
-          </div>
-        ) : null}
-        {pastedTexts.length ? (
-          <div className="composer__pasted flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="composer-pasted-texts">
-            {pastedTexts.map((item) => {
-              const sizeLabel = formatPastedSize(item.charCount);
-              return (
-                <span
-                  key={item.id}
-                  data-testid="pasted-text-chip"
-                  className="chip inline-flex h-6.5 max-w-full min-w-0 items-center gap-1.5 rounded-chip bg-field py-0.5 pr-1 pl-2 text-caption leading-4 text-ink-2 shadow-hairline"
-                  title={t('composer.pastedTextTitle', item.lineCount, sizeLabel, item.preview)}
-                >
-                  <FileIcon className="size-3 shrink-0 text-ink-3" />
-                  <span className="chip__label min-w-0 truncate font-mono leading-4">
-                    {t('composer.pastedText', item.lineCount, sizeLabel)}
-                  </span>
-                  <button
-                    type="button"
-                    className="chip__remove inline-flex size-5 shrink-0 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-line/70 hover:text-ink"
-                    aria-label={t('composer.pastedTextRemove')}
-                    onClick={() => setPastedTexts((current) => current.filter((p) => p.id !== item.id))}
-                  >
-                    <CloseIcon className="size-3" />
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-        ) : null}
-        {images.length ? (
-          <div className="composer__images flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="composer-images">
-            {images.map((image) => (
-              <ImageThumb key={image.localId} image={image} size="small" onRemove={() => setImages((current) => current.filter((i) => i.localId !== image.localId))} />
-            ))}
-          </div>
-        ) : null}
-        <div className="composer__editor relative w-full">
-          {showBackdrop ? (
+          ref={composerRef}
+          className={cn(
+            'composer @container/composer surface-glass relative mb-1 flex flex-col rounded-2xl border px-2.5 pt-2 pb-1.5 transition-[border-color,box-shadow,background-color] duration-150 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)] max-md:mb-0.5 max-md:px-2 max-md:pt-1.5 max-md:pb-1.5',
+            isHero
+              ? 'border-line/85 shadow-raised dark:border-white/[0.09]'
+              : 'border-black/8 shadow-[var(--shadow-composer)] dark:border-white/[0.07]',
+            isDraggingFiles && 'border-brand/70 bg-accent-tint/25 ring-2 ring-brand/25',
+          )}
+          onDragEnter={(event) => {
+            if (!event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDraggingFiles(true);
+          }}
+          onDragOver={(event) => {
+            if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+          }}
+          onDragLeave={(event) => {
+            if (!event.dataTransfer.types.includes('Files')) return;
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+          }}
+          onDrop={(event) => {
+            dragDepthRef.current = 0;
+            setIsDraggingFiles(false);
+            const files = extractImageFiles(event.dataTransfer.files);
+            if (files.length === 0) return;
+            event.preventDefault();
+            void addImages(files);
+          }}
+        >
+          {isDraggingFiles ? (
             <div
-              ref={backdropRef}
-              aria-hidden="true"
-              data-testid="composer-highlight-backdrop"
-              className="composer__backdrop pointer-events-none absolute inset-0 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words border-0 px-2 pt-1.5 pb-1 leading-[1.5] text-ink"
+              data-testid="composer-drop-overlay"
+              className="pointer-events-none absolute inset-1.5 z-10 flex items-center justify-center rounded-xl border border-dashed border-brand/60 bg-surface/85 backdrop-blur-xs"
             >
-              {highlightSegments.map(({ part, start }, index) =>
-                part.kind === 'text' ? (
-                  <Fragment key={index}>{renderSegmentWithComposing(part.text, start, composingRange)}</Fragment>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-tint px-3 py-1 text-body-sm font-medium text-accent-ink">
+                <ImageIcon className="size-3.5" />
+                <span>{t('composer.dropImages')}</span>
+              </span>
+            </div>
+          ) : null}
+          <div
+            className="composer__resize max-md:hidden [@media(pointer:coarse)]:hidden"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label={t('composer.resize')}
+            title={t('composer.resize')}
+            tabIndex={0}
+            onPointerDown={startResize}
+            onDoubleClick={() => commitHeight(undefined)}
+            onKeyDown={resizeByKey}
+            data-testid="composer-resize"
+          />
+          {delegateTarget ? (
+            <div
+              className="mx-1 mb-1.5 flex flex-wrap items-center gap-1.5 rounded-xl bg-accent-tint/55 px-2.5 py-1 text-caption"
+              data-testid="composer-delegate-bar"
+            >
+              <button
+                type="button"
+                title={t('composer.delegateSwitch')}
+                onClick={() => setDelegateOpen(true)}
+                className="inline-flex min-w-0 items-center gap-1.5 rounded-control px-1 py-0.5 font-medium text-accent-ink transition-colors hover:bg-accent-tint"
+              >
+                <BackendLogo backend={{ id: delegateTarget.backendId, name: delegateTarget.label }} size="sm" />
+                <span className="truncate">{t('composer.delegateTargetBadge', delegateTarget.label)}</span>
+                <ChevronDownIcon className="size-3 shrink-0 opacity-75" />
+              </button>
+              <div className="ml-auto flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="composer-delegate-permission"
+                  onClick={cycleDelegatePermission}
+                >
+                  <ShieldIcon className="size-3" />
+                  <span>
+                    {delegatePermission === 'read-only'
+                      ? t('composer.delegatePermReadOnly')
+                      : delegatePermission === 'danger-full-access'
+                        ? t('composer.delegatePermFull')
+                        : t('composer.delegatePermWrite')}
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  variant={delegateAutoReport ? 'secondary' : 'ghost'}
+                  size="xs"
+                  aria-pressed={delegateAutoReport}
+                  title={t('composer.delegateAutoReportTitle')}
+                  data-testid="composer-delegate-autoreport"
+                  onClick={() => setDelegateAutoReport((prev) => !prev)}
+                >
+                  <CornerDownLeftIcon className="size-3" />
+                  <span>{t('composer.delegateAutoReport')}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t('composer.delegateClear')}
+                  title={t('composer.delegateClear')}
+                  data-testid="composer-delegate-clear"
+                  onClick={() => setDelegateTarget(undefined)}
+                >
+                  <CloseIcon className="size-3" />
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {hasChipTray ? (
+            <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1.5" data-testid="composer-attachments-tray">
+              <ContextChips
+                className="contents"
+                active={active}
+                included={includeActive}
+                onToggle={() => active && setToggledKey(toggledKey === active.key ? undefined : active.key)}
+                pinned={context.pinned}
+              />
+              <BrowserAnnotationChips
+                className="contents"
+                pinned={pinnedBrowserAnnotations}
+                {...(activeBrowserSelection ? { active: activeBrowserSelection } : {})}
+                activeIncluded={activeBrowserIncluded}
+                onRemovePinned={(id) => removeBrowserAnnotation(id, draftAnnotationKey)}
+                onToggleActive={toggleActiveBrowserSelectionExcluded}
+                onPinActive={(annotation) => addBrowserAnnotation(annotation, { tabKey: draftAnnotationKey })}
+                onClearActive={() => clearActiveBrowserSelection(true)}
+              />
+              {pastedTexts.length ? (
+                <div className="composer__pasted contents" data-testid="composer-pasted-texts">
+                  {pastedTexts.map((item) => {
+                    const sizeLabel = formatPastedSize(item.charCount);
+                    const previewBody =
+                      item.text.length > PASTED_PREVIEW_MAX_CHARS
+                        ? `${item.text.slice(0, PASTED_PREVIEW_MAX_CHARS)}\n\u2026`
+                        : item.text;
+                    return (
+                      <span
+                        key={item.id}
+                        data-testid="pasted-text-chip"
+                        className="chip inline-flex h-6.5 max-w-full min-w-0 items-center gap-1 rounded-chip bg-field py-0.5 pr-1 pl-2 text-caption leading-4 text-ink-2 shadow-hairline transition-colors hover:bg-hover hover:text-ink"
+                        title={t('composer.pastedTextTitle', item.lineCount, sizeLabel, item.preview)}
+                      >
+                        <Popover>
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              data-testid="pasted-text-preview-trigger"
+                              className="flex min-w-0 items-center gap-1.5 text-left outline-none"
+                            >
+                              <FileIcon className="size-3 shrink-0 text-ink-3" />
+                              <span className="chip__label min-w-0 truncate font-mono leading-4">
+                                {t('composer.pastedText', item.lineCount, sizeLabel)}
+                              </span>
+                            </button>
+                          </PopoverTrigger>
+                          <PopoverContent
+                            side="top"
+                            align="start"
+                            sideOffset={6}
+                            data-testid="pasted-text-preview-popover"
+                            className="w-80 max-w-[calc(100vw-24px)] p-3"
+                          >
+                            <div className="flex flex-col gap-2">
+                              <div className="flex items-center justify-between gap-2 text-caption">
+                                <span className="font-medium text-ink">{t('composer.pastedTextPreview')}</span>
+                                <span className="font-mono text-micro text-ink-3">
+                                  {t('composer.pastedText', item.lineCount, sizeLabel)}
+                                </span>
+                              </div>
+                              <ScrollArea className="max-h-44 rounded-lg bg-inset/80 ring-1 ring-inset ring-line/60">
+                                <pre className="m-0 p-2 font-mono text-caption leading-relaxed whitespace-pre-wrap break-all text-ink-2">
+                                  {previewBody}
+                                </pre>
+                              </ScrollArea>
+                              {item.text.length > PASTED_PREVIEW_MAX_CHARS ? (
+                                <p className="m-0 text-micro text-ink-3">
+                                  {t('composer.pastedTextTruncated', PASTED_PREVIEW_MAX_CHARS)}
+                                </p>
+                              ) : null}
+                              <div className="flex items-center justify-end gap-1.5 border-t border-line/60 pt-2">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  onClick={() => setPastedTexts((current) => current.filter((p) => p.id !== item.id))}
+                                >
+                                  {t('composer.pastedTextRemove')}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="xs"
+                                  data-testid="pasted-text-expand-btn"
+                                  onClick={() => expandPastedText(item)}
+                                >
+                                  {t('composer.pastedTextExpand')}
+                                </Button>
+                              </div>
+                            </div>
+                          </PopoverContent>
+                        </Popover>
+                        <button
+                          type="button"
+                          className="chip__remove inline-flex size-5 shrink-0 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-line/70 hover:text-ink"
+                          aria-label={t('composer.pastedTextRemove')}
+                          onClick={() => setPastedTexts((current) => current.filter((p) => p.id !== item.id))}
+                        >
+                          <CloseIcon className="size-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {images.length ? (
+            <div className="composer__images flex flex-wrap gap-1.5 px-1 pb-1.5" data-testid="composer-images">
+              {images.map((image) => (
+                <ImageThumb key={image.localId} image={image} size="small" onRemove={() => setImages((current) => current.filter((i) => i.localId !== image.localId))} />
+              ))}
+            </div>
+          ) : null}
+          <div className="composer__editor relative w-full">
+            {showBackdrop ? (
+              <div
+                ref={backdropRef}
+                aria-hidden="true"
+                data-testid="composer-highlight-backdrop"
+                className="composer__backdrop pointer-events-none absolute inset-0 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words border-0 px-1.5 pt-1 pb-1 leading-[1.5] text-ink"
+              >
+                {highlightSegments.map(({ part, start }, index) =>
+                  part.kind === 'text' ? (
+                    <Fragment key={index}>{renderSegmentWithComposing(part.text, start, composingRange)}</Fragment>
+                  ) : (
+                    <span
+                      key={index}
+                      data-token={part.kind}
+                      className={cn(
+                        'composer__token',
+                        part.kind === 'skill' ? 'composer__token--skill' : 'composer__token--mention',
+                      )}
+                    >
+                      {renderSegmentWithComposing(part.text, start, composingRange)}
+                    </span>
+                  ),
+                )}
+                {text.endsWith('\n') ? '\u200B' : null}
+              </div>
+            ) : null}
+            <textarea
+              ref={ref}
+              className={cn(
+                'composer__input relative z-[1] block w-full resize-none border-0 bg-transparent px-1.5 pt-1 pb-1 outline-none leading-[1.5] whitespace-pre-wrap break-words placeholder:truncate placeholder:text-ink-3',
+                isHero ? 'min-h-[52px] max-md:min-h-10' : 'min-h-10 max-md:min-h-8',
+                showBackdrop
+                  ? 'text-transparent caret-ink selection:bg-brand/25 selection:text-transparent'
+                  : 'text-ink',
+              )}
+              value={text}
+              spellCheck={text.length < SPELLCHECK_MAX_CHARS}
+              onChange={(event) => {
+                setText(event.target.value);
+                setCaret(event.target.selectionStart);
+              }}
+              onCompositionStart={(event) =>
+                setComposition({ start: event.currentTarget.selectionStart ?? text.length, data: event.data ?? '' })
+              }
+              onCompositionUpdate={(event) => {
+                const data = event.data ?? '';
+                const sel = event.currentTarget.selectionStart ?? text.length;
+                setComposition((prev) => ({
+                  start: prev?.start ?? Math.max(0, sel - data.length),
+                  data,
+                }));
+              }}
+              onCompositionEnd={() => setComposition(undefined)}
+              onBlur={() => setComposition(undefined)}
+              onScroll={syncBackdropScroll}
+              onSelect={syncCaret}
+              onClick={syncCaret}
+              onKeyDown={onKeyDown}
+              onPaste={(event) => {
+                const files = extractPastedImages(event.clipboardData);
+                const pasted = event.clipboardData.getData('text/plain');
+                if (pasted && isLargeText(pasted)) {
+                  event.preventDefault();
+                  if (/\S/u.test(pasted)) {
+                    setPastedTexts((current) => [...current, buildPastedAttachment(pasted)]);
+                  }
+                  if (files.length > 0) void addImages(files);
+                  return;
+                }
+                if (files.length > 0) {
+                  if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
+                  void addImages(files);
+                }
+              }}
+              disabled={readOnly}
+              placeholder={
+                readOnly
+                  ? remoteReadOnly
+                    ? t('mobile.readOnlyBanner')
+                    : t('subagent.readOnlyHint')
+                  : composerInteractive
+                    ? delegateTarget
+                      ? t('composer.delegatePlaceholder', delegateTarget.label)
+                      : session.running
+                        ? t('composer.placeholderRunning')
+                        : t('composer.placeholder')
+                    : t('composer.placeholderOffline')
+              }
+              rows={1}
+              aria-label={t('composer.label')}
+              aria-autocomplete="list"
+              aria-expanded={menuOpen}
+              {...(menuOpen ? { 'aria-controls': 'composer-completion', 'aria-activedescendant': `completion-${selected}` } : {})}
+            />
+          </div>
+          <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1.5 max-md:pt-1 @max-[440px]/composer:gap-0.5 [&>*]:flex-none [&>.model-picker]:min-w-0 [&>.model-picker]:flex-[0_1_auto]">
+            <div className="relative flex items-center">
+              <AgentDelegatePicker
+                selected={delegateTarget}
+                onSelect={selectDelegateTarget}
+                open={delegateOpen}
+                onOpenChange={setDelegateOpen}
+                disabled={!composerInteractive || readOnly}
+                hideTrigger
+              >
+                <AttachMenuButton
+                  mode={clientSurface === 'mobile-web' ? 'mobile' : 'ide'}
+                  disabled={!composerInteractive || readOnly}
+                  testId="composer-attach-btn"
+                  menuTestId="composer-attach-menu"
+                  onPick={(kind) => postToHost({ type: 'pickFiles', payload: { kind } })}
+                  onPickImage={() => imageInputRef.current?.click()}
+                  onInsertTrigger={insertMobileTrigger}
+                  onOpenDelegate={() => setDelegateOpen(true)}
+                />
+              </AgentDelegatePicker>
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+                className="hidden"
+                data-testid="composer-image-input"
+                onChange={(event) => {
+                  const picked = event.target.files ? [...event.target.files] : [];
+                  event.target.value = '';
+                  if (picked.length > 0) void addImages(picked);
+                }}
+              />
+            </div>
+            {activeBackend ? (
+              <>
+                {installedBackends.length > 0 && !readOnly ? (
+                  <Popover open={backendMenuOpen} onOpenChange={setBackendMenuOpen}>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        className="toolbar-button home__chip flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
+                        data-testid="home-backend"
+                        title={t('home.switchBackend')}
+                      >
+                        <BackendLogo backend={activeBackend} size="sm" />
+                        <span className="max-w-28 truncate leading-4 @max-[480px]/composer:hidden">
+                          {activeBackend.name}
+                        </span>
+                        {activeBackend.available === false ? (
+                          <span className="size-1.5 shrink-0 rounded-full bg-orange" title={t('backend.missing')} />
+                        ) : null}
+                        <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" />
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      side="top"
+                      align="start"
+                      sideOffset={6}
+                      aria-label={t('home.switchBackend')}
+                      onOpenAutoFocus={focusActiveMenuRow}
+                      className="w-52 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-1.5 shadow-overlay"
+                    >
+                      <div role="menu">
+                        <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
+                          {installedBackends.map((backend) => {
+                            const isActive = backend.id === backends.active;
+                            const isRunning = Boolean(backend.running || (isActive && session.running));
+                            const isWarm = Boolean(backend.alive || (isActive && connected));
+                            return (
+                              <button
+                                key={backend.id}
+                                type="button"
+                                role="menuitem"
+                                data-menu-row
+                                aria-current={isActive ? 'true' : undefined}
+                                data-testid={`home-backend-${backend.id}`}
+                                onClick={() => {
+                                  setBackendMenuOpen(false);
+                                  if (!isActive) {
+                                    postToHost({ type: 'selectBackend', payload: { id: backend.id } });
+                                  }
+                                }}
+                                className={cn(
+                                  'menu-item relative z-10 flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
+                                  isActive
+                                    ? 'menu-item--active bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+                                    : 'text-ink-2 hover:text-ink',
+                                )}
+                              >
+                                <BackendLogo backend={backend} size="sm" />
+                                <span className="min-w-0 flex-1 truncate leading-4">{backend.name}</span>
+                                {isRunning ? (
+                                  <span
+                                    aria-hidden="true"
+                                    title={t('header.runtime.running', backend.name)}
+                                    className="size-1.5 shrink-0 animate-pulse rounded-full bg-brand"
+                                  />
+                                ) : isWarm ? (
+                                  <span
+                                    aria-hidden="true"
+                                    title={t('header.runtime.idle', backend.name)}
+                                    className="size-1.5 shrink-0 rounded-full bg-green/80"
+                                  />
+                                ) : null}
+                                {isActive ? <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
+                              </button>
+                            );
+                          })}
+                        </GlideMenu>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
                 ) : (
                   <span
-                    key={index}
-                    data-token={part.kind}
-                    className={cn(
-                      'composer__token',
-                      part.kind === 'skill' ? 'composer__token--skill' : 'composer__token--mention',
-                    )}
+                    className="toolbar-button home__chip flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
+                    data-testid="home-backend"
+                    title={activeBackend.name}
                   >
-                    {renderSegmentWithComposing(part.text, start, composingRange)}
+                    <BackendLogo backend={activeBackend} size="sm" />
+                    <span className="max-w-28 truncate leading-4 @max-[480px]/composer:hidden">
+                      {activeBackend.name}
+                    </span>
+                    {activeBackend.available === false ? (
+                      <span className="size-1.5 shrink-0 rounded-full bg-orange" title={t('backend.missing')} />
+                    ) : null}
                   </span>
-                ),
-              )}
-              {text.endsWith('\n') ? '\u200B' : null}
-            </div>
-          ) : null}
-          <textarea
-            ref={ref}
-            className={cn(
-              'composer__input relative z-[1] block min-h-10 w-full resize-none border-0 bg-transparent px-2 pt-1.5 pb-1 outline-none leading-[1.5] whitespace-pre-wrap break-words placeholder:truncate placeholder:text-ink-3',
-              showBackdrop
-                ? 'text-transparent caret-ink selection:bg-brand/25 selection:text-transparent'
-                : 'text-ink',
-            )}
-            value={text}
-            spellCheck={text.length < SPELLCHECK_MAX_CHARS}
-            onChange={(event) => {
-              setText(event.target.value);
-              setCaret(event.target.selectionStart);
-            }}
-            onCompositionStart={(event) =>
-              setComposition({ start: event.currentTarget.selectionStart ?? text.length, data: event.data ?? '' })
-            }
-            onCompositionUpdate={(event) => {
-              const data = event.data ?? '';
-              const sel = event.currentTarget.selectionStart ?? text.length;
-              setComposition((prev) => ({
-                start: prev?.start ?? Math.max(0, sel - data.length),
-                data,
-              }));
-            }}
-            onCompositionEnd={() => setComposition(undefined)}
-            onBlur={() => setComposition(undefined)}
-            onScroll={syncBackdropScroll}
-            onSelect={syncCaret}
-            onClick={syncCaret}
-            onKeyDown={onKeyDown}
-            onPaste={(event) => {
-              const files = extractPastedImages(event.clipboardData);
-              const pasted = event.clipboardData.getData('text/plain');
-              if (pasted && isLargeText(pasted)) {
-                event.preventDefault();
-                if (/\S/u.test(pasted)) {
-                  setPastedTexts((current) => [...current, buildPastedAttachment(pasted)]);
+                )}
+                <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-line/70 @max-[440px]/composer:hidden" />
+              </>
+            ) : null}
+            <ModelPicker disabled={!composerInteractive || readOnly} />
+            {session.planMode ? (
+              <button
+                type="button"
+                className="toolbar-button plan-badge flex h-ctl-xs items-center gap-1.5 rounded-control bg-accent-tint px-2 text-body-sm leading-4 font-medium text-accent-ink transition-opacity duration-150 hover:opacity-85"
+                title={t('composer.planTitle')}
+                onClick={() => postToHost({ type: 'sendMessage', payload: { text: '/plan off' } })}
+                data-testid="plan-badge"
+              >
+                <PlanIcon className="size-3.5" />
+                <span className="toolbar-button__text leading-4">{t('composer.plan')}</span>
+                <CloseIcon className="size-3" />
+              </button>
+            ) : null}
+            <span className="composer__spacer min-w-0 flex-1!" />
+            {session.contextUsage !== undefined && hasContextUsage(session.contextUsage, session.contextTokens) ? (
+              <ContextRing
+                usage={session.contextUsage}
+                {...(session.contextTokens ? { tokens: session.contextTokens } : {})}
+                {...(session.contextDetail ? { detail: session.contextDetail } : {})}
+                canCompact={canCompact}
+                compacting={session.compacting === true}
+                compactDisabled={compactDisabled}
+                onCompact={(instructions) =>
+                  postToHost({
+                    type: 'compactSession',
+                    payload: instructions ? { instructions } : {},
+                  })
                 }
-                if (files.length > 0) void addImages(files);
-                return;
-              }
-              if (files.length > 0) {
-                if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
-                void addImages(files);
-              }
-            }}
-            disabled={readOnly}
-            placeholder={
-              readOnly
-                ? remoteReadOnly
-                  ? t('mobile.readOnlyBanner')
-                  : t('subagent.readOnlyHint')
-                : composerInteractive
-                  ? delegateTarget
-                    ? t('composer.delegatePlaceholder', delegateTarget.label)
-                    : session.running
-                      ? t('composer.placeholderRunning')
-                      : t('composer.placeholder')
-                  : t('composer.placeholderOffline')
-            }
-            rows={1}
-            aria-label={t('composer.label')}
-            aria-autocomplete="list"
-            aria-expanded={menuOpen}
-            {...(menuOpen ? { 'aria-controls': 'composer-completion', 'aria-activedescendant': `completion-${selected}` } : {})}
-          />
-        </div>
-        <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1.5 [&>*]:flex-none [&>.model-picker]:min-w-0 [&>.model-picker]:flex-[0_1_auto]">
-          <div className="relative flex items-center">
-            <AttachMenuButton
-              mode={clientSurface === 'mobile-web' ? 'mobile' : 'ide'}
-              disabled={!composerInteractive || readOnly}
-              testId="composer-attach-btn"
-              menuTestId="composer-attach-menu"
-              onPick={(kind) => postToHost({ type: 'pickFiles', payload: { kind } })}
-              onPickImage={() => imageInputRef.current?.click()}
-              onInsertTrigger={insertMobileTrigger}
-              onOpenDelegate={() => setDelegateOpen(true)}
-            />
-            <input
-              ref={imageInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              multiple
-              className="hidden"
-              data-testid="composer-image-input"
-              onChange={(event) => {
-                const picked = event.target.files ? [...event.target.files] : [];
-                event.target.value = '';
-                if (picked.length > 0) void addImages(picked);
-              }}
-            />
+              />
+            ) : null}
+            <PermissionPicker disabled={!composerInteractive || readOnly} />
+            {showStop ? (
+              <button
+                type="button"
+                className={cn(
+                  'send-button send-button--stop flex size-ctl-xs items-center justify-center rounded-full bg-red-tint text-red shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--red)_28%,transparent)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-red hover:text-destructive-foreground active:scale-[0.94] max-md:size-ctl-sm',
+                  showSend && 'send-button--secondary',
+                )}
+                onClick={() => postToHost({ type: 'interrupt', payload: {} })}
+                aria-label={t('composer.stop')}
+                title={t('composer.stopHint')}
+              >
+                <StopIcon className="size-2.5" />
+              </button>
+            ) : null}
+            {showSend ? (
+              <button
+                type="button"
+                data-send-mode={isQueueSend ? 'queue' : 'send'}
+                className={cn(
+                  'send-button flex items-center justify-center rounded-full transition-[background-color,color,box-shadow,transform,opacity] duration-150 enabled:active:scale-[0.94] disabled:cursor-default',
+                  isQueueSend
+                    ? 'h-ctl-xs gap-1 bg-brand px-2.5 text-brand-foreground shadow-xs inset-shadow-[0_1px_rgb(255_255_255/16%)] hover:bg-brand/90 max-md:h-ctl-sm'
+                    : cn(
+                        'size-ctl-xs max-md:size-ctl-sm',
+                        canSend
+                          ? 'bg-brand text-brand-foreground shadow-xs inset-shadow-[0_1px_rgb(255_255_255/16%)] hover:bg-brand/90'
+                          : 'bg-field text-ink-3 shadow-hairline',
+                      ),
+                )}
+                disabled={!canSend}
+                onClick={send}
+                aria-label={t('composer.send')}
+                title={isQueueSend ? t('composer.queueSendTitle') : t('composer.sendTitle')}
+              >
+                <ArrowUpIcon className={isQueueSend ? 'size-3' : 'size-3.5'} strokeWidth={2.25} />
+                {isQueueSend ? (
+                  <span className="text-caption leading-none font-medium @max-[380px]/composer:hidden">
+                    {t('composer.queueSend')}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
           </div>
-          <ModelPicker disabled={!composerInteractive || readOnly} />
-          <AgentDelegatePicker
-            selected={delegateTarget}
-            onSelect={selectDelegateTarget}
-            open={delegateOpen}
-            onOpenChange={setDelegateOpen}
-            disabled={!composerInteractive || readOnly}
-          />
-          {session.planMode ? (
-            <button
-              type="button"
-              className="toolbar-button plan-badge flex h-ctl-xs items-center gap-1.5 rounded-control bg-accent-tint px-2 text-body-sm leading-4 font-medium text-accent-ink transition-opacity duration-150 hover:opacity-85"
-              title={t('composer.planTitle')}
-              onClick={() => postToHost({ type: 'sendMessage', payload: { text: '/plan off' } })}
-              data-testid="plan-badge"
-            >
-              <PlanIcon className="size-3.5" />
-              <span className="toolbar-button__text leading-4">{t('composer.plan')}</span>
-              <CloseIcon className="size-3" />
-            </button>
-          ) : null}
-          {session.contextUsage !== undefined ? (
-            <ContextRing
-              usage={session.contextUsage}
-              {...(session.contextTokens ? { tokens: session.contextTokens } : {})}
-              {...(session.contextDetail ? { detail: session.contextDetail } : {})}
-              canCompact={canCompact}
-              compacting={session.compacting === true}
-              compactDisabled={compactDisabled}
-              onCompact={(instructions) =>
-                postToHost({
-                  type: 'compactSession',
-                  payload: instructions ? { instructions } : {},
-                })
-              }
-            />
-          ) : null}
-          <span className="composer__spacer min-w-0 flex-1!" />
-          <PermissionPicker disabled={!composerInteractive || readOnly} />
-          {showStop ? (
-            <button
-              type="button"
-              className={cn(
-                'send-button send-button--stop flex size-ctl-xs items-center justify-center rounded-full bg-red-tint text-red shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--red)_28%,transparent)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-red hover:text-white active:scale-[0.94] max-md:size-ctl-sm',
-                showSend && 'send-button--secondary',
-              )}
-              onClick={() => postToHost({ type: 'interrupt', payload: {} })}
-              aria-label={t('composer.stop')}
-              title={t('composer.stopHint')}
-            >
-              <StopIcon className="size-2.5" />
-            </button>
-          ) : null}
-          {showSend ? (
-            <button
-              type="button"
-              className={cn(
-                'send-button flex size-ctl-xs items-center justify-center rounded-full transition-[background-color,color,box-shadow,transform,opacity] duration-150 enabled:active:scale-[0.94] disabled:cursor-default max-md:size-ctl-sm',
-                canSend
-                  ? 'bg-brand text-brand-foreground shadow-xs inset-shadow-[0_1px_rgb(255_255_255/16%)] hover:bg-brand/90'
-                  : 'bg-field text-ink-3 shadow-hairline',
-              )}
-              disabled={!canSend}
-              onClick={send}
-              aria-label={t('composer.send')}
-              title={t('composer.sendTitle')}
-            >
-              <ArrowUpIcon className="size-3.5" strokeWidth={2.25} />
-            </button>
-          ) : null}
         </div>
       </div>
+      {afterComposer ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto pt-3 pb-2">
+          {afterComposer}
+        </div>
+      ) : null}
       <ComposerFooter onNewWorktree={onNewWorktree} />
     </div>
   );

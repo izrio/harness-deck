@@ -111,4 +111,65 @@ describe('模型选择', () => {
     );
     expect(vendors).toEqual(['gemini', 'claude', 'openai', 'deepseek', 'qwen', 'zhipu']);
   });
+
+  it('思考等级滑块支持无极连续拖动并在松手后吸附提交，同时按等级切换独立样式与动效档位', () => {
+    const fiveEfforts = [
+      { id: 'off', name: 'Off' },
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'xhigh', name: 'Max' },
+    ];
+    store.applyHostMessage({ type: 'connection', payload: 'connected' } as HostToWebview);
+    store.applyHostMessage({
+      type: 'models',
+      payload: {
+        options: [{ provider: 'p', model: 'm1', name: 'M1', group: 'g', efforts: fiveEfforts, defaultEffort: 'medium' }],
+        current: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
+      },
+    } as HostToWebview);
+
+    render(createElement(ModelPicker, { disabled: false }));
+    fireEvent.click(screen.getByTestId('model-picker'));
+
+    const menu = screen.getByTestId('effort-menu');
+    const track = screen.getByTestId('effort-slider-track');
+    const thumb = screen.getByTestId('effort-slider-thumb');
+
+    // 初始为 low 档，且头部不重复渲染右侧 tag
+    expect(menu.getAttribute('data-effort-tier')).toBe('low');
+    expect(menu.getAttribute('data-dragging')).toBe('false');
+    expect(screen.queryByTestId('effort-tier-badge')).toBeNull();
+    expect(screen.getByTestId('effort-active-label').textContent).toBe('Low');
+
+    // Mock 轨道宽度 216px（减去左右各 8px pad 后有效拖动宽度为 200px）
+    track.getBoundingClientRect = () =>
+      ({ left: 0, right: 216, width: 216, top: 0, bottom: 24, height: 24, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+    // 按下并拖动到非整数档位位置（x = 8 + 200 * 0.62 = 132 -> ratio = 0.62，位于 medium=0.5 与 high=0.75 之间）
+    fireEvent(track, new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 58 }));
+    expect(menu.getAttribute('data-dragging')).toBe('true');
+
+    fireEvent(window, new MouseEvent('pointermove', { bubbles: true, clientX: 132 }));
+    // 无极连续定位：thumb 停在连续比例 0.62，而非跳到 0.5 或 0.75
+    expect(thumb.style.left).toContain('0.62');
+    // 0.62 * 4 = 2.48 -> 四舍五入为 index 2 (medium)
+    expect(menu.getAttribute('data-effort-tier')).toBe('medium');
+
+    // 继续拖到末尾附近（x = 8 + 200 * 0.94 = 196 -> ratio = 0.94 -> max 档）
+    fireEvent(window, new MouseEvent('pointermove', { bubbles: true, clientX: 196 }));
+    expect(thumb.style.left).toContain('0.94');
+    expect(menu.getAttribute('data-effort-tier')).toBe('max');
+    expect(screen.getByTestId('effort-active-label').textContent).toBe('Max');
+
+    // 松手后磁吸并提交 xhigh
+    fireEvent(window, new MouseEvent('pointerup', { bubbles: true, clientX: 196 }));
+    expect(menu.getAttribute('data-dragging')).toBe('false');
+    expect(posted).toEqual([{ type: 'selectModel', payload: { provider: 'p', model: 'm1', reasoningEffort: 'xhigh' } }]);
+
+    // 键盘方向键切换
+    posted.length = 0;
+    fireEvent.keyDown(track, { key: 'ArrowLeft' });
+    expect(posted).toEqual([{ type: 'selectModel', payload: { provider: 'p', model: 'm1', reasoningEffort: 'off' } }]);
+  });
 });

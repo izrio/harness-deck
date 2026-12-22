@@ -51,6 +51,7 @@ import { useT, type MessageKey } from '../../i18n.ts';
 import { relativeTime } from '../../lib/time.ts';
 import { cn } from '../../lib/utils.ts';
 import {
+  openWorkbenchTab,
   requestCreateSchedule,
   setActiveModule,
   setFocusedSubSessionId,
@@ -59,11 +60,10 @@ import {
 } from '../../store.ts';
 import { loadState, postToHost, saveState } from '../../vscode.ts';
 import { BackendLogo } from '../BackendLogo.tsx';
+import { WorkbenchModuleIcon } from './moduleIcon.tsx';
 import { LoaderGrid } from '../beautifului/LoaderGrid.tsx';
 import { CloudEnvironmentDialog } from '../CloudEnvironmentDialog.tsx';
 import {
-  CalendarIcon,
-  ChatIcon,
   CheckCircleIcon,
   CheckIcon,
   ChevronRightIcon,
@@ -74,19 +74,15 @@ import {
   FolderIcon,
   FolderOpenIcon,
   GitBranchIcon,
-  LayersIcon,
-  LayoutDashboardIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
   SlidersVerticalIcon,
   SquarePenIcon,
-  StoreIcon,
   TrashIcon,
-  UsersIcon,
 } from '../icons.tsx';
 
-export const SIDEBAR_MODULES = ['overview', 'artifacts', 'schedules', 'marketplace', 'agents', 'sessions'] as const;
+export const SIDEBAR_MODULES = ['overview', 'artifacts', 'schedules', 'marketplace', 'agents', 'circle', 'sessions'] as const;
 export type SidebarModule = (typeof SIDEBAR_MODULES)[number];
 
 type SessionFilter = 'all' | 'running' | 'attention' | 'unread';
@@ -239,6 +235,16 @@ export function WorkbenchSidebar({
   const overview = useView((s) => s.workbench.overview);
   const schedules = useView((s) => s.workbench.schedules);
   const mcpState = useView((s) => s.extensions.mcp);
+  const pluginsState = useView((s) => s.extensions.plugins);
+  const circleState = useView((s) => s.circle);
+  const circlePluginEnabled = Boolean(
+    circleState?.pluginEnabled || pluginsState?.items.some((p) => p.id === 'halo.circle' && p.enabled),
+  );
+  const circleInboxBadge = circleState?.inbox.length ?? 0;
+  const visibleModules = useMemo(
+    () => SIDEBAR_MODULES.filter((mod) => mod !== 'circle' || circlePluginEnabled),
+    [circlePluginEnabled],
+  );
   const sessionGroups = useView((s) => s.workbench.sessionGroups);
   const sourceControl = useView((s) => s.workbench.sourceControl);
   const subSessions = useView((s) => s.subSessions.items);
@@ -386,36 +392,23 @@ export function WorkbenchSidebar({
   };
 
   const onNavKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const idx = SIDEBAR_MODULES.indexOf(activeModule as SidebarModule);
+    const idx = visibleModules.indexOf(activeModule as SidebarModule);
     if (idx < 0) return;
     let nextIdx = -1;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % SIDEBAR_MODULES.length;
-    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') nextIdx = (idx - 1 + SIDEBAR_MODULES.length) % SIDEBAR_MODULES.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % visibleModules.length;
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') nextIdx = (idx - 1 + visibleModules.length) % visibleModules.length;
     else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = SIDEBAR_MODULES.length - 1;
+    else if (e.key === 'End') nextIdx = visibleModules.length - 1;
     if (nextIdx < 0) return;
     e.preventDefault();
-    const nextMod = SIDEBAR_MODULES[nextIdx]!;
+    const nextMod = visibleModules[nextIdx]!;
     setActiveModule(nextMod);
     tabRefs.current[nextIdx]?.focus();
   };
 
-  const renderModuleIcon = (mod: SidebarModule) => {
-    switch (mod) {
-      case 'overview':
-        return <LayoutDashboardIcon className="size-4 shrink-0" />;
-      case 'artifacts':
-        return <LayersIcon className="size-4 shrink-0" />;
-      case 'schedules':
-        return <CalendarIcon className="size-4 shrink-0" />;
-      case 'marketplace':
-        return <StoreIcon className="size-4 shrink-0" />;
-      case 'agents':
-        return <UsersIcon className="size-4 shrink-0" />;
-      case 'sessions':
-        return <ChatIcon className="size-4 shrink-0" />;
-    }
-  };
+  const renderModuleIcon = (mod: SidebarModule) => (
+    <WorkbenchModuleIcon module={mod} className="size-4 shrink-0" />
+  );
 
   const filterLabelKey: Record<SessionFilter, MessageKey> = {
     all: 'wb.sessions.filterAll',
@@ -455,7 +448,7 @@ export function WorkbenchSidebar({
           onKeyDown={onNavKeyDown}
           className="flex flex-col gap-0.5"
         >
-        {SIDEBAR_MODULES.map((mod, index) => {
+        {visibleModules.map((mod, index) => {
           const active = !settingsOpen && activeModule === mod;
           return (
             <div
@@ -489,7 +482,7 @@ export function WorkbenchSidebar({
                     }
                     return;
                   }
-                  setActiveModule(mod);
+                  openWorkbenchTab(mod);
                   onPicked?.();
                 }}
               >
@@ -550,6 +543,15 @@ export function WorkbenchSidebar({
                     className="ml-auto size-2 shrink-0 rounded-full bg-orange"
                     aria-label={t('wb.market.sectionAttention')}
                   />
+                ) : null}
+
+                {mod === 'circle' && circleInboxBadge > 0 ? (
+                  <span
+                    data-testid="circle-sidebar-badge"
+                    className="ml-auto inline-flex min-w-[18px] items-center justify-center rounded-full bg-orange-tint px-1.5 py-0.5 text-caption leading-none font-semibold text-orange tabular-nums ring-1 ring-inset ring-orange/35"
+                  >
+                    {circleInboxBadge > 99 ? '99+' : circleInboxBadge}
+                  </span>
                 ) : null}
 
                 {mod === 'sessions' && totalSessions > 0 ? (

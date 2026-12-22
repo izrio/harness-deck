@@ -18,6 +18,7 @@ export interface ProviderPreset {
   readonly anthropicUrl?: string;
   readonly openaiChatUrl?: string;
   readonly openaiResponsesUrl?: string;
+  readonly geminiUrl?: string;
   readonly models: readonly ProviderModelItem[];
   readonly defaultModel?: string;
   readonly smallModel?: string;
@@ -236,6 +237,20 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     models: [],
   },
   {
+    id: 'magpie',
+    badge: 'M',
+    nameZh: 'Magpie 本地网关',
+    nameEn: 'Magpie Gateway',
+    descZh: '本机 Magpie 订阅池化与路由网关，默认端口 3425',
+    descEn: 'Local Magpie plan-pooling & routing gateway, default port 3425',
+    verified: false,
+    anthropicUrl: 'http://127.0.0.1:3425',
+    openaiChatUrl: 'http://127.0.0.1:3425/v1',
+    openaiResponsesUrl: 'http://127.0.0.1:3425/v1',
+    geminiUrl: 'http://127.0.0.1:3425/v1beta',
+    models: [],
+  },
+  {
     id: 'custom',
     badge: '+',
     nameZh: '自定义',
@@ -311,39 +326,49 @@ export interface ProtocolReadinessOptions {
   readonly protocolGatewayEnabled?: boolean;
 }
 
-/** 该服务商是否可通过本地协议转换网关将 OpenAI 兼容接口转换为 Anthropic 协议。 */
+/** 该服务商是否可通过本地协议转换网关将 OpenAI/Gemini 兼容接口转换为 Anthropic 协议。 */
 export function canProviderConvertOpenaiToAnthropic(
   provider: {
     readonly anthropicUrl?: string;
     readonly openaiChatUrl?: string;
     readonly openaiResponsesUrl?: string;
+    readonly geminiUrl?: string;
     readonly convertOpenaiToAnthropic?: boolean;
   },
   options?: ProtocolReadinessOptions,
 ): boolean {
   if (options?.protocolGatewayEnabled === false) return false;
   const gatewayOn = options?.protocolGatewayEnabled === true || provider.convertOpenaiToAnthropic === true;
-  return gatewayOn && Boolean(provider.openaiChatUrl?.trim() || provider.openaiResponsesUrl?.trim());
+  return gatewayOn && Boolean(provider.openaiChatUrl?.trim() || provider.openaiResponsesUrl?.trim() || provider.geminiUrl?.trim());
 }
 
-/** 服务商是否已配置某个协议的连接地址（开启本地协议转换网关时，OpenAI Chat 接口也可满足 Anthropic 协议）。 */
+/** 服务商是否已配置某个协议的连接地址（开启本地协议转换网关时，任意上游协议可双向互转）。 */
 export function providerHasProtocol(
   provider: {
     readonly anthropicUrl?: string;
     readonly openaiChatUrl?: string;
     readonly openaiResponsesUrl?: string;
+    readonly geminiUrl?: string;
     readonly convertOpenaiToAnthropic?: boolean;
   },
   protocol: ProviderProtocol,
   options?: ProtocolReadinessOptions,
 ): boolean {
+  const hasAny = Boolean(
+    provider.anthropicUrl?.trim() ||
+      provider.openaiChatUrl?.trim() ||
+      provider.openaiResponsesUrl?.trim() ||
+      provider.geminiUrl?.trim(),
+  );
   switch (protocol) {
     case 'anthropic':
       return Boolean(provider.anthropicUrl?.trim()) || canProviderConvertOpenaiToAnthropic(provider, options);
     case 'openai-chat':
-      return Boolean(provider.openaiChatUrl?.trim());
+      return Boolean(provider.openaiChatUrl?.trim()) || (options?.protocolGatewayEnabled === true && hasAny);
     case 'openai-responses':
-      return Boolean(provider.openaiResponsesUrl?.trim());
+      return Boolean(provider.openaiResponsesUrl?.trim()) || (options?.protocolGatewayEnabled === true && hasAny);
+    case 'gemini':
+      return Boolean(provider.geminiUrl?.trim()) || (options?.protocolGatewayEnabled === true && hasAny);
   }
 }
 
@@ -353,6 +378,7 @@ export function isProviderReadyForBackend(
     readonly anthropicUrl?: string;
     readonly openaiChatUrl?: string;
     readonly openaiResponsesUrl?: string;
+    readonly geminiUrl?: string;
     readonly convertOpenaiToAnthropic?: boolean;
   },
   backend: {

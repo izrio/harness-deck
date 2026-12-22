@@ -77,6 +77,11 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'accountsExported':
     case 'extensions':
     case 'providerModelsFetched':
+    case 'usageSummaryFetched':
+    case 'usageCsvExported':
+    case 'configSyncDone':
+    case 'sessionRelocationPreviewed':
+    case 'sessionRelocationDone':
     case 'quotaFetched':
     case 'appearance':
     case 'preferences':
@@ -88,6 +93,7 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'artifactPreview':
     case 'skillMarketDetail':
     case 'mcpMarketDetail':
+    case 'circle':
     case 'remote':
     case 'taskFilesPicked':
     case 'backendModelsFetched':

@@ -6,6 +6,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  InstalledPluginView,
   InstalledSkillView,
   McpImportCandidate,
   McpMarketDetail,
@@ -31,6 +32,7 @@ import {
   closeSkillMarketDetail,
   requestMcpMarketDetail,
   requestSkillMarketDetail,
+  setActiveModule,
   setExtensionsLocal,
   useView,
 } from '../../store.ts';
@@ -62,6 +64,7 @@ import { SkillImportDialog } from '../settings/skills/SkillImportDialog.tsx';
 import { SkillInstallDialog } from '../settings/skills/SkillInstallDialog.tsx';
 import { DiscoverView, type DiscoverKind } from './marketplace/DiscoverView.tsx';
 import { InstalledView, type InstalledKind } from './marketplace/InstalledView.tsx';
+import { PluginDetailDialog } from './marketplace/PluginDetailDialog.tsx';
 
 type MarketSpace = 'discover' | 'installed';
 
@@ -72,10 +75,12 @@ export function MarketplaceView() {
   const skillMarketDetail = useView((s) => s.skillMarketDetail);
   const mcpMarketDetail = useView((s) => s.mcpMarketDetail);
   const { skills, mcp } = extensions;
+  const plugins = extensions.plugins?.items ?? [];
 
   const [space, setSpace] = useState<MarketSpace>('discover');
   const [discoverKind, setDiscoverKind] = useState<DiscoverKind>('all');
   const [installedKind, setInstalledKind] = useState<InstalledKind>('all');
+  const [selectedPluginId, setSelectedPluginId] = useState<string | undefined>();
   const [discoverQuery, setDiscoverQuery] = useState('');
   const [installedQuery, setInstalledQuery] = useState('');
 
@@ -345,7 +350,46 @@ export function MarketplaceView() {
     });
   }, [mcp.servers, installedQuery]);
 
-  const totalInstalled = skills.items.length + mcp.servers.length;
+  const filteredDiscoverPlugins = useMemo(() => {
+    const q = discoverQuery.trim().toLowerCase();
+    if (!q) return plugins;
+    return plugins.filter((p) => {
+      const hay = [p.id, p.name, p.nameZh, p.nameEn, p.taglineZh, p.taglineEn, p.descriptionZh, p.descriptionEn]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [plugins, discoverQuery]);
+
+  const enabledPlugins = useMemo(() => plugins.filter((p) => p.enabled), [plugins]);
+
+  const filteredInstalledPlugins = useMemo(() => {
+    const q = installedQuery.trim().toLowerCase();
+    if (!q) return enabledPlugins;
+    return enabledPlugins.filter((p) => {
+      const hay = [p.id, p.name, p.nameZh, p.nameEn, p.taglineZh, p.taglineEn].join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+  }, [enabledPlugins, installedQuery]);
+
+  const selectedPlugin = useMemo(
+    () => (selectedPluginId ? plugins.find((p) => p.id === selectedPluginId) : undefined),
+    [plugins, selectedPluginId],
+  );
+
+  const togglePluginEnabled = (plugin: InstalledPluginView, enabled: boolean) => {
+    const nextPlugins = plugins.map((p) => (p.id === plugin.id ? { ...p, enabled } : p));
+    setExtensionsLocal({ ...extensions, plugins: { items: nextPlugins } });
+    postToHost({ type: 'togglePlugin', payload: { id: plugin.id, enabled } });
+  };
+
+  const openPluginWorkbench = (plugin: InstalledPluginView) => {
+    if (plugin.workbenchModule) {
+      setActiveModule(plugin.workbenchModule);
+    }
+  };
+
+  const totalInstalled = enabledPlugins.length + skills.items.length + mcp.servers.length;
   const attentionCount = useMemo(
     () =>
       mcp.servers.filter((s) => {
@@ -943,6 +987,7 @@ export function MarketplaceView() {
               skillSort={skillSort}
               skillCategory={skillCategory}
               mcpCategory={mcpCategory}
+              plugins={filteredDiscoverPlugins}
               skills={filteredMarketSkills}
               mcpServers={filteredMarketMcp}
               installedSkillNames={installedSkillNames}
@@ -993,16 +1038,21 @@ export function MarketplaceView() {
               onInstallSkill={installSkillFromMarket}
               onOpenMcpDetail={(entry) => requestMcpMarketDetail(entry)}
               onInstallMcp={installMcpFromMarket}
+              onOpenPluginDetail={(plugin) => setSelectedPluginId(plugin.id)}
+              onTogglePlugin={togglePluginEnabled}
               onClearSearch={() => setDiscoverQuery('')}
               onOpenAddMcp={openAddMcp}
               onOpenAddSkill={openSkillInstallDialog}
             />
           ) : (
             <InstalledView
+              locale={locale}
               kind={installedKind}
               onKindChange={setInstalledKind}
+              totalPlugins={enabledPlugins.length}
               totalSkills={skills.items.length}
               totalMcp={mcp.servers.length}
+              filteredPlugins={filteredInstalledPlugins}
               filteredSkills={filteredInstalledSkills}
               filteredMcp={filteredInstalledMcp}
               mcpStatuses={mcp.statuses}
@@ -1011,6 +1061,9 @@ export function MarketplaceView() {
                 setSpace('discover');
                 if (targetKind) setDiscoverKind(targetKind);
               }}
+              onOpenPluginDetail={(plugin) => setSelectedPluginId(plugin.id)}
+              onTogglePluginEnabled={togglePluginEnabled}
+              onOpenPluginWorkbench={openPluginWorkbench}
               onOpenImportSkills={openSkillImportDialog}
               onOpenImportMcp={openMcpImportDialog}
               onToggleSkillEnabled={(skill, enabled) => updateSkillLocalAndHost(skill, { enabled })}
@@ -1107,6 +1160,14 @@ export function MarketplaceView() {
         )}
         onClose={closeMcpMarketDetail}
         onInstall={installMcpFromDetail}
+      />
+
+      <PluginDetailDialog
+        plugin={selectedPlugin}
+        locale={locale}
+        onClose={() => setSelectedPluginId(undefined)}
+        onToggleEnabled={togglePluginEnabled}
+        onOpenWorkbench={openPluginWorkbench}
       />
     </ScrollArea>
   );

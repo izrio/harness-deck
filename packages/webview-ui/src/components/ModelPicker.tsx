@@ -1,7 +1,7 @@
 /**
  * 模型选择（上方列表选模型 + 下方滑块调思考等级）。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { backendCapabilities, isProviderReadyForBackend, type ModelOption } from '@harness-deck/shared';
 import { openSettingsPage, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
@@ -145,7 +145,7 @@ export function ModelPicker({
         <PopoverTrigger asChild>
           <button
             type="button"
-            className="toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-55"
+            className="toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-55 @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
             disabled={disabled || options.length === 0}
             title={t('model.switch')}
             data-testid={testId}
@@ -166,7 +166,7 @@ export function ModelPicker({
                 <>
                   {option.name}
                   {effort && option.efforts.length > 1 ? (
-                    <span className="font-normal text-ink-3"> · {effort.name}</span>
+                    <span className="font-normal text-ink-3 @max-[380px]/composer:hidden"> · {effort.name}</span>
                   ) : null}
                 </>
               ) : (
@@ -175,7 +175,7 @@ export function ModelPicker({
             </span>
             {rate ? (
               <span
-                className="toolbar-button__rate ml-0.5 shrink-0 text-caption leading-4 font-normal tabular-nums text-ink-3"
+                className="toolbar-button__rate ml-0.5 shrink-0 text-caption leading-4 font-normal tabular-nums text-ink-3 @max-[440px]/composer:hidden"
                 title={t('model.rate')}
                 data-testid="model-picker-rate"
               >
@@ -191,7 +191,7 @@ export function ModelPicker({
           sideOffset={6}
           aria-label={t('model.select')}
           onOpenAutoFocus={focusActiveMenuRow}
-          className="model-menu flex max-h-96 w-auto min-w-[260px] max-w-[min(360px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl p-0 shadow-overlay"
+          className="model-menu flex max-h-[min(24rem,65dvh)] w-auto min-w-[260px] max-w-[min(360px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl p-0 shadow-overlay"
         >
           {showChannelSwitcher && activeBackend ? (
             <div className="border-b border-line px-2 py-1.5" data-testid="model-channel-switcher">
@@ -357,10 +357,19 @@ export function ModelPicker({
           ) : null}
           <ScrollArea className="max-h-60">
             <div role="menu" className="model-menu__level p-1.5" data-testid="model-list">
-              <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-chip bg-hover">
-                {groups.map((group) => (
+              <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
+                {groups.map((group, groupIdx) => (
                   <div key={group} className="model-menu__group">
-                    {groups.length > 1 ? <div className="menu-heading px-2.5 pt-1.5 pb-1 text-caption font-medium text-ink-3">{group}</div> : null}
+                    {groups.length > 1 ? (
+                      <div
+                        className={cn(
+                          'menu-heading pointer-events-none relative z-10 px-2.5 pb-1 text-micro font-medium tracking-wider uppercase text-ink-4 select-none',
+                          groupIdx === 0 ? 'pt-1' : 'mt-1.5 border-t border-line/50 pt-2',
+                        )}
+                      >
+                        {group}
+                      </div>
+                    ) : null}
                   {options
                     .filter((o) => o.group === group)
                     .map((o) => {
@@ -404,6 +413,27 @@ export function ModelPicker({
   );
 }
 
+export type EffortTier = 'off' | 'low' | 'medium' | 'high' | 'max';
+
+/** 将不同底层的思考等级 ID 映射到 5 档语义视觉层级（颜色、图标与动效独立区分）。 */
+export function resolveEffortTier(id: string, index: number, total: number): EffortTier {
+  const normalized = id.trim().toLowerCase();
+  if (/^(?:off|none|disabled|0)$/u.test(normalized)) return 'off';
+  if (/^(?:minimal|min|low|fast|light)$/u.test(normalized)) return 'low';
+  if (/^(?:medium|med|balanced|normal|standard|default)$/u.test(normalized)) return 'medium';
+  if (/^(?:high|deep|heavy|extended)$/u.test(normalized)) return 'high';
+  if (/^(?:xhigh|max|ultra|extreme|full)$/u.test(normalized)) return 'max';
+  if (total <= 1) return 'medium';
+  const ratio = index / (total - 1);
+  if (ratio <= 0.05) return total >= 4 ? 'off' : 'low';
+  if (ratio < 0.38) return 'low';
+  if (ratio < 0.68) return 'medium';
+  if (ratio < 0.92 || total <= 3) return 'high';
+  return 'max';
+}
+
+const SLIDER_THUMB_PAD_PX = 8;
+
 function EffortSlider({
   option,
   currentEffortId,
@@ -415,39 +445,40 @@ function EffortSlider({
 }) {
   const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
-  const [dragIndex, setDragIndex] = useState<number | undefined>();
+  /** 无极拖动连续比例（0..1）；松手后清空并平滑磁吸回目标档位。 */
+  const [dragRatio, setDragRatio] = useState<number | undefined>();
   const efforts = option.efforts;
   const resolvedIndex = Math.max(
     0,
     efforts.findIndex((e) => e.id === currentEffortId),
   );
-  const displayIndex = dragIndex ?? resolvedIndex;
-  const displayEffort = efforts[displayIndex] ?? efforts[0]!;
   const maxIdx = Math.max(1, efforts.length - 1);
-  const ratio = displayIndex / maxIdx;
-  const fillWidth =
-    displayIndex <= 0 ? '0%' : displayIndex >= maxIdx ? '100%' : `calc(7px + (100% - 14px) * ${ratio})`;
+  const isDragging = dragRatio !== undefined;
+  const ratio = dragRatio ?? resolvedIndex / maxIdx;
+  const displayIndex = dragRatio !== undefined ? Math.round(dragRatio * maxIdx) : resolvedIndex;
+  const displayEffort = efforts[displayIndex] ?? efforts[0]!;
+  const activeTier = resolveEffortTier(displayEffort.id, displayIndex, efforts.length);
+  const thumbLeft = `calc(${SLIDER_THUMB_PAD_PX}px + (100% - ${SLIDER_THUMB_PAD_PX * 2}px) * ${ratio})`;
+  const fillWidth = ratio <= 0 ? '0%' : ratio >= 1 ? '100%' : thumbLeft;
 
   useEffect(() => {
-    setDragIndex(undefined);
+    setDragRatio(undefined);
   }, [option.provider, option.model, currentEffortId]);
 
-  const indexForClientX = (clientX: number): number => {
+  const ratioForClientX = (clientX: number): number => {
     const rect = trackRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 14) return resolvedIndex;
-    const norm = Math.min(1, Math.max(0, (clientX - rect.left - 7) / (rect.width - 14)));
-    return Math.round(norm * maxIdx);
+    if (!Number.isFinite(clientX) || !rect || rect.width <= SLIDER_THUMB_PAD_PX * 2) return resolvedIndex / maxIdx;
+    return Math.min(1, Math.max(0, (clientX - rect.left - SLIDER_THUMB_PAD_PX) / (rect.width - SLIDER_THUMB_PAD_PX * 2)));
   };
 
   const onTrackPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (typeof event.button === 'number' && event.button !== 0) return;
     const track = trackRef.current;
     if (!track) return;
-    const startedOnButton = event.target instanceof Element && Boolean(event.target.closest('button'));
-    const startX = event.clientX;
-    let moved = false;
-    let latest = startedOnButton ? resolvedIndex : indexForClientX(event.clientX);
-    if (!startedOnButton) setDragIndex(latest);
+    event.preventDefault();
+    const initialRatio = ratioForClientX(event.clientX);
+    let latestRatio = initialRatio;
+    setDragRatio(initialRatio);
 
     if (typeof track.setPointerCapture === 'function') {
       try {
@@ -458,36 +489,57 @@ function EffortSlider({
     }
 
     const onMove = (moveEvent: globalThis.PointerEvent) => {
-      if (Math.abs(moveEvent.clientX - startX) >= 3) moved = true;
-      if (!moved && startedOnButton) return;
-      latest = indexForClientX(moveEvent.clientX);
-      setDragIndex(latest);
+      latestRatio = ratioForClientX(moveEvent.clientX);
+      setDragRatio(latestRatio);
     };
 
     const onEnd = () => {
-      track.removeEventListener('pointermove', onMove);
-      track.removeEventListener('pointerup', onEnd);
-      track.removeEventListener('pointercancel', onEnd);
-      setDragIndex(undefined);
-      if (moved || !startedOnButton) {
-        const picked = efforts[latest];
-        if (picked && picked.id !== currentEffortId) {
-          onSelectEffort(picked.id);
-        }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      const snappedIndex = Math.round(latestRatio * maxIdx);
+      setDragRatio(undefined);
+      const picked = efforts[snappedIndex];
+      if (picked && picked.id !== currentEffortId) {
+        onSelectEffort(picked.id);
       }
     };
 
-    track.addEventListener('pointermove', onMove);
-    track.addEventListener('pointerup', onEnd);
-    track.addEventListener('pointercancel', onEnd);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  const onTrackKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    let nextIndex: number | undefined;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+      nextIndex = Math.max(0, resolvedIndex - 1);
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+      nextIndex = Math.min(maxIdx, resolvedIndex + 1);
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = maxIdx;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const picked = efforts[nextIndex];
+    if (picked && picked.id !== currentEffortId) {
+      onSelectEffort(picked.id);
+    }
   };
 
   return (
     <div
       role="group"
       aria-label={t('model.effort')}
-      className="model-menu__efforts border-t border-line px-3 pt-2 pb-2.5"
+      className={cn(
+        'model-menu__efforts effort-slider border-t border-line px-3 pt-2.5 pb-2.5',
+        `effort-tier--${activeTier}`,
+      )}
       data-testid="effort-menu"
+      data-effort-tier={activeTier}
+      data-dragging={isDragging ? 'true' : 'false'}
     >
       <div className="flex items-center justify-between px-0.5">
         <span className="text-caption font-medium text-ink-3">{t('model.effort')}</span>
@@ -495,43 +547,73 @@ function EffortSlider({
 
       <div
         ref={trackRef}
+        role="slider"
+        tabIndex={0}
+        aria-label={t('model.effort')}
+        aria-valuemin={0}
+        aria-valuemax={maxIdx}
+        aria-valuenow={displayIndex}
+        aria-valuetext={displayEffort.name}
+        data-testid="effort-slider-track"
         onPointerDown={onTrackPointerDown}
-        className="relative mt-2 flex h-5 w-full cursor-pointer items-center select-none touch-none"
+        onKeyDown={onTrackKeyDown}
+        className="relative mt-2.5 flex h-6 w-full cursor-grab items-center select-none touch-none active:cursor-grabbing"
       >
-        <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-field shadow-inset-field">
+        <div className="relative h-2 w-full overflow-hidden rounded-full bg-field shadow-inset-field">
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-accent-ink/80 transition-[width] duration-150 ease-out"
+            data-testid="effort-slider-fill"
+            className="effort-slider__fill pointer-events-none relative h-full overflow-hidden rounded-full"
             style={{ width: fillWidth }}
           />
         </div>
+
+        {/* 刻度锚点：拖拽时仅作视觉参考，不阻断无极滑行 */}
         {efforts.map((e, i) => {
-          const active = i === displayIndex;
-          const filled = i < displayIndex;
-          const left = `calc(7px + (100% - 14px) * ${i / maxIdx})`;
+          const stopRatio = i / maxIdx;
+          const passed = stopRatio <= ratio + 0.001;
+          const isNearest = i === displayIndex;
+          const left = `calc(${SLIDER_THUMB_PAD_PX}px + (100% - ${SLIDER_THUMB_PAD_PX * 2}px) * ${stopRatio})`;
           return (
-            <button
+            <span
               key={e.id}
-              type="button"
-              tabIndex={-1}
-              aria-label={e.name}
-              onClick={() => onSelectEffort(e.id)}
+              aria-hidden="true"
               style={{ left }}
-              className="absolute top-1/2 z-10 flex size-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full"
-            >
-              {active ? (
-                <span className="size-3.5 rounded-full bg-brand-foreground shadow-xs ring-1 ring-line-strong transition-transform duration-150" />
-              ) : (
-                <span className={cn('size-1 rounded-full transition-colors duration-150', filled ? 'bg-brand-foreground/85' : 'bg-ink-3/45')} />
+              className={cn(
+                'pointer-events-none absolute top-1/2 z-[1] -translate-x-1/2 -translate-y-1/2 rounded-full transition-[opacity,transform,background-color] duration-150',
+                isNearest
+                  ? 'size-0 opacity-0'
+                  : passed
+                    ? 'size-1 bg-brand-foreground/85'
+                    : 'size-1 bg-ink-3/45',
               )}
-            </button>
+            />
           );
         })}
+
+        {/* 独立无极滑块手柄 + 分档动态光晕 */}
+        <span
+          aria-hidden="true"
+          data-testid="effort-slider-thumb"
+          style={{ left: thumbLeft }}
+          className="effort-slider__thumb-wrap pointer-events-none absolute top-1/2 z-10 flex size-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+        >
+          {activeTier !== 'off' ? (
+            <span className="effort-slider__thumb-halo absolute inset-0.5 rounded-full" />
+          ) : null}
+          <span className="effort-slider__thumb relative z-10 flex size-4 items-center justify-center rounded-full">
+            <span
+              className="size-1.5 rounded-full transition-colors duration-150"
+              style={{ backgroundColor: 'var(--effort-color)' }}
+            />
+          </span>
+        </span>
       </div>
 
       <div role="menu" className="mt-1.5 grid gap-1" style={{ gridTemplateColumns: `repeat(${efforts.length}, minmax(0, 1fr))` }}>
-        {efforts.map((e) => {
+        {efforts.map((e, i) => {
           const active = e.id === displayEffort.id;
+          const itemTier = resolveEffortTier(e.id, i, efforts.length);
           return (
             <button
               key={e.id}
@@ -541,9 +623,10 @@ function EffortSlider({
               onClick={() => onSelectEffort(e.id)}
               title={e.id === option.defaultEffort ? `${e.name} (${t('model.defaultEffort')})` : e.name}
               className={cn(
-                'model-effort-option flex h-6 min-w-0 items-center justify-center rounded-chip px-1 text-caption transition-colors duration-100',
+                'model-effort-option flex h-6 min-w-0 items-center justify-center rounded-chip px-1 text-caption transition-colors duration-150',
+                `effort-tier--${itemTier}`,
                 active
-                  ? 'menu-item--active bg-field font-medium text-ink'
+                  ? 'menu-item--active effort-slider__option--active font-medium'
                   : 'text-ink-3 hover:bg-hover hover:text-ink',
               )}
             >
@@ -581,24 +664,28 @@ function ModelItem({
       role="menuitemradio"
       aria-checked={active}
       className={cn(
-        'menu-item model-item relative z-10 flex h-8 w-full items-center gap-2 rounded-chip px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
-        active ? 'menu-item--active bg-field font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent' : 'text-ink-2 hover:text-ink',
+        'menu-item model-item relative z-10 flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
+        active
+          ? 'menu-item--active bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+          : 'text-ink-2 hover:text-ink',
       )}
       onClick={onSelect}
       title={title ?? children}
     >
-      <span className="model-item__check inline-flex w-3.5 shrink-0 items-center justify-center text-ink">{active ? <CheckIcon className="size-3.5" strokeWidth={2.2} /> : null}</span>
       {icon ? <span className="model-item__vendor inline-flex shrink-0 items-center">{icon}</span> : null}
       <span className="menu-item__label min-w-0 flex-1 truncate leading-4">{children}</span>
       {rate ? (
         <span
-          className={cn('menu-item__rate ml-1 shrink-0 text-caption leading-4 tabular-nums', active ? 'text-ink-2' : 'text-ink-3')}
+          className={cn('menu-item__rate ml-1 shrink-0 font-mono text-micro leading-4 tabular-nums', active ? 'text-ink-2' : 'text-ink-4')}
           title={t('model.rate')}
           data-testid="model-rate"
         >
           {rate}
         </span>
       ) : null}
+      <span className="model-item__check inline-flex w-3.5 shrink-0 items-center justify-center text-ink">
+        {active ? <CheckIcon className="size-3.5" strokeWidth={2} /> : null}
+      </span>
     </button>
   );
 }

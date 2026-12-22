@@ -133,6 +133,8 @@ export interface BackendStateBindings<TModel> {
   readonly savePreferredPermission?: (mode: string) => void;
   readonly loadSessionPermissions?: () => Readonly<Record<string, string>> | undefined;
   readonly saveSessionPermissions?: (modes: Readonly<Record<string, string>>) => void;
+  readonly loadModelContextWindows?: () => Readonly<Record<string, number>> | undefined;
+  readonly saveModelContextWindows?: (windows: Readonly<Record<string, number>>) => void;
   readonly signInHint?: string;
   readonly boundProvider: (sessionId?: string) => ProviderConfig | undefined;
   readonly onProviderModelSelected?: (providerId: string, model: string, sessionId?: string) => void;
@@ -152,6 +154,7 @@ export function createBackendStateBindings<TModel>(
   const sessionModelsKey = `harnessDeck.sessionModels.${config.profileId}`;
   const permissionKey = config.permissionKey ?? `harnessDeck.${config.profileId}.permission`;
   const sessionPermissionsKey = `harnessDeck.sessionPermissions.${config.profileId}`;
+  const modelContextWindowsKey = `harnessDeck.modelContextWindows.${config.profileId}`;
 
   return {
     loadActiveSessionId: () =>
@@ -171,6 +174,8 @@ export function createBackendStateBindings<TModel>(
     savePreferredModel: (preferred) => void host.globalState.update(modelKey, preferred),
     loadSessionModels: () => host.globalState.get<Record<string, TModel>>(sessionModelsKey),
     saveSessionModels: (models) => void host.globalState.update(sessionModelsKey, models),
+    loadModelContextWindows: () => host.globalState.get<Record<string, number>>(modelContextWindowsKey),
+    saveModelContextWindows: (windows) => void host.globalState.update(modelContextWindowsKey, windows),
     ...(config.includePermissions
       ? {
           loadPreferredPermission: () => host.globalState.get<string>(permissionKey),

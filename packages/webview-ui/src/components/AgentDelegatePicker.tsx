@@ -2,10 +2,10 @@
  * 单会话多智能体委派选择器（shadcn-ui Popover + Input + ScrollArea + Beautiful UI GlideMenu）：
  * 在输入框内直接选择一个已保存智能体或底层运行时作为子会话执行者，不打断当前主对话。
  */
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import type { SubSessionPermissionPreset } from '@harness-deck/shared';
 import { Input } from '@/components/ui/input';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useT } from '../i18n.ts';
 import { cn } from '../lib/utils.ts';
@@ -29,6 +29,9 @@ export interface AgentDelegatePickerProps {
   readonly open?: boolean;
   readonly onOpenChange?: (open: boolean) => void;
   readonly disabled?: boolean;
+  /** 仅作为锚定浮层使用（隐藏独立工具栏触发按钮，由 `+` 附件菜单唤起）。 */
+  readonly hideTrigger?: boolean;
+  readonly children?: ReactNode;
 }
 
 export function AgentDelegatePicker({
@@ -37,6 +40,8 @@ export function AgentDelegatePicker({
   open: controlledOpen,
   onOpenChange,
   disabled = false,
+  hideTrigger = false,
+  children,
 }: AgentDelegatePickerProps) {
   const t = useT();
   const agents = useView((s) => s.workbench.agents);
@@ -82,32 +87,38 @@ export function AgentDelegatePicker({
 
   return (
     <Popover open={!disabled && open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          data-testid="composer-delegate-btn"
-          disabled={disabled}
-          aria-label={t('composer.delegateTriggerTitle')}
-          title={t('composer.delegateTriggerTitle')}
-          className={cn(
-            'toolbar-button flex h-ctl-xs max-w-[140px] shrink-0 items-center gap-1 rounded-control px-1.5 text-body-sm leading-4 transition-colors duration-100 disabled:pointer-events-none disabled:opacity-40',
-            selected
-              ? 'bg-accent-tint font-medium text-accent-ink hover:opacity-85'
-              : 'text-ink-2 hover:bg-hover hover:text-ink',
-            open && !disabled && !selected && 'bg-field text-ink shadow-hairline',
-          )}
-        >
-          {selected ? (
-            <BackendLogo backend={{ id: selected.backendId, name: selected.label }} size="sm" />
-          ) : (
-            <AgentIcon className="size-3.5 shrink-0" />
-          )}
-          <span className="max-w-[92px] truncate leading-4 max-sm:hidden">
-            {selected ? selected.label : t('composer.delegateAction')}
-          </span>
-          <ChevronDownIcon className="size-3 shrink-0 opacity-65" />
-        </button>
-      </PopoverTrigger>
+      {hideTrigger ? (
+        <PopoverAnchor asChild>
+          <span className="inline-flex items-center">{children}</span>
+        </PopoverAnchor>
+      ) : (
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            data-testid="composer-delegate-btn"
+            disabled={disabled}
+            aria-label={t('composer.delegateTriggerTitle')}
+            title={t('composer.delegateTriggerTitle')}
+            className={cn(
+              'toolbar-button flex h-ctl-xs max-w-[140px] shrink-0 items-center gap-1 rounded-control px-1.5 text-body-sm leading-4 transition-colors duration-100 disabled:pointer-events-none disabled:opacity-40',
+              selected
+                ? 'bg-accent-tint font-medium text-accent-ink hover:opacity-85'
+                : 'text-ink-2 hover:bg-hover hover:text-ink',
+              open && !disabled && !selected && 'bg-field text-ink shadow-hairline',
+            )}
+          >
+            {selected ? (
+              <BackendLogo backend={{ id: selected.backendId, name: selected.label }} size="sm" />
+            ) : (
+              <AgentIcon className="size-3.5 shrink-0" />
+            )}
+            <span className="max-w-[92px] truncate leading-4 max-sm:hidden">
+              {selected ? selected.label : t('composer.delegateAction')}
+            </span>
+            <ChevronDownIcon className="size-3 shrink-0 opacity-65" />
+          </button>
+        </PopoverTrigger>
+      )}
       <PopoverContent
         side="top"
         align="start"

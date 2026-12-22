@@ -84,7 +84,7 @@ export function contextUsageOf(
 ): Pick<SessionHeader, 'contextUsage' | 'contextTokens' | 'contextDetail'> {
   const pressure = projections.contextPressure as { pressureTokens?: number; contextWindow?: number } | undefined;
   const base: Pick<SessionHeader, 'contextUsage' | 'contextTokens'> =
-    pressure?.contextWindow && typeof pressure.pressureTokens === 'number'
+    pressure?.contextWindow && typeof pressure.pressureTokens === 'number' && pressure.pressureTokens > 0
       ? {
           contextUsage: Math.min(1, Math.max(0, pressure.pressureTokens / pressure.contextWindow)),
           contextTokens: { used: pressure.pressureTokens, window: pressure.contextWindow },

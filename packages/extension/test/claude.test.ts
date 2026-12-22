@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostToWebview, Item } from '@harness-deck/shared';
 import { CLAUDE_PROFILE, npmPackageFor } from '../src/backend/profiles.ts';
 import { buildClaudeArgs, ClaudeConnection, type ClaudeLink } from '../src/claude/connection.ts';
@@ -286,12 +286,12 @@ describe('Claude Code 原生接入（claude -p）', () => {
       },
       2_000,
     );
-    // message_delta 只带 output_tokens，不能把 usage.used 砸成 200
+    // message_delta 只带 output_tokens，不能把 usage.used 砸成 200；且 gemini 模型在收到 result 前默认按 1M 窗口估算
     p.applyEvent(
       { type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 200 } } },
       3_000,
     );
-    expect(p.usage).toEqual({ used: 164_200, size: 200_000 });
+    expect(p.usage).toEqual({ used: 164_200, size: 1_000_000 });
     p.applyEvent({ type: 'stream_event', event: { type: 'message_stop' } }, 3_000);
 
     // 模拟工具执行耗时 10 分钟（600_000ms），不计入模型生成速度
@@ -775,5 +775,213 @@ rl.on('line', (line) => {
     const decision = await controlReqHandler?.('req-1', { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } });
     expect(decision).toMatchObject({ behavior: 'allow' });
     c2.dispose();
+  });
+
+  it('重启回放 .jsonl 历史时正确还原大窗口模型的上下文窗口，不会误报 100%', async () => {
+    // 1. 直接回放含 >200k token 与 camelCase compactMetadata 的历史（无 result 帧）：按模型族/实测用量推断 1M，而非卡死在 200k -> 100%
+    const projGemini = new ClaudeSessionProjection('/repo');
+    projGemini.applyHistoryRecords([
+      { type: 'system', subtype: 'compact_boundary', compactMetadata: { preTokens: 682_094 } },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg-1',
+          model: 'gemini-4-neon-cc-format',
+          content: [{ type: 'text', text: '已处理' }],
+          usage: { input_tokens: 5_000, cache_read_input_tokens: 245_000, output_tokens: 1_000 },
+        },
+      },
+    ]);
+    expect(projGemini.usage).toEqual({ used: 251_000, size: 1_000_000 });
+    expect(projGemini.snapshotItems().some((i) => i.kind === 'notice' && i.text.includes('682,094'))).toBe(true);
+
+    // 2. [1m] 后缀模型与无名大上下文模型（单次请求 >200k）同样不误判为 200k 满载
+    const proj1m = new ClaudeSessionProjection('/repo');
+    proj1m.applyHistoryRecords([
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg-2',
+          model: 'claude-opus-4-6[1m]',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input_tokens: 100_000, output_tokens: 1_000 },
+        },
+      },
+    ]);
+    expect(proj1m.usage).toEqual({ used: 101_000, size: 1_000_000 });
+
+    const projCustomBig = new ClaudeSessionProjection('/repo');
+    projCustomBig.applyHistoryRecords([
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg-3',
+          model: 'custom-proxy-model',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input_tokens: 240_000, output_tokens: 500 },
+        },
+      },
+    ]);
+    expect(projCustomBig.usage).toEqual({ used: 240_500, size: 1_000_000 });
+
+    // 3. 控制器持久化实时 result.modelUsage 实测窗口，重启回放 .jsonl 后立即按精确窗口计算占比
+    const tmpDir = await mkdtemp(join(tmpdir(), 'halo-claude-ctxwin-'));
+    try {
+      const workspace = join(tmpDir, 'repo');
+      const configDir = join(tmpDir, 'claude-cfg');
+      const encoded = workspace.replace(/[^a-zA-Z0-9]/gu, '-');
+      const sessDir = join(configDir, 'projects', encoded);
+      await mkdir(sessDir, { recursive: true });
+      const sessId = 'sess-ctx-1';
+      await writeFile(
+        join(sessDir, `${sessId}.jsonl`),
+        [
+          JSON.stringify({ type: 'user', sessionId: sessId, message: { role: 'user', content: 'hi' } }),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: sessId,
+            message: {
+              id: 'msg-live',
+              model: 'my-500k-model',
+              content: [{ type: 'text', text: 'done' }],
+              usage: { input_tokens: 190_000, output_tokens: 10_000 },
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      let savedWindows: Record<string, number> = {};
+      const makeController = (activeId?: string) =>
+        new ClaudeController({
+          workspacePath: workspace,
+          post: () => undefined,
+          log: () => undefined,
+          openExternal: () => undefined,
+          showLogs: () => undefined,
+          restartRuntime: () => undefined,
+          loadActiveSessionId: () => activeId,
+          saveActiveSessionId: () => undefined,
+          loadSessions: () => (activeId ? [{ id: activeId, title: 'ctx', updatedAt: 1 }] : []),
+          saveSessions: () => undefined,
+          loadModelContextWindows: () => savedWindows,
+          saveModelContextWindows: (w) => {
+            savedWindows = { ...w };
+          },
+          claudeConfigDir: () => configDir,
+          renderDelayMs: 0,
+        });
+
+      const c1 = makeController();
+      let emit1: ((ev: Record<string, unknown>) => void) | undefined;
+      c1.setSpawner(async (params) => {
+        emit1 = params.onEvent;
+        return {
+          running: true,
+          sendUserMessage: () => undefined,
+          sendControlRequest: async <T = unknown>() => ({}) as T,
+          dispose: async () => undefined,
+        };
+      });
+      expect(await c1.send('hi')).toBe(true);
+      emit1?.({ type: 'system', subtype: 'init', session_id: sessId, model: 'my-500k-model' });
+      emit1?.({
+        type: 'assistant',
+        session_id: sessId,
+        message: {
+          id: 'msg-live',
+          model: 'my-500k-model',
+          content: [{ type: 'text', text: 'done' }],
+          usage: { input_tokens: 190_000, output_tokens: 10_000 },
+        },
+      });
+      emit1?.({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: sessId,
+        modelUsage: { 'my-500k-model': { contextWindow: 500_000, inputTokens: 190_000, outputTokens: 10_000 } },
+      });
+      expect(savedWindows['my-500k-model']).toBe(500_000);
+      c1.dispose();
+
+      // 重启控制器并回放同一会话的 .jsonl：应还原 200k / 500k = 40%，而非 200k / 200k = 100%
+      const c2 = makeController(sessId);
+      c2.setSpawner(async () => ({
+        running: true,
+        sendUserMessage: () => undefined,
+        sendControlRequest: async <T = unknown>() => ({}) as T,
+        dispose: async () => undefined,
+      }));
+      await vi.waitFor(() => {
+        const snap2 = c2.snapshot();
+        expect(snap2.session.contextTokens).toEqual({ used: 200_000, window: 500_000 });
+        expect(snap2.session.contextUsage).toBeCloseTo(0.4, 5);
+      });
+      c2.dispose();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('历史回放自动过滤压缩摘要与内部 XML 命令标签，并干净还原普通斜杠命令', () => {
+    const proj = new ClaudeSessionProjection('/repo');
+    proj.applyHistoryRecords([
+      { type: 'system', subtype: 'compact_boundary', compactMetadata: { preTokens: 682_094 } },
+      {
+        type: 'user',
+        isCompactSummary: true,
+        isVisibleInTranscriptOnly: true,
+        message: {
+          role: 'user',
+          content: 'This session is being continued from a previous conversation that ran out of context.',
+        },
+      },
+      {
+        type: 'user',
+        isMeta: true,
+        message: {
+          role: 'user',
+          content: '<local-command-caveat>The command below was run directly...</local-command-caveat>',
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content:
+            '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>',
+        },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>' },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: '<task-notification><task-id>t1</task-id><status>completed</status></task-notification>',
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content:
+            '<command-name>/code-review</command-name>\n<command-message>code-review</command-message>\n<command-args>high</command-args>',
+        },
+      },
+      {
+        type: 'user',
+        message: { role: 'user', content: '优化下移动端布局' },
+      },
+    ]);
+
+    const users = proj.snapshotItems().filter((i) => i.kind === 'user');
+    expect(users.map((u) => u.text)).toEqual(['/code-review high', '优化下移动端布局']);
+    const notices = proj.snapshotItems().filter((i) => i.kind === 'notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.text).toContain('682,094');
   });
 });

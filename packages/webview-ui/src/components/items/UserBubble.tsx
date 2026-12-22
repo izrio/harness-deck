@@ -17,9 +17,23 @@ import { attachmentLabel, openAttachment } from '../ContextChips.tsx';
 import { isMarkdownPath } from '../MarkdownPreviewModal.tsx';
 import { IconAction } from '../RunStatus.tsx';
 import { ImageThumb } from '../Images.tsx';
-import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FastForwardIcon, FileIcon, GitForkIcon, PencilIcon, RefreshIcon, SelectionIcon, SendIcon, SpinnerIcon, TrashIcon } from '../icons.tsx';
+import { CheckIcon, ChevronDownIcon, CloseIcon, CopyIcon, EyeIcon, FastForwardIcon, FileIcon, GitForkIcon, PencilIcon, RefreshIcon, SelectionIcon, SendIcon, SpinnerIcon, TrashIcon } from '../icons.tsx';
 import { useT } from '../../i18n.ts';
 import type { Of } from './types.ts';
+
+const USER_COLLAPSE_LINES = 8;
+const USER_COLLAPSE_CHARS = 480;
+
+function isLongUserText(text: string): boolean {
+  if (text.length > USER_COLLAPSE_CHARS) return true;
+  let lines = 1;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) {
+    lines += 1;
+    if (lines > USER_COLLAPSE_LINES) return true;
+  }
+  return false;
+}
 
 export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: number }) {
   const t = useT();
@@ -30,13 +44,16 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
   const [forkEditing, setForkEditing] = useState(false);
   const [forkText, setForkText] = useState(displayText);
   const [rollbackFiles, setRollbackFiles] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const checkpoints = useView((s) => s.session.checkpoints);
   const running = useView((s) => s.session.running);
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   if (editing && item.queue) return <QueueEditor item={item} onDone={() => setEditing(false)} />;
   const canRollbackPrev = Boolean(turnSeq && turnSeq > 1 && checkpoints?.includes(turnSeq - 1));
+  const collapsible = Boolean(displayText && isLongUserText(displayText));
+  const isCollapsed = collapsible && !expanded;
   return (
-    <div className={cn('user group/user flex flex-col items-end pl-[14%]', item.pending && `user--${item.pending}`)}>
+    <div className={cn('user group/user relative flex flex-col items-end pl-[14%] max-sm:pl-[8%]', item.pending && `user--${item.pending}`)}>
       {forkEditing && turnSeq !== undefined ? (
         <div className="flex w-full max-w-full flex-col gap-2 rounded-2xl border border-line-strong bg-surface p-3 shadow-card" data-testid="user-fork-editor">
           <Textarea
@@ -81,12 +98,31 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
       ) : displayText ? (
         <div
           className={cn(
-            'user__bubble max-w-full rounded-2xl border border-black/[0.04] bg-field px-3.5 py-2.5 font-[family-name:var(--prose-font-family)] text-[length:var(--prose-font-size)] leading-[1.55] text-ink whitespace-pre-wrap [overflow-wrap:anywhere] dark:border-white/[0.05]',
+            'user__bubble relative max-w-full overflow-hidden rounded-2xl border border-black/[0.04] bg-field px-3.5 py-2.5 font-[family-name:var(--prose-font-family)] text-[length:var(--prose-font-size)] leading-[1.55] text-ink whitespace-pre-wrap [overflow-wrap:anywhere] dark:border-white/[0.05] max-sm:px-3 max-sm:py-2',
             (item.pending === 'sending' || item.pending === 'queued') && 'opacity-75',
             item.pending === 'failed' && 'border-red/60 shadow-[0_0_0_1px_var(--red)]',
           )}
         >
-          <UserText text={displayText} />
+          <div className={cn(isCollapsed && 'max-h-[11em] overflow-hidden')}>
+            <UserText text={displayText} />
+          </div>
+          {isCollapsed ? (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-field via-field/90 to-transparent" />
+          ) : null}
+          {collapsible ? (
+            <button
+              type="button"
+              data-testid="user-bubble-expand"
+              onClick={() => setExpanded((v) => !v)}
+              className={cn(
+                'relative z-10 inline-flex items-center gap-1 rounded-full bg-surface/85 px-2 py-0.5 text-micro font-medium text-ink-2 ring-1 ring-inset ring-line/60 transition-colors hover:bg-surface hover:text-ink',
+                isCollapsed ? 'absolute right-2.5 bottom-2' : 'mt-1.5',
+              )}
+            >
+              <ChevronDownIcon className={cn('size-3 transition-transform duration-150', expanded && 'rotate-180')} />
+              <span>{expanded ? t('user.collapse') : t('user.expandMore')}</span>
+            </button>
+          ) : null}
         </div>
       ) : null}
       {browserAnnotations.length > 0 ? <SentBrowserAnnotationChips annotations={browserAnnotations} /> : null}
@@ -177,7 +213,7 @@ export function UserActions({
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timerRef.current), []);
   return (
-    <div className="mt-0.5 flex items-center gap-0.5 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-hover/user:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+    <div className="mt-0.5 flex items-center gap-0.5 opacity-70 transition-opacity duration-150 sm:pointer-events-none sm:absolute sm:top-[calc(100%+2px)] sm:right-0 sm:z-10 sm:mt-0 sm:rounded-lg sm:bg-canvas/90 sm:px-0.5 sm:opacity-0 sm:backdrop-blur-xs sm:group-hover/user:pointer-events-auto sm:group-hover/user:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:static [@media(hover:none)]:mt-0.5 [@media(hover:none)]:opacity-65">
       <IconAction
         label={copied ? t('user.copied') : t('user.copy')}
         onClick={() =>
@@ -261,7 +297,7 @@ export function QueueEditor({ item, onDone }: { item: Of<'user'>; onDone: () => 
     onDone();
   };
   return (
-    <div className="user user--queued flex flex-col items-end pl-[14%]">
+    <div className="user user--queued flex flex-col items-end pl-[14%] max-sm:pl-[8%]">
       <Textarea
         className="queue-editor min-h-0 resize-y rounded-card bg-surface text-body shadow-card"
         value={text}
@@ -323,11 +359,11 @@ export function UserText({ text }: { text: string }) {
           );
         }
         return (
-          <span key={index} className="mx-0.5 inline-flex items-center gap-0.5 align-baseline">
+          <span key={index} className="inline">
             <button
               type="button"
               data-token="mention"
-              className="mention inline-flex items-center rounded-tight bg-inset px-1.5 py-px font-mono text-[0.9em] text-accent-ink shadow-hairline hover:bg-hover"
+              className="mention inline rounded-tight bg-inset px-1.5 py-px text-left align-baseline font-mono text-[0.9em] text-accent-ink shadow-hairline [box-decoration-break:clone] [overflow-wrap:anywhere] hover:bg-hover"
               onClick={() => postToHost({ type: 'openFile', payload: { path: part.path } })}
               title={t('common.open', part.path)}
             >
@@ -336,7 +372,7 @@ export function UserText({ text }: { text: string }) {
             {isMarkdownPath(part.path) ? (
               <button
                 type="button"
-                className="inline-flex size-4.5 items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
+                className="ml-0.5 inline-flex size-4.5 align-middle items-center justify-center rounded-tight text-ink-3 transition-colors duration-100 hover:bg-hover-2 hover:text-accent-ink"
                 title={t('markdown.preview', part.path)}
                 aria-label={t('markdown.preview', part.path)}
                 onClick={() => requestMarkdownPreview(part.path)}

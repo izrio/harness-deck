@@ -118,6 +118,68 @@ export function attachmentLabel(attachment: AttachmentView): string {
 
 export const PLUGIN_COMMAND_NAMES = ['explain', 'fix', 'test', 'new'] as const;
 
+/** Claude Code / CodeBuddy 本地内置命令：历史回放时已有对应状态事件（如 compact_boundary）或仅影响 CLI 界面，不渲染成用户消息气泡。 */
+const HIDDEN_LOCAL_COMMANDS = new Set([
+  'compact',
+  'clear',
+  'cost',
+  'context',
+  'status',
+  'model',
+  'help',
+  'config',
+  'memory',
+  'permissions',
+  'doctor',
+  'login',
+  'logout',
+  'mcp',
+  'rename',
+  'exit',
+  'resume',
+  'fast',
+  'vim',
+]);
+
+/**
+ * 清理 `.jsonl` 会话历史回放中的 CLI 内部 XML 包裹标签：
+ * - 移除 `<system-reminder>`、`<available_skills>`、`<local-command-*>`、`<task-notification>`、`<user-prompt-submit-hook>` 等系统注入块；
+ * - 将 `<command-name>/foo</command-name>...<command-args>bar</command-args>` 还原为干净的 `/foo bar`（`/compact` 等纯本地命令直接忽略）；
+ * - 保留 `<ide_context>` 供 `splitContext` 还原为文件/选区附件胶囊，不误伤正文里的普通 HTML/JSX 标签。
+ */
+export function cleanReplayUserText(rawText: string): string {
+  let text = rawText
+    .replace(/<system-reminder(?:\s[^>]*)?>[\s\S]*?<\/system-reminder>/gu, '')
+    .replace(/<available_skills(?:\s[^>]*)?>[\s\S]*?<\/available_skills>/gu, '')
+    .replace(/<local-command-[a-z-]+(?:\s[^>]*)?>[\s\S]*?<\/local-command-[a-z-]+>/gu, '')
+    .replace(/<task-notification(?:\s[^>]*)?>[\s\S]*?<\/task-notification>/gu, '')
+    .replace(/<user-prompt-submit-hook(?:\s[^>]*)?>[\s\S]*?<\/user-prompt-submit-hook>/gu, '')
+    .replace(/<ide_opened_file(?:\s[^>]*)?>[\s\S]*?<\/ide_opened_file>/gu, '')
+    .replace(/<ide_selection(?:\s[^>]*)?>[\s\S]*?<\/ide_selection>/gu, '');
+
+  const cmdNameMatch = /<command-name>\s*([^<]+?)\s*<\/command-name>/u.exec(text);
+  if (cmdNameMatch) {
+    const cmdRaw = cmdNameMatch[1]!.trim();
+    const cmdNorm = cmdRaw.replace(/^\/+/u, '').toLowerCase();
+    const cmdArgsMatch = /<command-args>([\s\S]*?)<\/command-args>/u.exec(text);
+    const cmdArgs = cmdArgsMatch?.[1]?.trim() ?? '';
+    const remainder = text
+      .replace(/<command-[a-z-]+(?:\s[^>]*)?>[\s\S]*?<\/command-[a-z-]+>/gu, '')
+      .trim();
+    if (HIDDEN_LOCAL_COMMANDS.has(cmdNorm)) {
+      text = remainder;
+    } else {
+      const displayCmd = cmdRaw.startsWith('/') ? cmdRaw : `/${cmdRaw}`;
+      const formatted = cmdArgs ? `${displayCmd} ${cmdArgs}` : displayCmd;
+      text = remainder ? `${formatted}\n${remainder}` : formatted;
+    }
+  } else {
+    text = text.replace(/<command-[a-z-]+(?:\s[^>]*)?>[\s\S]*?<\/command-[a-z-]+>/gu, '');
+  }
+
+  return text.trim();
+}
+
 /** 插件自带的斜杠命令（说明按界面语言）。模板命令把选区或当前文件作为上下文。 */
 export function pluginCommands(): { name: string; description: string; hint?: string }[] {
   return [

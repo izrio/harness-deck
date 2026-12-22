@@ -221,7 +221,7 @@ describe('ACP 模式切换', () => {
     c.dispose();
   });
 
-  it('新建会话草稿在 session/new 返回 default 且套用偏好模型期间不会把权限闪回 default，最终保持 auto', async () => {
+  it('新建会话默认沿用代理返回的 default；用户显式选择 auto 后，新建会话草稿不会闪回 default 并持续保持 auto', async () => {
     const publishedModes: (string | undefined)[] = [];
     const { c } = setup();
     let seq = 0;
@@ -260,6 +260,11 @@ describe('ACP 模式切换', () => {
     };
 
     c.setLink(link, { authMethods: [] });
+    await flush();
+    expect(c.snapshot().permissions.current).toBe('default');
+
+    // 用户显式切换为 auto 后，新会话草稿不应再闪回 default
+    await c.handle({ type: 'selectPermission', payload: { preset: 'auto' } });
     await flush();
     expect(c.snapshot().permissions.current).toBe('auto');
 

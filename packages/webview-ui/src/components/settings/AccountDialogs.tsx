@@ -33,6 +33,7 @@ const DEFAULT_AUTOMATION: AccountAutomationConfig = {
   autoSwitchEnabled: false,
   autoSwitchThresholdPercent: 5,
   autoSwitchStrategy: 'highest-quota',
+  cacheStickySession: false,
   autoRefreshIntervalMin: 0,
 };
 
@@ -61,6 +62,7 @@ export function AccountAutomationDialog({
           ? { autoSwitchThresholdPercent: patch.autoSwitchThresholdPercent }
           : {}),
         ...(patch.autoSwitchStrategy !== undefined ? { autoSwitchStrategy: patch.autoSwitchStrategy } : {}),
+        ...(patch.cacheStickySession !== undefined ? { cacheStickySession: patch.cacheStickySession } : {}),
         ...(patch.autoRefreshIntervalMin !== undefined
           ? { autoRefreshIntervalMin: patch.autoRefreshIntervalMin }
           : {}),
@@ -132,9 +134,29 @@ export function AccountAutomationDialog({
                   <SelectItem value="round-robin">
                     {t('settings.accounts.automation.strategyRoundRobin')}
                   </SelectItem>
+                  <SelectItem value="expiring-soon">
+                    {t('settings.accounts.automation.expiringSoon')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 rounded-xl bg-field/60 px-3.5 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-body font-medium text-ink">
+                {t('settings.accounts.automation.cacheSticky')}
+              </div>
+              <div className="mt-0.5 text-caption leading-relaxed text-ink-3">
+                {t('settings.accounts.automation.cacheStickyHint')}
+              </div>
+            </div>
+            <Switch
+              data-testid="account-auto-cache-sticky"
+              aria-label={t('settings.accounts.automation.cacheSticky')}
+              checked={cfg.cacheStickySession === true}
+              onCheckedChange={(checked) => update({ cacheStickySession: checked })}
+            />
           </div>
 
           <div className="flex flex-col gap-1.5">

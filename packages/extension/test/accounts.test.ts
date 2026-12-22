@@ -23,6 +23,7 @@ import {
   antigravityPrimaryTokenPath,
   antigravityQuotaEnvForAccount,
   antigravityTokensSameAccount,
+  buildAccountIsolationSpec,
   clearAccountCredentials,
   codebuddyAuthDir,
   codebuddyInternetEnvForRegion,
@@ -1080,6 +1081,68 @@ describe('AccountIsolation & AccountInspector', () => {
         await readFile(antigravityPrimaryTokenPath(env), 'utf8'),
         '{"email":"sys@gmail.com","token":{"access_token":"sys"}}',
       );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates legacy real isolated session dirs into shared host dirs and exposes shared session targets in Landlock writablePaths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-accounts-shared-migrate-'));
+    try {
+      const fakeHome = join(root, 'home');
+      const storageRoot = join(root, 'storage');
+      const secrets = memorySecrets();
+      const env = { HOME: fakeHome, USERPROFILE: fakeHome };
+
+      // 模拟旧版本遗留：系统目录与独立账号目录各自建了真实 conversations / brain 目录
+      const sysAppData = join(fakeHome, '.gemini', 'antigravity-cli');
+      await mkdir(join(sysAppData, 'conversations'), { recursive: true });
+      await writeFile(join(sysAppData, 'conversations', 'sys-session.db'), 'sys-data', 'utf8');
+
+      const accPaths = antigravityAccountIsolationPaths(storageRoot, 'antigravity', 'agy-legacy');
+      await mkdir(join(accPaths.appDataDir, 'conversations'), { recursive: true });
+      await mkdir(join(accPaths.appDataDir, 'brain', 'acc-session'), { recursive: true });
+      await writeFile(join(accPaths.appDataDir, 'conversations', 'acc-session.db'), 'acc-data', 'utf8');
+      await writeFile(join(accPaths.appDataDir, 'brain', 'acc-session', 'plan.md'), '# plan', 'utf8');
+
+      await prepareAccountLaunchPatch({
+        backendId: 'antigravity',
+        accountId: 'agy-legacy',
+        account: { id: 'agy-legacy', backendId: 'antigravity', label: 'Legacy Shared', createdAt: 1 },
+        storageRoot,
+        baseEnv: env,
+        secrets,
+      });
+
+      // 迁移后：独立目录里的 conversations / brain / annotations / media_cas 全部转为指向共享目录的软链，且两边会话完整保留
+      for (const sub of ['conversations', 'brain', 'annotations', 'media_cas']) {
+        assert.equal((await lstat(join(accPaths.appDataDir, sub))).isSymbolicLink(), true);
+        assert.equal(await readlink(join(accPaths.appDataDir, sub)), join(sysAppData, sub));
+      }
+      assert.equal(await readFile(join(sysAppData, 'conversations', 'sys-session.db'), 'utf8'), 'sys-data');
+      assert.equal(await readFile(join(sysAppData, 'conversations', 'acc-session.db'), 'utf8'), 'acc-data');
+      assert.equal(await readFile(join(sysAppData, 'brain', 'acc-session', 'plan.md'), 'utf8'), '# plan');
+
+      // Landlock writablePaths：共享会话模式放行宿主机共享会话目标目录；勾选 isolateSessions 时不放行
+      const claudeSharedSpec = buildAccountIsolationSpec({
+        backendId: 'claude',
+        accountId: 'claude-work',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: env,
+      });
+      assert.equal(claudeSharedSpec.writablePaths?.includes(join(fakeHome, '.claude', 'projects')), true);
+      assert.equal(claudeSharedSpec.writablePaths?.includes(join(fakeHome, '.claude')), false);
+
+      const claudeIsolatedSpec = buildAccountIsolationSpec({
+        backendId: 'claude',
+        accountId: 'claude-work',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        isolateSessions: true,
+        baseEnv: env,
+      });
+      assert.equal(claudeIsolatedSpec.writablePaths?.includes(join(fakeHome, '.claude', 'projects')) ?? false, false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

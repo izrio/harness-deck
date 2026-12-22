@@ -11,7 +11,7 @@ export type ImageMediaType = (typeof IMAGE_MEDIA_TYPES)[number];
 export const MAX_IMAGES = 10;
 export const MAX_IMAGE_BASE64 = 20_000_000;
 
-/** 工作台核心模块：总览 / 产物 / 改动 / 定时 / 市场 / 智能体 / 会话。 */
+/** 工作台核心模块：总览 / 产物 / 改动 / 定时 / 市场 / 智能体 / 协作圈 / 会话。 */
 export const WORKBENCH_MODULES = [
   'overview',
   'artifacts',
@@ -19,6 +19,7 @@ export const WORKBENCH_MODULES = [
   'schedules',
   'marketplace',
   'agents',
+  'circle',
   'sessions',
 ] as const;
 export type WorkbenchModule = (typeof WORKBENCH_MODULES)[number];

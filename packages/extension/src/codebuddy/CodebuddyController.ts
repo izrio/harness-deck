@@ -132,7 +132,7 @@ export class CodebuddyController extends StreamJsonController {
       efforts: CODEBUDDY_EFFORTS,
       fallbackModels: FALLBACK_CODEBUDDY_MODELS,
       modes: CODEBUDDY_MODES,
-      defaultMode: 'auto',
+      defaultMode: 'default',
       defaultApiKeyHint: () => t('codebuddy.apiKey'),
       authErrorPattern: /auth|credential|api[-_ ]?key|unauthoriz|not logged|login/iu,
       respawnOnModelChangeWhenIdle: false,

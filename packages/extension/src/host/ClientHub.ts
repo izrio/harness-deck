@@ -45,6 +45,11 @@ export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = ne
   'remoteStorageAuthProgress',
   'remoteFilesListed',
   'remoteFileActionDone',
+  'usageSummaryFetched',
+  'usageCsvExported',
+  'configSyncDone',
+  'sessionRelocationPreviewed',
+  'sessionRelocationDone',
 ]);
 
 export class ClientHub {

@@ -1569,7 +1569,7 @@ export class PiController implements ChatBackendController {
       hasOlder: false,
       loadingOlder: false,
       sync: !sessionId ? 'idle' : this.loading.has(sessionId) || (!this.link && !this.spawner) ? 'opening' : 'live',
-      ...(usage
+      ...(usage && usage.used > 0 && usage.size > 0
         ? {
             contextUsage: Math.min(1, usage.used / usage.size),
             contextTokens: { used: usage.used, window: usage.size },

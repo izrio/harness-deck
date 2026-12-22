@@ -94,6 +94,11 @@ export async function runDshUnattended(
     await client.executeCommand(sessionId, `/permission ${req.permission}`).catch((err: unknown) => {
       host.log(`定时任务设置权限预设 ${req.permission} 提示：${describeUnattendedError(err)}`);
     });
+    if (req.model?.trim()) {
+      await client.executeCommand(sessionId, `/model ${req.model.trim()}`).catch((err: unknown) => {
+        host.log(`定时任务切换模型 ${req.model} 提示：${describeUnattendedError(err)}`);
+      });
+    }
 
     const events: WireEvent[] = [];
     const seenSeqs = new Set<number>();

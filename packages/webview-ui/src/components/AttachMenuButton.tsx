@@ -16,7 +16,7 @@ import {
   FileIcon,
   FolderIcon,
   ImageIcon,
-  PaperclipIcon,
+  PlusIcon,
   SlashIcon,
 } from './icons.tsx';
 
@@ -66,7 +66,7 @@ export function AttachMenuButton({
             className,
           )}
         >
-          <PaperclipIcon className="size-4" strokeWidth={1.75} />
+          <PlusIcon className="size-4" strokeWidth={1.9} />
         </button>
       </PopoverTrigger>
       <PopoverContent

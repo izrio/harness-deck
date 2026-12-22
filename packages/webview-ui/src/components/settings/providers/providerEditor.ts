@@ -20,7 +20,11 @@ export interface ProviderEditorState {
   readonly anthropicUrl: string;
   readonly openaiChatUrl: string;
   readonly openaiResponsesUrl: string;
+  readonly geminiUrl: string;
   readonly convertOpenaiToAnthropic: boolean;
+  readonly fallbackProviderIds: readonly string[];
+  readonly cooldownSeconds: string;
+  readonly answerTimeoutMs: string;
   readonly models: readonly EditableModelRow[];
   readonly defaultModel: string;
   readonly smallModel: string;
@@ -71,7 +75,11 @@ export function editorFromPreset(preset: ProviderPreset, locale: 'zh' | 'en', pr
     anthropicUrl: preset.anthropicUrl ?? '',
     openaiChatUrl: preset.openaiChatUrl ?? '',
     openaiResponsesUrl: preset.openaiResponsesUrl ?? '',
+    geminiUrl: preset.geminiUrl ?? '',
     convertOpenaiToAnthropic: prev?.convertOpenaiToAnthropic ?? false,
+    fallbackProviderIds: prev?.fallbackProviderIds ?? [],
+    cooldownSeconds: prev?.cooldownSeconds ?? '',
+    answerTimeoutMs: prev?.answerTimeoutMs ?? '',
     models: rows,
     defaultModel: preset.defaultModel ?? preset.models[0]?.id ?? '',
     smallModel: preset.smallModel ?? preset.defaultModel ?? preset.models[0]?.id ?? '',
@@ -92,7 +100,11 @@ export function editorFromProvider(provider: ProviderView): ProviderEditorState 
     anthropicUrl: provider.anthropicUrl ?? '',
     openaiChatUrl: provider.openaiChatUrl ?? '',
     openaiResponsesUrl: provider.openaiResponsesUrl ?? '',
+    geminiUrl: provider.geminiUrl ?? '',
     convertOpenaiToAnthropic: provider.convertOpenaiToAnthropic === true,
+    fallbackProviderIds: [...(provider.fallbackProviderIds ?? [])],
+    cooldownSeconds: provider.cooldownSeconds !== undefined ? String(provider.cooldownSeconds) : '',
+    answerTimeoutMs: provider.answerTimeoutMs !== undefined ? String(provider.answerTimeoutMs) : '',
     models: rows,
     defaultModel: provider.defaultModel ?? '',
     smallModel: provider.smallModel ?? '',

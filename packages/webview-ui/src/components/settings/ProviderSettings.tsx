@@ -5,7 +5,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../../lib/clipboard.ts';
-import { PROVIDER_PRESETS, isProviderReadyForBackend, parseEffortsInput, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
+import { PROVIDER_PRESETS, isProviderReadyForBackend, parseEffortsInput, type ProviderCooldownStatus, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -14,19 +14,30 @@ import { cn } from '../../lib/utils.ts';
 import { setProtocolGatewayLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { ValuePill } from '../beautifului/index.ts';
-import { CheckIcon, CopyIcon, LogIcon, PlusIcon, RouteIcon } from '../icons.tsx';
+import { AlertTriangleIcon, CheckIcon, CopyIcon, LogIcon, PlusIcon, RotateCcwIcon, RouteIcon, SparklesIcon } from '../icons.tsx';
 import { editorFromPreset, editorFromProvider, emptyModelRow, nextRowKey, toEditableRow } from './providers/providerEditor.ts';
 import type { EditableModelRow, ProviderEditorState } from './providers/providerEditor.ts';
 import { GatewayLogsDialog } from './providers/GatewayLogsDialog.tsx';
+import { PrivacyMaskingSection } from './providers/PrivacyMaskingSection.tsx';
 import { SavedProviderCard, isProviderUsingGateway } from './providers/SavedProviderCard.tsx';
 import { ProviderEditorForm } from './providers/ProviderEditorForm.tsx';
 import { ProviderVendorIcon } from './providers/ProviderVendorIcon.tsx';
+import { UsageLedgerSection } from './providers/UsageLedgerSection.tsx';
 
 type ProviderFilter = 'all' | 'bound' | 'converted';
 
 let fetchSeq = 1;
 
 const EMPTY_GATEWAY_LOGS: readonly ProviderGatewayLogEntry[] = [];
+const EMPTY_COOLDOWNS: readonly ProviderCooldownStatus[] = [];
+
+function parseOptionalBoundedInt(raw: string, min: number, max: number): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Math.round(Number(trimmed));
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.min(max, Math.max(min, parsed));
+}
 
 export function ProviderSettings() {
   const t = useT();
@@ -34,6 +45,8 @@ export function ProviderSettings() {
   const providers = useView((s) => s.providers.items);
   const protocolGatewayEnabled = useView((s) => s.providers.protocolGatewayEnabled === true);
   const protocolGatewayOrigin = useView((s) => s.providers.protocolGatewayOrigin);
+  const streamContinuationEnabled = useView((s) => s.providers.streamContinuationEnabled === true);
+  const cooldowns = useView((s) => s.providers.cooldowns ?? EMPTY_COOLDOWNS);
   const gatewayLogs = useView((s) => s.providers.gatewayLogs ?? EMPTY_GATEWAY_LOGS);
   const backends = useView((s) => s.backends.items);
   const workbenchAgents = useView((s) => s.workbench.agents);
@@ -269,17 +282,18 @@ export function ProviderSettings() {
       anthropicUrl: editor.anthropicUrl.trim(),
       openaiChatUrl: editor.openaiChatUrl.trim(),
       openaiResponsesUrl: editor.openaiResponsesUrl.trim(),
+      geminiUrl: editor.geminiUrl.trim(),
       convertOpenaiToAnthropic: editor.convertOpenaiToAnthropic,
     };
 
-    const hasOpenAiUrl = Boolean(urls.openaiChatUrl || urls.openaiResponsesUrl);
-    const effectiveGatewayEnabled = protocolGatewayEnabled || (editor.convertOpenaiToAnthropic && hasOpenAiUrl);
+    const hasConvertibleUrl = Boolean(urls.openaiChatUrl || urls.openaiResponsesUrl || urls.geminiUrl);
+    const effectiveGatewayEnabled = protocolGatewayEnabled || (editor.convertOpenaiToAnthropic && hasConvertibleUrl);
     const validBoundBackends = editor.boundBackendIds.filter((bid) => {
       const backend = backends.find((b) => b.id === bid);
       return backend ? isProviderReadyForBackend(urls, backend, { protocolGatewayEnabled: effectiveGatewayEnabled }) : true;
     });
 
-    if (editor.convertOpenaiToAnthropic && hasOpenAiUrl && !protocolGatewayEnabled) {
+    if (editor.convertOpenaiToAnthropic && hasConvertibleUrl && !protocolGatewayEnabled) {
       setProtocolGatewayLocal(true);
     }
 
@@ -298,6 +312,10 @@ export function ProviderSettings() {
         ? editor.smallModel.trim()
         : undefined) ?? resolvedDefault;
 
+    const fallbackProviderIds = editor.fallbackProviderIds.filter((id) => id && id !== editor.editingId);
+    const cooldownSeconds = parseOptionalBoundedInt(editor.cooldownSeconds, 5, 3_600);
+    const answerTimeoutMs = parseOptionalBoundedInt(editor.answerTimeoutMs, 1_000, 300_000);
+
     postToHost({
       type: 'upsertProvider',
       payload: {
@@ -308,7 +326,11 @@ export function ProviderSettings() {
         anthropicUrl: urls.anthropicUrl,
         openaiChatUrl: urls.openaiChatUrl,
         openaiResponsesUrl: urls.openaiResponsesUrl,
+        geminiUrl: urls.geminiUrl,
         convertOpenaiToAnthropic: editor.convertOpenaiToAnthropic,
+        fallbackProviderIds,
+        ...(cooldownSeconds !== undefined ? { cooldownSeconds } : {}),
+        ...(answerTimeoutMs !== undefined ? { answerTimeoutMs } : {}),
         models: cleanModels,
         ...(resolvedDefault ? { defaultModel: resolvedDefault } : {}),
         ...(resolvedSmall ? { smallModel: resolvedSmall } : {}),
@@ -347,7 +369,11 @@ export function ProviderSettings() {
   };
 
   const hasAnyUrl = Boolean(
-    editor && (editor.anthropicUrl.trim() || editor.openaiChatUrl.trim() || editor.openaiResponsesUrl.trim()),
+    editor &&
+      (editor.anthropicUrl.trim() ||
+        editor.openaiChatUrl.trim() ||
+        editor.openaiResponsesUrl.trim() ||
+        editor.geminiUrl.trim()),
   );
 
   const boundCount = useMemo(
@@ -417,10 +443,10 @@ export function ProviderSettings() {
         </div>
       </div>
 
-      {/* 本地协议转换网关细条（开启时带柔和绿色微光与可复制地址胶囊） */}
+      {/* 本地协议转换网关与流式自动续传卡片 */}
       <section
         className={cn(
-          'relative flex flex-wrap items-center justify-between gap-4 overflow-hidden rounded-2xl border px-4 py-3 transition-colors',
+          'relative flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl border px-4 transition-colors',
           protocolGatewayEnabled
             ? 'border-green/30 bg-field/60 dark:bg-surface/70'
             : 'border-line/70 bg-field/55 dark:bg-surface/65',
@@ -435,56 +461,143 @@ export function ProviderSettings() {
         }
         data-testid="provider-protocol-gateway-card"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-3">
-          <span
-            aria-hidden="true"
-            className={cn(
-              'flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
-              protocolGatewayEnabled
-                ? 'bg-green-tint/55 text-green ring-green/25'
-                : 'bg-canvas/85 text-ink-3 ring-line/60 dark:bg-page/60',
-            )}
-          >
-            <RouteIcon className="size-4" />
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-4 py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <span
+              aria-hidden="true"
+              className={cn(
+                'flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
+                protocolGatewayEnabled
+                  ? 'bg-green-tint/55 text-green ring-green/25'
+                  : 'bg-canvas/85 text-ink-3 ring-line/60 dark:bg-page/60',
+              )}
+            >
+              <RouteIcon className="size-4" />
+            </span>
 
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <h3 className="m-0 text-body-sm leading-5 font-semibold text-ink">
-              {t('settings.providers.gatewayName')}
-            </h3>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="text-caption leading-4 text-ink-3">
-                {t('settings.providers.gatewayProtoTag')}
-              </span>
-              {protocolGatewayEnabled && protocolGatewayOrigin ? (
-                <button
-                  type="button"
-                  data-testid="provider-gateway-copy-btn"
-                  title={t('settings.providers.copyOrigin')}
-                  aria-label={t('settings.providers.copyOrigin')}
-                  onClick={copyGatewayOrigin}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-green-tint/55 px-2 py-0.5 font-mono text-micro leading-4 text-green ring-1 ring-inset ring-green/25 transition-colors hover:bg-green-tint/80 tabular-nums"
-                >
-                  <span className="size-1.5 shrink-0 rounded-full bg-green" />
-                  <span>{protocolGatewayOrigin}</span>
-                  {copiedOrigin ? (
-                    <CheckIcon className="size-2.5 shrink-0" />
-                  ) : (
-                    <CopyIcon className="size-2.5 shrink-0 opacity-75" />
-                  )}
-                </button>
-              ) : null}
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <h3 className="m-0 text-body-sm leading-5 font-semibold text-ink">
+                {t('settings.providers.gatewayName')}
+              </h3>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="text-caption leading-4 text-ink-3">
+                  {t('settings.providers.gatewayProtoTag')}
+                </span>
+                {protocolGatewayEnabled && protocolGatewayOrigin ? (
+                  <button
+                    type="button"
+                    data-testid="provider-gateway-copy-btn"
+                    title={t('settings.providers.copyOrigin')}
+                    aria-label={t('settings.providers.copyOrigin')}
+                    onClick={copyGatewayOrigin}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-green-tint/55 px-2 py-0.5 font-mono text-micro leading-4 text-green ring-1 ring-inset ring-green/25 transition-colors hover:bg-green-tint/80 tabular-nums"
+                  >
+                    <span className="size-1.5 shrink-0 rounded-full bg-green" />
+                    <span>{protocolGatewayOrigin}</span>
+                    {copiedOrigin ? (
+                      <CheckIcon className="size-2.5 shrink-0" />
+                    ) : (
+                      <CopyIcon className="size-2.5 shrink-0 opacity-75" />
+                    )}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
+
+          <Switch
+            data-testid="provider-protocol-gateway-switch"
+            aria-label={t('settings.providers.gatewayTitle')}
+            checked={protocolGatewayEnabled}
+            onCheckedChange={toggleProtocolGateway}
+          />
         </div>
 
-        <Switch
-          data-testid="provider-protocol-gateway-switch"
-          aria-label={t('settings.providers.gatewayTitle')}
-          checked={protocolGatewayEnabled}
-          onCheckedChange={toggleProtocolGateway}
-        />
+        <div className="flex items-center justify-between gap-4 py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <span
+              aria-hidden="true"
+              className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-canvas/85 text-ink-3 ring-1 ring-inset ring-line/60 dark:bg-page/60"
+            >
+              <SparklesIcon className="size-4" />
+            </span>
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-body-sm leading-5 font-medium text-ink">
+                {t('settings.providers.streamContinuation')}
+              </span>
+              <span className="text-caption leading-4 text-ink-3">
+                {t('settings.providers.streamContinuationHint')}
+              </span>
+            </div>
+          </div>
+          <Switch
+            data-testid="provider-stream-continuation-toggle"
+            aria-label={t('settings.providers.streamContinuation')}
+            checked={streamContinuationEnabled}
+            onCheckedChange={(checked) =>
+              postToHost({ type: 'setStreamContinuation', payload: { enabled: checked } })
+            }
+          />
+        </div>
       </section>
+
+      {/* 服务商冷却期警告横幅 */}
+      {cooldowns.length > 0 ? (
+        <section
+          data-testid="provider-cooldown-banner"
+          className="flex flex-col gap-2.5 rounded-2xl border border-orange/35 bg-orange-tint/60 px-4 py-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-body-sm font-semibold text-orange">
+              <AlertTriangleIcon className="size-4 shrink-0" />
+              <span>{t('settings.providers.cooldownBanner', cooldowns.length)}</span>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-testid="provider-cooldown-reset-all"
+              onClick={() => postToHost({ type: 'resetProviderCooldown', payload: {} })}
+            >
+              <RotateCcwIcon className="size-3" />
+              <span>{t('settings.providers.cooldownResetAll')}</span>
+            </Button>
+          </div>
+          <div className="flex flex-col divide-y divide-orange/15">
+            {cooldowns.map((cd) => {
+              const providerName = providers.find((p) => p.id === cd.providerId)?.name ?? cd.providerId;
+              const untilText = new Date(cd.until).toLocaleTimeString();
+              return (
+                <div
+                  key={cd.providerId}
+                  data-testid={`provider-cooldown-item-${cd.providerId}`}
+                  className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption">
+                    <span className="font-medium text-ink">{providerName}</span>
+                    <span className="text-ink-2 tabular-nums">
+                      {t('settings.providers.cooldownUntil', untilText, cd.consecutiveFailures)}
+                    </span>
+                    {cd.reason ? <span className="font-mono text-micro text-ink-3">{cd.reason}</span> : null}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-testid={`provider-cooldown-reset-${cd.providerId}`}
+                    onClick={() =>
+                      postToHost({ type: 'resetProviderCooldown', payload: { providerId: cd.providerId } })
+                    }
+                  >
+                    <RotateCcwIcon className="size-3" />
+                    <span>{t('settings.providers.cooldownReset')}</span>
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       {/* 筛选 Tabs（与「运行时」「账号」保持同源分段栏） */}
       {providers.length > 0 ? (
@@ -574,9 +687,15 @@ export function ProviderSettings() {
         </div>
       </section>
 
+      {/* 端侧可逆隐私脱敏网关与本地持久化用量账本 */}
+      <div className="flex flex-col gap-8 pt-2">
+        <PrivacyMaskingSection />
+        <UsageLedgerSection />
+      </div>
+
       {/* 服务商新增 / 编辑弹窗 */}
       {editor ? (
-        <ProviderEditorForm locale={locale} protocolGatewayEnabled={protocolGatewayEnabled} backends={backends} workbenchAgents={workbenchAgents} editor={editor} setEditor={setEditor} detailsOpen={detailsOpen} setDetailsOpen={setDetailsOpen} batchOpen={batchOpen} setBatchOpen={setBatchOpen} batchText={batchText} setBatchText={setBatchText} formError={formError} pendingFetchId={pendingFetchId} fetchError={fetchError} boundOwnerByBackend={boundOwnerByBackend} boundOwnerByWbAgent={boundOwnerByWbAgent} closeEditor={closeEditor} selectPreset={selectPreset} updateModelRow={updateModelRow} addModelRow={addModelRow} removeModelRow={removeModelRow} applyBatchPaste={applyBatchPaste} triggerFetchModels={triggerFetchModels} toggleBackendBind={toggleBackendBind} toggleWbAgentBind={toggleWbAgentBind} saveProvider={saveProvider} validModelOptions={validModelOptions} hasAnyUrl={hasAnyUrl} />
+        <ProviderEditorForm locale={locale} protocolGatewayEnabled={protocolGatewayEnabled} backends={backends} workbenchAgents={workbenchAgents} allProviders={providers} editor={editor} setEditor={setEditor} detailsOpen={detailsOpen} setDetailsOpen={setDetailsOpen} batchOpen={batchOpen} setBatchOpen={setBatchOpen} batchText={batchText} setBatchText={setBatchText} formError={formError} pendingFetchId={pendingFetchId} fetchError={fetchError} boundOwnerByBackend={boundOwnerByBackend} boundOwnerByWbAgent={boundOwnerByWbAgent} closeEditor={closeEditor} selectPreset={selectPreset} updateModelRow={updateModelRow} addModelRow={addModelRow} removeModelRow={removeModelRow} applyBatchPaste={applyBatchPaste} triggerFetchModels={triggerFetchModels} toggleBackendBind={toggleBackendBind} toggleWbAgentBind={toggleWbAgentBind} saveProvider={saveProvider} validModelOptions={validModelOptions} hasAnyUrl={hasAnyUrl} />
       ) : null}
 
       <GatewayLogsDialog open={logsOpen} logs={gatewayLogs} onOpenChange={setLogsOpen} />

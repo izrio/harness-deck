@@ -6,7 +6,9 @@ import type { Locale } from '@harness-deck/shared';
 import { useView } from './store.ts';
 import * as browser from './i18n/browser.ts';
 import * as chat from './i18n/chat.ts';
+import * as circle from './i18n/circle.ts';
 import * as core from './i18n/core.ts';
+import * as gatewayGovernance from './i18n/gatewayGovernance.ts';
 import * as remote from './i18n/remote.ts';
 import * as settings from './i18n/settings.ts';
 import * as settingsIntegrations from './i18n/settingsIntegrations.ts';
@@ -22,6 +24,8 @@ const zh = {
   ...workbenchDevtools.zh,
   ...browser.zh,
   ...remote.zh,
+  ...circle.zh,
+  ...gatewayGovernance.zh,
 } as const;
 
 export type MessageKey = keyof typeof zh;
@@ -35,6 +39,8 @@ const en: Record<MessageKey, string> = {
   ...workbenchDevtools.en,
   ...browser.en,
   ...remote.en,
+  ...circle.en,
+  ...gatewayGovernance.en,
 };
 
 const catalogs: Record<Locale, Record<MessageKey, string>> = { zh, en };

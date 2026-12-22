@@ -5,56 +5,30 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { RemoteRouteKind } from '@harness-deck/shared';
-import type { WorkbenchModule } from '@harness-deck/shared/limits';
 import { openSettingsPage, setActiveModule, setSettingsTab, toggleRightPanel, useView } from '../store.ts';
 import { postToHost, reconnectMobileTransport, useTransportState } from '../vscode.ts';
 import { useIsMobile } from '../hooks/use-mobile.ts';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { cn } from '../lib/utils.ts';
 import {
-  ChatIcon,
   CheckIcon,
-  ClockIcon,
   CopyIcon,
   ExpandPanelIcon,
-  GitBranchIcon,
-  LayersIcon,
-  LayoutDashboardIcon,
   PanelRightIcon,
   QrCodeIcon,
   SettingsIcon,
   SidebarIcon,
   SmartphoneIcon,
-  StoreIcon,
-  UsersIcon,
   WifiIcon,
   WifiOffIcon,
 } from './icons.tsx';
 import { BackendLogo } from './BackendLogo.tsx';
 import { QrCodeSvg } from './QrCodeSvg.tsx';
+import { WorkbenchModuleIcon } from './workbench/moduleIcon.tsx';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
 import { useT, type MessageKey } from '../i18n.ts';
-
-function renderModuleIcon(mod: WorkbenchModule) {
-  switch (mod) {
-    case 'overview':
-      return <LayoutDashboardIcon className="size-3.5 shrink-0" />;
-    case 'artifacts':
-      return <LayersIcon className="size-3.5 shrink-0" />;
-    case 'changes':
-      return <GitBranchIcon className="size-3.5 shrink-0" />;
-    case 'schedules':
-      return <ClockIcon className="size-3.5 shrink-0" />;
-    case 'marketplace':
-      return <StoreIcon className="size-3.5 shrink-0" />;
-    case 'agents':
-      return <UsersIcon className="size-3.5 shrink-0" />;
-    case 'sessions':
-      return <ChatIcon className="size-3.5 shrink-0" />;
-  }
-}
 
 export function Header({
   sidebarOpen = true,
@@ -103,13 +77,20 @@ export function Header({
     }
   }
 
+  const showHeaderRuntimes =
+    startedRuntimes.length > 1 ||
+    startedRuntimes.some((b) => {
+      const isActive = b.id === backends.active;
+      return attentionBackendIds.has(b.id) || Boolean(b.running || (isActive && sessionRunning));
+    });
+
   const currentTitle = settingsOpen
     ? t('header.settings')
     : t(`wb.nav.${activeModule}` as MessageKey);
 
   return (
-    <header className="header surface-glass flex shrink-0 flex-col border-b border-line">
-      <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+    <header className="header surface-glass flex shrink-0 flex-col border-b border-line/65">
+      <div className="flex items-center justify-between gap-2 px-3 py-1 max-md:px-2">
         <div className="flex min-w-0 items-center gap-1.5">
           {isMobile ? (
             <Button
@@ -146,7 +127,7 @@ export function Header({
                   {settingsOpen ? (
                     <SettingsIcon className="size-3.5 shrink-0" />
                   ) : (
-                    renderModuleIcon(activeModule)
+                    <WorkbenchModuleIcon module={activeModule} className="size-3.5 shrink-0" />
                   )}
                 </span>
                 <span className="truncate leading-4">{currentTitle}</span>
@@ -156,7 +137,7 @@ export function Header({
         </div>
 
         <div className="flex shrink-0 items-center gap-1" data-testid="header-actions">
-          {startedRuntimes.length > 0 ? (
+          {showHeaderRuntimes ? (
             <>
               <div
                 className="tabs -my-1 flex max-w-[44vw] touch-pan-x items-center gap-1 overflow-x-auto overflow-y-hidden px-1 py-1 sm:max-w-none sm:overflow-visible"

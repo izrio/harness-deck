@@ -5,7 +5,7 @@
  */
 import cliproxyapiLogo from '../../../assets/providers/cliproxyapi.png?inline';
 import { detectModelVendor, ModelVendorLogo, type ModelVendor } from '../../ModelVendorLogo.tsx';
-import { SlidersIcon } from '../../icons.tsx';
+import { RouteIcon, SlidersIcon } from '../../icons.tsx';
 import { cn } from '../../../lib/utils.ts';
 
 const PRESET_VENDOR_HINT: Readonly<Record<string, ModelVendor>> = {
@@ -57,6 +57,22 @@ export function ProviderVendorIcon({
         )}
       >
         <img src={cliproxyapiLogo} alt="" draggable={false} className="block size-full object-cover" />
+      </span>
+    );
+  }
+
+  if (presetId === 'magpie') {
+    return (
+      <span
+        data-provider-icon="magpie"
+        aria-hidden="true"
+        className={cn(
+          'inline-flex shrink-0 items-center justify-center bg-brand/15 text-brand',
+          boxClass,
+          className,
+        )}
+      >
+        <RouteIcon className={iconClass} />
       </span>
     );
   }

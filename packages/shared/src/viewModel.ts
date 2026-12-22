@@ -16,3 +16,4 @@ export type * from './viewModel/orchestration.ts';
 export type * from './viewModel/remote.ts';
 export type * from './viewModel/remoteStorage.ts';
 export type * from './viewModel/browser.ts';
+export type * from './viewModel/circle.ts';

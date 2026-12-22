@@ -64,6 +64,18 @@ describe('ACP 会话投影', () => {
     expect(p.configOptions[0]?.currentValue).toBe('plan');
   });
 
+  it('usage_update 为 0 tokens 时不展示上下文用量，且可清零已有用量', () => {
+    const p = new AcpSessionProjection(WS);
+    p.apply({ sessionUpdate: 'usage_update', size: 1_000_000, used: 0 });
+    expect(p.usage).toBeUndefined();
+
+    p.apply({ sessionUpdate: 'usage_update', size: 1_000_000, used: 12_000 });
+    expect(p.usage).toEqual({ used: 12_000, size: 1_000_000 });
+
+    p.apply({ sessionUpdate: 'usage_update', size: 1_000_000, used: 0 });
+    expect(p.usage).toBeUndefined();
+  });
+
   it('停止后：未完成的工具调用标记失败，显示「已停止生成」', () => {
     const p = new AcpSessionProjection(WS);
     p.startTurn(0);

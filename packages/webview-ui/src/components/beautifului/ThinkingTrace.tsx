@@ -67,8 +67,13 @@ export function ThinkingTrace({
             id={bodyId}
             role="group"
             aria-label={label}
-            className="thinking__body mt-1.5 ml-2 flex min-w-0 flex-col gap-0.5 border-l border-line pt-0.5 pb-1 pl-2.5"
+            data-testid="thinking-timeline"
+            className="thinking__body relative mt-1 flex min-w-0 flex-col gap-0.5 py-0.5 pl-5"
           >
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-3 bottom-3 left-[7px] w-px bg-line/70"
+            />
             {children}
           </div>
         ) : null}

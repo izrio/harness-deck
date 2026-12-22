@@ -34,7 +34,7 @@ import {
 } from '../src/providers/ProviderStore.ts';
 
 describe('第三方服务商预设与协议能力矩阵（shared/providers）', () => {
-  it('内置火山方舟、智谱 GLM、百炼、Kimi、MiniMax、CLIProxyAPI 与自定义预设', () => {
+  it('内置火山方舟、智谱 GLM、百炼、Kimi、MiniMax、CLIProxyAPI、Magpie 与自定义预设', () => {
     const ids = PROVIDER_PRESETS.map((p) => p.id);
     expect(ids).toEqual([
       'volcengine-coding',
@@ -43,6 +43,7 @@ describe('第三方服务商预设与协议能力矩阵（shared/providers）', 
       'kimi-coding',
       'minimax-coding',
       'cliproxyapi',
+      'magpie',
       'custom',
     ]);
 
@@ -56,6 +57,13 @@ describe('第三方服务商预设与协议能力矩阵（shared/providers）', 
     expect(zhipu.openaiChatUrl).toBe('https://open.bigmodel.cn/api/coding/paas/v4');
     expect(zhipu.defaultModel).toBe('glm-5');
     expect(zhipu.smallModel).toBe('glm-4.5-air');
+
+    const magpie = PROVIDER_PRESETS.find((p) => p.id === 'magpie')!;
+    expect(magpie.nameEn).toBe('Magpie Gateway');
+    expect(magpie.anthropicUrl).toBe('http://127.0.0.1:3425');
+    expect(magpie.openaiChatUrl).toBe('http://127.0.0.1:3425/v1');
+    expect(magpie.openaiResponsesUrl).toBe('http://127.0.0.1:3425/v1');
+    expect(magpie.geminiUrl).toBe('http://127.0.0.1:3425/v1beta');
   });
 
   it('解析上下文上限、思考档位，并区分协议支持与仅限自有账号的智能体', () => {
@@ -162,6 +170,120 @@ describe('服务商配置存储与排他绑定（ProviderStore）', () => {
     const afterDelete = deleteProviderSetting(rebound, first.provider.id);
     expect(afterDelete).toHaveLength(1);
     expect(parseProvidersSetting(afterDelete)[0]?.name).toBe('智谱 GLM');
+  });
+
+  it('校验并持久化 geminiUrl、故障转移链、冷却时间、首包超时以及扩展 ProvidersState 字段', () => {
+    const tooManyFallbacks = Array.from({ length: 25 }, (_, i) => `backup-${i + 1}`);
+    const saved = upsertProviderSetting([], {
+      id: 'primary-gw',
+      name: 'Magpie Gateway',
+      presetId: 'magpie',
+      geminiUrl: 'http://127.0.0.1:3425/v1beta///',
+      fallbackProviderIds: ['primary-gw', 'PRIMARY-GW', 'backup-1', 'backup-1', '  ', ...tooManyFallbacks],
+      cooldownSeconds: 2,
+      answerTimeoutMs: 999_999,
+      models: [{ id: 'gemini-2.5-pro' }],
+      boundBackendIds: ['claude'],
+    });
+
+    expect(saved.provider.geminiUrl).toBe('http://127.0.0.1:3425/v1beta');
+    expect(saved.provider.fallbackProviderIds).toHaveLength(20);
+    expect(saved.provider.fallbackProviderIds).not.toContain('primary-gw');
+    expect(saved.provider.fallbackProviderIds?.[0]).toBe('backup-1');
+    expect(saved.provider.cooldownSeconds).toBe(5);
+    expect(saved.provider.answerTimeoutMs).toBe(300_000);
+
+    // parseProvidersSetting 对非法 URL 与越界数值做清洗和夹紧
+    const parsed = parseProvidersSetting([
+      {
+        id: 'primary-gw',
+        name: 'Primary',
+        geminiUrl: 'ftp://invalid.example.com/v1beta',
+        fallbackProviderIds: ['primary-gw', 'backup-1', 'backup-2', 'backup-1'],
+        cooldownSeconds: 9_999,
+        answerTimeoutMs: 500,
+        models: [],
+        boundBackendIds: [],
+      },
+      {
+        id: 'backup-1',
+        name: 'Backup 1',
+        geminiUrl: 'https://generativelanguage.googleapis.com/v1beta/',
+        cooldownSeconds: 45.4,
+        answerTimeoutMs: 12_500.6,
+        models: [],
+        boundBackendIds: [],
+      },
+    ]);
+    expect(parsed[0]?.geminiUrl).toBeUndefined();
+    expect(parsed[0]?.fallbackProviderIds).toEqual(['backup-1', 'backup-2']);
+    expect(parsed[0]?.cooldownSeconds).toBe(3_600);
+    expect(parsed[0]?.answerTimeoutMs).toBe(1_000);
+    expect(parsed[1]?.geminiUrl).toBe('https://generativelanguage.googleapis.com/v1beta');
+    expect(parsed[1]?.cooldownSeconds).toBe(45);
+    expect(parsed[1]?.answerTimeoutMs).toBe(12_501);
+
+    // 删除备用服务商时自动清理悬空的 fallbackProviderIds 引用
+    const afterDeleteBackup = deleteProviderSetting(parsed, 'backup-1');
+    expect(afterDeleteBackup).toHaveLength(1);
+    expect(afterDeleteBackup[0]?.fallbackProviderIds).toEqual(['backup-2']);
+
+    // buildProvidersState 透传所有扩展字段
+    const extendedState = buildProvidersState(afterDeleteBackup, new Set(['primary-gw']), {
+      protocolGatewayEnabled: true,
+      streamContinuationEnabled: true,
+      privacyMasking: {
+        enabled: true,
+        maskSecrets: true,
+        maskEmails: true,
+        maskIps: false,
+        customTerms: ['AcmeCorp'],
+        neverMask: ['localhost'],
+      },
+      cooldowns: [
+        { providerId: 'primary-gw', until: 1_800_000_060_000, reason: 'HTTP 429', consecutiveFailures: 1 },
+      ],
+      usageSummary: {
+        range: '7d',
+        generatedAt: 1_800_000_000_000,
+        totalRequests: 10,
+        totalInputTokens: 1_000,
+        totalOutputTokens: 500,
+        totalCacheReadTokens: 200,
+        totalCacheWriteTokens: 100,
+        totalReasoningTokens: 50,
+        cacheHitRate: 0.2,
+        totalCostUsd: 0.42,
+        todayCostUsd: 0.12,
+        monthCostUsd: 0.42,
+        byModel: [],
+        byBackend: [],
+        byProvider: [],
+        byProject: [],
+        byDay: [],
+      },
+      configSync: {
+        enabled: true,
+        includeSecrets: false,
+        autoSyncIntervalMin: 30,
+      },
+      relocationHistory: [
+        {
+          id: 'reloc-1',
+          oldPath: '/old/proj',
+          newPath: '/new/proj',
+          migratedAt: 1_800_000_000_000,
+          totalSessions: 3,
+          backupDir: '/tmp/backup',
+        },
+      ],
+    });
+    expect(extendedState.streamContinuationEnabled).toBe(true);
+    expect(extendedState.privacyMasking?.enabled).toBe(true);
+    expect(extendedState.cooldowns).toHaveLength(1);
+    expect(extendedState.usageSummary?.totalCostUsd).toBe(0.42);
+    expect(extendedState.configSync?.autoSyncIntervalMin).toBe(30);
+    expect(extendedState.relocationHistory?.[0]?.id).toBe('reloc-1');
   });
 });
 

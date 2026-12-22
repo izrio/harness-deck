@@ -10,6 +10,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { Icon as OfflineIcon } from '@iconify/react/offline';
 import { cn } from '../../../lib/utils.ts';
+import { HaloCircleLogo } from '../../HaloCircleLogo.tsx';
 import {
   BeakerIcon,
   BookIcon,
@@ -228,7 +229,7 @@ function repoBrandMark(repo: string | undefined): MarketBrandMark | null {
 }
 
 export interface MarketItemTileProps {
-  readonly kind: 'skill' | 'mcp';
+  readonly kind: 'skill' | 'mcp' | 'plugin';
   readonly id?: string;
   readonly name: string;
   readonly brand?: string;
@@ -284,6 +285,35 @@ export function MarketItemTile({
   className,
 }: MarketItemTileProps) {
   const sizing = SIZE_CLASSES[size];
+
+  if (kind === 'plugin') {
+    if (id === 'halo.circle') {
+      return (
+        <span
+          aria-hidden="true"
+          data-testid="market-item-tile"
+          data-tile-kind="plugin-brand"
+          className={cn('inline-flex shrink-0 items-center justify-center', sizing.box, className)}
+        >
+          <HaloCircleLogo className="size-full" />
+        </span>
+      );
+    }
+    const glyphId = inferGlyphIdByText(`${name} ${id ?? ''} ${description ?? ''}`, 'puzzle');
+    const bg = hashTileColor(name || id || 'plugin');
+    return (
+      <span
+        aria-hidden="true"
+        data-testid="market-item-tile"
+        data-tile-kind="plugin-glyph"
+        data-filled="true"
+        style={{ background: bg, color: 'var(--mkt-tile-ink)' }}
+        className={cn('mkt-tile', sizing.box, className)}
+      >
+        {renderGlyph(glyphId, sizing.iconClass)}
+      </span>
+    );
+  }
 
   if (kind === 'mcp') {
     const mark = resolveMcpBrandMark({ brand, name, id, url });

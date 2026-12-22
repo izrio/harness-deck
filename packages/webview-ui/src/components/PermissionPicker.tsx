@@ -140,7 +140,7 @@ export function PermissionPicker({
           <button
             type="button"
             className={cn(
-              'toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium transition-colors duration-150 hover:bg-hover disabled:cursor-default disabled:opacity-55',
+              'toolbar-button flex h-ctl-xs max-w-full items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium transition-colors duration-150 hover:bg-hover disabled:cursor-default disabled:opacity-55 @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5',
               danger ? 'toolbar-button--danger text-orange hover:text-orange' : 'text-ink-2 hover:text-ink',
             )}
             disabled={disabled}
@@ -148,8 +148,8 @@ export function PermissionPicker({
             data-testid={testId}
           >
             <PresetIcon preset={current} name={labels?.[current ?? '']?.name} />
-            <span className="toolbar-button__text permission-picker__text min-w-0 truncate leading-4">{currentLabel}</span>
-            <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" />
+            <span className="toolbar-button__text permission-picker__text min-w-0 truncate leading-4 @max-[380px]/composer:hidden">{currentLabel}</span>
+            <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3 @max-[380px]/composer:hidden" />
           </button>
         </PopoverTrigger>
         <PopoverContent
@@ -158,11 +158,11 @@ export function PermissionPicker({
           sideOffset={6}
           aria-label={t('permission.select')}
           onOpenAutoFocus={focusActiveMenuRow}
-          className="model-menu permission-menu w-[304px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-0 shadow-overlay"
+          className="model-menu permission-menu w-[296px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-0 shadow-overlay"
         >
-          <ScrollArea className="max-h-80">
+          <ScrollArea className="max-h-[min(20rem,60dvh)]">
             <div role="menu" className="p-1.5">
-            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
+            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
               {options.map((preset) => {
                 const active = preset === current;
                 const labelInfo = labels?.[preset];
@@ -177,10 +177,10 @@ export function PermissionPicker({
                     data-menu-row
                     aria-current={active ? 'true' : undefined}
                     className={cn(
-                      'menu-item permission-menu__item relative z-10 flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left transition-colors duration-100',
+                      'menu-item permission-menu__item relative z-10 flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left transition-colors duration-100',
                       active
-                        ? 'menu-item--active bg-field text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
-                        : 'text-ink',
+                        ? 'menu-item--active bg-field/80 text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+                        : 'text-ink-2 hover:text-ink',
                     )}
                     onClick={() => {
                       close();
@@ -198,18 +198,25 @@ export function PermissionPicker({
                   >
                     <span
                       className={cn(
-                        'mt-[2px] inline-flex shrink-0',
-                        itemDanger ? 'text-orange' : active ? 'text-accent-ink' : 'text-ink-3',
+                        'mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors duration-100',
+                        itemDanger
+                          ? 'bg-orange-tint/70 text-orange'
+                          : active
+                            ? 'bg-surface text-ink shadow-2xs ring-1 ring-inset ring-line/60'
+                            : 'bg-field/55 text-ink-3',
                       )}
                     >
                       <PresetIcon preset={preset} name={labelInfo?.name} />
                     </span>
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="flex items-center gap-1.5">
-                        <span className={cn('menu-item__label text-body-sm leading-snug font-medium', itemDanger && 'text-orange')}>
+                        <span className={cn('menu-item__label text-body-sm leading-snug font-medium', active ? 'text-ink' : 'text-ink')}>
                           {label}
                         </span>
-                        {active ? <CheckIcon className="ml-auto size-3.5 shrink-0 text-accent-ink" strokeWidth={2.2} /> : null}
+                        {itemDanger && !active ? (
+                          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-orange/75" />
+                        ) : null}
+                        {active ? <CheckIcon className="ml-auto size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
                       </span>
                       {description ? (
                         <span className="menu-item__hint text-caption leading-[1.4] whitespace-normal text-ink-3">

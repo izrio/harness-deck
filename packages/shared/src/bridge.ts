@@ -5,6 +5,7 @@
 
 import { z } from 'zod';
 import { chatMessages } from './bridge/chat.ts';
+import { circleMessages } from './bridge/circle.ts';
 import { extensionsMessages } from './bridge/extensions.ts';
 import { providersAccountsMessages } from './bridge/providersAccounts.ts';
 import { remoteMessages } from './bridge/remote.ts';
@@ -24,6 +25,7 @@ export const webviewToHostSchema = z.discriminatedUnion('type', [
   ...settingsMessages,
   ...workbenchMessages,
   ...extensionsMessages,
+  ...circleMessages,
   ...providersAccountsMessages,
   ...remoteMessages,
   ...storageMessages,

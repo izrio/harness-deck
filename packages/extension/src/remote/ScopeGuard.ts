@@ -45,6 +45,9 @@ const READ_ONLY_ALLOWED_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'browserCaptureElementScreenshot',
   'listRemoteFiles',
   'previewRemoteFile',
+  'fetchUsageSummary',
+  'exportUsageCsv',
+  'previewSessionRelocation',
 ]);
 
 export function extractHostname(hostHeader: string): string | undefined {

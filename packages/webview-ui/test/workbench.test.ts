@@ -459,6 +459,7 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
     render(createElement(App));
     host({ type: 'snapshot', payload: snapshot });
 
+    fireEvent.click(screen.getByTestId('turn-more-1'));
     fireEvent.click(screen.getByText('恢复本轮文件'));
     expect(posted).toContainEqual({ type: 'rollbackLastTurn', payload: {} });
   });

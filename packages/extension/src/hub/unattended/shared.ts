@@ -3,6 +3,7 @@
  * 统一封装超时中止控制器、异步回合 Deferred、助手 Markdown 提取以及工作区边界路径校验。
  */
 import { isAbsolute, relative, resolve } from 'node:path';
+import type { McpServerConfig } from '@harness-deck/shared';
 import type { BackendProfile } from '../../backend/types.ts';
 import type { DshClient } from '../../dsh/DshClient.ts';
 import type { PreparedBackendLaunch } from '../../extensions/mcpService.ts';
@@ -19,6 +20,12 @@ export interface UnattendedRunRequest {
   readonly projectPath: string;
   readonly prompt: string;
   readonly permission: SchedulePermissionPreset;
+  /** 可选指定本次运行的模型 ID（供协作圈 Bot 或定时任务覆盖默认模型）。 */
+  readonly model?: string;
+  /** 可选指定推理/思考强度（low / medium / high / max）。 */
+  readonly reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  /** 可选为本次运行临时附加的 MCP 服务器（如协作圈 Bot 勾选挂载的共享 MCP）。 */
+  readonly extraMcpServers?: readonly McpServerConfig[];
   readonly excludeOrchestrationMcp?: boolean;
   readonly onSessionCreated: (sessionId: string) => void;
   readonly signal?: AbortSignal;

@@ -4,12 +4,17 @@
  */
 import { randomUUID } from 'node:crypto';
 import type {
+  ConfigSyncConfig,
   ModelOption,
+  PrivacyMaskingConfig,
   ProviderConfig,
+  ProviderCooldownStatus,
   ProviderGatewayLogEntry,
   ProviderModelItem,
   ProvidersState,
   ProviderView,
+  SessionRelocationRecord,
+  UsageSummaryView,
 } from '@harness-deck/shared';
 
 export const PROVIDER_SECRET_PREFIX = 'harnessDeck.provider.apiKey.';
@@ -77,6 +82,12 @@ function cleanModels(raw: unknown): ProviderModelItem[] {
   return out;
 }
 
+const MAX_FALLBACK_PROVIDERS = 20;
+const MIN_COOLDOWN_SECONDS = 5;
+const MAX_COOLDOWN_SECONDS = 3_600;
+const MIN_ANSWER_TIMEOUT_MS = 1_000;
+const MAX_ANSWER_TIMEOUT_MS = 300_000;
+
 function cleanStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -89,6 +100,18 @@ function cleanStringList(raw: unknown): string[] {
     out.push(clean);
   }
   return out;
+}
+
+function cleanFallbackProviderIds(raw: unknown, selfId: string): string[] {
+  const normalizedSelf = normalizeProviderId(selfId);
+  return cleanStringList(raw)
+    .filter((entry) => entry !== selfId && normalizeProviderId(entry) !== normalizedSelf)
+    .slice(0, MAX_FALLBACK_PROVIDERS);
+}
+
+function cleanClampedInt(raw: unknown, min: number, max: number): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.max(min, Math.min(max, Math.round(raw)));
 }
 
 /** 解析设置 `harnessDeck.providers` 中的服务商列表。 */
@@ -113,7 +136,11 @@ export function parseProvidersSetting(raw: unknown): ProviderConfig[] {
     const anthropicUrl = cleanUrl(obj.anthropicUrl);
     const openaiChatUrl = cleanUrl(obj.openaiChatUrl);
     const openaiResponsesUrl = cleanUrl(obj.openaiResponsesUrl);
+    const geminiUrl = cleanUrl(obj.geminiUrl);
     const convertOpenaiToAnthropic = obj.convertOpenaiToAnthropic === true ? true : undefined;
+    const fallbackProviderIds = cleanFallbackProviderIds(obj.fallbackProviderIds, id);
+    const cooldownSeconds = cleanClampedInt(obj.cooldownSeconds, MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS);
+    const answerTimeoutMs = cleanClampedInt(obj.answerTimeoutMs, MIN_ANSWER_TIMEOUT_MS, MAX_ANSWER_TIMEOUT_MS);
     const models = cleanModels(obj.models);
 
     const rawDefault = typeof obj.defaultModel === 'string' ? obj.defaultModel.trim() : '';
@@ -147,7 +174,11 @@ export function parseProvidersSetting(raw: unknown): ProviderConfig[] {
       ...(anthropicUrl ? { anthropicUrl } : {}),
       ...(openaiChatUrl ? { openaiChatUrl } : {}),
       ...(openaiResponsesUrl ? { openaiResponsesUrl } : {}),
+      ...(geminiUrl ? { geminiUrl } : {}),
       ...(convertOpenaiToAnthropic ? { convertOpenaiToAnthropic: true } : {}),
+      ...(fallbackProviderIds.length > 0 ? { fallbackProviderIds } : {}),
+      ...(cooldownSeconds !== undefined ? { cooldownSeconds } : {}),
+      ...(answerTimeoutMs !== undefined ? { answerTimeoutMs } : {}),
       models,
       ...(defaultModel ? { defaultModel } : {}),
       ...(smallModel ? { smallModel } : {}),
@@ -165,7 +196,11 @@ export interface UpsertProviderInput {
   readonly anthropicUrl?: string;
   readonly openaiChatUrl?: string;
   readonly openaiResponsesUrl?: string;
+  readonly geminiUrl?: string;
   readonly convertOpenaiToAnthropic?: boolean;
+  readonly fallbackProviderIds?: readonly string[];
+  readonly cooldownSeconds?: number;
+  readonly answerTimeoutMs?: number;
   readonly models: readonly ProviderModelItem[];
   readonly defaultModel?: string;
   readonly smallModel?: string;
@@ -190,6 +225,10 @@ export function upsertProviderSetting(
   const anthropicUrl = cleanUrl(input.anthropicUrl);
   const openaiChatUrl = cleanUrl(input.openaiChatUrl);
   const openaiResponsesUrl = cleanUrl(input.openaiResponsesUrl);
+  const geminiUrl = cleanUrl(input.geminiUrl);
+  const fallbackProviderIds = cleanFallbackProviderIds(input.fallbackProviderIds, id);
+  const cooldownSeconds = cleanClampedInt(input.cooldownSeconds, MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS);
+  const answerTimeoutMs = cleanClampedInt(input.answerTimeoutMs, MIN_ANSWER_TIMEOUT_MS, MAX_ANSWER_TIMEOUT_MS);
   const models = cleanModels(input.models);
 
   const rawDefault = input.defaultModel?.trim() ?? '';
@@ -215,7 +254,11 @@ export function upsertProviderSetting(
     ...(anthropicUrl ? { anthropicUrl } : {}),
     ...(openaiChatUrl ? { openaiChatUrl } : {}),
     ...(openaiResponsesUrl ? { openaiResponsesUrl } : {}),
+    ...(geminiUrl ? { geminiUrl } : {}),
     ...(input.convertOpenaiToAnthropic === true ? { convertOpenaiToAnthropic: true } : {}),
+    ...(fallbackProviderIds.length > 0 ? { fallbackProviderIds } : {}),
+    ...(cooldownSeconds !== undefined ? { cooldownSeconds } : {}),
+    ...(answerTimeoutMs !== undefined ? { answerTimeoutMs } : {}),
     models,
     ...(defaultModel ? { defaultModel } : {}),
     ...(smallModel ? { smallModel } : {}),
@@ -245,10 +288,18 @@ export function upsertProviderSetting(
   };
 }
 
-/** 删除指定 id 的服务商。 */
+/** 删除指定 id 的服务商，同时清理其他服务商故障转移列表中对该 id 的悬空引用。 */
 export function deleteProviderSetting(existing: readonly ProviderConfig[], id: string): ProviderConfig[] {
   const target = normalizeProviderId(id);
-  return existing.filter((p) => p.id !== target && p.id !== id);
+  return existing
+    .filter((p) => p.id !== target && p.id !== id)
+    .map((p) => {
+      if (!p.fallbackProviderIds?.length) return p;
+      const remaining = p.fallbackProviderIds.filter((fid) => fid !== target && fid !== id);
+      if (remaining.length === p.fallbackProviderIds.length) return p;
+      const { fallbackProviderIds: _oldFallbacks, ...rest } = p;
+      return remaining.length > 0 ? { ...rest, fallbackProviderIds: remaining } : rest;
+    });
 }
 
 /** 仅调整某个服务商绑定的智能体列表。 */
@@ -279,15 +330,23 @@ export function providerForBackend(
   );
 }
 
+export interface BuildProvidersStateOptions {
+  readonly protocolGatewayEnabled?: boolean;
+  readonly protocolGatewayOrigin?: string;
+  readonly gatewayLogs?: readonly ProviderGatewayLogEntry[];
+  readonly streamContinuationEnabled?: boolean;
+  readonly privacyMasking?: PrivacyMaskingConfig;
+  readonly cooldowns?: readonly ProviderCooldownStatus[];
+  readonly usageSummary?: UsageSummaryView;
+  readonly configSync?: ConfigSyncConfig;
+  readonly relocationHistory?: readonly SessionRelocationRecord[];
+}
+
 /** 构造下发给 Webview 的 ProvidersState（带布尔 hasApiKey，不暴露密钥内容）。 */
 export function buildProvidersState(
   providers: readonly ProviderConfig[],
   hasKeyIds: ReadonlySet<string>,
-  options?: {
-    readonly protocolGatewayEnabled?: boolean;
-    readonly protocolGatewayOrigin?: string;
-    readonly gatewayLogs?: readonly ProviderGatewayLogEntry[];
-  },
+  options?: BuildProvidersStateOptions,
 ): ProvidersState {
   const items: ProviderView[] = providers.map((p) => ({
     ...p,
@@ -298,6 +357,14 @@ export function buildProvidersState(
     protocolGatewayEnabled: options?.protocolGatewayEnabled === true,
     ...(options?.protocolGatewayOrigin ? { protocolGatewayOrigin: options.protocolGatewayOrigin } : {}),
     ...(options?.gatewayLogs ? { gatewayLogs: options.gatewayLogs } : {}),
+    ...(options?.streamContinuationEnabled !== undefined
+      ? { streamContinuationEnabled: options.streamContinuationEnabled }
+      : {}),
+    ...(options?.privacyMasking ? { privacyMasking: options.privacyMasking } : {}),
+    ...(options?.cooldowns ? { cooldowns: options.cooldowns } : {}),
+    ...(options?.usageSummary ? { usageSummary: options.usageSummary } : {}),
+    ...(options?.configSync ? { configSync: options.configSync } : {}),
+    ...(options?.relocationHistory ? { relocationHistory: options.relocationHistory } : {}),
   };
 }
 

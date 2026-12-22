@@ -25,6 +25,8 @@ export type {
   SettingsTab,
   Toast,
   ViewState,
+  WorkbenchTabItem,
+  WorkbenchTabModule,
 } from './store/types.ts';
 
 export { getState, resetStoreForTests, useView } from './store/core.ts';
@@ -45,14 +47,22 @@ export {
 } from './store/channels.ts';
 
 export {
+  activateSessionTab,
+  activateWorkbenchTab,
   clearInspectScheduleRuleId,
   closeMarkdownPreview,
   closeMcpMarketDetail,
   closeSettingsPage,
   closeSkillMarketDetail,
+  closeWorkbenchTab,
+  closeWorkbenchTabs,
+  closeWorkbenchTabsByModule,
   consumePendingCreateSchedule,
   deferOverviewItem,
+  mergeTabOrder,
+  moveUnifiedTab,
   openSettingsPage,
+  openWorkbenchTab,
   recordOverviewDone,
   removeOverviewDone,
   requestCreateSchedule,

@@ -6,12 +6,19 @@
 import { joinLabel, type ContextDetail, type ImageView, type Item, type LineStats, type SessionHeader } from '@harness-deck/shared';
 import { inputFilePath, type AcpDiff, type FileChange } from '../acp/projection.ts';
 import { t } from '../i18n.ts';
-import { splitContext } from '../vm/context.ts';
+import { cleanReplayUserText, splitContext } from '../vm/context.ts';
 import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
 import { displayPath } from '../vm/paths.ts';
 import { canonicalTool } from '../vm/toolNames.ts';
 import { activityLabel, parseArguments, summarizeExplore, toolVariant } from '../vm/toolRows.ts';
-import { addUsage, normalizeUsage, pickModelContextWindow, TurnTimingTracker } from '../vm/usage.ts';
+import {
+  addUsage,
+  inferContextWindowFromObservedTokens,
+  inferModelContextWindow,
+  normalizeUsage,
+  pickModelContextWindow,
+  TurnTimingTracker,
+} from '../vm/usage.ts';
 
 const OUTPUT_LIMIT = 4_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -41,6 +48,7 @@ export class ClaudeSessionProjection {
   private streamedText = false;
   private streamedThinking = false;
   private contextWindow = DEFAULT_CONTEXT_WINDOW;
+  private contextWindowAuthoritative = false;
   /** 每次模型请求（按 API 消息 id）的用量：流式时 message_start / message_delta / assistant 会多次报告同一条消息，取各字段最大值。 */
   private readonly messageUsage = new Map<string, Record<string, unknown>>();
   private currentMessageId?: string;
@@ -68,6 +76,36 @@ export class ClaudeSessionProjection {
 
   get running(): boolean {
     return this.runningSince !== undefined;
+  }
+
+  get contextWindowSize(): number {
+    return this.contextWindow;
+  }
+
+  get hasAuthoritativeContextWindow(): boolean {
+    return this.contextWindowAuthoritative;
+  }
+
+  setContextWindow(windowTokens: number | undefined, authoritative = false): void {
+    if (!windowTokens || !Number.isFinite(windowTokens) || windowTokens <= 0) return;
+    if (this.contextWindowAuthoritative && !authoritative) return;
+    const next = Math.round(windowTokens);
+    this.contextWindow = next;
+    if (authoritative) this.contextWindowAuthoritative = true;
+    if (this.usage) {
+      this.usage = { used: this.usage.used, size: next };
+    }
+  }
+
+  private setModel(model: string): void {
+    if (this.model && this.model !== model) {
+      this.contextWindowAuthoritative = false;
+      this.contextWindow = DEFAULT_CONTEXT_WINDOW;
+    }
+    this.model = model;
+    if (!this.contextWindowAuthoritative) {
+      this.setContextWindow(inferModelContextWindow(model), false);
+    }
   }
 
   snapshotItems(): readonly Item[] {
@@ -124,6 +162,9 @@ export class ClaudeSessionProjection {
     this.runningSince = undefined;
     this.todos = undefined;
     this.goal = undefined;
+    this.usage = undefined;
+    this.contextWindow = DEFAULT_CONTEXT_WINDOW;
+    this.contextWindowAuthoritative = false;
     this.streamedText = false;
     this.streamedThinking = false;
     // 历史回放会重新统计每次请求的用量；费用只来自实时 result，保留
@@ -218,7 +259,12 @@ export class ClaudeSessionProjection {
     if (outcome === 'failed' && errorText) {
       this.items.push({ kind: 'notice', id, level: 'error', text: t('notice.error', errorText) });
     } else if (outcome === 'cancelled') {
-      this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      const lastItem = this.items.at(-1);
+      const alreadyStopped =
+        lastItem?.kind === 'notice' && lastItem.level === 'info' && lastItem.text === t('notice.stopped');
+      if (!alreadyStopped) {
+        this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      }
     }
     if (startedAt !== undefined && now - startedAt >= 1_000) {
       this.items.push({
@@ -271,7 +317,7 @@ export class ClaudeSessionProjection {
     switch (type) {
       case 'system': {
         if (raw.subtype === 'init') {
-          if (typeof raw.model === 'string' && raw.model) this.model = raw.model;
+          if (typeof raw.model === 'string' && raw.model) this.setModel(raw.model);
           if (!isReplay && typeof raw.permissionMode === 'string' && raw.permissionMode && !this.mode) {
             this.mode = raw.permissionMode;
           }
@@ -280,14 +326,19 @@ export class ClaudeSessionProjection {
           }
           this.changed();
         } else if (raw.subtype === 'compact_boundary') {
+          const rawMeta = raw.compact_metadata ?? raw.compactMetadata;
           const meta =
-            raw.compact_metadata && typeof raw.compact_metadata === 'object'
-              ? (raw.compact_metadata as Record<string, unknown>)
+            rawMeta && typeof rawMeta === 'object'
+              ? (rawMeta as Record<string, unknown>)
               : undefined;
+          const rawPreTokens = meta?.pre_tokens ?? meta?.preTokens;
           const preTokens =
-            typeof meta?.pre_tokens === 'number' && meta.pre_tokens > 0
-              ? Math.round(meta.pre_tokens)
+            typeof rawPreTokens === 'number' && rawPreTokens > 0
+              ? Math.round(rawPreTokens)
               : undefined;
+          if (preTokens && !this.contextWindowAuthoritative && preTokens > this.contextWindow) {
+            this.setContextWindow(inferContextWindowFromObservedTokens(preTokens, this.contextWindow), false);
+          }
           // 压缩完成后清空旧的压缩前上下文占用，避免高水位预警横幅残留，待下一次请求刷新真实占用
           this.usage = undefined;
           this.items.push({
@@ -374,12 +425,12 @@ export class ClaudeSessionProjection {
       case 'assistant': {
         if (parentToolId) return;
         const msg = raw.message && typeof raw.message === 'object' ? (raw.message as Record<string, unknown>) : raw;
+        if (typeof msg.model === 'string' && msg.model) this.setModel(msg.model);
         if (msg.usage) {
           const msgId = typeof msg.id === 'string' && msg.id ? msg.id : this.currentMessageId;
           const merged = this.recordMessageUsage(msgId, msg.usage);
           if (merged) this.applyUsageObject(merged);
         }
-        if (typeof msg.model === 'string' && msg.model) this.model = msg.model;
 
         const content = Array.isArray(msg.content) ? (msg.content as Record<string, unknown>[]) : [];
         for (const block of content) {
@@ -451,8 +502,14 @@ export class ClaudeSessionProjection {
           }
         }
 
-        // 历史会话回放时将非 meta 的用户输入还原为对话消息
-        if (isReplay && raw.isMeta !== true && !parentToolId) {
+        // 历史会话回放时将非 meta、非自动压缩摘要的用户输入还原为对话消息
+        if (
+          isReplay &&
+          raw.isMeta !== true &&
+          raw.isCompactSummary !== true &&
+          raw.isVisibleInTranscriptOnly !== true &&
+          !parentToolId
+        ) {
           const parsed = extractReplayUserInput(content);
           if (parsed.text || parsed.images.length > 0) {
             this.addUserMessage(parsed.text, parsed.images);
@@ -503,7 +560,7 @@ export class ClaudeSessionProjection {
             errors.join('\n') ||
             t('notice.errorUnknown');
           if (!isReplay) {
-            if (!this.running && /^\[ede_diagnostic\]/u.test(errText)) return;
+            if (!this.running && (/^\[ede_diagnostic\]/u.test(errText) || /abort|cancel|interrupt/iu.test(errText))) return;
             this.endTurn(now, 'failed', errText);
           }
           return;
@@ -515,7 +572,7 @@ export class ClaudeSessionProjection {
         ) {
           this.appendAssistant(raw.result.trim(), 'markdown', false);
         }
-        if (!isReplay) this.endTurn(now, 'completed');
+        if (!isReplay && this.running) this.endTurn(now, 'completed');
         return;
       }
 
@@ -527,10 +584,7 @@ export class ClaudeSessionProjection {
   private applyModelUsageWindow(modelUsage: unknown): void {
     const win = pickModelContextWindow(modelUsage, this.model);
     if (win) {
-      this.contextWindow = win;
-      if (this.usage) {
-        this.usage = { used: this.usage.used, size: win };
-      }
+      this.setContextWindow(win, true);
     }
   }
 
@@ -543,6 +597,9 @@ export class ClaudeSessionProjection {
     const output = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
     const used = input + cacheCreate + cacheRead + output;
     if (used > 0) {
+      if (!this.contextWindowAuthoritative && used > this.contextWindow) {
+        this.setContextWindow(inferContextWindowFromObservedTokens(used, this.contextWindow), false);
+      }
       this.usage = { used, size: this.contextWindow };
     }
   }
@@ -800,11 +857,7 @@ function extractReplayUserInput(content: unknown): { readonly text: string; read
       }
     }
   }
-  const cleaned = rawText
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gu, '')
-    .replace(/<available_skills>[\s\S]*?<\/available_skills>/gu, '')
-    .trim();
-  return { text: cleaned, images };
+  return { text: cleanReplayUserText(rawText), images };
 }
 
 function extractTodoArray(raw: unknown): Todo[] | undefined {

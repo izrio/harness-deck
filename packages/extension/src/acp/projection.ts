@@ -277,7 +277,14 @@ export class AcpSessionProjection {
     }
     const id = `n:${++this.counter}`;
     if (error) this.items.push({ kind: 'notice', id, level: 'error', text: t('notice.error', error) });
-    else if (stopReason === 'cancelled') this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+    else if (stopReason === 'cancelled') {
+      const lastItem = this.items.at(-1);
+      const alreadyStopped =
+        lastItem?.kind === 'notice' && lastItem.level === 'info' && lastItem.text === t('notice.stopped');
+      if (!alreadyStopped) {
+        this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      }
+    }
     else if (stopReason === 'max_tokens' || stopReason === 'max_turn_requests') this.items.push({ kind: 'notice', id, level: 'warning', text: t('notice.maxTokens') });
     else if (stopReason === 'refusal') this.items.push({ kind: 'notice', id, level: 'warning', text: t('notice.refusal') });
     if (startedAt !== undefined && now - startedAt >= 1_000) {
@@ -318,7 +325,9 @@ export class AcpSessionProjection {
         break;
       }
       case 'usage_update': {
-        if (typeof update.used === 'number' && typeof update.size === 'number' && update.size > 0) this.usage = { used: update.used, size: update.size };
+        if (typeof update.used === 'number' && typeof update.size === 'number' && update.size > 0) {
+          this.usage = update.used > 0 ? { used: update.used, size: update.size } : undefined;
+        }
         const cost = update.cost && typeof update.cost === 'object' ? (update.cost as { amount?: unknown; currency?: unknown }) : undefined;
         if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount)) this.usageTracker.setCost(cost.amount, typeof cost.currency === 'string' && cost.currency ? cost.currency : 'USD');
         break;

@@ -126,6 +126,11 @@ export const zh = {
   'empty.suggest.bugsDesc': '找出 bug 和风险点',
   'empty.suggest.testsDesc': '给当前文件写测试',
   'empty.suggest.commitDesc': '回顾最近一次提交',
+  'empty.suggest.reviewChanges': '审阅 {0} 处改动',
+  'empty.suggest.reviewChangesPrompt': '审阅当前工作区的未提交改动，指出潜在 bug、边界条件和改进建议。',
+  'empty.suggest.explainFile': '解释 {0}',
+  'empty.suggest.explainFilePrompt': '解释当前文件（或选中代码）的核心逻辑、数据流与关键注意事项。',
+  'empty.suggest.testsForFile': '为 {0} 补测试',
   'home.switchBackend': '切换智能体',
   'home.tips.mention': '引用文件',
   'home.tips.command': '命令',
@@ -207,6 +212,9 @@ export const zh = {
   'cmdPalette.openTerminal': '打开右侧栏 · 终端（Ctrl+J）',
   'cmdPalette.openBrowser': '打开右侧栏 · 浏览器',
   'cmdPalette.openSettings': '打开设置',
+  'cmdPalette.hintNavigate': '选择',
+  'cmdPalette.hintRun': '执行',
+  'cmdPalette.hintClose': '关闭',
 } as const;
 
 export const en: Record<keyof typeof zh, string> = {
@@ -336,6 +344,11 @@ export const en: Record<keyof typeof zh, string> = {
   'empty.suggest.bugsDesc': 'Spot likely bugs and risks',
   'empty.suggest.testsDesc': 'Unit tests for the current file',
   'empty.suggest.commitDesc': 'Review the latest commit',
+  'empty.suggest.reviewChanges': 'Review {0} {0:change|changes}',
+  'empty.suggest.reviewChangesPrompt': 'Review the current uncommitted workspace changes, calling out potential bugs, edge cases, and improvements.',
+  'empty.suggest.explainFile': 'Explain {0}',
+  'empty.suggest.explainFilePrompt': 'Explain the core logic, data flow, and key caveats of the current file or selection.',
+  'empty.suggest.testsForFile': 'Tests for {0}',
   'home.switchBackend': 'Switch agent',
   'home.tips.mention': 'files',
   'home.tips.command': 'commands',
@@ -417,4 +430,7 @@ export const en: Record<keyof typeof zh, string> = {
   'cmdPalette.openTerminal': 'Open Right Panel · Terminal (Ctrl+J)',
   'cmdPalette.openBrowser': 'Open Right Panel · Browser',
   'cmdPalette.openSettings': 'Open Settings',
+  'cmdPalette.hintNavigate': 'Navigate',
+  'cmdPalette.hintRun': 'Run',
+  'cmdPalette.hintClose': 'Close',
 };

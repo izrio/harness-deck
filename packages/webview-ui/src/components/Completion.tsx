@@ -37,7 +37,7 @@ export function Completion({
   }, [selected]);
   return (
     <div
-      className="completion dropdown-glass animate-pop-in absolute right-2.5 bottom-[calc(100%+4px)] left-2.5 z-20 overflow-hidden rounded-xl border p-0 text-ink shadow-overlay"
+      className="completion dropdown-glass animate-pop-in absolute inset-x-0 bottom-[calc(100%+6px)] z-20 overflow-hidden rounded-xl border p-0 text-ink shadow-overlay"
       ref={list}
       role="listbox"
       aria-label={label}

@@ -2,9 +2,9 @@ import { dismissToast, useView } from '../store.ts';
 import { useT } from '../i18n.ts';
 import { cn } from '../lib/utils.ts';
 import { Button } from '@/components/ui/button';
-import { CloseIcon, ErrorIcon, InfoIcon } from './icons.tsx';
+import { CloseIcon } from './icons.tsx';
 
-/** 提示（Beautiful UI 浮层通知）：普通提示几秒后自动消失；错误一直留着，点右边的 × 关掉。 */
+/** 提示（Sonner / macOS 微胶囊浮层通知）：普通提示几秒后自动消失；错误一直留着，点右边的 × 关掉。 */
 export function Toasts() {
   const toasts = useView((s) => s.toasts);
   const t = useT();
@@ -18,18 +18,17 @@ export function Toasts() {
             key={toast.id}
             role={isError ? 'alert' : 'status'}
             className={cn(
-              'toast surface-glass animate-pop-in-slow flex w-fit max-w-[min(380px,calc(100vw-24px))] items-center gap-2.5 rounded-xl border border-line px-3 py-2 text-left text-body-sm text-ink shadow-overlay max-sm:w-full',
-              isError && 'toast--error border-red/30',
+              'toast dropdown-glass animate-pop-in-slow flex w-fit max-w-[min(360px,calc(100vw-24px))] items-center gap-2 rounded-xl border px-3 py-1.5 text-left text-body-sm text-ink shadow-overlay max-sm:w-full',
+              isError && 'toast--error border-red/35',
             )}
           >
             <span
+              aria-hidden="true"
               className={cn(
-                'inline-flex size-5 shrink-0 items-center justify-center rounded-full',
-                isError ? 'bg-red-tint text-red' : 'bg-accent-tint text-accent-ink',
+                'size-1.5 shrink-0 rounded-full',
+                isError ? 'bg-red shadow-[0_0_6px_var(--red)]' : 'bg-ink-2',
               )}
-            >
-              {isError ? <ErrorIcon className="size-3.5" /> : <InfoIcon className="size-3.5" />}
-            </span>
+            />
             <span className="toast__text min-w-0 flex-1 leading-snug [overflow-wrap:anywhere]">{toast.text}</span>
             <Button
               type="button"
@@ -40,7 +39,7 @@ export function Toasts() {
               aria-label={t('toast.close')}
               title={t('toast.close')}
             >
-              <CloseIcon className="size-3.5" />
+              <CloseIcon className="size-3" />
             </Button>
           </div>
         );

@@ -70,6 +70,25 @@
   --red: oklch(0.621 0.192 23.042);
   --red-tint: oklch(0.956 0.017 17.462);
 
+  /* 思考等级无极滑块 5 档语义色（Light） */
+  --effort-off: var(--ink-3);
+  --effort-off-tint: var(--field);
+  --effort-low: var(--green);
+  --effort-low-tint: var(--green-tint);
+  --effort-medium: var(--accent);
+  --effort-medium-tint: var(--accent-tint);
+  --effort-high: var(--orange);
+  --effort-high-tint: var(--orange-tint);
+  --effort-max: oklch(0.55 0.22 312);
+  --effort-max-tint: oklch(0.55 0.22 312 / 0.12);
+
+  /* 思考轨迹时间轴语义节点色（低饱和矿物色系，Light） */
+  --timeline-reasoning: oklch(0.56 0.105 276);
+  --timeline-command: oklch(0.54 0.095 216);
+  --timeline-edit: oklch(0.54 0.105 158);
+  --timeline-explore: oklch(0.62 0.014 256);
+  --timeline-tool: oklch(0.60 0.105 72);
+
   /* CodeMirror 语法高亮 token（Light） */
   --syntax-keyword: #a626a4;
   --syntax-string: #2f7d32;
@@ -112,7 +131,9 @@
   --shadow-btn: 0 0 0 1px var(--line-strong), var(--shadow-xs);
   --shadow-card: 0 0 0 1px var(--line), var(--shadow-xs);
   --shadow-raised: 0 0 0 1px var(--line), var(--shadow-md);
-  --shadow-overlay: 0 0 0 1px var(--line), 0 16px 40px -18px rgb(0 0 0 / 45%);
+  --shadow-overlay:
+    0 12px 32px -12px rgb(0 0 0 / 16%),
+    0 2px 6px -2px rgb(0 0 0 / 6%);
   --shadow-inset-field: inset 0 1px 2px rgb(0 0 0 / 8%);
 
   /* shadcn/ui semantic variables bridged to active theme */
@@ -192,6 +213,25 @@
   --red: oklch(0.666 0.18 21.433);
   --red-tint: oklch(0.666 0.18 21.433 / 0.14);
 
+  /* 思考等级无极滑块 5 档语义色（Dark） */
+  --effort-off: var(--ink-3);
+  --effort-off-tint: var(--field);
+  --effort-low: var(--green);
+  --effort-low-tint: var(--green-tint);
+  --effort-medium: var(--accent-ink);
+  --effort-medium-tint: var(--accent-tint);
+  --effort-high: var(--orange);
+  --effort-high-tint: var(--orange-tint);
+  --effort-max: oklch(0.74 0.2 312);
+  --effort-max-tint: oklch(0.74 0.2 312 / 0.18);
+
+  /* 思考轨迹时间轴语义节点色（低饱和矿物色系，Dark） */
+  --timeline-reasoning: oklch(0.68 0.09 276);
+  --timeline-command: oklch(0.69 0.085 214);
+  --timeline-edit: oklch(0.69 0.09 158);
+  --timeline-explore: oklch(0.54 0.012 260);
+  --timeline-tool: oklch(0.72 0.09 72);
+
   /* CodeMirror 语法高亮 token（Dark） */
   --syntax-keyword: #c792ea;
   --syntax-string: #a5e844;
@@ -237,7 +277,9 @@
   --shadow-raised:
     0 0 0 1px var(--line-strong), 0 2px 10px oklch(0 0 0 / 0.26);
   --shadow-overlay:
-    0 0 0 1px var(--line-strong), 0 14px 36px -14px rgb(0 0 0 / 60%);
+    inset 0 1px 0 rgb(255 255 255 / 7%),
+    0 18px 44px -14px rgb(0 0 0 / 68%),
+    0 4px 12px -4px rgb(0 0 0 / 35%);
   --shadow-inset-field: inset 0 1px 2px oklch(0 0 0 / 0.4);
 
   /* shadcn/ui semantic hover & brand overrides */
@@ -662,15 +704,15 @@ a {
 
 @utility home-backdrop {
   background-image:
-    radial-gradient(ellipse 62% 48% at 50% 24%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 72%),
+    radial-gradient(ellipse 62% 48% at 50% 28%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 72%),
     radial-gradient(color-mix(in srgb, var(--ink) 12%, transparent) 1px, transparent 1px);
   background-size: 100% 100%, 20px 20px;
-  mask-image: radial-gradient(ellipse 72% 64% at 50% 38%, black 18%, transparent 82%);
-  -webkit-mask-image: radial-gradient(ellipse 72% 64% at 50% 38%, black 18%, transparent 82%);
+  mask-image: radial-gradient(ellipse 72% 64% at 50% 42%, black 18%, transparent 82%);
+  -webkit-mask-image: radial-gradient(ellipse 72% 64% at 50% 42%, black 18%, transparent 82%);
 
   @variant dark {
     background-image:
-      radial-gradient(ellipse 62% 48% at 50% 24%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 72%),
+      radial-gradient(ellipse 62% 48% at 50% 28%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 72%),
       radial-gradient(color-mix(in srgb, var(--ink) 14%, transparent) 1px, transparent 1px);
   }
 }
@@ -735,17 +777,14 @@ a {
 }
 
 @utility dropdown-glass {
-  background: color-mix(
-    in srgb,
-    var(--popover) 18%,
-    color-mix(in srgb, var(--popover) var(--glass-opacity), transparent)
-  );
+  background: color-mix(in srgb, var(--popover) 94%, transparent);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  border-color: color-mix(in srgb, var(--ink) 10%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 9%, transparent);
 
   @variant dark {
-    border-color: rgb(255 255 255 / 9%);
+    background: color-mix(in srgb, var(--popover) 91%, transparent);
+    border-color: rgb(255 255 255 / 8%);
   }
 
   @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
@@ -867,6 +906,12 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   padding-inline: 14px;
 }
 
+@media (max-width: 640px) {
+  .content-column {
+    padding-inline: 10px;
+  }
+}
+
 /* ── Shared keyframes ─────────────────────────────────── */
 
 .spin {
@@ -889,6 +934,9 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
 }
 .animate-fade-in-slow {
   animation: fade-in 200ms ease-out both;
+}
+.animate-session-loading {
+  animation: fade-in 220ms cubic-bezier(0.23, 1, 0.32, 1) 80ms both;
 }
 .animate-pop-in {
   animation: pop-in 170ms cubic-bezier(0.23, 1, 0.32, 1) both;
@@ -1047,6 +1095,283 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   }
 }
 
+/* ── Kettu 风格无极思考等级滑块（分档色彩、轨道流光与滑块光晕动效）── */
+
+.effort-tier--off {
+  --effort-color: var(--effort-off);
+  --effort-tint: var(--effort-off-tint);
+  --effort-fill: color-mix(in oklch, var(--effort-off) 55%, transparent);
+}
+
+.effort-tier--low {
+  --effort-color: var(--effort-low);
+  --effort-tint: var(--effort-low-tint);
+  --effort-fill: linear-gradient(90deg, color-mix(in oklch, var(--effort-low) 68%, transparent), var(--effort-low));
+}
+
+.effort-tier--medium {
+  --effort-color: var(--effort-medium);
+  --effort-tint: var(--effort-medium-tint);
+  --effort-fill: linear-gradient(90deg, color-mix(in oklch, var(--effort-medium) 74%, transparent), var(--effort-medium));
+}
+
+.effort-tier--high {
+  --effort-color: var(--effort-high);
+  --effort-tint: var(--effort-high-tint);
+  --effort-fill: linear-gradient(90deg, var(--effort-medium), var(--effort-high));
+}
+
+.effort-tier--max {
+  --effort-color: var(--effort-max);
+  --effort-tint: var(--effort-max-tint);
+  --effort-fill: linear-gradient(90deg, var(--effort-medium), var(--effort-max), var(--effort-high), var(--effort-max));
+}
+
+.effort-slider__fill {
+  background: var(--effort-fill);
+  transition:
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 240ms ease;
+}
+
+.effort-slider[data-dragging='true'] .effort-slider__fill {
+  transition: background 180ms ease;
+}
+
+.effort-slider__fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.effort-tier--medium .effort-slider__fill::after {
+  opacity: 0.45;
+  background: linear-gradient(90deg, transparent 0%, rgb(255 255 255 / 55%) 50%, transparent 100%);
+  background-size: 55% 100%;
+  background-repeat: no-repeat;
+  animation: effort-sheen 2.4s ease-in-out infinite;
+}
+
+.effort-tier--high .effort-slider__fill::after {
+  opacity: 0.6;
+  background: linear-gradient(90deg, transparent 0%, rgb(255 255 255 / 72%) 50%, transparent 100%);
+  background-size: 48% 100%;
+  background-repeat: no-repeat;
+  animation: effort-sheen 1.55s ease-in-out infinite;
+}
+
+.effort-tier--max .effort-slider__fill {
+  background-size: 220% 100%;
+  animation: effort-plasma 2.2s linear infinite;
+}
+
+.effort-tier--max .effort-slider__fill::after {
+  opacity: 0.65;
+  background: linear-gradient(90deg, transparent 0%, rgb(255 255 255 / 80%) 50%, transparent 100%);
+  background-size: 42% 100%;
+  background-repeat: no-repeat;
+  animation: effort-sheen 1.25s linear infinite;
+}
+
+.effort-slider__thumb-wrap {
+  transition: left 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.effort-slider[data-dragging='true'] .effort-slider__thumb-wrap {
+  transition: none;
+}
+
+.effort-slider__thumb {
+  background: var(--surface);
+  border: 2px solid var(--effort-color);
+  box-shadow:
+    0 1px 3px rgb(0 0 0 / 22%),
+    0 0 0 0 color-mix(in oklch, var(--effort-color) 0%, transparent);
+  transition:
+    transform 150ms var(--ease-out-strong),
+    border-color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+.effort-slider[data-dragging='true'] .effort-slider__thumb {
+  transform: scale(1.16);
+  box-shadow:
+    0 2px 8px rgb(0 0 0 / 28%),
+    0 0 0 4px color-mix(in oklch, var(--effort-color) 24%, transparent);
+}
+
+.effort-tier--low .effort-slider__thumb-halo {
+  background: color-mix(in oklch, var(--effort-color) 26%, transparent);
+  animation: effort-breath 3s ease-in-out infinite;
+}
+
+.effort-tier--medium .effort-slider__thumb-halo {
+  background: color-mix(in oklch, var(--effort-color) 30%, transparent);
+  animation: effort-breath 2.2s ease-in-out infinite;
+}
+
+.effort-tier--high .effort-slider__thumb-halo {
+  background: color-mix(in oklch, var(--effort-color) 36%, transparent);
+  animation: effort-pulse-warm 1.65s ease-in-out infinite;
+}
+
+.effort-tier--max .effort-slider__thumb-halo {
+  background: radial-gradient(circle, color-mix(in oklch, var(--effort-max) 52%, transparent) 0%, transparent 72%);
+  animation: effort-halo-max 1.4s ease-out infinite;
+}
+
+.effort-slider__option--active {
+  color: var(--effort-color);
+  background: var(--effort-tint);
+}
+
+@keyframes effort-sheen {
+  0% {
+    background-position: -60% 0;
+  }
+  100% {
+    background-position: 160% 0;
+  }
+}
+
+@keyframes effort-plasma {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 220% 50%;
+  }
+}
+
+@keyframes effort-breath {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.85;
+    transform: scale(1.22);
+  }
+}
+
+@keyframes effort-pulse-warm {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.36);
+  }
+}
+
+@keyframes effort-halo-max {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.92);
+  }
+  70% {
+    opacity: 0.22;
+    transform: scale(1.62);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+/* ── Composer 聚焦流光渐变边框（Halo 光环质感，随主题色自适应）── */
+
+@property --composer-glow-angle {
+  syntax: '<angle>';
+  initial-value: 120deg;
+  inherits: false;
+}
+
+.composer::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0;
+  background: conic-gradient(
+    from var(--composer-glow-angle),
+    color-mix(in oklch, var(--accent) 16%, transparent) 0%,
+    color-mix(in oklch, var(--accent-ink) 88%, transparent) 16%,
+    color-mix(in oklch, var(--effort-max) 68%, var(--accent)) 29%,
+    color-mix(in oklch, var(--accent) 36%, transparent) 44%,
+    color-mix(in oklch, var(--accent) 12%, transparent) 66%,
+    color-mix(in oklch, var(--accent-ink) 56%, transparent) 84%,
+    color-mix(in oklch, var(--accent) 16%, transparent) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  transition: opacity 240ms ease;
+}
+
+.composer:focus-within {
+  border-color: transparent;
+  box-shadow:
+    0 0 0 1px color-mix(in oklch, var(--accent) 10%, transparent),
+    0 6px 24px -8px color-mix(in oklch, var(--accent) 26%, transparent),
+    var(--shadow-composer);
+}
+
+.dark .composer:focus-within {
+  box-shadow:
+    inset 0 1px rgb(255 255 255 / 5%),
+    0 0 0 1px color-mix(in oklch, var(--accent) 14%, transparent),
+    0 8px 28px -8px color-mix(in oklch, var(--accent) 38%, transparent),
+    var(--shadow-composer);
+}
+
+.composer:focus-within::before {
+  opacity: 1;
+  animation: composer-border-flow 6.5s linear infinite;
+}
+
+@keyframes composer-border-flow {
+  from {
+    --composer-glow-angle: 0deg;
+  }
+  to {
+    --composer-glow-angle: 360deg;
+  }
+}
+
+.timeline-dot__halo {
+  background: color-mix(in oklch, var(--accent) 42%, transparent);
+  animation: timeline-node-pulse 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes timeline-node-pulse {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.85);
+  }
+  70% {
+    opacity: 0.15;
+    transform: scale(2.1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.25);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -1061,11 +1386,17 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   .animate-fade-up-strong,
   .animate-fade-in,
   .animate-fade-in-slow,
+  .animate-session-loading,
   .animate-pop-in,
   .animate-pop-in-slow,
   .animate-to-bottom-in,
   .animate-quota-tick-down,
   .animate-quota-tick-up,
+  .composer::before,
+  .timeline-dot__halo,
+  .effort-slider__fill,
+  .effort-slider__fill::after,
+  .effort-slider__thumb-halo,
   .skeleton,
   .cursor,
   .xterm-rows .xterm-cursor {

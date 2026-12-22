@@ -158,7 +158,7 @@ export function StatusDock() {
   return (
     <section
       ref={dockRef}
-      className="dock relative mb-1.5 w-full text-body-sm"
+      className="dock relative mb-1.5 w-full text-body-sm max-md:mb-1"
       aria-label={t('dock.label')}
       data-testid="dock"
     >

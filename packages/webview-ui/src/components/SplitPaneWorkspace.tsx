@@ -17,6 +17,7 @@ import { postToHost } from '../vscode.ts';
 import { BackendLogo } from './BackendLogo.tsx';
 import { CloseIcon, ExternalLinkIcon, GitBranchIcon, SendIcon, SpinnerIcon } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
+import { SessionLoading } from './SessionLoading.tsx';
 
 function SecondaryPane({
   slotIndex,
@@ -147,6 +148,8 @@ function SecondaryPane({
           <div className="flex h-full min-h-24 items-center justify-center text-body-sm text-ink-3">
             {t('split.emptySlot')}
           </div>
+        ) : items.length === 0 && snapshot?.session.sync === 'opening' ? (
+          <SessionLoading compact title={tab.title} />
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 py-8 text-center text-body-sm text-ink-3">
             <span>{t('split.noMessagesYet')}</span>

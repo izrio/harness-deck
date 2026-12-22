@@ -22,7 +22,7 @@ import { useT, type MessageKey } from '../../../i18n.ts';
 
 const MODEL_UNSET_VALUE = '__unset__';
 
-export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, workbenchAgents, editor, setEditor, detailsOpen, setDetailsOpen, batchOpen, setBatchOpen, batchText, setBatchText, formError, pendingFetchId, fetchError, boundOwnerByBackend, boundOwnerByWbAgent, closeEditor, selectPreset, updateModelRow, addModelRow, removeModelRow, applyBatchPaste, triggerFetchModels, toggleBackendBind, toggleWbAgentBind, saveProvider, validModelOptions, hasAnyUrl }: { locale: 'zh' | 'en'; protocolGatewayEnabled: boolean; backends: readonly BackendView[]; workbenchAgents: readonly AgentProfile[]; editor: ProviderEditorState; setEditor: Dispatch<SetStateAction<ProviderEditorState | undefined>>; detailsOpen: boolean; setDetailsOpen: Dispatch<SetStateAction<boolean>>; batchOpen: boolean; setBatchOpen: Dispatch<SetStateAction<boolean>>; batchText: string; setBatchText: (text: string) => void; formError: string | undefined; pendingFetchId: number | undefined; fetchError: string | undefined; boundOwnerByBackend: ReadonlyMap<string, ProviderView>; boundOwnerByWbAgent: ReadonlyMap<string, ProviderView>; closeEditor: () => void; selectPreset: (preset: ProviderPreset) => void; updateModelRow: (rowKey: number, patch: Partial<EditableModelRow>) => void; addModelRow: () => void; removeModelRow: (rowKey: number) => void; applyBatchPaste: () => void; triggerFetchModels: () => void; toggleBackendBind: (backendId: string, checked: boolean) => void; toggleWbAgentBind: (agentId: string, checked: boolean) => void; saveProvider: () => void; validModelOptions: readonly { readonly id: string; readonly label: string }[]; hasAnyUrl: boolean }) {
+export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, workbenchAgents, allProviders, editor, setEditor, detailsOpen, setDetailsOpen, batchOpen, setBatchOpen, batchText, setBatchText, formError, pendingFetchId, fetchError, boundOwnerByBackend, boundOwnerByWbAgent, closeEditor, selectPreset, updateModelRow, addModelRow, removeModelRow, applyBatchPaste, triggerFetchModels, toggleBackendBind, toggleWbAgentBind, saveProvider, validModelOptions, hasAnyUrl }: { locale: 'zh' | 'en'; protocolGatewayEnabled: boolean; backends: readonly BackendView[]; workbenchAgents: readonly AgentProfile[]; allProviders: readonly ProviderView[]; editor: ProviderEditorState; setEditor: Dispatch<SetStateAction<ProviderEditorState | undefined>>; detailsOpen: boolean; setDetailsOpen: Dispatch<SetStateAction<boolean>>; batchOpen: boolean; setBatchOpen: Dispatch<SetStateAction<boolean>>; batchText: string; setBatchText: (text: string) => void; formError: string | undefined; pendingFetchId: number | undefined; fetchError: string | undefined; boundOwnerByBackend: ReadonlyMap<string, ProviderView>; boundOwnerByWbAgent: ReadonlyMap<string, ProviderView>; closeEditor: () => void; selectPreset: (preset: ProviderPreset) => void; updateModelRow: (rowKey: number, patch: Partial<EditableModelRow>) => void; addModelRow: () => void; removeModelRow: (rowKey: number) => void; applyBatchPaste: () => void; triggerFetchModels: () => void; toggleBackendBind: (backendId: string, checked: boolean) => void; toggleWbAgentBind: (agentId: string, checked: boolean) => void; saveProvider: () => void; validModelOptions: readonly { readonly id: string; readonly label: string }[]; hasAnyUrl: boolean }) {
   const t = useT();
   const titleText = editor.editingId
     ? t('settings.providers.editTitle', editor.name || editor.editingId)
@@ -32,7 +32,20 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
     anthropicUrl: editor.anthropicUrl,
     openaiChatUrl: editor.openaiChatUrl,
     openaiResponsesUrl: editor.openaiResponsesUrl,
+    geminiUrl: editor.geminiUrl,
     convertOpenaiToAnthropic: editor.convertOpenaiToAnthropic,
+  };
+  const fallbackCandidates = allProviders.filter((p) => p.id !== editor.editingId);
+  const toggleFallbackProvider = (providerId: string, checked: boolean) => {
+    setEditor((curr) => {
+      if (!curr) return curr;
+      const next = checked
+        ? curr.fallbackProviderIds.includes(providerId)
+          ? curr.fallbackProviderIds
+          : [...curr.fallbackProviderIds, providerId]
+        : curr.fallbackProviderIds.filter((id) => id !== providerId);
+      return { ...curr, fallbackProviderIds: next };
+    });
   };
   const gatewayOpts = {
     protocolGatewayEnabled: protocolGatewayEnabled || editor.convertOpenaiToAnthropic,
@@ -195,7 +208,7 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
           {detailsOpen ? (
             <div className="flex flex-col gap-4" data-testid="provider-config-section">
               {/* 协议地址 */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="flex flex-col gap-1.5">
                   <span className="text-caption font-medium text-ink-2">{t('settings.providers.urlAnthropic')}</span>
                   <Input
@@ -231,9 +244,20 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                     onChange={(e) => setEditor({ ...editor, openaiResponsesUrl: e.target.value })}
                   />
                 </label>
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-caption font-medium text-ink-2">{t('settings.providers.geminiUrl')}</span>
+                  <Input
+                    size="sm"
+                    data-testid="provider-form-gemini-url"
+                    className="font-mono text-body-sm"
+                    placeholder={t('settings.providers.geminiUrlPlaceholder')}
+                    value={editor.geminiUrl}
+                    onChange={(e) => setEditor({ ...editor, geminiUrl: e.target.value })}
+                  />
+                </label>
               </div>
 
-              {editor.openaiChatUrl.trim() || editor.openaiResponsesUrl.trim() ? (
+              {editor.openaiChatUrl.trim() || editor.openaiResponsesUrl.trim() || editor.geminiUrl.trim() ? (
                 <div className="rounded-xl bg-canvas/70 px-3 py-2.5 dark:bg-page/45">
                   <label className="inline-flex cursor-pointer items-center gap-2 text-body-sm font-medium text-ink">
                     <Checkbox
@@ -245,6 +269,88 @@ export function ProviderEditorForm({ locale, protocolGatewayEnabled, backends, w
                   </label>
                 </div>
               ) : null}
+
+              {/* 故障转移与熔断策略 */}
+              <div
+                data-testid="provider-failover-policy"
+                className="flex flex-col gap-3 rounded-xl bg-canvas/70 p-3.5 dark:bg-page/45"
+              >
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-body-sm font-semibold text-ink">{t('settings.providers.failoverTitle')}</span>
+                  <span className="text-caption leading-4 text-ink-3">{t('settings.providers.failoverHint')}</span>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-caption font-medium text-ink-2">
+                    {t('settings.providers.fallbackProviders')}
+                  </span>
+                  {fallbackCandidates.length === 0 ? (
+                    <span className="text-caption text-ink-3" data-testid="provider-fallback-empty">
+                      {t('settings.providers.fallbackEmpty')}
+                    </span>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid="provider-fallback-list">
+                      {fallbackCandidates.map((candidate) => {
+                        const orderIdx = editor.fallbackProviderIds.indexOf(candidate.id);
+                        const checked = orderIdx >= 0;
+                        return (
+                          <label
+                            key={candidate.id}
+                            className="inline-flex cursor-pointer items-center gap-1.5 text-body-sm text-ink"
+                          >
+                            <Checkbox
+                              data-testid={`provider-fallback-${candidate.id}`}
+                              checked={checked}
+                              onCheckedChange={(val) => toggleFallbackProvider(candidate.id, val === true)}
+                            />
+                            <span>{candidate.name}</span>
+                            {checked ? (
+                              <span className="rounded bg-accent-tint px-1.5 py-0.5 font-mono text-micro leading-none font-medium text-accent-ink tabular-nums">
+                                #{orderIdx + 1}
+                              </span>
+                            ) : null}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-caption font-medium text-ink-2">
+                      {t('settings.providers.cooldownSeconds')}
+                    </span>
+                    <Input
+                      size="sm"
+                      type="number"
+                      min={5}
+                      max={3600}
+                      placeholder="60"
+                      data-testid="provider-form-cooldown-sec"
+                      className="font-mono text-body-sm tabular-nums"
+                      value={editor.cooldownSeconds}
+                      onChange={(e) => setEditor({ ...editor, cooldownSeconds: e.target.value })}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-caption font-medium text-ink-2">
+                      {t('settings.providers.answerTimeoutMs')}
+                    </span>
+                    <Input
+                      size="sm"
+                      type="number"
+                      min={1000}
+                      max={300000}
+                      placeholder="30000"
+                      data-testid="provider-form-answer-timeout"
+                      className="font-mono text-body-sm tabular-nums"
+                      value={editor.answerTimeoutMs}
+                      onChange={(e) => setEditor({ ...editor, answerTimeoutMs: e.target.value })}
+                    />
+                  </label>
+                </div>
+              </div>
 
               <ProviderModelTable editor={editor} batchOpen={batchOpen} setBatchOpen={setBatchOpen} batchText={batchText} setBatchText={setBatchText} pendingFetchId={pendingFetchId} fetchError={fetchError} updateModelRow={updateModelRow} addModelRow={addModelRow} removeModelRow={removeModelRow} applyBatchPaste={applyBatchPaste} triggerFetchModels={triggerFetchModels} hasAnyUrl={hasAnyUrl} />
 

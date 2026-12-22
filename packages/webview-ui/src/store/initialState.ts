@@ -145,6 +145,9 @@ export const initialState: ViewState = {
   workbench: emptyWorkbench,
   subSessions: { items: [] },
   activeModule: 'sessions',
+  workbenchTabs: [],
+  activeWorkbenchTabId: undefined,
+  tabOrder: [],
   moduleExplicit: false,
   pendingCreateSchedule: false,
   overviewUi: {

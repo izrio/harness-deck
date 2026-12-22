@@ -42,6 +42,9 @@ describe('思考轨迹卡片', () => {
     fireEvent.click(screen.getByTestId('thinking-toggle'));
     expect(container.querySelectorAll('.activity')).toHaveLength(2);
     expect(container.querySelector('.thinking__body')?.textContent).toContain('思考过程');
+    const nodes = screen.getAllByTestId('timeline-node');
+    expect(nodes.map((n) => n.getAttribute('data-node-kind'))).toEqual(['reasoning', 'edit', 'command']);
+    expect(nodes.every((n) => n.getAttribute('data-node-status') === 'ok')).toBe(true);
   });
 
   it('运行中自动展开且不重复渲染 loading 动效，结束后自动收起', () => {
@@ -52,6 +55,10 @@ describe('思考轨迹卡片', () => {
     expect(container.querySelectorAll('.activity')).toHaveLength(2);
     expect(trace.getAttribute('data-active')).toBe('true');
     expect(trace.textContent).toContain('执行中 · 2 项操作');
+    const runningNode = screen
+      .getAllByTestId('timeline-node')
+      .find((n) => n.getAttribute('data-node-status') === 'running');
+    expect(runningNode?.querySelector('.timeline-dot__halo')).not.toBeNull();
     // 轨迹头和运行中的活动行都不再叠加额外 spinner / loader，由底部 RunStatus 统一承载唯一 loading
     expect(trace.querySelector('.thinking__loader')).toBeNull();
     expect(trace.querySelector('.spin')).toBeNull();

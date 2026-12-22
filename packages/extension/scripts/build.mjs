@@ -38,8 +38,8 @@ const extensionOptions = {
   ...common,
   entryPoints: ['src/extension.ts'],
   outfile: 'dist/extension.cjs',
-  // vscode 由 VS Code 宿主提供；bufferutil / utf-8-validate 是 ws 的可选原生加速依赖
-  external: ['vscode', 'bufferutil', 'utf-8-validate'],
+  // vscode 由 VS Code 宿主提供；node:sqlite 为 Node 22+ 原生模块；bufferutil / utf-8-validate 是 ws 的可选原生加速依赖
+  external: ['vscode', 'node:sqlite', 'bufferutil', 'utf-8-validate'],
 };
 
 const sidecarOptions = {
@@ -47,13 +47,34 @@ const sidecarOptions = {
   entryPoints: ['src/sidecar/entry.ts'],
   outfile: 'dist/sidecar.cjs',
   // 注意：sidecar 不包含 'vscode' external，若不慎引入 vscode 模块将在编译期立即报错拦截
-  external: ['bufferutil', 'utf-8-validate'],
+  external: ['node:sqlite', 'bufferutil', 'utf-8-validate'],
+};
+
+const circleHubOptions = {
+  ...common,
+  target: 'node22',
+  entryPoints: ['src/circle/hub/cli.ts'],
+  outfile: 'dist/halo-circle-hub.cjs',
+  external: ['node:sqlite', 'bufferutil', 'utf-8-validate'],
+};
+
+const circleBotRunnerOptions = {
+  ...common,
+  target: 'node22',
+  entryPoints: ['src/circle/hub/botRunnerCli.ts'],
+  outfile: 'dist/halo-circle-bot-runner.cjs',
+  external: ['node:sqlite', 'bufferutil', 'utf-8-validate'],
 };
 
 if (watch) {
   const [extCtx, sidecarCtx] = await Promise.all([context(extensionOptions), context(sidecarOptions)]);
   await Promise.all([extCtx.watch(), sidecarCtx.watch()]);
 } else {
-  await Promise.all([build(extensionOptions), build(sidecarOptions)]);
+  await Promise.all([
+    build(extensionOptions),
+    build(sidecarOptions),
+    build(circleHubOptions),
+    build(circleBotRunnerOptions),
+  ]);
   stageDaemonBinary();
 }

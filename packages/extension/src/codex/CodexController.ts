@@ -1241,7 +1241,9 @@ export class CodexController implements ChatBackendController {
       hasOlder: false,
       loadingOlder: false,
       sync: !threadId ? 'idle' : this.loading.has(threadId) || !this.link ? 'opening' : 'live',
-      ...(usage ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } } : {}),
+      ...(usage && usage.used > 0 && usage.size > 0
+        ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } }
+        : {}),
       ...(contextDetail ? { contextDetail } : {}),
       ...(mode === 'read-only' ? { planMode: true } : {}),
       ...(projection?.todos?.length ? { todos: projection.todos } : {}),

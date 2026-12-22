@@ -49,24 +49,28 @@ describe('上下文圆环用量明细', () => {
     expect(body.textContent).toContain('36.4k / 128.0k tokens');
   });
 
-  it('点击圆环弹出明细：输入 / 缓存读写 / 输出、请求数与费用', () => {
+  it('点击圆环弹出明细：本轮/累计分段切换、输入/缓存读写/输出、请求数与精密指标条', () => {
     render(createElement(ContextRing, { usage: 0.28, tokens: { used: 36_400, window: 128_000 }, detail }));
     fireEvent.click(screen.getByTestId('context-ring'));
 
     const body = screen.getByTestId('context-detail');
+    expect(screen.getByTestId('context-scope-tabs')).toBeTruthy();
     expect(body.textContent).toContain('最近一次请求');
-    expect(body.textContent).toContain('本会话累计');
-    expect(body.textContent).toContain('14 次请求');
     expect(body.textContent).toContain('输入');
     expect(body.textContent).toContain('缓存读取');
     expect(body.textContent).toContain('缓存写入');
     expect(body.textContent).toContain('输出');
     expect(body.textContent).toContain('36.4k / 128.0k tokens');
-    expect(screen.getByTestId('context-detail-cache-rate').textContent).toBe('(82.1%)');
-    expect(screen.getByTestId('context-detail-session-cache-rate').textContent).toBe('84.0%');
+    expect(screen.getByTestId('context-detail-cache-rate').textContent).toBe('82.1%');
     expect(screen.getByTestId('context-detail-ttft').textContent).toBe('1.2s');
     expect(screen.getByTestId('context-detail-speed').textContent).toBe('68.4 tok/s');
     expect(screen.getByTestId('context-detail-cost').textContent).toBe('$1.28');
+
+    // 切换到「累计」视图查看本会话累计用量与缓存比例
+    fireEvent.click(screen.getByTestId('context-scope-session'));
+    expect(body.textContent).toContain('本会话累计');
+    expect(body.textContent).toContain('14 次请求');
+    expect(screen.getByTestId('context-detail-session-cache-rate').textContent).toBe('84.0%');
   });
 
   it('首字耗时小于 1 秒显示毫秒，仅上报单指标时正常渲染', () => {
@@ -79,7 +83,7 @@ describe('上下文圆环用量明细', () => {
     render(createElement(ContextRing, { usage: 0.1, detail: fastDetail }));
     fireEvent.click(screen.getByTestId('context-ring'));
 
-    expect(screen.getByTestId('context-detail-cache-rate').textContent).toBe('(99.0%)');
+    expect(screen.getByTestId('context-detail-cache-rate').textContent).toBe('99.0%');
     expect(screen.getByTestId('context-detail-ttft').textContent).toBe('480ms');
     expect(screen.queryByTestId('context-detail-speed')).toBeNull();
   });
@@ -111,5 +115,16 @@ describe('上下文圆环用量明细', () => {
       await vi.advanceTimersByTimeAsync(300);
     });
     expect(screen.getByTestId('context-detail')).toBeTruthy();
+  });
+
+  it('没有上下文用量（used=0 或无 tokens 且 usage=0）时不渲染图标，但有极少 token 时仍展示', () => {
+    const { rerender } = render(createElement(ContextRing, { usage: 0, tokens: { used: 0, window: 1_000_000 } }));
+    expect(screen.queryByTestId('context-ring')).toBeNull();
+
+    rerender(createElement(ContextRing, { usage: 0 }));
+    expect(screen.queryByTestId('context-ring')).toBeNull();
+
+    rerender(createElement(ContextRing, { usage: 0.0005, tokens: { used: 500, window: 1_000_000 } }));
+    expect(screen.getByTestId('context-ring')).toBeTruthy();
   });
 });

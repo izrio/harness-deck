@@ -69,12 +69,16 @@ export interface StreamJsonDiskSession {
 export interface StreamJsonProjection extends DiffableProjection {
   title?: string;
   mode?: string;
+  readonly model?: string;
   readonly running: boolean;
   readonly runningSince?: number;
   readonly usage?: { readonly used: number; readonly size: number };
+  readonly contextWindowSize?: number;
+  readonly hasAuthoritativeContextWindow?: boolean;
   readonly todos?: SessionHeader['todos'];
   readonly goal?: SessionHeader['goal'];
   readonly slashCommands?: readonly string[];
+  setContextWindow?(windowTokens: number | undefined, authoritative?: boolean): void;
   applyEvent(event: Record<string, unknown>): void;
   applyHistoryRecords(records: readonly Record<string, unknown>[]): void;
   addUserMessage(text: string, images?: readonly ImageView[]): void;
@@ -116,6 +120,8 @@ export interface StreamJsonControllerBaseOptions extends ControllerHostOptions {
   readonly savePreferredPermission?: (mode: string) => void;
   readonly loadSessionPermissions?: () => Readonly<Record<string, string>> | undefined;
   readonly saveSessionPermissions?: (modes: Readonly<Record<string, string>>) => void;
+  readonly loadModelContextWindows?: () => Readonly<Record<string, number>> | undefined;
+  readonly saveModelContextWindows?: (windows: Readonly<Record<string, number>>) => void;
   readonly loadOpenTabs?: () => readonly string[] | undefined;
   readonly saveOpenTabs?: (sessionIds: readonly string[]) => void;
   readonly signInHint?: string;

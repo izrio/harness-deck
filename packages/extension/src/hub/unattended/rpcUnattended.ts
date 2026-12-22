@@ -115,7 +115,8 @@ export async function runAcpUnattended(
       INITIALIZE_TIMEOUT_MS,
     );
 
-    const mcpServers = toAcpMcpServers(prepared?.mcpServers ?? [], init?.agentCapabilities?.mcpCapabilities);
+    const mergedMcp = [...(prepared?.mcpServers ?? []), ...(req.extraMcpServers ?? [])];
+    const mcpServers = toAcpMcpServers(mergedMcp, init?.agentCapabilities?.mcpCapabilities);
     const extraSessionParams: Record<string, unknown> = {};
     if (prepared?.skillBundleDir) {
       if (init?.agentCapabilities?.sessionCapabilities?.additionalDirectories) {
@@ -147,6 +148,20 @@ export async function runAcpUnattended(
         await setPromise.catch((err: unknown) =>
           host.log(`设置 ACP 模式 ${desiredMode} 跳过：${describeUnattendedError(err)}`),
         );
+      }
+    }
+
+    // 若请求指定了模型且底层暴露了 model 配置项，尝试切换
+    if (req.model?.trim()) {
+      const modelOpt = projection.configOptions.find((o) => o.category === 'model' || o.id === 'model');
+      if (modelOpt && modelOpt.currentValue !== req.model.trim()) {
+        await conn
+          .request('session/set_config_option', {
+            sessionId,
+            configId: modelOpt.id,
+            value: req.model.trim(),
+          })
+          .catch(() => undefined);
       }
     }
 
@@ -277,7 +292,8 @@ export async function runZcodeUnattended(
 
   try {
     await conn.start();
-    const expectedMcp = prepared?.mcpServers.length ? toZcodeMcpServers(prepared.mcpServers) : [];
+    const mergedZcodeMcp = [...(prepared?.mcpServers ?? []), ...(req.extraMcpServers ?? [])];
+    const expectedMcp = mergedZcodeMcp.length ? toZcodeMcpServers(mergedZcodeMcp) : [];
     let sessionMcpServers = expectedMcp;
     if (prepared?.zcodeSettingsPath && expectedMcp.length > 0) {
       const listed = await conn
@@ -312,6 +328,9 @@ export async function runZcodeUnattended(
           ? 'plan'
           : 'auto';
     await conn.request('session/setMode', { sessionId, mode: desiredMode }).catch(() => undefined);
+    if (req.model?.trim()) {
+      await conn.request('session/setModel', { sessionId, model: req.model.trim() }).catch(() => undefined);
+    }
 
     projection.startTurn(Date.now());
     await conn.request('session/send', { sessionId, content: req.prompt });
@@ -376,6 +395,10 @@ export async function runCodexUnattended(
         : 'full-auto';
   const permCfg = codexPermissionConfig(permMode);
 
+  const codexModelArgs: string[] = [];
+  if (req.model?.trim()) codexModelArgs.push('-c', `model="${req.model.trim()}"`);
+  if (req.reasoningEffort) codexModelArgs.push('-c', `model_reasoning_effort="${req.reasoningEffort}"`);
+
   const conn = new CodexConnection({
     command: located.command,
     args: [
@@ -384,6 +407,7 @@ export async function runCodexUnattended(
       'stdio://',
       ...(prepared?.extraArgs ?? []),
       ...(launchCtx?.extraArgs ?? []),
+      ...codexModelArgs,
     ],
     cwd: req.projectPath,
     env: launchCtx?.env ?? codexCfg.env,
@@ -451,6 +475,7 @@ export async function runCodexUnattended(
       'thread/start',
       {
         cwd: req.projectPath,
+        ...(req.model?.trim() ? { model: req.model.trim() } : {}),
         approvalPolicy: permCfg.approvalPolicy,
         sandbox: permCfg.sandbox,
         experimentalRawEvents: false,
@@ -533,9 +558,13 @@ export async function runPiUnattended(
   const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
   const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
+  const piModelArgs: string[] = [];
+  if (req.model?.trim()) piModelArgs.push('--model', req.model.trim());
+  if (req.reasoningEffort) piModelArgs.push('--thinking', req.reasoningEffort);
+
   const conn = new PiConnection({
     command: located.command,
-    extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? [])],
+    extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? []), ...piModelArgs],
     cwd: req.projectPath,
     env: launchCtx?.env ?? cfg.env,
     log: host.log,

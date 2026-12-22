@@ -276,7 +276,12 @@ export class CodexSessionProjection {
     if (outcome === 'failed' && errorText) {
       this.items.push({ kind: 'notice', id, level: 'error', text: t('notice.error', errorText) });
     } else if (outcome === 'cancelled') {
-      this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      const lastItem = this.items.at(-1);
+      const alreadyStopped =
+        lastItem?.kind === 'notice' && lastItem.level === 'info' && lastItem.text === t('notice.stopped');
+      if (!alreadyStopped) {
+        this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      }
     }
     if (startedAt !== undefined && now - startedAt >= 1_000) {
       this.items.push({
@@ -313,6 +318,7 @@ export class CodexSessionProjection {
         return {};
       }
       case 'turn/completed': {
+        if (this.runningSince === undefined) return {};
         const turn = params.turn as Record<string, unknown> | undefined;
         const status = typeof turn?.status === 'string' ? turn.status : 'completed';
         if (status === 'interrupted') {
@@ -482,7 +488,7 @@ export class CodexSessionProjection {
                 ? total.totalTokens
                 : undefined;
         if (used !== undefined && windowSize !== undefined && windowSize > 0) {
-          this.usage = { used, size: windowSize };
+          this.usage = used > 0 ? { used, size: windowSize } : undefined;
           updated = true;
         }
         if (updated) this.changed();

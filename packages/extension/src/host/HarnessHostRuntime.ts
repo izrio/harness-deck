@@ -16,6 +16,7 @@ import {
   type BackendChannelBinding,
   type BackendsState,
   type ClientSurface,
+  type ContextDetail,
   type ExtensionsState,
   type HostSnapshot,
   type HostToWebview,
@@ -57,6 +58,7 @@ import {
 import type { BackendProfile, RunningBackend } from '../backend/types.ts';
 import { createZcodeBackend } from '../backend/zcode.ts';
 import { cleanupStaleLaunchFiles } from '../extensions/mcpService.ts';
+import { OfficialPluginRegistry } from '../extensions/pluginRegistry.ts';
 import { WorkbenchHub } from '../hub/WorkbenchHub.ts';
 import {
   AgentOrchestrationMcpServer,
@@ -71,10 +73,17 @@ import {
   normalizeProjectPath,
   parseProjectConfigs,
   parseRecentProjects,
+  projectBaseName,
   recordRecentProject,
   removeProjectWorktree,
   removeRecentProjectFromList,
 } from '../projects/ProjectService.ts';
+import { rewritePathPrefix } from '../projects/SessionRelocationService.ts';
+import {
+  accountApiKeySecretKey,
+  accountCookieSecretKey,
+  accountSlotSecretKey,
+} from '../accounts/AccountStore.ts';
 import { providerSecretKey } from '../providers/ProviderStore.ts';
 import { type QuotaServiceOptions } from '../quota/provider.ts';
 import { isWslEnvironment } from '../runtime/wsl.ts';
@@ -85,7 +94,12 @@ import { createAccountsProvidersModule } from './modules/accountsProvidersModule
 import { createBackendEnvModule } from './modules/backendEnvModule.ts';
 import { createBackendHostForProfile } from './modules/backendHostFactory.ts';
 import { createCloudProxyModule, type CloudProxyModule } from './modules/cloudProxyModule.ts';
+import { createCircleModule, type CircleModule } from './modules/circleModule.ts';
 import { createExtensionsModule, type ExtensionsModule } from './modules/extensionsModule.ts';
+import {
+  createGatewayGovernanceModule,
+  type GatewayGovernanceModule,
+} from './modules/gatewayGovernanceModule.ts';
 import { createHostCommandExecutor } from './modules/hostCommandsModule.ts';
 import { createPreferencesModule } from './modules/preferencesModule.ts';
 import { createProjectsTurnsMessageHandler } from './modules/projectsTurnsHandlers.ts';
@@ -106,6 +120,7 @@ import { isSchedulerLockHeld, schedulerLockPath } from '../sidecar/schedulerLock
 const FOLDER_KEY = 'harnessDeck.folder';
 const BACKEND_KEY = 'harnessDeck.backend';
 const RECENT_PROJECTS_KEY = 'harnessDeck.recentProjects';
+const SESSION_REGISTRY_KEY = 'harnessDeck.hub.sessionRegistry';
 const UNIFIED_TABS_KEY = 'harnessDeck.unifiedTabs';
 const WARM_CATALOG_CACHE_KEY = 'harnessDeck.warmCatalogCache';
 /** 改名前保存的键：读取时兼容，写入只写新键。 */
@@ -288,6 +303,9 @@ export function createHarnessHostRuntime(
   let remoteAccessRef: RemoteAccessModule | undefined;
   let cloudProxyRef: CloudProxyModule | undefined;
   let extensionsModuleRef: ExtensionsModule | undefined;
+  let gatewayGovernanceRef: GatewayGovernanceModule | undefined;
+  let circleModuleRef: CircleModule | undefined;
+  const pluginRegistry = new OfficialPluginRegistry(platform.globalState);
   let startIfNeededRef: () => void = () => undefined;
   let checkGitStateNowRef: () => void = () => undefined;
   let activeWorkspacePathRef: () => string | undefined = () => undefined;
@@ -1173,6 +1191,7 @@ export function createHarnessHostRuntime(
       terminal: terminalManager.getState(),
       browser: terminalBrowserModule.browserManager.getState(),
       subSessions: orchestratorRef?.getState() ?? { items: [] },
+      ...(circleModuleRef ? { circle: circleModuleRef.getState() } : {}),
     };
   };
 
@@ -1413,6 +1432,7 @@ export function createHarnessHostRuntime(
     scheduleHubPush: () => hub?.schedulePush(),
     syncManagedBackendsForChannelChange: (onlyBackendId) => syncManagedBackendsForChannelChange(onlyBackendId),
     dispatchWebviewMessage: (message, clientId) => handleWebviewMessageRef(message, clientId),
+    getGovernance: () => gatewayGovernanceRef,
     ...(runtimeOptions.runAntigravityUsageCli ? { runAntigravityUsageCli: runtimeOptions.runAntigravityUsageCli } : {}),
   });
   const {
@@ -1484,6 +1504,9 @@ export function createHarnessHostRuntime(
       token: agentsMcpServerRef?.token ?? '',
       ...(agentsMcpBridgePathRef ? { bridgeScriptPath: agentsMcpBridgePathRef } : {}),
     }),
+    isCircleEnabled: () => pluginRegistry.isEnabled('halo.circle'),
+    getCircleMcpInfo: () => circleModuleRef?.getMcpInfo() ?? { token: '' },
+    getPluginsState: () => pluginRegistry.getState(),
     notifyExtensionsChanged: (state) => {
       if (active?.backend.controller.extensionsChanged) {
         active.backend.controller.extensionsChanged();
@@ -1507,6 +1530,155 @@ export function createHarnessHostRuntime(
   const resolveMcpServersForLaunch = (): Promise<readonly McpServerConfig[]> =>
     extensionsModule.resolveMcpServersForLaunch();
   const initialSkillsLoaded = extensionsModule.initialSkillsLoaded;
+
+  const readRegistryProjectPaths = (): readonly string[] => {
+    const raw = platform.globalState.get<unknown>(SESSION_REGISTRY_KEY);
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object') continue;
+      const pp = (entry as { readonly projectPath?: unknown }).projectPath;
+      if (typeof pp === 'string' && pp.trim()) out.push(pp);
+    }
+    return out;
+  };
+
+  const relocateHaloProjectRefs = async (fromPath: string, toPath: string): Promise<void> => {
+    const currentRecent = readRecentProjects();
+    let recentChanged = false;
+    const rewrittenRecent = currentRecent.map((item) => {
+      const nextPath = rewritePathPrefix(item.path, fromPath, toPath);
+      if (!nextPath || nextPath === item.path) return item;
+      recentChanged = true;
+      return {
+        ...item,
+        path: nextPath,
+        name: projectBaseName(nextPath) || item.name,
+      };
+    });
+    if (recentChanged) {
+      await platform.globalState.update(RECENT_PROJECTS_KEY, parseRecentProjects(rewrittenRecent));
+    }
+
+    const currentConfigs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
+    let configsChanged = false;
+    const nextConfigs: Record<string, (typeof currentConfigs)[string]> = {};
+    for (const [key, cfg] of Object.entries(currentConfigs)) {
+      const nextKey = rewritePathPrefix(key, fromPath, toPath);
+      const targetKey = nextKey ?? key;
+      if (nextKey && nextKey !== key) configsChanged = true;
+      nextConfigs[targetKey] = cfg;
+    }
+    if (configsChanged) {
+      await writeSetting(undefined, 'projects', Object.keys(nextConfigs).length > 0 ? nextConfigs : undefined);
+    }
+
+    const rawRegistry = platform.globalState.get<unknown>(SESSION_REGISTRY_KEY);
+    if (Array.isArray(rawRegistry)) {
+      let registryChanged = false;
+      const nextRegistry = rawRegistry.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.projectPath !== 'string') return entry;
+        const nextPath = rewritePathPrefix(rec.projectPath, fromPath, toPath);
+        if (!nextPath || nextPath === rec.projectPath) return entry;
+        registryChanged = true;
+        return { ...rec, projectPath: nextPath };
+      });
+      if (registryChanged) {
+        await platform.globalState.update(SESSION_REGISTRY_KEY, nextRegistry);
+      }
+    }
+
+    for (const [ck, cwd] of sessionBoundWorkspace.entries()) {
+      const nextCwd = rewritePathPrefix(cwd, fromPath, toPath);
+      if (nextCwd && nextCwd !== cwd) {
+        sessionBoundWorkspace.set(ck, nextCwd);
+      }
+    }
+  };
+
+  const gatewayGovernanceModule = createGatewayGovernanceModule({
+    platform,
+    storageRoot,
+    post,
+    log,
+    resetProviderCooldown: (providerId) => providerProxy.resetCooldown(providerId),
+    resolveRemoteStorageAdapter: (storageId) => remoteStorageModule.resolveAdapter(storageId),
+    readProviders,
+    readAccounts,
+    readBackendChannels,
+    getAccountAutomation: accountsProviders.getAccountAutomation,
+    readMcpServers: () => extensionsModule.readMcpServers(),
+    readProtocolGatewayEnabled,
+    applySyncedPayload: async (merged) => {
+      if (merged.providers !== undefined) {
+        await writeSetting(undefined, 'providers', merged.providers.length > 0 ? merged.providers : undefined);
+      }
+      if (merged.providerSecrets) {
+        for (const [providerId, apiKey] of Object.entries(merged.providerSecrets)) {
+          const clean = apiKey.trim();
+          if (!clean) continue;
+          await platform.secrets.store(providerSecretKey(providerId), clean);
+          apiKeyCache.set(providerId, clean);
+          providerHasKey.add(providerId);
+        }
+      }
+      if (merged.accounts !== undefined) {
+        await writeSetting(undefined, 'accounts', merged.accounts.length > 0 ? merged.accounts : undefined);
+      }
+      if (merged.accountSecrets) {
+        for (const [accountId, secret] of Object.entries(merged.accountSecrets)) {
+          if (secret.apiKey?.trim()) {
+            await platform.secrets.store(accountApiKeySecretKey(accountId), secret.apiKey.trim());
+          }
+          if (secret.usageCookie?.trim()) {
+            await platform.secrets.store(accountCookieSecretKey(accountId), secret.usageCookie.trim());
+          }
+          if (secret.slotRaw?.trim()) {
+            await platform.secrets.store(accountSlotSecretKey(accountId), secret.slotRaw.trim());
+          }
+        }
+      }
+      if (merged.backendChannels !== undefined) {
+        await writeSetting(
+          undefined,
+          'backendChannels',
+          Object.keys(merged.backendChannels).length > 0 ? merged.backendChannels : undefined,
+        );
+      }
+      if (merged.accountAutomation !== undefined) {
+        await persistAccountAutomation(merged.accountAutomation);
+        syncAccountAutoRefreshTimer();
+      }
+      if (merged.mcpServers !== undefined) {
+        await writeSetting(undefined, 'mcpServers', merged.mcpServers.length > 0 ? merged.mcpServers : undefined);
+        pushExtensions();
+        reloadActiveIfExtensionsChangedRef();
+      }
+      if (merged.protocolGatewayEnabled !== undefined) {
+        await writeSetting(undefined, 'protocolGateway', merged.protocolGatewayEnabled ? true : undefined);
+        if (merged.protocolGatewayEnabled) {
+          await providerProxy.ensureStarted().catch((err: unknown) => log(`启动本地协议转换网关失败：${String(err)}`));
+        }
+      }
+      await accountsProviders.refreshProviderSecretFlags();
+      if (merged.accounts) {
+        const affectedBackends = new Set(merged.accounts.map((acc) => acc.backendId));
+        for (const bid of affectedBackends) bumpAccountRevision(bid);
+      }
+      syncManagedBackendsForChannelChange();
+    },
+    readRecentProjects,
+    readProjectConfigs: () => parseProjectConfigs(platform.settings.get<unknown>('projects', {})),
+    readRegistryProjectPaths,
+    relocateHaloProjectRefs,
+    pushProviders,
+    pushAccounts,
+    pushProjects,
+  });
+  gatewayGovernanceRef = gatewayGovernanceModule;
+  void gatewayGovernanceModule.hydrateOnBoot();
 
   const updateStatusBar = (): void => {
     const fallbackName = profiles().find((p) => p.id === targetBackendId)?.name ?? CLAUDE_PROFILE.name;
@@ -1574,6 +1746,7 @@ export function createHarnessHostRuntime(
         terminal: terminalManager.getState(),
         browser: terminalBrowserModule.browserManager.getState(),
         subSessions: orchestratorRef?.getState() ?? { items: [] },
+        ...(circleModuleRef ? { circle: circleModuleRef.getState() } : {}),
       },
       targetBackendId,
     );
@@ -1596,9 +1769,191 @@ export function createHarnessHostRuntime(
     await switchWorkspace(nextPath);
   };
 
+  interface TurnUsageBaseline {
+    readonly input: number;
+    readonly output: number;
+    readonly cacheRead: number;
+    readonly cacheWrite: number;
+    readonly reasoning: number;
+    readonly costUsd?: number;
+  }
+  const turnUsageSeenTotals = new Map<string, TurnUsageBaseline>();
+  const sessionWasRunningForUsage = new Set<string>();
+  const MAX_TRACKED_USAGE_SESSIONS = 200;
+
+  const setTurnUsageBaseline = (key: string, baseline: TurnUsageBaseline): void => {
+    if (turnUsageSeenTotals.has(key)) {
+      turnUsageSeenTotals.delete(key);
+    } else if (turnUsageSeenTotals.size >= MAX_TRACKED_USAGE_SESSIONS) {
+      const oldest = turnUsageSeenTotals.keys().next().value;
+      if (oldest !== undefined) turnUsageSeenTotals.delete(oldest);
+    }
+    turnUsageSeenTotals.set(key, baseline);
+  };
+
+  const recordDirectSessionUsageDelta = (
+    backendId: string,
+    sessionId: string,
+    detail: ContextDetail | undefined,
+    resolvedEntry: ManagedBackend | undefined,
+    durationMsOverride?: number,
+  ): void => {
+    if (!detail) return;
+    const key = checkpointKey(backendId, sessionId);
+    const channel = resolvedEntry?.pinnedChannel ?? resolveSessionEffectiveChannel(backendId, { sessionId });
+    const prev = turnUsageSeenTotals.get(key);
+    const sessionTotals = detail.session;
+    const nextBaseline: TurnUsageBaseline | undefined = sessionTotals
+      ? {
+          input: sessionTotals.input,
+          output: sessionTotals.output,
+          cacheRead: sessionTotals.cacheRead,
+          cacheWrite: sessionTotals.cacheWrite,
+          reasoning: sessionTotals.reasoning ?? 0,
+          ...(detail.cost?.currency === 'USD' ? { costUsd: detail.cost.amount } : {}),
+        }
+      : undefined;
+
+    if (nextBaseline) {
+      setTurnUsageBaseline(key, nextBaseline);
+    }
+
+    // 经本地 ProviderProxy 转发的会话已在网关层逐请求入账，跳过回合汇总以避免重复计费
+    if (channel.mode === 'provider') return;
+
+    let dInput = 0;
+    let dOutput = 0;
+    let dCacheRead = 0;
+    let dCacheWrite = 0;
+    let dReasoning = 0;
+    let dCostUsd: number | undefined;
+
+    if (sessionTotals) {
+      dInput = Math.max(0, sessionTotals.input - (prev?.input ?? 0));
+      dOutput = Math.max(0, sessionTotals.output - (prev?.output ?? 0));
+      dCacheRead = Math.max(0, sessionTotals.cacheRead - (prev?.cacheRead ?? 0));
+      dCacheWrite = Math.max(0, sessionTotals.cacheWrite - (prev?.cacheWrite ?? 0));
+      dReasoning = Math.max(0, (sessionTotals.reasoning ?? 0) - (prev?.reasoning ?? 0));
+      if (detail.cost?.currency === 'USD') {
+        const diff = detail.cost.amount - (prev?.costUsd ?? 0);
+        if (Number.isFinite(diff) && diff > 0) dCostUsd = diff;
+      }
+    } else if (detail.lastRequest) {
+      dInput = Math.max(0, detail.lastRequest.input);
+      dOutput = Math.max(0, detail.lastRequest.output);
+      dCacheRead = Math.max(0, detail.lastRequest.cacheRead);
+      dCacheWrite = Math.max(0, detail.lastRequest.cacheWrite);
+      dReasoning = Math.max(0, detail.lastRequest.reasoning ?? 0);
+    }
+
+    if (dInput + dOutput + dCacheRead + dCacheWrite + dReasoning <= 0) return;
+
+    const snap = resolvedEntry?.backend.controller.peekSnapshot?.();
+    const model = snap?.models.current?.model ?? resolvedEntry?.modelLabel ?? 'unknown';
+    const projectPath = sessionBoundWorkspace.get(key) ?? resolvedEntry?.workspacePath ?? workspacePath;
+    const durationMs = durationMsOverride ?? detail.performance?.durationMs;
+    const dedupeKey = `turn:${backendId}:${sessionId}:${detail.requests ?? ''}:${sessionTotals?.input ?? dInput}:${sessionTotals?.output ?? dOutput}:${sessionTotals?.cacheRead ?? dCacheRead}`;
+
+    gatewayGovernanceRef?.recordUsage({
+      source: 'turn',
+      dedupeKey,
+      backendId,
+      ...(projectPath ? { projectPath } : {}),
+      sessionId,
+      model,
+      inputTokens: dInput,
+      outputTokens: dOutput,
+      cacheReadTokens: dCacheRead,
+      cacheWriteTokens: dCacheWrite,
+      reasoningTokens: dReasoning,
+      ...(dCostUsd !== undefined ? { costUsd: dCostUsd } : {}),
+      ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
+    });
+  };
+
+  const observeTurnUsageForLedger = (
+    backendId: string,
+    message: HostToWebview,
+    resolvedEntry: ManagedBackend | undefined,
+  ): void => {
+    if (message.type === 'snapshot') {
+      const sid = message.payload.session.id;
+      if (!sid) return;
+      const key = checkpointKey(backendId, sid);
+      const totals = message.payload.session.contextDetail?.session;
+      if (totals) {
+        setTurnUsageBaseline(key, {
+          input: totals.input,
+          output: totals.output,
+          cacheRead: totals.cacheRead,
+          cacheWrite: totals.cacheWrite,
+          reasoning: totals.reasoning ?? 0,
+          ...(message.payload.session.contextDetail?.cost?.currency === 'USD'
+            ? { costUsd: message.payload.session.contextDetail.cost.amount }
+            : {}),
+        });
+      }
+      if (message.payload.session.running) sessionWasRunningForUsage.add(key);
+      else sessionWasRunningForUsage.delete(key);
+      return;
+    }
+
+    if (message.type === 'session') {
+      const sid = message.payload.id;
+      if (!sid) return;
+      const key = checkpointKey(backendId, sid);
+      if (message.payload.running) {
+        if (!sessionWasRunningForUsage.has(key) && !turnUsageSeenTotals.has(key)) {
+          const totals = message.payload.contextDetail?.session;
+          if (totals) {
+            setTurnUsageBaseline(key, {
+              input: totals.input,
+              output: totals.output,
+              cacheRead: totals.cacheRead,
+              cacheWrite: totals.cacheWrite,
+              reasoning: totals.reasoning ?? 0,
+              ...(message.payload.contextDetail?.cost?.currency === 'USD'
+                ? { costUsd: message.payload.contextDetail.cost.amount }
+                : {}),
+            });
+          }
+        }
+        sessionWasRunningForUsage.add(key);
+      } else if (sessionWasRunningForUsage.delete(key)) {
+        recordDirectSessionUsageDelta(backendId, sid, message.payload.contextDetail, resolvedEntry);
+      } else {
+        const totals = message.payload.contextDetail?.session;
+        if (totals) {
+          setTurnUsageBaseline(key, {
+            input: totals.input,
+            output: totals.output,
+            cacheRead: totals.cacheRead,
+            cacheWrite: totals.cacheWrite,
+            reasoning: totals.reasoning ?? 0,
+            ...(message.payload.contextDetail?.cost?.currency === 'USD'
+              ? { costUsd: message.payload.contextDetail.cost.amount }
+              : {}),
+          });
+        }
+      }
+      return;
+    }
+
+    if (message.type === 'items' && !message.payload.reset) {
+      const turnDoneItem = message.payload.upsert.find((item) => item.kind === 'turnDone');
+      if (!turnDoneItem || turnDoneItem.kind !== 'turnDone') return;
+      const sid = message.payload.sessionKey || resolvedEntry?.backend.controller.peekSnapshot?.().session.id;
+      if (!sid) return;
+      const snap = resolvedEntry?.backend.controller.peekSnapshot?.();
+      if (!snap || snap.session.id !== sid) return;
+      recordDirectSessionUsageDelta(backendId, sid, snap.session.contextDetail, resolvedEntry, turnDoneItem.durationMs);
+    }
+  };
+
   const postForBackend = (backendId: string, message: HostToWebview, sourceEntry?: ManagedBackend): void => {
     const resolvedEntry = sourceEntry ?? (active?.backend.profile.id === backendId ? active : managedBackends.get(backendId));
     const isSourceActive = sourceEntry !== undefined ? active === sourceEntry : active?.backend.profile.id === backendId;
+    observeTurnUsageForLedger(backendId, message, resolvedEntry);
     if (message.type === 'snapshot') {
       rememberWarmCatalog(backendId, { models: message.payload.models, permissions: message.payload.permissions });
       if (resolvedEntry && message.payload.connection === 'connected') {
@@ -3159,6 +3514,32 @@ export function createHarnessHostRuntime(
   const { remoteBridge } = remoteAccessModule;
   remoteAccessModule.restoreOnBoot();
 
+  const circleModule = createCircleModule({
+    platform,
+    storageRoot,
+    pluginRegistry,
+    post,
+    log,
+    getWorkspacePath: () => workspacePath,
+    getProfiles: profiles,
+    getActiveBackendId: () => active?.backend.profile.id ?? targetBackendId,
+    getInstalledSkills: () => extensionsModule.getInstalledSkills(),
+    getMcpServers: () => extensionsModule.readMcpServers(),
+    getUnattendedRunner: () => unattendedRunner,
+    onPluginStateChanged: () => {
+      pushExtensions();
+      reloadActiveIfExtensionsChangedRef();
+    },
+    onTakeoverToChat: (promptText) => {
+      post({ type: 'switchWorkbenchModule', payload: { module: 'sessions' } });
+      post({ type: 'restoreDraft', payload: { text: promptText } });
+      post({ type: 'focusComposer', payload: {} });
+    },
+    isDisposed: () => runtimeDisposed,
+  });
+  circleModuleRef = circleModule;
+  circleModule.restoreOnBoot();
+
   updateStatusBar();
 
   disposers.push(
@@ -3533,6 +3914,7 @@ export function createHarnessHostRuntime(
       return;
     }
     if (handleProvidersMessage(message)) return;
+    if (gatewayGovernanceModule.handleMessage(message)) return;
     if (message.type === 'fetchQuota') {
       handleFetchQuota(message);
       return;
@@ -3546,6 +3928,7 @@ export function createHarnessHostRuntime(
       return;
     }
     if (extensionsModule.handleMessage(message)) return;
+    if (circleModule.handleMessage(message)) return;
     if (handleProjectsTurnsMessage(message)) return;
     if (message.type === 'setAppearance') {
       void applyAppearancePatch(message.payload).catch((error: unknown) => {
@@ -3891,7 +4274,9 @@ export function createHarnessHostRuntime(
       runtimeDisposed = true;
       orchestrator.dispose();
       await agentsMcpServer.stop();
+      await circleModule.dispose();
       remoteStorageModule.dispose();
+      gatewayGovernanceModule.dispose();
       extensionsModule.dispose();
       cloudProxyModule.dispose();
       workspaceFilesModule.dispose();
@@ -3909,6 +4294,8 @@ export function createHarnessHostRuntime(
       splitTabKeys.clear();
       lastBackendRunning.clear();
       runningSessionKeys.clear();
+      turnUsageSeenTotals.clear();
+      sessionWasRunningForUsage.clear();
       notifiers.clear();
       active = undefined;
       await Promise.all([...stops, accountsProviders.dispose()]);

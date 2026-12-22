@@ -22,16 +22,18 @@ export function ContextChips({
   included,
   onToggle,
   pinned,
+  className,
 }: {
   active?: AttachmentView;
   included: boolean;
   onToggle: () => void;
   pinned: readonly (AttachmentView & { readonly id: string })[];
+  readonly className?: string;
 }) {
   const t = useT();
   if (!active && pinned.length === 0) return null;
   return (
-    <div className="context-chips flex flex-wrap gap-1.5 px-2 pt-1.5" data-testid="context-chips">
+    <div className={cn('context-chips flex flex-wrap gap-1.5 px-2 pt-1.5', className)} data-testid="context-chips">
       {pinned.map((a) => (
         <span
           key={a.id}

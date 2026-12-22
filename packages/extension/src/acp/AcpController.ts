@@ -991,7 +991,10 @@ export class AcpController implements ChatBackendController {
     if (slash?.name === 'plan' && this.modeOption()?.options?.some((o) => o.value === 'plan')) {
       const modeOptions = this.modeOption()?.options ?? [];
       const fallbackMode =
-        modeOptions.find((o) => o.value.toLowerCase() === 'auto' && !isUnrestrictedMode(o.value, o.name))?.value ??
+        (this.preferredMode && this.preferredMode !== 'plan' && modeOptions.some((o) => o.value === this.preferredMode)
+          ? this.preferredMode
+          : undefined) ??
+        modeOptions.find((o) => o.value.toLowerCase() === 'default')?.value ??
         modeOptions.find((o) => o.value !== 'plan')?.value ??
         'default';
       await this.setMode(slash.args.trim() === 'off' ? fallbackMode : 'plan');
@@ -1351,7 +1354,7 @@ export class AcpController implements ChatBackendController {
     }
   }
 
-  /** 新对话（草稿会话）优先套用用户显式挑选或上次持久化的权限模式，否则若代理提供安全的 `auto` 则默认切到 `auto`。 */
+  /** 新对话（草稿会话）仅在用户显式挑选或上次持久化了权限模式时才覆盖，否则沿用底层代理自身的默认模式。 */
   private async applyDefaultMode(sessionId: string, silent = false): Promise<void> {
     const projection = this.projections.get(sessionId);
     if (!projection || projection.snapshotItems().length > 0) return;
@@ -1360,11 +1363,8 @@ export class AcpController implements ChatBackendController {
     const explicitMode = this.pendingDraftMode;
     this.pendingDraftMode = undefined;
     const preferred = explicitMode ?? this.preferredMode;
-    const targetOpt = preferred
-      ? modeOpt.options.find((o) => o.value === preferred)
-      : modeOpt.options.find(
-          (o) => o.value.toLowerCase() === 'auto' && !isUnrestrictedMode(o.value, o.name),
-        );
+    if (!preferred) return;
+    const targetOpt = modeOpt.options.find((o) => o.value === preferred);
     if (!targetOpt) return;
     this.sessionModes.set(sessionId, targetOpt.value);
     if (modeOpt.currentValue === targetOpt.value) return;
@@ -1706,7 +1706,9 @@ export class AcpController implements ChatBackendController {
       hasOlder: false,
       loadingOlder: false,
       sync: !this.activeId ? 'idle' : this.loading.has(this.activeId) || !this.link ? 'opening' : 'live',
-      ...(usage ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } } : {}),
+      ...(usage && usage.used > 0 && usage.size > 0
+        ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } }
+        : {}),
       ...(() => {
         const contextDetail = projection?.usageTracker.detail();
         return contextDetail ? { contextDetail } : {};
@@ -1736,16 +1738,12 @@ export class AcpController implements ChatBackendController {
       .sort((a, b) => b.updatedAt - a.updatedAt);
     const interactions = [...this.permissions.values()].filter((p) => p.sessionId === sessionId).map((p) => this.interactionOf(p));
     const usingFallbackMode = !projection?.configOptions.length && !this.activeId;
-    const fallbackAutoMode = usingFallbackMode
-      ? mode?.options?.find((o) => o.value.toLowerCase() === 'auto' && !isUnrestrictedMode(o.value, o.name))?.value
-      : undefined;
+    const preferredDraftMode = this.pendingDraftMode ?? this.preferredMode;
     const pendingSessionMode = sessionId ? this.pendingModes.get(sessionId) : undefined;
     const displayedMode = usingFallbackMode
-      ? ((this.pendingDraftMode && mode?.options?.some((o) => o.value === this.pendingDraftMode)
-          ? this.pendingDraftMode
-          : undefined) ??
-        fallbackAutoMode ??
-        mode?.currentValue)
+      ? ((preferredDraftMode && mode?.options?.some((o) => o.value === preferredDraftMode)
+          ? preferredDraftMode
+          : undefined) ?? mode?.currentValue)
       : (pendingSessionMode ?? mode?.currentValue);
     const permissions: PermissionState = {
       options: (mode?.options ?? []).map((o) => o.value),

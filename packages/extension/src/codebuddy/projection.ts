@@ -14,12 +14,20 @@ import {
 } from '@harness-deck/shared';
 import { inputFilePath, type AcpDiff, type FileChange } from '../acp/projection.ts';
 import { t } from '../i18n.ts';
-import { splitContext } from '../vm/context.ts';
+import { cleanReplayUserText, splitContext } from '../vm/context.ts';
 import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
 import { displayPath } from '../vm/paths.ts';
 import { canonicalTool } from '../vm/toolNames.ts';
 import { activityLabel, parseArguments, summarizeExplore, toolVariant } from '../vm/toolRows.ts';
-import { addUsage, normalizeUsage, pickModelContextWindow, totalOf, TurnTimingTracker } from '../vm/usage.ts';
+import {
+  addUsage,
+  inferContextWindowFromObservedTokens,
+  inferModelContextWindow,
+  normalizeUsage,
+  pickModelContextWindow,
+  totalOf,
+  TurnTimingTracker,
+} from '../vm/usage.ts';
 
 const OUTPUT_LIMIT = 4_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -68,6 +76,7 @@ export class CodebuddySessionProjection {
   private streamedText = false;
   private streamedThinking = false;
   private contextWindow = DEFAULT_CONTEXT_WINDOW;
+  private contextWindowAuthoritative = false;
   private readonly messageUsage = new Map<string, Record<string, unknown>>();
   private currentMessageId?: string;
   private lastMessageId?: string;
@@ -93,6 +102,36 @@ export class CodebuddySessionProjection {
 
   get running(): boolean {
     return this.runningSince !== undefined;
+  }
+
+  get contextWindowSize(): number {
+    return this.contextWindow;
+  }
+
+  get hasAuthoritativeContextWindow(): boolean {
+    return this.contextWindowAuthoritative;
+  }
+
+  setContextWindow(windowTokens: number | undefined, authoritative = false): void {
+    if (!windowTokens || !Number.isFinite(windowTokens) || windowTokens <= 0) return;
+    if (this.contextWindowAuthoritative && !authoritative) return;
+    const next = Math.round(windowTokens);
+    this.contextWindow = next;
+    if (authoritative) this.contextWindowAuthoritative = true;
+    if (this.usage) {
+      this.usage = { used: this.usage.used, size: next };
+    }
+  }
+
+  private setModel(model: string): void {
+    if (this.model && this.model !== model) {
+      this.contextWindowAuthoritative = false;
+      this.contextWindow = DEFAULT_CONTEXT_WINDOW;
+    }
+    this.model = model;
+    if (!this.contextWindowAuthoritative) {
+      this.setContextWindow(inferModelContextWindow(model), false);
+    }
   }
 
   snapshotItems(): readonly Item[] {
@@ -149,6 +188,9 @@ export class CodebuddySessionProjection {
     this.runningSince = undefined;
     this.todos = undefined;
     this.goal = undefined;
+    this.usage = undefined;
+    this.contextWindow = DEFAULT_CONTEXT_WINDOW;
+    this.contextWindowAuthoritative = false;
     this.streamedText = false;
     this.streamedThinking = false;
     this.messageUsage.clear();
@@ -242,7 +284,12 @@ export class CodebuddySessionProjection {
     if (outcome === 'failed' && errorText) {
       this.items.push({ kind: 'notice', id, level: 'error', text: t('notice.error', errorText) });
     } else if (outcome === 'cancelled') {
-      this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      const lastItem = this.items.at(-1);
+      const alreadyStopped =
+        lastItem?.kind === 'notice' && lastItem.level === 'info' && lastItem.text === t('notice.stopped');
+      if (!alreadyStopped) {
+        this.items.push({ kind: 'notice', id, level: 'info', text: t('notice.stopped') });
+      }
     }
     if (startedAt !== undefined && now - startedAt >= 1_000) {
       this.items.push({
@@ -308,7 +355,7 @@ export class CodebuddySessionProjection {
       return;
     }
     if (role === 'assistant') {
-      if (typeof providerData?.model === 'string' && providerData.model) this.model = providerData.model;
+      if (typeof providerData?.model === 'string' && providerData.model) this.setModel(providerData.model);
       const msgObj = rec.message && typeof rec.message === 'object' ? (rec.message as Record<string, unknown>) : undefined;
       const usage = msgObj?.usage ?? providerData?.usage;
       const msgId = typeof providerData?.messageId === 'string' ? providerData.messageId : typeof rec.id === 'string' ? rec.id : undefined;
@@ -340,7 +387,7 @@ export class CodebuddySessionProjection {
       rec.providerData && typeof rec.providerData === 'object'
         ? (rec.providerData as Record<string, unknown>)
         : undefined;
-    if (typeof providerData?.model === 'string' && providerData.model) this.model = providerData.model;
+    if (typeof providerData?.model === 'string' && providerData.model) this.setModel(providerData.model);
     const msgObj = rec.message && typeof rec.message === 'object' ? (rec.message as Record<string, unknown>) : undefined;
     const usage = msgObj?.usage ?? providerData?.usage;
     const msgId = typeof providerData?.messageId === 'string' ? providerData.messageId : undefined;
@@ -417,7 +464,7 @@ export class CodebuddySessionProjection {
     switch (type) {
       case 'system': {
         if (raw.subtype === 'init') {
-          if (typeof raw.model === 'string' && raw.model) this.model = raw.model;
+          if (typeof raw.model === 'string' && raw.model) this.setModel(raw.model);
           if (!isReplay && typeof raw.permissionMode === 'string' && raw.permissionMode && !this.mode) {
             this.mode = raw.permissionMode;
           }
@@ -449,7 +496,7 @@ export class CodebuddySessionProjection {
               ? (meta['codebuddy.ai/turnUsage'] as Record<string, unknown>)
               : undefined;
           const win = typeof turnUsage?.contextWindow === 'number' && turnUsage.contextWindow > 0 ? turnUsage.contextWindow : undefined;
-          if (win) this.contextWindow = win;
+          if (win) this.setContextWindow(win, true);
           // 新协议把最近一次模型请求放在 stage（或 stages 末项）；total 是整轮累计，不能拿来算上下文占用。
           const stageRecords = this.turnUsageStages(turnUsage);
           const latestStage = stageRecords[stageRecords.length - 1];
@@ -553,12 +600,12 @@ export class CodebuddySessionProjection {
       case 'assistant': {
         if (parentToolId) return;
         const msg = raw.message && typeof raw.message === 'object' ? (raw.message as Record<string, unknown>) : raw;
+        if (typeof msg.model === 'string' && msg.model) this.setModel(msg.model);
         if (msg.usage) {
           const msgId = typeof msg.id === 'string' && msg.id ? msg.id : this.currentMessageId;
           const merged = this.recordMessageUsage(msgId, msg.usage);
           if (merged) this.applyUsageObject(merged);
         }
-        if (typeof msg.model === 'string' && msg.model) this.model = msg.model;
 
         const content = Array.isArray(msg.content) ? (msg.content as Record<string, unknown>[]) : [];
         // 中断后 CodeBuddy 可能滞后补发 "Interrupted by user" 文本帧，若当前轮已停止则忽略
@@ -648,7 +695,13 @@ export class CodebuddySessionProjection {
           }
         }
 
-        if (isReplay && raw.isMeta !== true && !parentToolId) {
+        if (
+          isReplay &&
+          raw.isMeta !== true &&
+          raw.isCompactSummary !== true &&
+          raw.isVisibleInTranscriptOnly !== true &&
+          !parentToolId
+        ) {
           const parsed = extractReplayUserInput(content);
           if (parsed.text || parsed.images.length > 0) {
             this.addUserMessage(parsed.text, parsed.images);
@@ -711,6 +764,7 @@ export class CodebuddySessionProjection {
             errors.join('\n') ||
             t('notice.errorUnknown');
           if (!isReplay) {
+            if (!this.running && /abort|cancel|interrupt/iu.test(errText)) return;
             this.endTurn(now, 'failed', errText);
           }
           return;
@@ -756,10 +810,7 @@ export class CodebuddySessionProjection {
   private applyModelUsageWindow(modelUsage: unknown): void {
     const win = pickModelContextWindow(modelUsage, this.model);
     if (win) {
-      this.contextWindow = win;
-      if (this.usage) {
-        this.usage = { used: this.usage.used, size: win };
-      }
+      this.setContextWindow(win, true);
     }
   }
 
@@ -775,6 +826,9 @@ export class CodebuddySessionProjection {
           ? u.totalTokens
           : 0;
     if (used > 0) {
+      if (!this.contextWindowAuthoritative && used > this.contextWindow) {
+        this.setContextWindow(inferContextWindowFromObservedTokens(used, this.contextWindow), false);
+      }
       this.usage = { used, size: this.contextWindow };
     }
   }
@@ -1051,11 +1105,7 @@ function extractReplayUserInput(content: unknown): { readonly text: string; read
       }
     }
   }
-  const cleaned = rawText
-    .replace(/<system-reminder[\s\S]*?<\/system-reminder>/gu, '')
-    .replace(/<available_skills>[\s\S]*?<\/available_skills>/gu, '')
-    .trim();
-  return { text: cleaned, images };
+  return { text: cleanReplayUserText(rawText), images };
 }
 
 function extractTodoArray(raw: unknown): Todo[] | undefined {

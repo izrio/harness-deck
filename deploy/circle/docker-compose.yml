@@ -1,0 +1,36 @@
+services:
+  # 不限内外网（支持公网云服务器与内网服务器）：后端只需部署纯粹的 Circle Hub 服务，零必填业务环境变量。
+  # 圈子名称、邀请码、GitLab 地址/Token/Webhook Secret 均在 Halo UI 新建圈子或圈子设置中动态配置，一服支持多圈子。
+  circle-hub:
+    build:
+      context: ../..
+      dockerfile: deploy/circle/Dockerfile.hub
+    container_name: halo-circle-hub
+    restart: unless-stopped
+    ports:
+      - "${CIRCLE_PORT:-8788}:8788"
+    environment:
+      CIRCLE_HOST: "0.0.0.0"
+      CIRCLE_PORT: "8788"
+      CIRCLE_DB_PATH: "/data/circle-hub.sqlite"
+      # 公网服务器部署时推荐按需开启以下两项可选安全保护（内网自用留空即可）：
+      CIRCLE_CREATE_SECRET: "${CIRCLE_CREATE_SECRET:-}"
+      CIRCLE_HIDE_DIRECTORY: "${CIRCLE_HIDE_DIRECTORY:-false}"
+    volumes:
+      - circle_hub_data:/data
+
+  # 可选：独立的 BYO-Docker 专用云端 Bot 容器（在 Halo 圈子中新建 BYO-Docker Bot 后填入生成的 Token 并启用）
+  # circle-bot-runner:
+  #   build:
+  #     context: ../..
+  #     dockerfile: deploy/circle/Dockerfile.bot-runner
+  #   container_name: halo-circle-bot-runner
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - circle-hub
+  #   environment:
+  #     CIRCLE_HUB_WS_URL: "ws://circle-hub:8788/ws"
+  #     CIRCLE_BOT_TOKEN: "${CIRCLE_BOT_TOKEN}"
+
+volumes:
+  circle_hub_data:

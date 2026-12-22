@@ -62,8 +62,8 @@ export function normalizeUsage(raw: unknown): TokenBreakdown | undefined {
   const detailWrite = pick(inDetails, 'cacheWriteTokens', 'cache_write_tokens', 'cache_creation_tokens', 'cacheCreationTokens');
   const noCache = pick(inDetails, 'noCacheTokens', 'no_cache_tokens');
   const reasoning =
-    pick(o, 'reasoning_tokens', 'reasoningTokens', 'reasoningOutputTokens', 'reasoning_output_tokens', 'thoughtTokens', 'thought_tokens') ??
-    pick(outDetails, 'reasoning_tokens', 'reasoningTokens');
+    pick(o, 'reasoning_tokens', 'reasoningTokens', 'reasoningOutputTokens', 'reasoning_output_tokens', 'thoughtTokens', 'thought_tokens', 'thinking_tokens', 'thinkingTokens') ??
+    pick(outDetails, 'reasoning_tokens', 'reasoningTokens', 'thinking_tokens', 'thinkingTokens');
 
   let input = rawInput ?? 0;
   let cacheRead = topRead ?? 0;
@@ -149,6 +149,41 @@ export function pickModelContextWindow(modelUsage: unknown, activeModel?: string
     if (c.weight > best.weight) best = c;
   }
   return best.win;
+}
+
+/**
+ * 在尚未收到 CLI 实时 `result.modelUsage` 权威窗口（如重启后回放 `.jsonl` 历史）时，
+ * 从模型名显式标记（`[1m]` / `[256k]`）或已知大窗口模型族推断上下文窗口大小。
+ */
+export function inferModelContextWindow(model: string | undefined): number | undefined {
+  const trimmed = model?.trim();
+  if (!trimmed) return undefined;
+  const bracketM = /\[(\d+(?:\.\d+)?)m\]/iu.exec(trimmed);
+  if (bracketM) {
+    const n = Number(bracketM[1]);
+    if (Number.isFinite(n) && n > 0) return Math.round(n * 1_000_000);
+  }
+  const bracketK = /\[(\d+(?:\.\d+)?)k\]/iu.exec(trimmed);
+  if (bracketK) {
+    const n = Number(bracketK[1]);
+    if (Number.isFinite(n) && n > 0) return Math.round(n * 1_000);
+  }
+  if (/(?:^|\/)gemini-/iu.test(trimmed)) return 1_000_000;
+  if (/(?:^|\/)gpt-4\.1(?:\b|[-_])/iu.test(trimmed)) return 1_000_000;
+  return undefined;
+}
+
+/**
+ * 单次请求实测 token 用量（或压缩前 preTokens）已超出当前未确认的默认窗口时，
+ * 向上推断合理的标准窗口档位（1M / 2M），避免重启回放历史时误报 100% 满载。
+ */
+export function inferContextWindowFromObservedTokens(
+  tokens: number,
+  currentWindow: number,
+): number | undefined {
+  if (!Number.isFinite(tokens) || tokens <= currentWindow) return undefined;
+  if (tokens <= 1_000_000) return 1_000_000;
+  return Math.ceil(tokens / 1_000_000) * 1_000_000;
 }
 
 const MAX_REASONABLE_TURN_MS = 24 * 60 * 60 * 1_000;

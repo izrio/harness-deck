@@ -307,8 +307,8 @@ function QuotaRing({
 
   if (label) {
     return (
-      <span className="relative inline-flex size-[22px] shrink-0 items-center justify-center">
-        <svg viewBox="0 0 22 22" className="size-[22px]" aria-hidden="true">
+      <span className="relative inline-flex size-[22px] shrink-0 items-center justify-center max-md:size-[19px]">
+        <svg viewBox="0 0 22 22" className="size-[22px] max-md:size-[19px]" aria-hidden="true">
           <circle
             cx={LABELED_RING_CENTER}
             cy={LABELED_RING_CENTER}
@@ -1008,10 +1008,10 @@ export function UsageBadge() {
           title={badgeAriaLabel}
           data-quota-mode={quotaMode}
           className={cn(
-            'usage-badge group gap-1.5 font-medium tabular-nums',
+            'usage-badge group gap-1.5 font-medium tabular-nums max-md:px-1',
             isCreditsMode
               ? cn(
-                  'rounded-full px-2 ring-1 ring-inset transition-colors',
+                  'rounded-full px-2 ring-1 ring-inset transition-colors max-md:px-1.5',
                   level === 'high'
                     ? 'bg-red-tint/45 text-red ring-red/30 hover:bg-red-tint/70'
                     : level === 'medium'
@@ -1047,10 +1047,10 @@ export function UsageBadge() {
             </>
           ) : hasBothRings ? (
             <span
-              className="inline-flex items-center gap-2.5 text-caption leading-4 tabular-nums"
+              className="inline-flex items-center gap-2.5 text-caption leading-4 tabular-nums max-md:gap-1.5"
               data-testid="usage-dual-ring"
             >
-              <span className="inline-flex items-center gap-1.5" data-testid="usage-badge-5h">
+              <span className="inline-flex items-center gap-1.5 max-md:gap-1" data-testid="usage-badge-5h">
                 <QuotaRing
                   percent={sessionRemaining}
                   severity={severityOf(sessionRemaining)}
@@ -1062,8 +1062,8 @@ export function UsageBadge() {
                   className={cn('font-medium', ringToneClass(sessionRemaining, 'text-ink-2 group-hover:text-ink'))}
                 />
               </span>
-              <span aria-hidden="true" className="h-3 w-px bg-line-strong/55" />
-              <span className="inline-flex items-center gap-1.5" data-testid="usage-badge-7d">
+              <span aria-hidden="true" className="h-3 w-px bg-line-strong/55 max-md:h-2.5" />
+              <span className="inline-flex items-center gap-1.5 max-md:gap-1" data-testid="usage-badge-7d">
                 <QuotaRing
                   percent={weeklyRemaining}
                   severity={severityOf(weeklyRemaining)}
@@ -1122,7 +1122,7 @@ export function UsageBadge() {
         align="end"
         sideOffset={6}
         aria-label={isCreditsMode ? t('usage.credits.title') : t('usage.title')}
-        className="w-72 overflow-hidden rounded-card p-0 shadow-raised"
+        className="w-72 max-w-[calc(100vw-24px)] overflow-hidden rounded-card p-0 shadow-raised"
         data-testid="usage-popover"
         data-quota-mode={quotaMode}
         onOpenAutoFocus={(event) => event.preventDefault()}

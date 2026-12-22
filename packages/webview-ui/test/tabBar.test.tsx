@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen } from '@testing-library/react';
+import { App } from '../src/App.tsx';
 import { TabBar } from '../src/components/TabBar.tsx';
-import { applyHostMessage, resetStoreForTests } from '../src/store.ts';
+import { applyHostMessage, getState, openWorkbenchTab, resetStoreForTests } from '../src/store.ts';
 import { makeSnapshot, mockVsCodeApi } from './setup.ts';
 
 const vscode = mockVsCodeApi();
@@ -227,5 +228,144 @@ describe('TabBar 跨智能体标签与图标渲染', () => {
     const badges = screen.getAllByTestId('tab-project-badge');
     expect(badges).toHaveLength(2);
     expect(badges.map((b) => b.textContent)).toEqual(['alpha', 'beta']);
+  });
+
+  it('点击左侧菜单在会话同栏中打开多实例模块页签，支持同模块多开、跨类型切换与关闭回退', () => {
+    render(<App />);
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          tabs: {
+            items: [{ key: 'utab-1', backendId: 'dsh', sessionId: 's1', title: '架构讨论', running: false }],
+            active: 'utab-1',
+          },
+          circle: {
+            pluginEnabled: true,
+            status: 'ready',
+            config: { hubUrl: '', authMode: 'token', circleName: 'Demo', handle: 'izrio', displayName: 'Izrio' },
+            channels: [],
+            members: [],
+            messages: [],
+            inbox: [],
+            bots: [],
+            assets: { skills: [], rules: [], mcps: [] },
+          } as never,
+        }),
+      });
+    });
+
+    const tabBar = screen.getByTestId('tabs');
+    expect(tabBar.querySelectorAll('[role="tab"]')).toHaveLength(1);
+
+    // 连续点击总览、市场、总览、协作圈：均在同一 TabBar 中以多实例页签打开
+    fireEvent.click(screen.getByTestId('workbench-tab-overview'));
+    fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    fireEvent.click(screen.getByTestId('workbench-tab-overview'));
+    fireEvent.click(screen.getByTestId('workbench-tab-circle'));
+
+    const allTabs = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(allTabs).toHaveLength(5);
+    expect(allTabs.map((el) => el.querySelector('.tab__title')?.textContent)).toEqual([
+      '架构讨论',
+      '总览 1',
+      '市场',
+      '总览 2',
+      '协作圈',
+    ]);
+    expect(allTabs[4]!.getAttribute('aria-selected')).toBe('true');
+    expect(allTabs[0]!.getAttribute('aria-selected')).toBe('false');
+
+    // 点击「总览 1」切到第一个总览实例，点击「总览 2」切到第二个总览实例
+    fireEvent.click(allTabs[1]!);
+    expect(document.getElementById('workbench-panel-overview')?.getAttribute('data-workbench-tab-id')).toBe('wbtab:overview:1');
+    fireEvent.click(allTabs[3]!);
+    expect(document.getElementById('workbench-panel-overview')?.getAttribute('data-workbench-tab-id')).toBe('wbtab:overview:2');
+
+    // 点击同栏中的会话页签立即切回会话视图（无需重复发送已激活的 activateTab）
+    fireEvent.click(allTabs[0]!);
+    expect(getState().activeModule).toBe('sessions');
+    expect(getState().activeWorkbenchTabId).toBeUndefined();
+    expect(allTabs[0]!.getAttribute('aria-selected')).toBe('true');
+
+    // 切回「总览 2」并关闭它，自动切到相邻页签，剩余单个总览去掉序号后缀
+    fireEvent.click(allTabs[3]!);
+    const closeOverview2 = allTabs[3]!.querySelector('.tab__close') as HTMLButtonElement;
+    fireEvent.click(closeOverview2);
+    const afterClose = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(afterClose.map((el) => el.querySelector('.tab__title')?.textContent)).toEqual([
+      '架构讨论',
+      '总览',
+      '市场',
+      '协作圈',
+    ]);
+    expect(getState().activeModule).toBe('circle');
+  });
+
+  it('统一标签栏支持跨会话与模块页签拖动重排及右键批量关闭', async () => {
+    render(<TabBar />);
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          tabs: {
+            items: [
+              { key: 'utab-1', backendId: 'dsh', sessionId: 's1', title: '会话一', running: false },
+              { key: 'utab-2', backendId: 'dsh', sessionId: 's2', title: '会话二', running: false },
+            ],
+            active: 'utab-1',
+          },
+        }),
+      });
+      openWorkbenchTab('overview');
+      openWorkbenchTab('schedules');
+    });
+
+    const tabBar = screen.getByTestId('tabs');
+    const initial = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(initial.map((el) => el.querySelector('.tab__title')?.textContent)).toEqual([
+      '会话一',
+      '会话二',
+      '总览',
+      '定时任务',
+    ]);
+
+    // 为每个标签提供真实宽度，将「定时任务」拖到最左侧（第 0 个标签中心线左侧）
+    initial.forEach((el, idx) => {
+      el.getBoundingClientRect = () =>
+        ({
+          left: idx * 100,
+          right: (idx + 1) * 100,
+          width: 100,
+          top: 0,
+          bottom: 28,
+          height: 28,
+          x: idx * 100,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    });
+    const dataTransfer = { effectAllowed: '', dropEffect: '', setData: () => undefined, getData: () => '' };
+    fireEvent.dragStart(initial[3]!, { dataTransfer });
+    const dragOverEvent = createEvent.dragOver(tabBar, { dataTransfer });
+    Object.defineProperty(dragOverEvent, 'clientX', { value: 10 });
+    fireEvent(tabBar, dragOverEvent);
+    fireEvent.drop(tabBar, { dataTransfer });
+
+    const reordered = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(reordered.map((el) => el.querySelector('.tab__title')?.textContent)).toEqual([
+      '定时任务',
+      '会话一',
+      '会话二',
+      '总览',
+    ]);
+
+    // 右键「定时任务」选择关闭其他标签：本地移除其余模块页签并向 Host 发送关闭会话页签
+    fireEvent.contextMenu(reordered[0]!);
+    const closeOthers = await screen.findByText('关闭其他标签');
+    fireEvent.click(closeOthers);
+    expect(getState().workbenchTabs.map((item) => item.module)).toEqual(['schedules']);
+    expect(vscode.posted).toContainEqual({ type: 'closeTab', payload: { key: 'utab-1' } });
+    expect(vscode.posted).toContainEqual({ type: 'closeTab', payload: { key: 'utab-2' } });
   });
 });

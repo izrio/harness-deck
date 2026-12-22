@@ -117,9 +117,9 @@ const OPEN_SESSION_TIMEOUT_MS = 25_000;
 const RESUME_RETRY_DELAY_MS = 400;
 
 const DEFAULT_MODES: readonly { readonly id: string; readonly zh: string; readonly en: string }[] = [
-  { id: 'auto', zh: '自动审批（Auto）', en: 'Auto' },
-  { id: 'plan', zh: '计划模式（Plan）', en: 'Plan' },
   { id: 'build', zh: '开发模式（Build）', en: 'Build' },
+  { id: 'plan', zh: '计划模式（Plan）', en: 'Plan' },
+  { id: 'auto', zh: '自动审批（Auto）', en: 'Auto' },
   { id: 'yolo', zh: '完全放行（YOLO）', en: 'Full Access (YOLO)' },
 ];
 
@@ -141,7 +141,7 @@ export class ZcodeController implements ChatBackendController {
   private hasRuntimeModelCatalog = false;
   private selectedModel: ZcodePreferredModel | undefined;
   private readonly sessionModels = new Map<string, ZcodePreferredModel>();
-  private draftMode = 'auto';
+  private draftMode: string | undefined = undefined;
   /** 回复进行中用户切换的权限模式，延后到下一轮发送前生效。 */
   private readonly pendingModes = new Map<string, string>();
   private agentCommands: CommandView[] = [];
@@ -928,7 +928,9 @@ export class ZcodeController implements ChatBackendController {
     }
     if (slash?.name === 'plan') {
       const currentMode = this.currentMode();
-      const nextMode = slash.args.trim() === 'off' ? 'auto' : currentMode === 'plan' && !slash.args.trim() ? 'auto' : 'plan';
+      const fallbackMode = this.draftMode && this.draftMode !== 'plan' ? this.draftMode : 'build';
+      const nextMode =
+        slash.args.trim() === 'off' ? fallbackMode : currentMode === 'plan' && !slash.args.trim() ? fallbackMode : 'plan';
       await this.setMode(nextMode);
       return slash.args.trim() && slash.args.trim() !== 'off' ? this.send(slash.args, options) : true;
     }
@@ -1251,7 +1253,8 @@ export class ZcodeController implements ChatBackendController {
   private currentMode(): string {
     return (
       (this.activeId ? (this.pendingModes.get(this.activeId) ?? this.projections.get(this.activeId)?.mode) : undefined) ??
-      this.draftMode
+      this.draftMode ??
+      'build'
     );
   }
 
@@ -1396,7 +1399,9 @@ export class ZcodeController implements ChatBackendController {
       hasOlder: false,
       loadingOlder: false,
       sync: !sessionId ? 'idle' : this.loading.has(sessionId) || !this.link ? 'opening' : 'live',
-      ...(usage ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } } : {}),
+      ...(usage && usage.used > 0 && usage.size > 0
+        ? { contextUsage: Math.min(1, usage.used / usage.size), contextTokens: { used: usage.used, window: usage.size } }
+        : {}),
       ...(contextDetail ? { contextDetail } : {}),
       ...(mode === 'plan' || projection?.planEnabled ? { planMode: true } : {}),
       ...(projection?.todos?.length ? { todos: projection.todos } : {}),

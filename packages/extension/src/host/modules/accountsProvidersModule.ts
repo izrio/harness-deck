@@ -5,8 +5,12 @@ import type {
   AccountsState,
   AccountView,
   BackendChannelBinding,
+  ConfigSyncConfig,
+  PrivacyMaskingConfig,
   ProviderConfig,
   ProvidersState,
+  SessionRelocationRecord,
+  UsageSummaryView,
   HostToWebview,
   WebviewToHost,
 } from '@harness-deck/shared';
@@ -31,6 +35,8 @@ import { ScopedProviderModelRegistry, SessionChannelStore, SESSION_CHANNELS_STOR
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
 import { t } from '../../i18n.ts';
 import { ProviderProxy } from '../../providers/ProviderProxy.ts';
+import type { PrivacyMaskingEngine } from '../../providers/privacyMasking.ts';
+import type { UsageLedgerAppendInput } from '../../providers/usageLedger.ts';
 import { buildProvidersState, parseProvidersSetting, providerSecretKey } from '../../providers/ProviderStore.ts';
 import { clearQuotaCacheFor, quotaProviderFor, type QuotaServiceOptions } from '../../quota/provider.ts';
 import { extraSearchDirsForCommand, locateExecutable } from '../../runtime/locate.ts';
@@ -44,6 +50,16 @@ export interface AccountsManagedEntry {
   boundProviderSignature: string;
   lastObservedSessionId?: string;
   readonly pinnedChannel?: BackendChannelBinding;
+}
+
+export interface ProviderGovernanceHooks {
+  readonly isStreamContinuationEnabled: () => boolean;
+  readonly getPrivacyMaskingConfig: () => PrivacyMaskingConfig;
+  readonly getPrivacyMasker: () => PrivacyMaskingEngine | undefined;
+  readonly recordUsage: (entry: UsageLedgerAppendInput) => void;
+  readonly getUsageSummary: () => UsageSummaryView | undefined;
+  readonly getConfigSyncConfig: () => ConfigSyncConfig;
+  readonly getRelocationHistory: () => readonly SessionRelocationRecord[];
 }
 
 export interface AccountsProvidersModuleDeps {
@@ -67,6 +83,7 @@ export interface AccountsProvidersModuleDeps {
   readonly scheduleHubPush: () => void;
   readonly syncManagedBackendsForChannelChange: (onlyBackendId?: string) => void;
   readonly dispatchWebviewMessage: (message: WebviewToHost, clientId?: string) => void;
+  readonly getGovernance?: () => ProviderGovernanceHooks | undefined;
   readonly runAntigravityUsageCli?: QuotaServiceOptions['runCliUsage'];
 }
 
@@ -498,11 +515,27 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       const channel = state.channels[profile.id];
       if (!channel || channel.mode !== 'official') continue;
       const managedList = deps.getAllManagedForBackend(profile.id);
-      if (managedList.some((m) => deps.isBackendRunningTurn(m))) continue;
+      const isSessionRunning = managedList.some((m) => deps.isBackendRunningTurn(m));
+      if (isSessionRunning) continue;
+
+      const hasWarmCache = managedList.some((m) => {
+        const snap = m.backend.controller.peekSnapshot?.();
+        const detail = snap?.session.contextDetail;
+        if (!detail) return false;
+        return (
+          (detail.lastRequest?.cacheRead ?? 0) > 0 ||
+          (detail.lastRequest?.cacheWrite ?? 0) > 0 ||
+          (detail.session?.cacheRead ?? 0) > 0 ||
+          (detail.session?.cacheWrite ?? 0) > 0
+        );
+      });
 
       const activeId = channel.accountId ?? systemAccountId(profile.id);
       const backendAccounts = state.items.filter((a) => a.backendId === profile.id);
-      const decision = pickBestAutoSwitchTarget(backendAccounts, activeId, accountAutomation);
+      const decision = pickBestAutoSwitchTarget(backendAccounts, activeId, accountAutomation, {
+        isSessionRunning,
+        hasWarmCache,
+      });
       if (!decision) continue;
 
       await persistAccountAutomation({
@@ -637,17 +670,35 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     },
     getSelectedModel: (id, scope) => scopedProviderModels.resolve(id, scope),
     isProtocolGatewayEnabled: readProtocolGatewayEnabled,
+    isStreamContinuationEnabled: () => deps.getGovernance?.()?.isStreamContinuationEnabled() ?? false,
+    getPrivacyMasker: () => deps.getGovernance?.()?.getPrivacyMasker(),
+    getProjectPath: () => deps.getWorkspacePath(),
+    onUsageRecorded: (entry) => deps.getGovernance?.()?.recordUsage(entry),
+    onCooldownChange: () => pushProviders(),
     getHttpProxy: () => platform.settings.getHttpProxy(),
     log,
     onLogChange: () => scheduleGatewayLogPush(),
   });
 
-  const providersState = (): ProvidersState =>
-    buildProvidersState(readProviders(), providerHasKey, {
+  const providersState = (): ProvidersState => {
+    const governance = deps.getGovernance?.();
+    const usageSummary = governance?.getUsageSummary();
+    return buildProvidersState(readProviders(), providerHasKey, {
       protocolGatewayEnabled: readProtocolGatewayEnabled(),
       ...(providerProxy.origin ? { protocolGatewayOrigin: providerProxy.origin } : {}),
       gatewayLogs: providerProxy.getLogs(),
+      cooldowns: providerProxy.getCooldowns(),
+      ...(governance
+        ? {
+            streamContinuationEnabled: governance.isStreamContinuationEnabled(),
+            privacyMasking: governance.getPrivacyMaskingConfig(),
+            ...(usageSummary ? { usageSummary } : {}),
+            configSync: governance.getConfigSyncConfig(),
+            relocationHistory: governance.getRelocationHistory(),
+          }
+        : {}),
     });
+  };
 
   const pushProviders = (): void => {
     const active = deps.getActive();

@@ -3,23 +3,25 @@
  * 封装按会话独占 `stream-json` 双向子进程的完整生命周期、多标签隔离、本地历史回放、
  * 队列/排队编辑、模型/思考档位/权限模式持久化、交互审批/提问以及视图快照与 Diff 打开。
  */
-import type {
-  BackendsState,
-  CommandView,
-  ConnectionState,
-  DiffRef,
-  HostSnapshot,
-  ImageView,
-  Item,
-  ModelOption,
-  ModelState,
-  PromptImage,
-  RuntimeStatus,
-  SessionHeader,
-  WebviewToHost,
+import {
+  parseTokenLimit,
+  type BackendsState,
+  type CommandView,
+  type ConnectionState,
+  type DiffRef,
+  type HostSnapshot,
+  type ImageView,
+  type Item,
+  type ModelOption,
+  type ModelState,
+  type PromptImage,
+  type RuntimeStatus,
+  type SessionHeader,
+  type WebviewToHost,
 } from '@harness-deck/shared';
 import { isUnrestrictedMode, type StoredSession } from '../acp/AcpController.ts';
 import { getLocale, t } from '../i18n.ts';
+import { inferModelContextWindow } from '../vm/usage.ts';
 import {
   CONTEXT_OPEN,
   isTemplate,
@@ -112,6 +114,8 @@ export class StreamJsonController implements ChatBackendController {
   private selectedModel: StreamJsonPreferredModel | undefined;
   private readonly sessionModels = new Map<string, StreamJsonPreferredModel>();
   private readonly sessionModes = new Map<string, string>();
+  /** 持久化缓存各模型实测上下文窗口（来自实时 `result.modelUsage` / `turnUsage`），用于重启回放 `.jsonl` 历史时还原准确占比。 */
+  private readonly modelContextWindows = new Map<string, number>();
   private readonly linkProviderSigs = new Map<string, string>();
   private draftMode: string;
   /** 回复进行中用户切换的权限模式，延后到下一轮发送前生效。 */
@@ -150,6 +154,15 @@ export class StreamJsonController implements ChatBackendController {
       for (const [sid, savedMode] of Object.entries(restoredSessionModes)) {
         if (sid && !sid.startsWith('pending:') && adapter.modes.some((m) => m.id === savedMode)) {
           this.sessionModes.set(sid, savedMode);
+        }
+      }
+    }
+    const restoredWindows = options.loadModelContextWindows?.();
+    if (restoredWindows) {
+      for (const [modelId, size] of Object.entries(restoredWindows)) {
+        const key = modelId.trim().toLowerCase();
+        if (key && typeof size === 'number' && Number.isFinite(size) && size > 0) {
+          this.modelContextWindows.set(key, Math.round(size));
         }
       }
     }
@@ -402,6 +415,9 @@ export class StreamJsonController implements ChatBackendController {
     if (this.options.providers) {
       this.options.post({ type: 'providers', payload: this.options.providers() });
     }
+    for (const [sessionKey, projection] of this.projections.entries()) {
+      this.applyKnownContextWindow(sessionKey, projection);
+    }
     for (const [sessionKey] of [...this.links.entries()]) {
       if (this.projections.get(sessionKey)?.running) continue;
       if (this.linkProviderSigs.get(sessionKey) !== this.boundProviderSig(sessionKey)) {
@@ -578,6 +594,7 @@ export class StreamJsonController implements ChatBackendController {
         const records = await this.adapter.readSessionEvents(filePath);
         const projection = this.projectionFor(sessionId);
         projection.applyHistoryRecords(records);
+        this.applyKnownContextWindow(sessionId, projection);
         if (projection.title) this.remember(sessionId, projection.title);
       }
       this.historyLoaded.add(sessionId);
@@ -727,6 +744,11 @@ export class StreamJsonController implements ChatBackendController {
         const wasRunning = proj.running;
         const desiredModeBeforeInit = proj.mode;
         proj.applyEvent(event);
+        if (proj.hasAuthoritativeContextWindow && proj.contextWindowSize && proj.model) {
+          this.rememberModelContextWindow(proj.model, proj.contextWindowSize);
+        } else if (!proj.hasAuthoritativeContextWindow) {
+          this.applyKnownContextWindow(currentKey, proj);
+        }
         if (
           event.type === 'system' &&
           event.subtype === 'init' &&
@@ -1026,6 +1048,8 @@ export class StreamJsonController implements ChatBackendController {
     if (sessionKey) {
       this.sessionModels.set(sessionKey, nextModel);
       this.persistSessionModels();
+      const proj = this.projections.get(sessionKey);
+      if (proj) this.applyKnownContextWindow(sessionKey, proj, model);
     } else {
       this.selectedModel = nextModel;
       this.options.savePreferredModel?.(nextModel);
@@ -1159,7 +1183,7 @@ export class StreamJsonController implements ChatBackendController {
       hasOlder: false,
       loadingOlder: false,
       sync: !sessionKey ? 'idle' : this.loading.has(sessionKey) || !this.spawner ? 'opening' : 'live',
-      ...(usage
+      ...(usage && usage.used > 0 && usage.size > 0
         ? {
             contextUsage: Math.min(1, usage.used / usage.size),
             contextTokens: { used: usage.used, window: usage.size },
@@ -1217,9 +1241,69 @@ export class StreamJsonController implements ChatBackendController {
     let p = this.projections.get(sessionKey);
     if (!p) {
       p = this.adapter.createProjection(this.workspacePath);
+      this.applyKnownContextWindow(sessionKey, p);
       this.projections.set(sessionKey, p);
     }
     return p;
+  }
+
+  /** 按「实测缓存 > 服务商显式配置 > 模型名推断」优先级解析当前会话模型的上下文窗口。 */
+  private resolveKnownContextWindow(
+    sessionKey: string,
+    explicitModel?: string,
+  ): { readonly size: number; readonly authoritative: boolean } | undefined {
+    const candidateModels = [
+      explicitModel,
+      this.projections.get(sessionKey)?.model,
+      this.modelEntryFor(sessionKey)?.model,
+    ].filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
+
+    for (const candidate of candidateModels) {
+      const cached = this.modelContextWindows.get(candidate.trim().toLowerCase());
+      if (cached && cached > 0) return { size: cached, authoritative: true };
+    }
+
+    const bound = this.options.boundProvider?.(sessionKey);
+    if (bound?.models.length) {
+      for (const candidate of candidateModels) {
+        const lower = candidate.trim().toLowerCase();
+        const hit = bound.models.find((m) => m.id.trim().toLowerCase() === lower);
+        const parsed = hit ? parseTokenLimit(hit.contextWindow) : undefined;
+        if (parsed && parsed > 0) return { size: parsed, authoritative: true };
+      }
+    }
+
+    for (const candidate of candidateModels) {
+      const inferred = inferModelContextWindow(candidate);
+      if (inferred && inferred > 0) return { size: inferred, authoritative: false };
+    }
+    return undefined;
+  }
+
+  private applyKnownContextWindow(
+    sessionKey: string,
+    projection: StreamJsonProjection,
+    explicitModel?: string,
+  ): void {
+    if (!projection.setContextWindow) return;
+    const resolved = this.resolveKnownContextWindow(sessionKey, explicitModel ?? projection.model);
+    if (resolved) {
+      projection.setContextWindow(resolved.size, resolved.authoritative);
+    }
+  }
+
+  private rememberModelContextWindow(modelId: string, size: number): void {
+    const key = modelId.trim().toLowerCase();
+    if (!key || !Number.isFinite(size) || size <= 0) return;
+    const rounded = Math.round(size);
+    if (this.modelContextWindows.get(key) === rounded) return;
+    this.modelContextWindows.set(key, rounded);
+    while (this.modelContextWindows.size > 64) {
+      const oldest = this.modelContextWindows.keys().next().value;
+      if (!oldest) break;
+      this.modelContextWindows.delete(oldest);
+    }
+    this.options.saveModelContextWindows?.(Object.fromEntries(this.modelContextWindows.entries()));
   }
 
   private remember(sessionId: string, title: string, force = false): void {

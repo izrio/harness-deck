@@ -4,7 +4,7 @@
  * - 「全部」且未搜索时按主题分区展示（精选 / 热门技能 / MCP 服务器），每区 3 列网格 + 查看全部；
  * - 进入单类型（技能 / MCP）时展示对应排序与细分分类，支持在线目录刷新与分页加载更多。
  */
-import type { McpMarketState, SkillMarketSort, SkillMarketState } from '@harness-deck/shared';
+import type { InstalledPluginView, McpMarketState, SkillMarketSort, SkillMarketState } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { useT, type MessageKey } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
@@ -19,7 +19,7 @@ import type { McpMarketCategory, McpMarketEntry } from '../../settings/mcp/mcpCa
 import type { SkillMarketCategory, SkillMarketEntry } from '../../settings/skillCatalog.ts';
 import { formatCompactCount, MarketCard } from './MarketCard.tsx';
 
-export type DiscoverKind = 'all' | 'skills' | 'mcp';
+export type DiscoverKind = 'all' | 'plugins' | 'skills' | 'mcp';
 
 const SKILL_SORTS: readonly { readonly id: SkillMarketSort; readonly labelKey: MessageKey }[] = [
   { id: 'all-time', labelKey: 'settings.skills.market.sortAllTime' },
@@ -71,6 +71,7 @@ export interface DiscoverViewProps {
   readonly skillSort: SkillMarketSort;
   readonly skillCategory: 'all' | SkillMarketCategory;
   readonly mcpCategory: 'all' | McpMarketCategory;
+  readonly plugins: readonly InstalledPluginView[];
   readonly skills: readonly SkillMarketEntry[];
   readonly mcpServers: readonly McpMarketEntry[];
   readonly installedSkillNames: ReadonlySet<string>;
@@ -89,6 +90,8 @@ export interface DiscoverViewProps {
   readonly onInstallSkill: (entry: SkillMarketEntry) => void;
   readonly onOpenMcpDetail: (entry: McpMarketEntry) => void;
   readonly onInstallMcp: (entry: McpMarketEntry) => void;
+  readonly onOpenPluginDetail: (plugin: InstalledPluginView) => void;
+  readonly onTogglePlugin: (plugin: InstalledPluginView, enabled: boolean) => void;
   readonly onClearSearch: () => void;
   readonly onOpenAddMcp: () => void;
   readonly onOpenAddSkill: () => void;
@@ -104,6 +107,7 @@ export function DiscoverView(props: DiscoverViewProps) {
     skillSort,
     skillCategory,
     mcpCategory,
+    plugins,
     skills,
     mcpServers,
     installedSkillNames,
@@ -122,13 +126,40 @@ export function DiscoverView(props: DiscoverViewProps) {
     onInstallSkill,
     onOpenMcpDetail,
     onInstallMcp,
+    onOpenPluginDetail,
+    onTogglePlugin,
     onClearSearch,
     onOpenAddMcp,
     onOpenAddSkill,
   } = props;
   const t = useT();
   const isSearching = query.trim().length > 0;
-  const totalSearchCount = skills.length + mcpServers.length;
+  const totalSearchCount = plugins.length + skills.length + mcpServers.length;
+
+  const renderPluginCard = (plugin: InstalledPluginView, showKindLabel: boolean) => {
+    const title = locale === 'zh' ? plugin.nameZh : plugin.nameEn;
+    const desc = locale === 'zh' ? plugin.taglineZh : plugin.taglineEn;
+    return (
+      <MarketCard
+        key={`plugin:${plugin.id}`}
+        kind="plugin"
+        itemId={plugin.id}
+        name={title}
+        publisher={t('wb.market.pluginOfficial')}
+        kindLabel={showKindLabel ? t('wb.market.kindPluginShort') : null}
+        verified={plugin.official}
+        statText={`v${plugin.version}`}
+        description={desc}
+        installed={plugin.enabled}
+        installedLabel={t('wb.market.pluginEnabled')}
+        actionLabel={t('wb.market.pluginEnable')}
+        testId={`plugin-market-card-${plugin.id}`}
+        actionTestId={`plugin-market-action-${plugin.id}`}
+        onOpen={() => onOpenPluginDetail(plugin)}
+        onAction={() => onTogglePlugin(plugin, !plugin.enabled)}
+      />
+    );
+  };
 
   const skillDesc = (entry: SkillMarketEntry) =>
     locale === 'zh'
@@ -199,6 +230,7 @@ export function DiscoverView(props: DiscoverViewProps) {
 
   const kindChips: readonly { readonly id: DiscoverKind; readonly label: string; readonly count: number | null }[] = [
     { id: 'all', label: t('wb.market.kindAll'), count: isSearching ? totalSearchCount : null },
+    { id: 'plugins', label: t('wb.market.kindPlugins'), count: isSearching ? plugins.length : plugins.length > 0 ? plugins.length : null },
     { id: 'skills', label: t('wb.market.kindSkills'), count: isSearching ? skills.length : null },
     { id: 'mcp', label: t('wb.market.kindMcp'), count: isSearching ? mcpServers.length : null },
   ];
@@ -352,7 +384,10 @@ export function DiscoverView(props: DiscoverViewProps) {
 
       {/* 内容区：搜索态 / 全部主题分区 / 技能全列表 / MCP 全列表 */}
       {isSearching ? (
-        totalSearchCount === 0 || (kind === 'skills' && skills.length === 0) || (kind === 'mcp' && mcpServers.length === 0) ? (
+        totalSearchCount === 0 ||
+        (kind === 'plugins' && plugins.length === 0) ||
+        (kind === 'skills' && skills.length === 0) ||
+        (kind === 'mcp' && mcpServers.length === 0) ? (
           <div
             className="flex flex-col items-center gap-3 rounded-2xl bg-field/45 px-6 py-12 text-center dark:bg-surface/45"
             data-testid="market-search-empty"
@@ -378,6 +413,19 @@ export function DiscoverView(props: DiscoverViewProps) {
           </div>
         ) : (
           <div className="flex flex-col gap-7">
+            {(kind === 'all' || kind === 'plugins') && plugins.length > 0 ? (
+              <section className="flex flex-col gap-3">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h2 className="m-0 text-[15px] leading-5 font-medium text-ink">
+                    {t('wb.market.kindPlugins')}
+                    <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">{plugins.length}</span>
+                  </h2>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="plugin-market-grid">
+                  {plugins.map((entry) => renderPluginCard(entry, false))}
+                </div>
+              </section>
+            ) : null}
             {(kind === 'all' || kind === 'skills') && skills.length > 0 ? (
               <section className="flex flex-col gap-3">
                 <div className="flex items-baseline justify-between gap-2">
@@ -425,6 +473,35 @@ export function DiscoverView(props: DiscoverViewProps) {
         )
       ) : kind === 'all' ? (
         <div className="flex flex-col gap-8">
+          {/* 官方插件分区 */}
+          {plugins.length > 0 ? (
+            <section className="flex flex-col gap-3" data-testid="market-section-plugins">
+              <div className="flex items-baseline justify-between gap-3">
+                <div>
+                  <h2 className="m-0 text-[15px] leading-5 font-medium text-ink">
+                    {t('wb.market.sectionPlugins')}
+                    <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">{plugins.length}</span>
+                  </h2>
+                  <p className="mt-0.5 mb-0 text-caption text-ink-3">{t('wb.market.sectionPluginsSub')}</p>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="market-see-all-plugins"
+                  onClick={() => onKindChange('plugins')}
+                  className="shrink-0 text-ink-2 hover:text-ink"
+                >
+                  <span>{t('wb.market.seeAll')}</span>
+                  <ChevronRightIcon className="size-3.5" />
+                </Button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="plugin-market-grid">
+                {plugins.map((entry) => renderPluginCard(entry, false))}
+              </div>
+            </section>
+          ) : null}
+
           {/* 精选分区 */}
           {featuredItems.length > 0 ? (
             <section className="flex flex-col gap-3" data-testid="market-section-featured">
@@ -502,6 +579,18 @@ export function DiscoverView(props: DiscoverViewProps) {
               </div>
             </section>
           ) : null}
+        </div>
+      ) : kind === 'plugins' ? (
+        <div className="flex flex-col gap-4">
+          {plugins.length === 0 ? (
+            <div className="rounded-2xl bg-field/45 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
+              {t('wb.market.pluginEmpty')}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="plugin-market-grid">
+              {plugins.map((entry) => renderPluginCard(entry, false))}
+            </div>
+          )}
         </div>
       ) : kind === 'skills' ? (
         <div className="flex flex-col gap-4">

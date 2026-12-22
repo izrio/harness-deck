@@ -8,12 +8,14 @@ import type {
   McpMarketState,
   McpServerConfig,
   McpServerStatusView,
+  PluginsState,
   SkillImportCandidate,
   SkillMarketState,
   WebviewToHost,
 } from '@harness-deck/shared';
 import type { BackendProfile } from '../../backend/types.ts';
 import { buildBuiltinBrowserMcpConfig } from '../../browser/BrowserMcpServer.ts';
+import { buildBuiltinCircleMcpConfig } from '../../circle/CircleMcpServer.ts';
 import { buildBuiltinAgentsMcpConfig } from '../../orchestration/AgentOrchestrationMcpServer.ts';
 import {
   fetchMcpMarketDetail,
@@ -68,6 +70,9 @@ export interface ExtensionsModuleDeps {
   readonly getBrowserMcpInfo: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
   readonly isOrchestrationEnabled?: () => boolean;
   readonly getAgentsMcpInfo?: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
+  readonly isCircleEnabled?: () => boolean;
+  readonly getCircleMcpInfo?: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
+  readonly getPluginsState?: () => PluginsState;
   readonly notifyExtensionsChanged: (state: ExtensionsState) => void;
   readonly reloadActiveIfExtensionsChanged: () => void;
   readonly isDisposed: () => boolean;
@@ -110,9 +115,11 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
     const userServers = readMcpServers();
     const browserMcp = deps.getBrowserMcpInfo();
     const agentsMcp = deps.getAgentsMcpInfo?.();
+    const circleMcp = deps.getCircleMcpInfo?.();
     const includeBrowser = deps.isBrowserAiEnabled() && Boolean(browserMcp.url);
     const includeAgents = (deps.isOrchestrationEnabled?.() ?? false) && Boolean(agentsMcp?.url);
-    if (!includeBrowser && !includeAgents) return userServers;
+    const includeCircle = (deps.isCircleEnabled?.() ?? false) && Boolean(circleMcp?.url);
+    if (!includeBrowser && !includeAgents && !includeCircle) return userServers;
     const allAgents = deps.getProfiles().map((p) => p.id);
     const builtins: McpServerConfig[] = [];
     if (includeBrowser && browserMcp.url) {
@@ -131,6 +138,16 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
           mcpUrl: agentsMcp.url,
           token: agentsMcp.token,
           ...(agentsMcp.bridgeScriptPath ? { bridgeScriptPath: agentsMcp.bridgeScriptPath } : {}),
+          agents: allAgents,
+        }),
+      );
+    }
+    if (includeCircle && circleMcp?.url) {
+      builtins.push(
+        buildBuiltinCircleMcpConfig({
+          mcpUrl: circleMcp.url,
+          token: circleMcp.token,
+          ...(circleMcp.bridgeScriptPath ? { bridgeScriptPath: circleMcp.bridgeScriptPath } : {}),
           agents: allAgents,
         }),
       );
@@ -211,6 +228,7 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
         ...(mcpScannedSources !== undefined ? { scannedSources: mcpScannedSources } : {}),
         ...(mcpMarket ? { market: mcpMarket } : {}),
       },
+      ...(deps.getPluginsState ? { plugins: deps.getPluginsState() } : {}),
     };
   };
 

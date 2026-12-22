@@ -3,6 +3,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { isWslEnvironment, resolveWslWindowsSpawnSpec } from '../../runtime/wsl.ts';
 
 export { isWslEnvironment };
@@ -339,4 +340,44 @@ export async function detectWslWindowsProxy(targetUrl: URL): Promise<URL | undef
 
   const config = await inflightWslWindowsProxyProbe;
   return selectWindowsSystemProxyUrl(config, targetUrl);
+}
+
+function canTcpConnect(host: string, port: number, timeoutMs = 350): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolvePromise(ok);
+    };
+    const socket = createConnection({ host, port });
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+/**
+ * 探测 WSL2 下实际可连通的 Windows 宿主机 HTTP(S) 代理地址（兼容 Mirrored `127.0.0.1` 与 NAT 网关 IP）：
+ * 仅在验证端口实际可连通时才返回，避免向子进程注入不可达代理导致 CLI 断网。
+ */
+export async function resolveReachableWslHttpProxy(targetUrl: URL): Promise<string | undefined> {
+  const detected = await detectWslWindowsProxy(targetUrl).catch(() => undefined);
+  if (!detected || (detected.protocol !== 'http:' && detected.protocol !== 'https:')) return undefined;
+  const port = Number(detected.port || (detected.protocol === 'https:' ? 443 : 80));
+  if (!Number.isFinite(port) || port <= 0) return undefined;
+
+  if (await canTcpConnect(detected.hostname, port)) {
+    return detected.toString().replace(/\/$/u, '');
+  }
+  if (isLoopbackHost(detected.hostname)) {
+    const hostIp = detectWslHostIp();
+    if (hostIp && hostIp !== detected.hostname && (await canTcpConnect(hostIp, port))) {
+      const viaHost = new URL(detected.toString());
+      viaHost.hostname = hostIp;
+      return viaHost.toString().replace(/\/$/u, '');
+    }
+  }
+  return undefined;
 }

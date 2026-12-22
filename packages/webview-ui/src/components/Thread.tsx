@@ -16,7 +16,7 @@ import { LoaderGrid, Shimmer, ThinkingTrace } from './beautifului/index.ts';
 import { InteractionCard } from './Interactions.tsx';
 import { ItemView } from './Items.tsx';
 import { RunStatus } from './RunStatus.tsx';
-import { ArrowDownIcon, SpinnerIcon } from './icons.tsx';
+import { ArrowDownIcon } from './icons.tsx';
 import { useT } from '../i18n.ts';
 
 function Announcer({ running, waiting }: { running: boolean; waiting: boolean }) {
@@ -205,7 +205,7 @@ export function Thread() {
               onToggle={() => toggleRow(row)}
             >
               {row.items.map((item) => (
-                <ItemView key={item.id} item={item} />
+                <ItemView key={item.id} item={item} timeline />
               ))}
             </ThinkingTrace>
           ) : (
@@ -225,6 +225,7 @@ export function Thread() {
                     : {})}
                   {...(hasCheckpoint && !session.running ? { hasCheckpoint: true } : {})}
                   {...(canFork ? { canFork: true } : {})}
+                  {...(item.kind === 'turnDone' ? { isLatestTurn: item.id === lastTurnDoneId } : {})}
                 />
               );
             })()
@@ -237,7 +238,7 @@ export function Thread() {
   return (
     <div className="thread-wrap relative flex min-h-0 flex-1 flex-col">
       <div
-        className="thread topbar-scroll-fade"
+        className="thread topbar-scroll-fade animate-fade-in"
         ref={scrollerRef}
         role="region"
         aria-label={t('thread.label')}
@@ -259,30 +260,34 @@ export function Thread() {
             data-testid={showLoadingOlder ? 'thread-loading-older' : 'thread-older-sentinel'}
           >
             {showLoadingOlder ? (
-              <>
-                <SpinnerIcon className="size-3.5" />
+              <span className="surface-glass inline-flex items-center gap-2 rounded-full border border-line/70 px-3 py-1 text-caption shadow-2xs">
+                <LoaderGrid variant="Dots" size="sm" dotClassName="bg-accent-ink" />
                 <Shimmer>{t('thread.loading')}</Shimmer>
-              </>
+              </span>
             ) : null}
           </div>
         ) : null}
         {items.length > 0 ? (
           <div
             ref={listRef}
-            className="thread__virtual flex min-w-0 flex-col gap-[14px]"
+            className="thread__virtual flex min-w-0 flex-col gap-[14px] max-sm:gap-3"
             data-testid="thread-virtual-list"
             style={{ paddingTop, paddingBottom }}
           >
             {visibleSlice}
           </div>
         ) : null}
-        <div ref={footerRef} className="thread__footer flex min-w-0 flex-col gap-[14px] empty:hidden">
+        <div ref={footerRef} className="thread__footer flex min-w-0 flex-col gap-[14px] empty:hidden max-sm:gap-3">
           {interactions.map((interaction, idx) => (
             <InteractionCard key={interaction.id} interaction={interaction} isPrimary={idx === 0} />
           ))}
           <RunStatus />
         </div>
       </div>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-5 bg-gradient-to-t from-canvas to-transparent"
+      />
       <Announcer running={session.running} waiting={interactions.length > 0} />
       {farFromBottom ? (
         <Button

@@ -91,9 +91,11 @@ export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPal
       onOpenChange={onOpenChange}
       title={t('cmdPalette.trigger')}
       description={t('cmdPalette.placeholder')}
+      showCloseButton={false}
+      className="dialog-glass max-w-[520px] rounded-2xl border p-0 shadow-overlay [&_[data-slot=command]]:bg-transparent [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-micro [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:text-ink-4 [&_[cmdk-item]]:rounded-lg [&_[cmdk-item]]:px-2.5 [&_[cmdk-item]]:py-2 [&_[cmdk-item]]:text-body-sm"
     >
       <CommandInput placeholder={t('cmdPalette.placeholder')} data-testid="command-palette-input" />
-      <CommandList>
+      <CommandList className="max-h-[340px] p-1">
         <CommandEmpty>{t('cmdPalette.empty')}</CommandEmpty>
 
         <CommandGroup heading={t('cmdPalette.groupActions')}>
@@ -264,6 +266,25 @@ export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPal
           ))}
         </CommandGroup>
       </CommandList>
+      <div
+        aria-hidden="true"
+        className="flex items-center justify-between gap-3 border-t border-line/60 bg-inset/45 px-3 py-1.5 text-micro text-ink-4"
+      >
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1">
+            <kbd className="font-mono text-ink-3">↑↓</kbd>
+            <span>{t('cmdPalette.hintNavigate')}</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <kbd className="font-mono text-ink-3">↵</kbd>
+            <span>{t('cmdPalette.hintRun')}</span>
+          </span>
+        </div>
+        <span className="inline-flex items-center gap-1">
+          <kbd className="font-mono text-ink-3">Esc</kbd>
+          <span>{t('cmdPalette.hintClose')}</span>
+        </span>
+      </div>
     </CommandDialog>
   );
 }

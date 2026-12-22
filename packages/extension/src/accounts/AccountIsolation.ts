@@ -12,7 +12,21 @@
  *    每个官方账号的 API Key 存在 SecretStorage 中，通过环境变量 `DEEPSEEK_API_KEY` 注入。
  */
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { AccountConfig, AccountRegion } from '@harness-deck/shared';
@@ -286,7 +300,7 @@ async function ensureSymlinkIfExists(src: string, dest: string, isDir: boolean):
     return;
   }
   try {
-    await stat(dest);
+    await lstat(dest);
     return;
   } catch {
     // dest does not exist yet
@@ -294,6 +308,76 @@ async function ensureSymlinkIfExists(src: string, dest: string, isDir: boolean):
   await mkdir(dirname(dest), { recursive: true });
   try {
     await symlink(src, dest, isDir ? 'junction' : 'file');
+  } catch {
+    // 忽略无符号链接权限等平台差异
+  }
+}
+
+/** 将 `fromDir` 中的文件无损合并到 `toDir`（缺失或较新的文件才复制，不覆盖目标中更新的文件）。 */
+async function mergeDirectoryInto(fromDir: string, toDir: string): Promise<void> {
+  await mkdir(toDir, { recursive: true });
+  const entries = await readdir(fromDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const fromPath = join(fromDir, entry.name);
+    const toPath = join(toDir, entry.name);
+    if (entry.isDirectory()) {
+      await mergeDirectoryInto(fromPath, toPath);
+    } else if (entry.isFile()) {
+      const [fromStat, toStat] = await Promise.all([
+        stat(fromPath).catch(() => undefined),
+        stat(toPath).catch(() => undefined),
+      ]);
+      if (!fromStat) continue;
+      if (!toStat || fromStat.mtimeMs > toStat.mtimeMs) {
+        await copyFile(fromPath, toPath);
+      }
+    } else if (entry.isSymbolicLink()) {
+      const exists = await lstat(toPath).then(() => true, () => false);
+      if (!exists) {
+        const target = await readlink(fromPath).catch(() => undefined);
+        if (target) {
+          await symlink(target, toPath).catch(() => undefined);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * 确保独立账号目录内的会话子目录 `dest` 指向本机共享目录 `src`：
+ * - 若 `src` 尚不存在则先创建，避免首次启动时 CLI 在 `dest` 建出实目录导致永久割裂；
+ * - 若 `dest` 已是历史遗留的实目录，先无损合并其会话文件回 `src`，再原子切换为符号链接（失败自动回滚）。
+ */
+export async function ensureSharedSessionDir(src: string, dest: string): Promise<void> {
+  const absSrc = resolve(src);
+  const absDest = resolve(dest);
+  if (absSrc === absDest) return;
+
+  await mkdir(absSrc, { recursive: true });
+  const destStat = await lstat(absDest).catch(() => undefined);
+
+  if (destStat?.isSymbolicLink()) {
+    const target = await readlink(absDest).catch(() => undefined);
+    if (target && resolve(dirname(absDest), target) === absSrc) return;
+    await unlink(absDest).catch(() => undefined);
+  } else if (destStat?.isDirectory()) {
+    await mergeDirectoryInto(absDest, absSrc);
+    const backup = `${absDest}.halo-migrate-${process.pid}-${Date.now()}`;
+    await rename(absDest, backup);
+    try {
+      await symlink(absSrc, absDest, 'junction');
+      await rm(backup, { recursive: true, force: true }).catch(() => undefined);
+    } catch {
+      await rename(backup, absDest).catch(() => undefined);
+    }
+    return;
+  } else if (destStat) {
+    return;
+  }
+
+  await mkdir(dirname(absDest), { recursive: true });
+  try {
+    await symlink(absSrc, absDest, 'junction');
   } catch {
     // 忽略无符号链接权限等平台差异
   }
@@ -707,7 +791,7 @@ export async function prepareAccountLaunchPatch(params: {
         ? resolve(baseEnv.CLAUDE_CONFIG_DIR.trim())
         : join(userHome, '.claude');
       await Promise.all([
-        ensureSymlinkIfExists(join(userClaudeDir, 'projects'), join(dir, 'projects'), true),
+        ensureSharedSessionDir(join(userClaudeDir, 'projects'), join(dir, 'projects')),
         ensureSymlinkIfExists(join(userClaudeDir, 'skills'), join(dir, 'skills'), true),
       ]);
     }
@@ -727,7 +811,7 @@ export async function prepareAccountLaunchPatch(params: {
         ? resolve(baseEnv.CODEX_HOME.trim())
         : join(userHome, '.codex');
       await Promise.all([
-        ensureSymlinkIfExists(join(userCodexDir, 'sessions'), join(dir, 'sessions'), true),
+        ensureSharedSessionDir(join(userCodexDir, 'sessions'), join(dir, 'sessions')),
         ensureSymlinkIfExists(join(userCodexDir, 'skills'), join(dir, 'skills'), true),
       ]);
     }
@@ -747,7 +831,7 @@ export async function prepareAccountLaunchPatch(params: {
         ? resolve(baseEnv.PI_CODING_AGENT_DIR.trim())
         : join(userHome, '.pi', 'agent');
       await Promise.all([
-        ensureSymlinkIfExists(join(userPiDir, 'sessions'), join(dir, 'sessions'), true),
+        ensureSharedSessionDir(join(userPiDir, 'sessions'), join(dir, 'sessions')),
         ensureSymlinkIfExists(join(userPiDir, 'skills'), join(dir, 'skills'), true),
         ensureSymlinkIfExists(join(userPiDir, 'settings.json'), join(dir, 'settings.json'), false),
       ]);
@@ -796,7 +880,7 @@ export async function prepareAccountLaunchPatch(params: {
       const userCbDir = baseEnv.CODEBUDDY_CONFIG_DIR?.trim()
         ? resolve(baseEnv.CODEBUDDY_CONFIG_DIR.trim())
         : join(userHome, '.codebuddy');
-      await ensureSymlinkIfExists(join(userCbDir, 'projects'), join(dir, 'projects'), true);
+      await ensureSharedSessionDir(join(userCbDir, 'projects'), join(dir, 'projects'));
     }
     nextEnv.CODEBUDDY_CONFIG_DIR = dir;
     return { env: nextEnv, configDir: dir };
@@ -815,10 +899,9 @@ export async function prepareAccountLaunchPatch(params: {
       const userData = baseEnv.XDG_DATA_HOME?.trim()
         ? resolve(baseEnv.XDG_DATA_HOME.trim())
         : join(userHome, '.local', 'share');
-      await ensureSymlinkIfExists(
+      await ensureSharedSessionDir(
         join(userData, 'opencode', 'storage'),
         join(xdgData, 'opencode', 'storage'),
-        true,
       );
     }
     nextEnv.XDG_CONFIG_HOME = xdgConfig;
@@ -857,12 +940,19 @@ export async function prepareAccountLaunchPatch(params: {
       ensureSymlinkIfExists(join(userGeminiDir, 'antigravity', 'skills'), join(geminiDir, 'antigravity', 'skills'), true),
       ...(!isolateSessions
         ? [
-            ensureSymlinkIfExists(
+            ensureSharedSessionDir(
               join(userGeminiDir, 'antigravity-cli', 'conversations'),
               join(appDataDir, 'conversations'),
-              true,
             ),
-            ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'brain'), join(appDataDir, 'brain'), true),
+            ensureSharedSessionDir(join(userGeminiDir, 'antigravity-cli', 'brain'), join(appDataDir, 'brain')),
+            ensureSharedSessionDir(
+              join(userGeminiDir, 'antigravity-cli', 'annotations'),
+              join(appDataDir, 'annotations'),
+            ),
+            ensureSharedSessionDir(
+              join(userGeminiDir, 'antigravity-cli', 'media_cas'),
+              join(appDataDir, 'media_cas'),
+            ),
             ensureSymlinkIfExists(
               join(userGeminiDir, 'antigravity', 'conversations'),
               join(geminiDir, 'antigravity', 'conversations'),
@@ -1023,6 +1113,8 @@ export interface BuildAccountIsolationSpecParams {
   readonly storageRoot: string;
   readonly workspaceDir: string;
   readonly configDir?: string;
+  /** 若为 true，不向 Landlock 放行宿主机共享会话目录（与 `account.isolateSessions` 一致）。 */
+  readonly isolateSessions?: boolean;
   readonly baseEnv?: Readonly<Record<string, string | undefined>>;
   readonly level?: IsolationLevel;
   readonly gatewayBindings?: readonly SessionGatewayBinding[];
@@ -1047,6 +1139,7 @@ export function buildAccountIsolationSpec(
     storageRoot,
     workspaceDir,
     configDir,
+    isolateSessions = false,
     baseEnv,
     level = 'workspace',
     gatewayBindings = [],
@@ -1093,37 +1186,48 @@ export function buildAccountIsolationSpec(
       }
     }
   } else if (normalizedBackend === 'claude') {
+    const userClaudeDir = baseEnv?.CLAUDE_CONFIG_DIR?.trim()
+      ? resolve(baseEnv.CLAUDE_CONFIG_DIR.trim())
+      : join(resolveUserHome(baseEnv), '.claude');
     if (isSystem) {
-      writablePaths.push(
-        baseEnv?.CLAUDE_CONFIG_DIR?.trim()
-          ? resolve(baseEnv.CLAUDE_CONFIG_DIR.trim())
-          : join(resolveUserHome(baseEnv), '.claude'),
-      );
+      writablePaths.push(userClaudeDir);
+    } else if (!isolateSessions) {
+      writablePaths.push(join(userClaudeDir, 'projects'));
     }
   } else if (normalizedBackend === 'codex') {
+    const userCodexDir = baseEnv?.CODEX_HOME?.trim()
+      ? resolve(baseEnv.CODEX_HOME.trim())
+      : join(resolveUserHome(baseEnv), '.codex');
     if (isSystem) {
-      writablePaths.push(
-        baseEnv?.CODEX_HOME?.trim()
-          ? resolve(baseEnv.CODEX_HOME.trim())
-          : join(resolveUserHome(baseEnv), '.codex'),
-      );
+      writablePaths.push(userCodexDir);
+    } else if (!isolateSessions) {
+      writablePaths.push(join(userCodexDir, 'sessions'));
     }
   } else if (normalizedBackend === 'codebuddy') {
+    const userCbDir = baseEnv?.CODEBUDDY_CONFIG_DIR?.trim()
+      ? resolve(baseEnv.CODEBUDDY_CONFIG_DIR.trim())
+      : join(resolveUserHome(baseEnv), '.codebuddy');
     if (isSystem) {
-      writablePaths.push(
-        baseEnv?.CODEBUDDY_CONFIG_DIR?.trim()
-          ? resolve(baseEnv.CODEBUDDY_CONFIG_DIR.trim())
-          : join(resolveUserHome(baseEnv), '.codebuddy'),
-      );
+      writablePaths.push(userCbDir);
+    } else if (!isolateSessions) {
+      writablePaths.push(join(userCbDir, 'projects'));
     }
     writablePaths.push(codebuddyAuthDir(baseEnv, platform));
   } else if (normalizedBackend === 'pi' || normalizedBackend === 'oh-my-pi') {
+    const userPiDir = baseEnv?.PI_CODING_AGENT_DIR?.trim()
+      ? resolve(baseEnv.PI_CODING_AGENT_DIR.trim())
+      : join(resolveUserHome(baseEnv), '.pi', 'agent');
     if (isSystem) {
-      writablePaths.push(
-        baseEnv?.PI_CODING_AGENT_DIR?.trim()
-          ? resolve(baseEnv.PI_CODING_AGENT_DIR.trim())
-          : join(resolveUserHome(baseEnv), '.pi'),
-      );
+      writablePaths.push(join(resolveUserHome(baseEnv), '.pi'));
+    } else if (!isolateSessions) {
+      writablePaths.push(join(userPiDir, 'sessions'));
+    }
+  } else if (normalizedBackend === 'opencode') {
+    if (!isSystem && !isolateSessions) {
+      const userData = baseEnv?.XDG_DATA_HOME?.trim()
+        ? resolve(baseEnv.XDG_DATA_HOME.trim())
+        : join(resolveUserHome(baseEnv), '.local', 'share');
+      writablePaths.push(join(userData, 'opencode', 'storage'));
     }
   } else if (normalizedBackend === 'zcode') {
     writablePaths.push(join(resolveUserHome(baseEnv), '.zcode'));

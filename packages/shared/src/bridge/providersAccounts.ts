@@ -16,7 +16,11 @@ export const providersAccountsMessages = [
       anthropicUrl: z.string().max(2_000).optional(),
       openaiChatUrl: z.string().max(2_000).optional(),
       openaiResponsesUrl: z.string().max(2_000).optional(),
+      geminiUrl: z.string().max(2_000).optional(),
       convertOpenaiToAnthropic: z.boolean().optional(),
+      fallbackProviderIds: z.array(z.string().min(1).max(100)).max(20).optional(),
+      cooldownSeconds: z.number().int().min(5).max(3_600).optional(),
+      answerTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
       models: z
         .array(
           z.object({
@@ -112,7 +116,8 @@ export const providersAccountsMessages = [
     payload: z.object({
       autoSwitchEnabled: z.boolean().optional(),
       autoSwitchThresholdPercent: z.number().int().min(0).max(50).optional(),
-      autoSwitchStrategy: z.enum(['highest-quota', 'round-robin']).optional(),
+      autoSwitchStrategy: z.enum(['highest-quota', 'round-robin', 'expiring-soon']).optional(),
+      cacheStickySession: z.boolean().optional(),
       autoRefreshIntervalMin: z.number().int().min(0).max(1_440).optional(),
     }),
   }),
@@ -172,6 +177,104 @@ export const providersAccountsMessages = [
       scope: z.enum(['session', 'default']).optional(),
       sessionId: z.string().max(200).optional(),
       tabKey: z.string().max(120).optional(),
+    }),
+  }),
+  /** 流式截断自动续传开关（针对支持 prefill 的协议/上游）。 */
+  z.object({
+    type: z.literal('setStreamContinuation'),
+    payload: z.object({ enabled: z.boolean() }),
+  }),
+  /** 端侧可逆隐私脱敏网关配置。 */
+  z.object({
+    type: z.literal('setPrivacyMasking'),
+    payload: z.object({
+      enabled: z.boolean(),
+      maskSecrets: z.boolean(),
+      maskEmails: z.boolean(),
+      maskIps: z.boolean(),
+      customTerms: z.array(z.string().max(200)).max(200),
+      neverMask: z.array(z.string().max(200)).max(200),
+    }),
+  }),
+  /** 手动清除单个或全部服务商的 429/5xx 熔断冷却状态。 */
+  z.object({
+    type: z.literal('resetProviderCooldown'),
+    payload: z.object({ providerId: z.string().min(1).max(100).optional() }),
+  }),
+  /** 查询本地持久化用量与费用账本汇总。 */
+  z.object({
+    type: z.literal('fetchUsageSummary'),
+    payload: z.object({
+      requestId: z.number().int(),
+      range: z.enum(['24h', '7d', '30d', 'all']),
+    }),
+  }),
+  /** 导出本地用量与费用账本为 CSV。 */
+  z.object({
+    type: z.literal('exportUsageCsv'),
+    payload: z.object({
+      requestId: z.number().int(),
+      range: z.enum(['24h', '7d', '30d', 'all']),
+    }),
+  }),
+  /** 设置日/月费用预算告警阈值（null 表示清除）。 */
+  z.object({
+    type: z.literal('setUsageBudget'),
+    payload: z.object({
+      dailyUsd: z.number().min(0).max(100_000).nullable().optional(),
+      monthlyUsd: z.number().min(0).max(1_000_000).nullable().optional(),
+    }),
+  }),
+  /** 清空本地用量与费用账本。 */
+  z.object({ type: z.literal('clearUsageLedger'), payload: empty }),
+  /** 配置跨设备零知识加密配置同步。 */
+  z.object({
+    type: z.literal('setConfigSync'),
+    payload: z.object({
+      enabled: z.boolean().optional(),
+      storageId: z.string().max(120).optional(),
+      remoteFileName: z.string().max(200).optional(),
+      includeSecrets: z.boolean().optional(),
+      autoSyncIntervalMin: z.number().int().min(0).max(1_440).optional(),
+      /** undefined 保留原口令，空串清除，非空写入 SecretStorage。 */
+      passphrase: z.string().max(1_000).optional(),
+    }),
+  }),
+  /** 立即执行一次加密配置推送或拉取同步。 */
+  z.object({
+    type: z.literal('runConfigSync'),
+    payload: z.object({
+      requestId: z.number().int(),
+      direction: z.enum(['push', 'pull']),
+      strategy: z.enum(['merge', 'overwrite']).optional(),
+      passphrase: z.string().max(1_000).optional(),
+    }),
+  }),
+  /** 预览项目目录重命名/移动时的会话搬迁影响范围（只读，不修改磁盘）。 */
+  z.object({
+    type: z.literal('previewSessionRelocation'),
+    payload: z.object({
+      requestId: z.number().int(),
+      oldPath: z.string().min(1).max(4_096),
+      newPath: z.string().min(1).max(4_096),
+    }),
+  }),
+  /** 执行项目会话路径搬迁（执行前自动创建完整备份，可一键回滚）。 */
+  z.object({
+    type: z.literal('executeSessionRelocation'),
+    payload: z.object({
+      requestId: z.number().int(),
+      oldPath: z.string().min(1).max(4_096),
+      newPath: z.string().min(1).max(4_096),
+      overwrite: z.boolean().optional(),
+    }),
+  }),
+  /** 回滚一次已执行的项目会话路径搬迁。 */
+  z.object({
+    type: z.literal('rollbackSessionRelocation'),
+    payload: z.object({
+      requestId: z.number().int(),
+      relocationId: z.string().min(1).max(120),
     }),
   }),
 ] as const;

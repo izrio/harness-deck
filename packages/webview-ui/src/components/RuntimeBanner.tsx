@@ -18,45 +18,46 @@ export function RuntimeBanner({ status, connection }: { status: RuntimeStatus; c
   return (
     <div className="content-column mt-2 mb-1">
       <section
-        className="banner surface-glass animate-fade-up-strong overflow-hidden rounded-xl border border-line shadow-xs"
+        className="banner surface-glass animate-fade-up-strong overflow-hidden rounded-xl border border-line/70 shadow-card dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
         role="status"
       >
-      <div className={cn('primitive-card-bar flex items-center gap-2', (view.detail || view.actions) && 'border-b border-line')}>
+      <div className={cn('flex items-center gap-2 px-3 py-2', (view.detail || view.actions) && 'border-b border-line/55')}>
         {warn ? (
-          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-orange-tint text-orange">
+          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-orange-tint/75 text-orange">
             <ErrorIcon className="size-3.5" />
           </span>
         ) : (
           <LoaderGrid />
         )}
-        <p className="banner__title m-0 min-w-0 flex-1 text-body font-medium text-ink">
+        <p className="banner__title m-0 min-w-0 flex-1 text-body-sm font-medium text-ink">
           {warn ? view.title : <Shimmer>{view.title}</Shimmer>}
         </p>
       </div>
       {view.detail ? (
-        <div className="primitive-card-pad">
+        <div className="px-3 py-2">
           <BannerDetail text={view.detail} />
         </div>
       ) : null}
       {view.actions ? (
-        <div className="banner__actions primitive-card-footer flex flex-wrap gap-2 border-t border-line">
+        <div className="banner__actions flex flex-wrap items-center gap-1.5 border-t border-line/55 bg-inset/40 px-3 py-2">
           {canInstallInSettings ? (
-            <Button type="button" size="sm" data-testid="banner-open-settings" onClick={() => openSettingsPage('agents')}>
-              <SettingsIcon className="size-3.5" />
+            <Button type="button" size="xs" data-testid="banner-open-settings" className="rounded-lg" onClick={() => openSettingsPage('agents')}>
+              <SettingsIcon className="size-3" />
               {t('runtime.openSettings')}
             </Button>
           ) : null}
           <Button
             type="button"
-            variant={canInstallInSettings ? 'outline' : 'default'}
-            size="sm"
+            variant={canInstallInSettings ? 'secondary' : 'default'}
+            size="xs"
+            className="rounded-lg"
             onClick={() => postToHost({ type: 'restartRuntime', payload: {} })}
           >
-            <RefreshIcon className="size-3.5" />
+            <RefreshIcon className="size-3" />
             {t('runtime.retry')}
           </Button>
-          <Button type="button" variant="outline" size="sm" onClick={() => postToHost({ type: 'showLogs', payload: {} })}>
-            <LogIcon className="size-3.5" />
+          <Button type="button" variant="ghost" size="xs" className="rounded-lg text-ink-2 hover:text-ink" onClick={() => postToHost({ type: 'showLogs', payload: {} })}>
+            <LogIcon className="size-3" />
             {t('runtime.logs')}
           </Button>
         </div>

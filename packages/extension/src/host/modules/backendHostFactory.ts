@@ -33,6 +33,7 @@ import { t } from '../../i18n.ts';
 import type { NotificationDispatcher } from '../../notifications/NotificationService.ts';
 import { normalizeProjectPath } from '../../projects/ProjectService.ts';
 import { isAutoDetectedCommandSpec } from '../../backend/envCache.ts';
+import { resolveReachableWslHttpProxy } from '../../providers/proxy/wslWindowsProxy.ts';
 import { isWslWindowsPath } from '../../runtime/wsl.ts';
 import type { UnifiedTabsModel } from '../../vm/UnifiedTabs.ts';
 import type { Workbench } from '../../vm/workbench.ts';
@@ -397,6 +398,18 @@ export function createBackendHostForProfile(
         activateSlot: lowerBackend === 'codebuddy',
         ...(prevSlotOwner ? { previousAccountId: prevSlotOwner } : {}),
       });
+      // WSL2 下若子进程尚未配置 HTTP(S) 代理，自动探测并补注可连通的 Windows 宿主机系统代理，
+      // 避免切换闲置账号后 CLI 静默刷新过期 OAuth token 时直连外网 DNS 失败导致 Authentication required。
+      const launchEnv = { ...patch.env };
+      if (!launchEnv.HTTPS_PROXY && !launchEnv.https_proxy && !launchEnv.HTTP_PROXY && !launchEnv.http_proxy) {
+        const proxyStr = await resolveReachableWslHttpProxy(new URL('https://oauth2.googleapis.com/token')).catch(
+          () => undefined,
+        );
+        if (proxyStr) {
+          launchEnv.HTTPS_PROXY = proxyStr;
+          launchEnv.HTTP_PROXY = proxyStr;
+        }
+      }
       if (lowerBackend === 'antigravity') {
         accountsProviders.setLastActiveAntigravityAccountId(accountId);
       } else if (lowerBackend === 'codebuddy') {
@@ -413,10 +426,12 @@ export function createBackendHostForProfile(
         storageRoot,
         workspaceDir: resolveEntry()?.workspacePath ?? deps.getWorkspacePath(),
         ...(patch.configDir ? { configDir: patch.configDir } : {}),
-        baseEnv,
+        ...(acc?.isolateSessions ? { isolateSessions: true } : {}),
+        baseEnv: launchEnv,
       });
       return {
         ...patch,
+        env: launchEnv,
         isolation,
       };
     },

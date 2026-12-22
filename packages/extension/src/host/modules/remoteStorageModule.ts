@@ -37,6 +37,7 @@ export interface RemoteStorageModule {
   readonly buildState: () => RemoteStoragesState;
   readonly push: () => void;
   readonly hydrateOnBoot: () => void;
+  readonly resolveAdapter: (storageId: string) => Promise<RemoteStorageAdapter | undefined>;
   readonly handleMessage: (message: WebviewToHost) => boolean;
   readonly dispose: () => void;
 }
@@ -112,6 +113,11 @@ export function createRemoteStorageModule(deps: RemoteStorageModuleDeps): Remote
     const adapter = createRemoteStorageAdapter(config, secret, fetchImpl);
     remoteStorageAdapters.set(storageId, { signature, adapter });
     return { config, adapter };
+  };
+
+  const resolveAdapter = async (storageId: string): Promise<RemoteStorageAdapter | undefined> => {
+    const { adapter } = await resolveStorageAdapter(storageId);
+    return adapter;
   };
 
   const hydrateOnBoot = (): void => {
@@ -595,6 +601,7 @@ export function createRemoteStorageModule(deps: RemoteStorageModuleDeps): Remote
     buildState,
     push,
     hydrateOnBoot,
+    resolveAdapter,
     handleMessage,
     dispose,
   };
