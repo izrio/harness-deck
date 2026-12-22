@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 0.31.0
+
+### 中文
+
+- **Rust `halo-daemon` 守护进程、系统级账号隔离与原生 PTY**：新增 Cargo 工作区（`halo-protocol`、`halo-vault`、`halo-sandbox`、`halo-pty`、`halo-daemon`），提供带环形回放缓冲的持久会话托管、零明文凭证保险库与流式本地网关、Linux/WSL2 非特权命名空间与 Landlock 写入白名单、macOS Seatbelt、Windows Job Object 隔离及 `portable-pty` 原生终端；无缝接入全部 7 个底层并在缺失原生二进制时自动平滑降级至 Node。
+- **Halo Circle 多人多仓协作中枢**：新增 Halo Circle Hub 服务端、Bot Runner、Docker Compose 一键部署配置、内建 `halo-circle` MCP 服务器、验证凭证（Verification Proof）与工作台 Circle 协作视图，支持跨仓库智能体委派、经验教训（LESSONS）共享与团队群聊协同。
+- **模型网关治理与隐私脱敏**：在 TypeScript 与 Rust `halo-daemon` 双端实现流式隐私脱敏与实时还原（确定性占位符、密钥/邮箱/IP/自定义词规则与豁免列表）；新增用量账本与模型计费统计、服务商故障转移池（Failover Pool）、多协议转换与流式断点续传，并在设置页提供完整的隐私脱敏与用量账本管理界面。
+- **配置同步、会话迁移与市场插件详情**：新增原子化配置写入、多端配置同步（`ConfigSyncService`）与跨路径会话迁移（`SessionRelocationService`）；重设计类 Kettu 产物查看器（交互画布缩放平移、Markdown 大纲、HTML 多视口预览），扩展 MCP 市场至官方 Registry 分页浏览并新增插件注册表与详情弹窗。
+- **启动提速与核心体验打磨**：新增目录预热缓存、冷启动发消息自动排队与失败回填草稿、额度 SWR 刷新机制；全面优化 Composer、TabBar、ContextRing、ModelPicker、RunStatus、SessionLoading 交互与多底层上下文占用/速率投影，修复 Webview 复制与侧边栏截断问题。
+
+### English
+
+- **Rust `halo-daemon` for OS-Level Session/Account Isolation & Native PTY**: Added a Rust Cargo workspace (`halo-protocol`, `halo-vault`, `halo-sandbox`, `halo-pty`, `halo-daemon`) delivering persistent session supervision with replay ring buffers, a zero-plaintext credential vault and streaming loopback gateway, Linux/WSL2 unprivileged namespace bind-mounts + Landlock write allowlists, macOS Seatbelt, Windows Job Objects, and `portable-pty` native terminals; integrated across all 7 backends with automatic Node fallback.
+- **Halo Circle Multi-Repo Collaboration Hub**: Added the Halo Circle Hub server, Bot Runner, Docker deployment stack, built-in `halo-circle` MCP server, verification proofs, and the Workbench Circle UI for cross-repository agent delegation, shared team LESSONS, and collaborative channels.
+- **Model Gateway Governance & Privacy Masking**: Implemented streaming privacy masking and restoration in both TypeScript and Rust `halo-daemon` (deterministic placeholders, secret/email/IP/custom rules, and allowlists); added a usage ledger with model pricing, provider failover pool, protocol translation, and stream continuation, complete with settings UI panels.
+- **Config Sync, Session Relocation & Kettu Artifact / Marketplace Upgrades**: Added atomic config persistence, `ConfigSyncService`, and `SessionRelocationService`; redesigned the Artifact Viewer after Kettu (pan/zoom canvas, Markdown outline, responsive HTML preview), expanded the MCP Marketplace with paginated Official Registry v0.1 browsing, and added a plugin registry and detail dialog.
+- **Startup Performance & UX Polish**: Added warm catalog caching, cold-send queuing with draft rollback on startup failure, and quota SWR refresh; polished Composer, TabBar, ContextRing, ModelPicker, RunStatus, SessionLoading, and multi-backend context/usage projections, plus clipboard and layout fixes.
+
 ## 0.30.0
 
 ### 中文
