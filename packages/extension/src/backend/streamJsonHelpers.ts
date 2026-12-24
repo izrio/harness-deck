@@ -126,6 +126,7 @@ export interface StreamJsonControllerBaseOptions extends ControllerHostOptions {
   readonly saveOpenTabs?: (sessionIds: readonly string[]) => void;
   readonly signInHint?: string;
   readonly boundProvider?: (sessionId?: string) => ProviderConfig | undefined;
+  readonly providerSignature?: (sessionId?: string) => string;
   readonly onProviderModelSelected?: (providerId: string, model: string, sessionId?: string) => void;
 }
 
@@ -318,15 +319,22 @@ export function computeStreamJsonModelState(options: {
   };
   const isNativeProvider = (provider: string): boolean =>
     provider === adapter.nativeProvider || (adapter.acceptLegacyProviders?.includes(provider) ?? false);
-  const current: StreamJsonPreferredModel =
-    picked &&
-    (bound
-      ? picked.provider === bound.id &&
-        (bound.models.length === 0 || bound.models.some((m) => m.id === picked.model))
-      : isNativeProvider(picked.provider))
+  const isPickedRoutingGroup = Boolean(
+    bound &&
+      picked &&
+      picked.model.startsWith('group/') &&
+      (picked.provider === 'group' || picked.provider === bound.id),
+  );
+  const current: StreamJsonPreferredModel = isPickedRoutingGroup
+    ? { ...picked!, provider: 'group' }
+    : picked &&
+        (bound
+          ? picked.provider === bound.id &&
+            (bound.models.length === 0 || bound.models.some((m) => m.id === picked.model))
+          : isNativeProvider(picked.provider))
       ? { ...picked, provider: bound ? bound.id : adapter.nativeProvider }
       : (defaultFromBound ?? fallbackFirst);
-  if (bound && current.provider === bound.id) {
+  if (bound && (current.provider === bound.id || (current.provider === 'group' && current.model.startsWith('group/')))) {
     onProviderModelSelected?.(bound.id, current.model, sessionKey);
   }
 

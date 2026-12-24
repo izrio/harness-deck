@@ -43,6 +43,7 @@ import type { AccountsProvidersModule } from './accountsProvidersModule.ts';
 export interface HostManagedEntry {
   readonly backend: RunningBackend;
   modelLabel?: string;
+  boundProviderSignature?: string;
   lastObservedSessionId?: string;
   workspacePath: string;
   readonly pinnedChannel?: BackendChannelBinding;
@@ -98,6 +99,7 @@ export interface BackendHostFactoryDeps {
   readonly availability: Map<string, boolean>;
   readonly installedVersions: Map<string, string>;
   readonly cachedExecutables: Map<string, CachedExecutableRecord>;
+  readonly getManagedExecutable?: (id: string) => string | undefined;
   readonly persistEnvCache: () => void;
   readonly accountsProviders: AccountsProvidersModule;
 }
@@ -356,6 +358,7 @@ export function createBackendHostForProfile(
       deps.persistEnvCache();
       deps.pushBackends();
     },
+    ...(deps.getManagedExecutable ? { managedExecutable: (id: string) => deps.getManagedExecutable?.(id) } : {}),
     boundProvider: (backendId, sessionId): ProviderConfig | undefined => {
       const pinned = resolveEntry()?.pinnedChannel;
       if (pinned) {
@@ -364,6 +367,13 @@ export function createBackendHostForProfile(
           : undefined;
       }
       return accountsProviders.effectiveProviderFor(backendId, sessionId);
+    },
+    providerSignature: (backendId, sessionId): string => {
+      const pinned = resolveEntry()?.pinnedChannel;
+      if (pinned) {
+        return accountsProviders.channelSignatureFor(backendId, pinned);
+      }
+      return accountsProviders.boundProviderSignatureFor(backendId, sessionId ? { sessionId } : undefined);
     },
     resolveAccountConfigDir: (backendId, sessionId) => {
       const binding = resolveEntry()?.pinnedChannel ?? accountsProviders.effectiveChannelFor(backendId, sessionId);
@@ -439,8 +449,16 @@ export function createBackendHostForProfile(
       const { providerProxy } = accountsProviders;
       const hadOrigin = Boolean(providerProxy.origin);
       const origin = await providerProxy.ensureStarted();
-      if (!hadOrigin && accountsProviders.readProtocolGatewayEnabled()) {
-        accountsProviders.pushProviders();
+      if (!hadOrigin) {
+        const entry = resolveEntry();
+        if (entry) {
+          entry.boundProviderSignature = entry.pinnedChannel
+            ? accountsProviders.channelSignatureFor(profile.id, entry.pinnedChannel)
+            : accountsProviders.boundProviderSignatureFor(profile.id);
+        }
+        if (accountsProviders.readProtocolGatewayEnabled()) {
+          accountsProviders.pushProviders();
+        }
       }
       const token = scope?.trim() ? providerProxy.issueScopeToken(scope.trim()) : providerProxy.token;
       return { origin, token };
@@ -457,7 +475,7 @@ export function createBackendHostForProfile(
         accountsProviders.scopedProviderModels.setBackendActive(bid, providerId, model);
       }
     },
-    prepareBackendLaunch: async (targetProfile) => {
+    prepareBackendLaunch: async (targetProfile, options) => {
       await Promise.all([deps.ensureBrowserMcpReady(), deps.ensureAgentsMcpReady?.()]);
       return prepareBackendLaunch({
         storageRoot,
@@ -465,6 +483,7 @@ export function createBackendHostForProfile(
         skills: deps.getInstalledSkills(),
         mcpServers: await deps.resolveMcpServersForLaunch(),
         env: processEnv(),
+        ...(options?.browserSessionId ? { browserSessionId: options.browserSessionId } : {}),
       });
     },
   };

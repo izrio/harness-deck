@@ -149,6 +149,8 @@ export interface StartSubSessionInput {
   readonly projectPath: string;
   readonly backendId?: string;
   readonly agentId?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
   readonly title?: string;
   readonly prompt: string;
   readonly permission?: SubSessionPermissionPreset;
@@ -284,6 +286,14 @@ export class SubSessionOrchestrator {
       .map((depId) => this.records.get(depId)?.view)
       .find((dep) => dep && (dep.status === 'failed' || dep.status === 'cancelled'));
 
+    const inheritAgentModel = Boolean(agentProfile && agentProfile.backendId === profile.id);
+    const resolvedModel =
+      input.model?.trim() || (inheritAgentModel ? agentProfile?.model?.trim() : undefined) || undefined;
+    const resolvedReasoningEffort =
+      input.reasoningEffort?.trim() ||
+      (inheritAgentModel ? agentProfile?.reasoningEffort?.trim() : undefined) ||
+      undefined;
+
     const initialStatus: SubSessionStatus = failedDep ? 'failed' : 'queued';
     const view: SubSessionView = {
       id,
@@ -294,6 +304,8 @@ export class SubSessionOrchestrator {
       backendId: profile.id,
       backendName: profile.name,
       ...(agentProfile ? { agentId: agentProfile.id, agentName: agentProfile.name } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
       title: deriveSubSessionTitle(input.title, rawPrompt),
       prompt: rawPrompt,
       projectPath: input.projectPath,
@@ -412,6 +424,8 @@ export class SubSessionOrchestrator {
       projectPath: v.projectPath,
       backendId: v.backendId,
       ...(v.agentId ? { agentId: v.agentId } : {}),
+      ...(v.model ? { model: v.model } : {}),
+      ...(v.reasoningEffort ? { reasoningEffort: v.reasoningEffort } : {}),
       title: v.title,
       prompt: existing.rawPrompt,
       permission: v.permission,
@@ -646,6 +660,8 @@ export class SubSessionOrchestrator {
           projectPath: rec.view.projectPath,
           prompt: effectivePrompt,
           permission: rec.view.permission,
+          ...(rec.view.model ? { model: rec.view.model } : {}),
+          ...(rec.view.reasoningEffort ? { reasoningEffort: rec.view.reasoningEffort } : {}),
           excludeOrchestrationMcp: true,
           signal: controller.signal,
           ...(rec.timeoutMs !== undefined ? { timeoutMs: rec.timeoutMs } : {}),

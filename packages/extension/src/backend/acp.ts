@@ -133,7 +133,8 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
     if (connection?.running) return;
     const current = ++generation;
     const env = host.processEnv(profile.env);
-    const cmdSpec = commandSpecForProfile(profile);
+    const effectiveCommand = host.managedExecutable?.(profile.id) || profile.command;
+    const cmdSpec = commandSpecForProfile({ ...profile, command: effectiveCommand });
 
     const resolved = await resolveCachedBackendExecutable({
       host,
@@ -143,13 +144,13 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       isCurrent: () => current === generation,
       setStatus,
       locate: () =>
-        locateExecutable(profile.command, {
+        locateExecutable(effectiveCommand, {
           env,
           platform: process.platform,
-          extraDirs: extraSearchDirsForCommand(profile.command, env, process.platform),
+          extraDirs: extraSearchDirsForCommand(effectiveCommand, env, process.platform),
         }),
-      notFoundLog: () => `找不到 ${profile.name} 的命令 ${profile.command}`,
-      notFoundDetail: () => profile.installHint ?? t('acp.notFound', profile.command),
+      notFoundLog: () => `找不到 ${profile.name} 的命令 ${effectiveCommand}`,
+      notFoundDetail: () => profile.installHint ?? t('acp.notFound', effectiveCommand),
       probeVersion: false,
       onCacheHit: (cmd) => host.log(`使用缓存的 ${profile.name} 命令路径：${cmd}`),
     });

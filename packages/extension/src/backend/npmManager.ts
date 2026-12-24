@@ -3,17 +3,35 @@
  * 不依赖 vscode API，便于单元测试和跨平台复用（Windows 上自动通过 spawnSpec 调 npm.cmd）。
  */
 import { execFile, spawn } from 'node:child_process';
-import { readFile, realpath } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { NodeEnvState } from '@harness-deck/shared';
-import { locateExecutable } from '../runtime/locate.ts';
+import { describeFetchError } from '../providers/proxyFetch.ts';
+import { locateExecutable, verifyExecutableFile } from '../runtime/locate.ts';
 import { LineSplitter, spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 import { parseVersion } from '../runtime/version.ts';
 import { isWslEnvironment, isWslWindowsPath } from '../runtime/wsl.ts';
 
 const NPM_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,99}$/u;
+const PLATFORM_SUBVERSION_RE = /-(?:darwin|linux|win32)-(?:arm64|x64|ia32)(?:-(?:gnu|musl|msvc))?$/iu;
 const MAX_RETURNED_VERSIONS = 80;
+const ANTIGRAVITY_MANIFEST_BASE = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';
+
+export const MANAGED_BACKEND_VERSIONS_KEY = 'harnessDeck.managedBackendVersions';
+
+export interface ManagedBackendVersionRecord {
+  readonly executable: string;
+  readonly version: string;
+  readonly npmPackage: string;
+  readonly installDir: string;
+}
+
+export interface ManagedNpmInstallResult {
+  readonly ok: boolean;
+  readonly message?: string;
+  readonly record?: ManagedBackendVersionRecord;
+}
 
 export interface NodeEnvDetection {
   readonly state: NodeEnvState;
@@ -57,7 +75,91 @@ export function parseNpmVersionsOutput(stdout: string): string[] {
   const parsed: unknown = JSON.parse(trimmed);
   const raw = typeof parsed === 'string' ? [parsed] : Array.isArray(parsed) ? parsed : [];
   const valid = raw.filter((item): item is string => typeof item === 'string' && isValidNpmVersion(item));
-  return [...new Set(valid)].reverse().slice(0, MAX_RETURNED_VERSIONS);
+  const unique = [...new Set(valid)];
+  // 如 @openai/codex 会为每个版本额外发布 6 个平台后缀子版本（-linux-x64 等）；存在通用版本时自动滤除平台后缀项。
+  const generic = unique.filter((ver) => !PLATFORM_SUBVERSION_RE.test(ver));
+  const effective = generic.length > 0 ? generic : unique;
+  return effective.reverse().slice(0, MAX_RETURNED_VERSIONS);
+}
+
+/** 校验并解析 globalState 中保存的 Halo 独立托管版本记录（WSL 下自动剔除 Windows 挂载路径）。 */
+export function parseManagedBackendVersions(
+  raw: unknown,
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly isWsl?: boolean;
+    readonly wslMountRoots?: readonly string[];
+  },
+): Record<string, ManagedBackendVersionRecord> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const platform = options?.platform ?? process.platform;
+  const inWsl = platform === 'linux' && (options?.isWsl ?? isWslEnvironment());
+  const out: Record<string, ManagedBackendVersionRecord> = {};
+  for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const executable = typeof obj.executable === 'string' ? obj.executable.trim() : '';
+    const version = typeof obj.version === 'string' ? obj.version.trim() : '';
+    const npmPackage = typeof obj.npmPackage === 'string' ? obj.npmPackage.trim() : '';
+    const installDir = typeof obj.installDir === 'string' ? obj.installDir.trim() : '';
+    if (!executable || !version || !npmPackage || !installDir) continue;
+    if (inWsl && (isWslWindowsPath(executable, options?.wslMountRoots) || isWslWindowsPath(installDir, options?.wslMountRoots))) {
+      continue;
+    }
+    out[id] = { executable, version, npmPackage, installDir };
+  }
+  return out;
+}
+
+/** 计算 Halo 独立托管某底层版本所使用的隔离安装目录。 */
+export function managedBackendDir(storageRoot: string, backendId: string): string {
+  const safeId = backendId.replace(/[^a-zA-Z0-9._-]+/gu, '_') || 'backend';
+  return join(storageRoot, 'runtime', 'backends', safeId);
+}
+
+/** 在 Halo 独立托管目录中定位 npm 包安装的可执行文件并读取实际解析到的版本号。 */
+export async function resolveManagedNpmBin(
+  installDir: string,
+  pkg: string,
+  preferredBinNames: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ readonly executable: string; readonly version?: string } | undefined> {
+  const pkgJsonPath = join(installDir, 'node_modules', ...pkg.split('/'), 'package.json');
+  let installedVersion: string | undefined;
+  const candidateNames: string[] = [...preferredBinNames];
+  try {
+    const raw = await readFile(pkgJsonPath, 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown; bin?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      installedVersion = parsed.version.trim();
+    }
+    if (typeof parsed.bin === 'string') {
+      const unscoped = pkg.includes('/') ? pkg.slice(pkg.indexOf('/') + 1) : pkg;
+      if (unscoped && !candidateNames.includes(unscoped)) candidateNames.push(unscoped);
+    } else if (parsed.bin && typeof parsed.bin === 'object' && !Array.isArray(parsed.bin)) {
+      for (const binKey of Object.keys(parsed.bin as Record<string, unknown>)) {
+        if (binKey && !candidateNames.includes(binKey)) candidateNames.push(binKey);
+      }
+    }
+  } catch {
+    // 忽略读取 package.json 失败，继续按 preferredBinNames 查找 .bin
+  }
+
+  const binDir = join(installDir, 'node_modules', '.bin');
+  const extensions = platform === 'win32' ? ['.cmd', '.exe', '.bat', '.ps1', ''] : [''];
+  for (const name of candidateNames) {
+    for (const ext of extensions) {
+      const candidate = join(binDir, `${name}${ext}`);
+      const verified = await verifyExecutableFile(candidate, platform);
+      if (verified) {
+        return {
+          executable: verified.command,
+          ...(installedVersion ? { version: installedVersion } : {}),
+        };
+      }
+    }
+  }
+  return undefined;
 }
 
 /** 在环境变量的 PATH 里补充一个目录（例如 npm 全局 bin），避免重复添加。 */
@@ -385,6 +487,99 @@ export async function installNpmPackage(
   const spec = version ? `${pkg}@${version}` : pkg;
   onLog?.(`$ npm install -g ${spec}`, 'stdout');
   return runStreamingCommand(npmCommand, ['install', '-g', spec], env, platform, 180_000, 'npm install', onLog);
+}
+
+/**
+ * 在 Halo 独立目录中通过 `npm install --prefix <dir> <pkg>[@<version>]` 安装指定版本，
+ * 用于对 Homebrew / 官方独立安装包 / Desktop 应用等外部安装的底层进行无侵入版本切换。
+ */
+export async function installManagedNpmPackage(options: {
+  readonly npmCommand: string;
+  readonly storageRoot: string;
+  readonly backendId: string;
+  readonly pkg: string;
+  readonly version: string | undefined;
+  readonly preferredBinNames: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly onLog?: (line: string, stream: 'stdout' | 'stderr') => void;
+}): Promise<ManagedNpmInstallResult> {
+  const platform = options.platform ?? process.platform;
+  if (options.version !== undefined && !isValidNpmVersion(options.version)) {
+    return { ok: false, message: `Invalid version: ${options.version}` };
+  }
+  const installDir = managedBackendDir(options.storageRoot, options.backendId);
+  await mkdir(installDir, { recursive: true });
+  // 写入干净的 private package.json，避免 npm 向上查找祖先 package.json 或受旧版本依赖锁死影响
+  await writeFile(join(installDir, 'package.json'), '{"private":true}\n', 'utf8');
+  const spec = options.version ? `${options.pkg}@${options.version}` : options.pkg;
+  options.onLog?.(`$ npm install --prefix ${installDir} --no-audit --no-fund ${spec}`, 'stdout');
+  const res = await runStreamingCommand(
+    options.npmCommand,
+    ['install', '--prefix', installDir, '--no-audit', '--no-fund', spec],
+    options.env,
+    platform,
+    180_000,
+    'npm install',
+    options.onLog,
+  );
+  if (!res.ok) return res;
+  const resolved = await resolveManagedNpmBin(installDir, options.pkg, options.preferredBinNames, platform);
+  if (!resolved) {
+    return { ok: false, message: `Installed ${spec}, but executable was not found in ${join(installDir, 'node_modules', '.bin')}` };
+  }
+  const resolvedVersion =
+    resolved.version ??
+    (await probeCommandVersion(resolved.executable, options.env, platform)) ??
+    options.version ??
+    'latest';
+  return {
+    ok: true,
+    record: {
+      executable: resolved.executable,
+      version: resolvedVersion,
+      npmPackage: options.pkg,
+      installDir,
+    },
+  };
+}
+
+/** 清理 Halo 独立托管的某底层目录。 */
+export async function removeManagedNpmPackage(installDir: string): Promise<void> {
+  await rm(installDir, { recursive: true, force: true });
+}
+
+/** 将 Node.js 平台与架构映射为 Antigravity 官方发布清单文件名。 */
+export function antigravityManifestPlatform(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string | undefined {
+  const os = platform === 'darwin' ? 'darwin' : platform === 'win32' ? 'windows' : platform === 'linux' ? 'linux' : undefined;
+  const cpu = arch === 'arm64' ? 'arm64' : arch === 'x64' ? 'amd64' : undefined;
+  if (!os || !cpu) return undefined;
+  return `${os}_${cpu}`;
+}
+
+/** 从 Antigravity 官方发布清单获取当前最新版本号（外网请求必须使用代理感知 fetch）。 */
+export async function fetchAntigravityLatestVersion(options: {
+  readonly fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  readonly platform?: NodeJS.Platform;
+  readonly arch?: string;
+}): Promise<string[]> {
+  const manifestPlatform = antigravityManifestPlatform(options.platform, options.arch);
+  if (!manifestPlatform) return [];
+  const url = `${ANTIGRAVITY_MANIFEST_BASE}/${manifestPlatform}.json`;
+  try {
+    const response = await options.fetchImpl(url, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) {
+      throw new Error(`HTTP ${String(response.status)}`);
+    }
+    const parsed = (await response.json()) as { version?: unknown };
+    const version = typeof parsed?.version === 'string' ? parsed.version.trim().replace(/^v/u, '') : '';
+    return version && isValidNpmVersion(version) ? [version] : [];
+  } catch (error) {
+    throw new Error(describeFetchError(error));
+  }
 }
 
 /** 通过 `npm uninstall -g <pkg>` 卸载全局包。 */

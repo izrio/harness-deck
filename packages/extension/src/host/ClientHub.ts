@@ -31,6 +31,8 @@ export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = ne
   'diffOpened',
   'quotaFetched',
   'providerModelsFetched',
+  'routingGroupTested',
+  'privacyMaskingPreviewed',
   'restoreDraft',
   'fileSaved',
   'sourceControlDraftGenerated',

@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import type {
   AgentProfile,
   McpServerConfig,
+  ModelState,
   OrchestrationPreferences,
   SubSessionPermissionPreset,
   SubSessionView,
@@ -44,13 +45,13 @@ const AGENTS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'list_agents',
     description:
-      'List available coding agent runtimes (e.g. claude, codex, dsh, antigravity, pi, zcode, codebuddy, opencode) and specialist agent profiles, plus active orchestration limits.',
+      'List available coding agent runtimes (e.g. claude, codex, dsh, antigravity, pi, zcode, codebuddy, opencode) with known models, specialist agent profiles, and active orchestration limits.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'start_session',
     description:
-      'Delegate a task to a child sub-session under the current parent session and workspace. Runs in parallel when wait=false (default) or blocks until completion when wait=true. Supports DAG chaining via `after` and retries via `retry_of`.',
+      'Delegate a task to a child sub-session under the current parent session and workspace. Runs in parallel when wait=false (default) or blocks until completion when wait=true. Supports optional model/reasoningEffort overrides, DAG chaining via `after`, and retries via `retry_of`.',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
@@ -63,6 +64,15 @@ const AGENTS_MCP_TOOLS: readonly McpToolDefinition[] = [
         agentId: {
           type: 'string',
           description: 'Optional specialist agent profile id from list_agents (applies role instructions and tool preset).',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Optional model id for the target backend (e.g. "gemini-helium", "claude-sonnet-4-5"). Defaults to the agent profile model or backend default.',
+        },
+        reasoningEffort: {
+          type: 'string',
+          description: 'Optional reasoning effort level supported by the target backend/model (e.g. "low", "medium", "high").',
         },
         title: { type: 'string', description: 'Optional short human-readable title for the sub-session.' },
         permission: {
@@ -285,6 +295,7 @@ export interface AgentOrchestrationMcpServerDeps {
   readonly getProfiles: () => readonly BackendProfile[];
   readonly getBackendAvailability?: (backendId: string) => boolean | undefined;
   readonly getBackendVersion?: (backendId: string) => string | undefined;
+  readonly getBackendModels?: (backendId: string) => ModelState | undefined;
   readonly getAgentProfiles: () => readonly AgentProfile[];
   readonly getPreferences: () => OrchestrationPreferences;
   readonly isWorkspaceTrusted: () => boolean;
@@ -337,6 +348,8 @@ function summarizeSubSession(v: SubSessionView, includeFullOutput: boolean): Rec
     backendName: v.backendName,
     ...(v.agentId ? { agentId: v.agentId } : {}),
     ...(v.agentName ? { agentName: v.agentName } : {}),
+    ...(v.model ? { model: v.model } : {}),
+    ...(v.reasoningEffort ? { reasoningEffort: v.reasoningEffort } : {}),
     permission: v.permission,
     ...(v.after?.length ? { after: v.after } : {}),
     ...(v.retryOf ? { retryOf: v.retryOf } : {}),
@@ -535,12 +548,30 @@ export class AgentOrchestrationMcpServer {
           const runtimes = this.deps.getProfiles().map((p) => {
             const available = this.deps.getBackendAvailability?.(p.id);
             const version = this.deps.getBackendVersion?.(p.id);
+            const modelState = this.deps.getBackendModels?.(p.id);
+            const seenModelIds = new Set<string>();
+            const models =
+              modelState?.options
+                .filter((m) => {
+                  const id = m.model.trim();
+                  if (!id || seenModelIds.has(id)) return false;
+                  seenModelIds.add(id);
+                  return true;
+                })
+                .map((m) => ({
+                  id: m.model,
+                  name: m.name || m.model,
+                  ...(m.provider ? { provider: m.provider } : {}),
+                })) ?? [];
+            const defaultModel = modelState?.current?.model?.trim() || undefined;
             return {
               id: p.id,
               name: p.name,
               kind: p.kind,
               ...(available !== undefined ? { available } : {}),
               ...(version ? { version } : {}),
+              ...(defaultModel ? { defaultModel } : {}),
+              ...(models.length > 0 ? { models } : {}),
             };
           });
           const profiles = this.deps.getAgentProfiles().map((a) => ({
@@ -548,6 +579,8 @@ export class AgentOrchestrationMcpServer {
             name: a.name,
             specialty: a.specialty,
             backendId: a.backendId,
+            ...(a.model?.trim() ? { model: a.model.trim() } : {}),
+            ...(a.reasoningEffort?.trim() ? { reasoningEffort: a.reasoningEffort.trim() } : {}),
             permissionPreset: a.tools.permissionPreset,
           }));
           return {
@@ -606,6 +639,10 @@ export class AgentOrchestrationMcpServer {
             projectPath: parentCtx.projectPath,
             ...(typeof args.backendId === 'string' && args.backendId.trim() ? { backendId: args.backendId.trim() } : {}),
             ...(typeof args.agentId === 'string' && args.agentId.trim() ? { agentId: args.agentId.trim() } : {}),
+            ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
+            ...(typeof args.reasoningEffort === 'string' && args.reasoningEffort.trim()
+              ? { reasoningEffort: args.reasoningEffort.trim() }
+              : {}),
             ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
             prompt,
             ...(permission ? { permission } : {}),

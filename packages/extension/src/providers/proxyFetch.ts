@@ -19,6 +19,7 @@ import https from 'node:https';
 import type net from 'node:net';
 import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
+import type { ProviderConfig } from '@harness-deck/shared';
 import {
   claimHandoffSocket,
   connectViaHttpProxyTunnel,
@@ -574,18 +575,20 @@ function isProxySocketFailure(err: unknown): boolean {
   );
 }
 
+export interface ProxyAwareFetchOptions {
+  readonly isElectron?: boolean;
+  readonly isWsl?: boolean;
+  readonly wslHostIp?: () => string | undefined;
+  readonly detectWslProxy?: (targetUrl: URL) => Promise<URL | undefined>;
+  readonly proxyConnectTimeoutMs?: number;
+  readonly baseFetch?: FetchLike;
+  /** 仅测试用：强制跳过环回地址免代理规则，以验证本地 mock proxy 行为。 */
+  readonly bypassLoopback?: boolean;
+}
+
 export function createProxyAwareFetch(
   getHttpProxy?: () => string | undefined,
-  options?: {
-    readonly isElectron?: boolean;
-    readonly isWsl?: boolean;
-    readonly wslHostIp?: () => string | undefined;
-    readonly detectWslProxy?: (targetUrl: URL) => Promise<URL | undefined>;
-    readonly proxyConnectTimeoutMs?: number;
-    readonly baseFetch?: FetchLike;
-    /** 仅测试用：强制跳过环回地址免代理规则，以验证本地 mock proxy 行为。 */
-    readonly bypassLoopback?: boolean;
-  },
+  options?: ProxyAwareFetchOptions,
 ): FetchLike {
   const isElectron = options?.isElectron ?? Boolean((process.versions as Record<string, string | undefined>).electron);
   const inWsl = options?.isWsl ?? isWslEnvironment();
@@ -695,4 +698,69 @@ export function createProxyAwareFetch(
       throw directErr;
     }
   };
+}
+
+/**
+ * 按单服务商代理策略（`direct` 强制直连、`custom` 独立代理、`follow` 跟随全局）创建上游 `FetchLike`。
+ */
+export function createProviderProxyFetch(
+  provider: Pick<ProviderConfig, 'proxyMode' | 'proxyUrl'>,
+  getGlobalHttpProxy?: () => string | undefined,
+  options?: ProxyAwareFetchOptions,
+): FetchLike {
+  if (provider.proxyMode === 'direct') {
+    const inWsl = options?.isWsl ?? isWslEnvironment();
+    const customBaseFetch = options?.baseFetch;
+    return async (input, init) => {
+      const targetUrl = input instanceof URL ? input : new URL(String(input));
+      const isHttp = targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:';
+
+      if (customBaseFetch) {
+        try {
+          return await customBaseFetch(input, init);
+        } catch (err) {
+          if (isCallerManualAbort(init?.signal, err)) throw err;
+          if (inWsl && isHttp) {
+            try {
+              return await fetchDirectNode(targetUrl, withFreshFallbackSignal(init), 4);
+            } catch {
+              throw err;
+            }
+          }
+          throw err;
+        }
+      }
+
+      if (!isHttp) {
+        return fetch(input, init);
+      }
+
+      if (inWsl) {
+        try {
+          return await fetchDirectNode(targetUrl, init, 4);
+        } catch (ipv4Err) {
+          if (isCallerManualAbort(init?.signal, ipv4Err)) throw ipv4Err;
+          try {
+            return await fetchDirectNode(targetUrl, withFreshFallbackSignal(init));
+          } catch {
+            throw ipv4Err;
+          }
+        }
+      }
+
+      return fetchDirectNode(targetUrl, init);
+    };
+  }
+
+  if (provider.proxyMode === 'custom') {
+    const customUrl = provider.proxyUrl?.trim();
+    if (customUrl && customUrl.includes('://') && parseProxyUrl(customUrl, 'http:')) {
+      return createProxyAwareFetch(() => customUrl, {
+        ...options,
+        isElectron: false,
+      });
+    }
+  }
+
+  return createProxyAwareFetch(getGlobalHttpProxy, options);
 }

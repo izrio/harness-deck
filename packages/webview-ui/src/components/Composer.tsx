@@ -13,7 +13,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from 'react';
-import type { CommandView, PromptImage, SubSessionPermissionPreset } from '@harness-deck/shared';
+import type { CommandView, ModelOption, PromptImage, SubSessionPermissionPreset } from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -59,7 +59,7 @@ import {
   ShieldIcon,
   StopIcon,
 } from './icons.tsx';
-import { ModelPicker } from './ModelPicker.tsx';
+import { ModelPicker, type ModelPickerSelection } from './ModelPicker.tsx';
 import { PermissionPicker } from './PermissionPicker.tsx';
 import { StatusDock } from './StatusDock.tsx';
 import { ComposerFooter } from './ComposerFooter.tsx';
@@ -224,6 +224,7 @@ function renderSegmentWithComposing(
 }
 
 let nextRequestId = 0;
+let nextDelegateModelFetchId = 300_000;
 
 export function Composer({
   onNewWorktree,
@@ -297,20 +298,93 @@ export function Composer({
   const [dismissedFor, setDismissedFor] = useState<string | undefined>();
   const [requestId, setRequestId] = useState(-1);
   const [toggledKey, setToggledKey] = useState<string | undefined>();
+  const backends = useView((s) => s.backends);
+  const storeModels = useView((s) => s.models);
+  const providers = useView((s) => s.providers.items);
+  const backendModelsCache = useView((s) => s.backendModelsCache);
   const [delegateOpen, setDelegateOpen] = useState(false);
   const [backendMenuOpen, setBackendMenuOpen] = useState(false);
   const [delegateTarget, setDelegateTarget] = useState<DelegateTarget | undefined>();
+  const [delegateModel, setDelegateModel] = useState<ModelPickerSelection | undefined>();
+  const [delegateModelFetch, setDelegateModelFetch] = useState<
+    { readonly requestId: number; readonly backendId: string } | undefined
+  >();
   const [delegatePermission, setDelegatePermission] = useState<SubSessionPermissionPreset>('workspace-write');
   const [delegateAutoReport, setDelegateAutoReport] = useState(true);
   const delegateStash = useRef(new Map<string, DelegateTarget | undefined>());
+  const delegateModelStash = useRef(new Map<string, ModelPickerSelection | undefined>());
   const selectDelegateTarget = (target: DelegateTarget | undefined) => {
     setDelegateTarget(target);
+    setDelegateModel(
+      target?.defaultModel
+        ? {
+            model: target.defaultModel,
+            ...(target.defaultReasoningEffort ? { reasoningEffort: target.defaultReasoningEffort } : {}),
+          }
+        : undefined,
+    );
     if (target?.defaultPermission) {
       setDelegatePermission(target.defaultPermission);
     } else if (target) {
       setDelegatePermission('workspace-write');
     }
+    if (target && target.backendId !== backends.active) {
+      const cached = backendModelsCache[target.backendId];
+      if (!cached || cached.models.options.length === 0) {
+        const fetchId = ++nextDelegateModelFetchId;
+        setDelegateModelFetch({ requestId: fetchId, backendId: target.backendId });
+        postToHost({ type: 'fetchBackendModels', payload: { requestId: fetchId, backendId: target.backendId } });
+      } else {
+        setDelegateModelFetch(undefined);
+      }
+    } else {
+      setDelegateModelFetch(undefined);
+    }
   };
+  const cachedDelegateModels =
+    delegateTarget && delegateTarget.backendId !== backends.active
+      ? backendModelsCache[delegateTarget.backendId]
+      : undefined;
+  const delegateModelsLoading = Boolean(
+    delegateTarget &&
+      delegateModelFetch &&
+      delegateModelFetch.backendId === delegateTarget.backendId &&
+      (!cachedDelegateModels || cachedDelegateModels.requestId < delegateModelFetch.requestId),
+  );
+  const delegateModelOptions = useMemo<readonly ModelOption[]>(() => {
+    if (!delegateTarget) return [];
+    const targetBackendId = delegateTarget.backendId;
+    const seen = new Set<string>();
+    const list: ModelOption[] = [];
+    for (const p of providers.filter((item) => item.boundBackendIds.includes(targetBackendId))) {
+      for (const m of p.models) {
+        const key = `${p.id}::${m.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          provider: p.id,
+          model: m.id,
+          name: m.name || m.id,
+          group: p.name,
+          efforts: (m.efforts ?? []).map((id) => ({ id, name: id })),
+        });
+      }
+    }
+    const runtimeOptions =
+      targetBackendId === backends.active ? storeModels.options : (cachedDelegateModels?.models.options ?? []);
+    for (const m of runtimeOptions) {
+      const key = `${m.provider}::${m.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(m);
+    }
+    return list;
+  }, [delegateTarget, backends.active, providers, storeModels.options, cachedDelegateModels]);
+  useEffect(() => {
+    if (!delegateTarget || !delegateModelFetch || delegateModelFetch.backendId !== delegateTarget.backendId) return;
+    if (!cachedDelegateModels || cachedDelegateModels.requestId < delegateModelFetch.requestId) return;
+    setDelegateModelFetch(undefined);
+  }, [delegateTarget, delegateModelFetch, cachedDelegateModels]);
   const cycleDelegatePermission = () => {
     setDelegatePermission((prev) =>
       prev === 'read-only' ? 'workspace-write' : prev === 'workspace-write' ? 'danger-full-access' : 'read-only',
@@ -414,6 +488,9 @@ export function Composer({
     delegateStash.current.set(previous, delegateTarget);
     setDelegateTarget(delegateStash.current.get(tabKey));
     delegateStash.current.delete(tabKey);
+    delegateModelStash.current.set(previous, delegateModel);
+    setDelegateModel(delegateModelStash.current.get(tabKey));
+    delegateModelStash.current.delete(tabKey);
     setCaret(next.length);
   }, [tabKey]);
 
@@ -668,6 +745,8 @@ export function Composer({
         payload: {
           backendId: delegateTarget.backendId,
           ...(delegateTarget.agentId ? { agentId: delegateTarget.agentId } : {}),
+          ...(delegateModel?.model ? { model: delegateModel.model } : {}),
+          ...(delegateModel?.reasoningEffort ? { reasoningEffort: delegateModel.reasoningEffort } : {}),
           prompt: outgoingText,
           permission: delegatePermission,
           autoReport: delegateAutoReport,
@@ -681,6 +760,7 @@ export function Composer({
       setCaret(0);
       setToggledKey(undefined);
       setDelegateTarget(undefined);
+      setDelegateModel(undefined);
       clearBrowserAnnotations(draftAnnotationKey);
       return;
     }
@@ -763,7 +843,6 @@ export function Composer({
   const isHero = variant === 'hero';
 
   const isMobileRemote = useView((s) => s.clientSurface === 'mobile-web');
-  const backends = useView((s) => s.backends);
   const activeBackend = backends.items.find((b) => b.id === backends.active);
   const installedBackends = useMemo(
     () => backends.items.filter((b) => b.available !== false),
@@ -899,7 +978,17 @@ export function Composer({
                 <span className="truncate">{t('composer.delegateTargetBadge', delegateTarget.label)}</span>
                 <ChevronDownIcon className="size-3 shrink-0 opacity-75" />
               </button>
-              <div className="ml-auto flex items-center gap-1">
+              <div className="ml-auto flex flex-wrap items-center gap-1">
+                <ModelPicker
+                  disabled={false}
+                  value={delegateModel}
+                  options={delegateModelOptions}
+                  loading={delegateModelsLoading}
+                  hideChannelSwitcher
+                  placeholder={t('composer.delegateDefaultModel')}
+                  testId="composer-delegate-model"
+                  onSelect={(next) => setDelegateModel(next)}
+                />
                 <Button
                   type="button"
                   variant="ghost"
@@ -935,7 +1024,7 @@ export function Composer({
                   aria-label={t('composer.delegateClear')}
                   title={t('composer.delegateClear')}
                   data-testid="composer-delegate-clear"
-                  onClick={() => setDelegateTarget(undefined)}
+                  onClick={() => selectDelegateTarget(undefined)}
                 >
                   <CloseIcon className="size-3" />
                 </Button>

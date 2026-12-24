@@ -131,6 +131,29 @@ export function createHostCommandExecutor(deps: HostCommandsDeps): (cmd: HostCom
         });
         return;
       }
+      case 'switchSceneProfile': {
+        const profilesState = deps.getAccountsState().profiles;
+        const items = profilesState?.items ?? [];
+        if (items.length === 0) {
+          void platform.showMessage('info', t('ext.noSceneProfiles'));
+          return;
+        }
+        const picked = await platform.pickQuickItem(
+          items.map((profile) => ({
+            id: profile.id,
+            label: profile.name,
+            ...(profile.description ? { description: profile.description } : {}),
+            picked: profile.id === profilesState?.activeProfileId,
+          })),
+          { placeHolder: t('ext.switchSceneProfile') },
+        );
+        if (!picked) return;
+        deps.dispatchWebviewMessage({
+          type: 'applySceneProfile',
+          payload: { id: picked.id },
+        });
+        return;
+      }
       case 'loginAccount': {
         const state = deps.getAccountsState();
         const backendId = deps.getActiveBackendId() ?? deps.getDefaultBackendId();

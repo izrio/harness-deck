@@ -6,6 +6,7 @@
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import { CodebuddyConnection } from '../codebuddy/connection.ts';
 import {
   CodebuddyController,
@@ -106,7 +107,7 @@ export function createCodebuddyBackend(
     }
     if (status.kind === 'connected') return;
     const current = ++generation;
-    const configuredPath = host.settings.get<string>('codebuddy.path', '');
+    const configuredPath = host.managedExecutable?.(profile.id) || host.settings.get<string>('codebuddy.path', '');
     const baseEnv = host.processEnv();
     const cmdSpec = commandSpecForProfile(profile, '', '', '', '', '', configuredPath);
 
@@ -183,7 +184,10 @@ export function createCodebuddyBackend(
         }
       }
 
-      const { prepared: launchPrepared } = await prepareBackendExtensions(host, profile, 'CodeBuddy 的 Skills/MCP 挂载');
+      const browserSessionId = buildBrowserSessionScope(profile.id, sessionId);
+      const { prepared: launchPrepared } = await prepareBackendExtensions(host, profile, 'CodeBuddy 的 Skills/MCP 挂载', {
+        browserSessionId,
+      });
       const extraArgs = [...(launchPrepared?.extraArgs ?? [])];
       const cleanupLaunch = createOnceCleanup(launchPrepared?.cleanup);
 

@@ -3,20 +3,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  antigravityManifestPlatform,
   checkNpmOwnership,
   detectNodeEnv,
   envWithExtraPath,
+  fetchAntigravityLatestVersion,
   fetchNpmVersions,
+  installManagedNpmPackage,
   installNpmPackage,
   isPathInside,
   isValidNpmVersion,
   listNpmGlobalPackages,
   npmGlobalModulesRoot,
+  parseManagedBackendVersions,
   parseNpmGlobalList,
   parseNpmVersionsOutput,
+  removeManagedNpmPackage,
   uninstallNpmPackage,
 } from '../src/backend/npmManager.ts';
-import { DSH_PROFILE, npmPackageFor, profileView } from '../src/backend/profiles.ts';
+import { DSH_PROFILE, inferNpmPackageFromHint, npmPackageFor, npmPackageForProfile, profileView } from '../src/backend/profiles.ts';
 
 const tempDirs: string[] = [];
 
@@ -64,10 +69,34 @@ describe('npmManager 纯函数', () => {
     expect(parseNpmGlobalList('not-json')).toEqual({});
   });
 
-  it('解析 npm view versions 输出并倒序去重', () => {
+  it('解析 npm view versions 输出并倒序去重（自动过滤平台后缀子版本）', () => {
     expect(parseNpmVersionsOutput('["0.1.0","0.2.0","0.2.0","0.3.0-rc.1"]')).toEqual(['0.3.0-rc.1', '0.2.0', '0.1.0']);
+    expect(
+      parseNpmVersionsOutput(
+        '["0.180.0","0.180.0-linux-x64","0.180.0-darwin-arm64","0.181.0-alpha.6","0.181.0-alpha.6-win32-x64"]',
+      ),
+    ).toEqual(['0.181.0-alpha.6', '0.180.0']);
     expect(parseNpmVersionsOutput('"1.0.0"')).toEqual(['1.0.0']);
     expect(parseNpmVersionsOutput('')).toEqual([]);
+  });
+
+  it('从自定义 ACP 安装提示提取 npm 包名', () => {
+    expect(inferNpmPackageFromHint('npm install -g @google/gemini-cli')).toBe('@google/gemini-cli');
+    expect(inferNpmPackageFromHint('npm i -g @zed-industries/claude-code-acp@0.12.0')).toBe('@zed-industries/claude-code-acp');
+    expect(inferNpmPackageFromHint('pnpm add -g opencode-ai')).toBe('opencode-ai');
+    expect(inferNpmPackageFromHint('npx -y @foo/my-agent@latest')).toBe('@foo/my-agent');
+    expect(inferNpmPackageFromHint('brew install foo')).toBeUndefined();
+    expect(
+      npmPackageForProfile({
+        id: 'gemini',
+        kind: 'acp',
+        name: 'Gemini',
+        command: 'gemini',
+        args: ['--acp'],
+        env: {},
+        installHint: '运行 npm install -g @google/gemini-cli 安装。',
+      }),
+    ).toBe('@google/gemini-cli');
   });
 
   it('补充 PATH 目录时不重复添加', () => {
@@ -252,5 +281,84 @@ describe('npm 安装归属', () => {
         platform: 'win32',
       }),
     ).toBe(true);
+  });
+});
+
+describe('Halo 独立托管版本安装与 Antigravity 清单探测', () => {
+  it('解析托管版本记录并在 WSL 下剔除 Windows 挂载路径', () => {
+    const parsed = parseManagedBackendVersions(
+      {
+        claude: {
+          executable: '/home/me/.storage/runtime/backends/claude/node_modules/.bin/claude',
+          version: '2.1.357',
+          npmPackage: '@anthropic-ai/claude-code',
+          installDir: '/home/me/.storage/runtime/backends/claude',
+        },
+        badWsl: {
+          executable: '/mnt/c/Users/me/claude.cmd',
+          version: '2.1.0',
+          npmPackage: '@anthropic-ai/claude-code',
+          installDir: '/mnt/c/Users/me',
+        },
+      },
+      { platform: 'linux', isWsl: true },
+    );
+    expect(Object.keys(parsed)).toEqual(['claude']);
+    expect(parsed.claude?.version).toBe('2.1.357');
+  });
+
+  it('通过 --prefix 在独立目录安装指定版本并定位可执行文件，卸载后清理干净', async () => {
+    const storageRoot = await mkdtemp(join(tmpdir(), 'hd-managed-storage-'));
+    tempDirs.push(storageRoot);
+    const binDir = await makeTempBinDir({
+      npm: `#!/bin/sh
+# 模拟 npm install --prefix <dir> --no-audit --no-fund @anthropic-ai/claude-code@2.1.357
+prefix=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+mkdir -p "$prefix/node_modules/@anthropic-ai/claude-code" "$prefix/node_modules/.bin"
+printf '{"name":"@anthropic-ai/claude-code","version":"2.1.357","bin":{"claude":"cli.js"}}\n' > "$prefix/node_modules/@anthropic-ai/claude-code/package.json"
+printf '#!/bin/sh\necho 2.1.357\n' > "$prefix/node_modules/.bin/claude"
+chmod +x "$prefix/node_modules/.bin/claude"
+`,
+    });
+
+    const res = await installManagedNpmPackage({
+      npmCommand: join(binDir, 'npm'),
+      storageRoot,
+      backendId: 'claude',
+      pkg: '@anthropic-ai/claude-code',
+      version: '2.1.357',
+      preferredBinNames: ['claude'],
+      env: { PATH: `${binDir}:/usr/bin:/bin` },
+      platform: 'linux',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.record?.version).toBe('2.1.357');
+    expect(res.record?.executable).toBe(join(storageRoot, 'runtime', 'backends', 'claude', 'node_modules', '.bin', 'claude'));
+
+    await removeManagedNpmPackage(res.record!.installDir);
+  });
+
+  it('从 Antigravity 官方发布清单读取最新版本', async () => {
+    expect(antigravityManifestPlatform('linux', 'x64')).toBe('linux_amd64');
+    expect(antigravityManifestPlatform('darwin', 'arm64')).toBe('darwin_arm64');
+    expect(antigravityManifestPlatform('win32', 'x64')).toBe('windows_amd64');
+
+    const fakeFetch: typeof fetch = async (url) => {
+      expect(String(url)).toContain('/manifests/linux_amd64.json');
+      return new Response(JSON.stringify({ version: '1.6.4', url: 'https://example.com/agy.tar.gz', sha512: 'abc' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const versions = await fetchAntigravityLatestVersion({ fetchImpl: fakeFetch, platform: 'linux', arch: 'x64' });
+    expect(versions).toEqual(['1.6.4']);
   });
 });

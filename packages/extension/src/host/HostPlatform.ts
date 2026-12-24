@@ -71,6 +71,7 @@ export type HostCommandId =
   | 'interrupt'
   | 'selectBackend'
   | 'selectChannel'
+  | 'switchSceneProfile'
   | 'loginAccount'
   | 'selectModel'
   | 'explainSelection'

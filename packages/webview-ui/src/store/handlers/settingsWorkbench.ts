@@ -15,6 +15,8 @@ export type SettingsWorkbenchHostMessage = Extract<
       | 'accountsExported'
       | 'extensions'
       | 'providerModelsFetched'
+      | 'routingGroupTested'
+      | 'privacyMaskingPreviewed'
       | 'usageSummaryFetched'
       | 'usageCsvExported'
       | 'configSyncDone'
@@ -42,7 +44,13 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
   const state = getState();
   switch (message.type) {
     case 'providers':
-      set({ providers: message.payload });
+      set({
+        providers: message.payload,
+        ...(state.routingGroupTestResult &&
+        !message.payload.routingGroups?.some((g) => g.id === state.routingGroupTestResult?.groupId)
+          ? { routingGroupTestResult: undefined }
+          : {}),
+      });
       return;
     case 'accounts':
       set({ accounts: message.payload });
@@ -63,6 +71,24 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       return;
     case 'providerModelsFetched':
       set({ providerFetchResult: message.payload });
+      return;
+    case 'routingGroupTested':
+      if (
+        state.routingGroupTestResult &&
+        message.payload.requestId < state.routingGroupTestResult.requestId
+      ) {
+        return;
+      }
+      set({ routingGroupTestResult: message.payload });
+      return;
+    case 'privacyMaskingPreviewed':
+      if (
+        state.privacyPreviewResult &&
+        message.payload.requestId < state.privacyPreviewResult.requestId
+      ) {
+        return;
+      }
+      set({ privacyPreviewResult: message.payload });
       return;
     case 'usageSummaryFetched':
       set({

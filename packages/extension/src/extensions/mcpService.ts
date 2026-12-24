@@ -508,6 +508,37 @@ function withAgentsCallerBackend(server: McpServerConfig, backendId: string): Mc
   };
 }
 
+/** 为 Halo 内置浏览器 MCP 注入会话隔离作用域，使每个会话独立拥有专属浏览器实例。 */
+export function withBrowserSessionScope(
+  server: McpServerConfig,
+  browserSessionId?: string,
+): McpServerConfig {
+  const scope = browserSessionId?.trim();
+  if (!scope || !isBuiltinBrowserMcp(server)) return server;
+  if (server.transport === 'stdio') {
+    return {
+      ...server,
+      env: { ...(server.env ?? {}), HALO_BROWSER_SESSION_ID: scope },
+    };
+  }
+  const baseUrl = server.url;
+  let scopedUrl = baseUrl;
+  if (baseUrl) {
+    try {
+      const parsed = new URL(baseUrl);
+      parsed.searchParams.set('session', scope);
+      scopedUrl = parsed.toString();
+    } catch {
+      scopedUrl = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}session=${encodeURIComponent(scope)}`;
+    }
+  }
+  return {
+    ...server,
+    ...(scopedUrl ? { url: scopedUrl } : {}),
+    headers: { ...(server.headers ?? {}), 'X-Halo-Browser-Session': scope },
+  };
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -822,12 +853,14 @@ export async function prepareBackendLaunch(params: {
   readonly mcpServers: readonly McpServerConfig[];
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly excludeMcpIds?: readonly string[];
+  readonly browserSessionId?: string;
 }): Promise<PreparedBackendLaunch> {
   const staged = await stageSkillsForBackend(params.storageRoot, params.profile.id, params.skills);
   const excludeSet = params.excludeMcpIds?.length ? new Set(params.excludeMcpIds) : undefined;
   const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id)
     .filter((s) => !excludeSet?.has(s.id))
-    .map((s) => withAgentsCallerBackend(s, params.profile.id));
+    .map((s) => withAgentsCallerBackend(s, params.profile.id))
+    .map((s) => withBrowserSessionScope(s, params.browserSessionId));
   const launchId = `${params.profile.kind}-${randomUUID().slice(0, 12)}`;
   const launchDir = join(params.storageRoot, 'runtime', 'launches', launchId);
   const makeCleanup = (dir: string) => async (): Promise<void> => {

@@ -64,10 +64,17 @@ export interface BackendHost {
     commandSpec: string,
     resolved: CachedExecutableInfo | undefined,
   ) => void;
+  /** 若某底层正在使用由 Halo 独立托管的版本覆盖，返回其可执行文件绝对路径。 */
+  readonly managedExecutable?: (backendId: string) => string | undefined;
   /** 在底层进程启动前准备该 Agent 需要携带的 Skills 挂载目录、dsh patch 与 MCP 服务器列表。 */
-  readonly prepareBackendLaunch?: (profile: BackendProfile) => Promise<PreparedBackendLaunch>;
+  readonly prepareBackendLaunch?: (
+    profile: BackendProfile,
+    options?: { readonly browserSessionId?: string },
+  ) => Promise<PreparedBackendLaunch>;
   /** 读取某个底层智能体（或指定会话）当前绑定的第三方服务商配置（切回官方渠道时返回 undefined）。 */
   readonly boundProvider?: (backendId: string, sessionId?: string) => ProviderConfig | undefined;
+  /** 读取某个底层（或指定会话）的完整渠道签名（含服务商配置、协议转换开关与本机代理 origin）。 */
+  readonly providerSignature?: (backendId: string, sessionId?: string) => string;
   /** 当智能体（或指定会话）使用官方渠道时，返回对应官方账号的隔离环境变量与配置目录补丁。 */
   readonly prepareAccountLaunch?: (
     backendId: string,

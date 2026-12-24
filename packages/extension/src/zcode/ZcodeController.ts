@@ -52,7 +52,9 @@ import {
   type ProgrammaticSessionRequest,
 } from '../backend/types.ts';
 import { getLocale, t } from '../i18n.ts';
-import { mcpServersForBackend, toZcodeMcpServers, type ZcodeMcpServerWire } from '../extensions/mcpService.ts';
+import { randomUUID } from 'node:crypto';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
+import { mcpServersForBackend, toZcodeMcpServers, withBrowserSessionScope, type ZcodeMcpServerWire } from '../extensions/mcpService.ts';
 import { mergeCommandSkills, skillsForBackend } from '../extensions/skillService.ts';
 import {
   CONTEXT_OPEN,
@@ -627,11 +629,11 @@ export class ZcodeController implements ChatBackendController {
     return promise;
   }
 
-  private syncSessionMcpServers(): ZcodeMcpServerWire[] | undefined {
+  private syncSessionMcpServers(browserSessionId?: string): ZcodeMcpServerWire[] | undefined {
     const activeMcp = mcpServersForBackend(
       this.options.runtimeMcpServers?.() ?? this.options.extensions?.().mcp.servers ?? [],
       'zcode',
-    );
+    ).map((srv) => withBrowserSessionScope(srv, browserSessionId));
     if (activeMcp.length === 0) return undefined;
     const wire = toZcodeMcpServers(activeMcp);
     return wire.length > 0 ? wire : undefined;
@@ -641,7 +643,7 @@ export class ZcodeController implements ChatBackendController {
     link: ZcodeLink,
     sessionId: string,
   ): Promise<{ readonly resumed: Record<string, unknown> | null; readonly error?: unknown }> {
-    let mcpServers = this.syncSessionMcpServers();
+    let mcpServers = this.syncSessionMcpServers(buildBrowserSessionScope('zcode', sessionId));
     if (mcpServers && this.options.isZcodeSettingsManaged?.()) {
       const loadedNames = await this.probeLoadedSettingsMcpNames(link);
       if (this.link !== link) return { resumed: null };
@@ -735,7 +737,7 @@ export class ZcodeController implements ChatBackendController {
 
   private async createBackendSession(link: ZcodeLink): Promise<string | undefined> {
     try {
-      let mcpServers = this.syncSessionMcpServers();
+      let mcpServers = this.syncSessionMcpServers(buildBrowserSessionScope('zcode', `new-${randomUUID().slice(0, 8)}`));
       if (mcpServers && this.options.isZcodeSettingsManaged?.()) {
         const loadedNames = await this.probeLoadedSettingsMcpNames(link);
         if (this.link !== link) return undefined;

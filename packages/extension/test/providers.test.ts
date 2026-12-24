@@ -32,6 +32,9 @@ import {
   providerModelOptions,
   upsertProviderSetting,
 } from '../src/providers/ProviderStore.ts';
+import { createAccountsProvidersModule, type AccountsManagedEntry } from '../src/host/modules/accountsProvidersModule.ts';
+import type { HostPlatform } from '../src/host/HostPlatform.ts';
+import { UnifiedTabsModel } from '../src/vm/UnifiedTabs.ts';
 
 describe('第三方服务商预设与协议能力矩阵（shared/providers）', () => {
   it('内置火山方舟、智谱 GLM、百炼、Kimi、MiniMax、CLIProxyAPI、Magpie 与自定义预设', () => {
@@ -1265,6 +1268,128 @@ describe('本地协议转换网关（OpenAI 兼容 -> Claude Anthropic）', () =
       });
     } finally {
       await proxy.dispose();
+    }
+  });
+
+  it('后台按会话/标签仍绑定第三方服务商时不误回收 ProviderProxy，且代理端口变化纳入渠道签名', async () => {
+    const provider: ProviderConfig = {
+      id: 'custom-gw',
+      presetId: 'custom',
+      name: 'Custom GW',
+      anthropicUrl: 'https://api.example.com/anthropic',
+      models: [{ id: 'm1', name: 'M1' }],
+      defaultModel: 'm1',
+      boundBackendIds: [],
+      boundAgentIds: [],
+    };
+    const settingsStore = new Map<string, unknown>([
+      ['providers', [provider]],
+      ['backendChannels', { claude: { mode: 'official' } }],
+    ]);
+    const globalStore = new Map<string, unknown>();
+    const platform = {
+      settings: {
+        get: <T,>(key: string, fallback: T): T =>
+          (settingsStore.has(key) ? (settingsStore.get(key) as T) : fallback),
+        update: async (key: string, value: unknown) => {
+          settingsStore.set(key, value);
+        },
+        getHttpProxy: () => undefined,
+        onDidChange: () => ({ dispose: () => undefined }),
+      },
+      globalState: {
+        get: <T,>(key: string): T | undefined => globalStore.get(key) as T | undefined,
+        update: async (key: string, value: unknown) => {
+          globalStore.set(key, value);
+        },
+      },
+      workspaceState: {
+        get: () => undefined,
+        update: async () => undefined,
+      },
+      secrets: {
+        get: async () => 'sk-secret',
+        store: async () => undefined,
+        delete: async () => undefined,
+        onDidChange: () => () => undefined,
+      },
+    } as unknown as HostPlatform;
+
+    const unifiedTabs = new UnifiedTabsModel({ load: () => undefined, save: () => undefined });
+    let liveIds: string[] = [];
+    const liveEntries: AccountsManagedEntry[] = [
+      {
+        backend: {
+          profile: { id: 'claude', kind: 'claude', name: 'Claude Code' },
+          controller: {
+            liveSessionIds: () => liveIds,
+          } as never,
+          start: () => undefined,
+          restart: () => undefined,
+          currentStatus: () => ({ kind: 'connected', version: '1.0.0', newerThanTested: false }),
+          stop: async () => undefined,
+        },
+        boundProviderSignature: '',
+      },
+    ];
+
+    const mod = createAccountsProvidersModule({
+      platform,
+      storageRoot: tmpdir(),
+      post: () => undefined,
+      log: () => undefined,
+      processEnv: () => ({}),
+      getWorkspacePath: () => '/repo',
+      getProfiles: () => [liveEntries[0]!.backend.profile],
+      getActive: () => liveEntries[0],
+      getManagedBackend: (id) => (id === 'claude' ? liveEntries[0] : undefined),
+      getAllManagedForBackend: (id) => (id === 'claude' ? liveEntries : []),
+      getAllLiveManagedBackends: () => liveEntries,
+      isBackendRunningTurn: () => false,
+      unifiedTabs,
+      getCachedExecutableCommand: () => undefined,
+      isQuotaFetchEnabled: () => false,
+      writeSetting: async () => undefined,
+      pushBackends: () => undefined,
+      scheduleHubPush: () => undefined,
+      syncManagedBackendsForChannelChange: () => undefined,
+      dispatchWebviewMessage: () => undefined,
+    });
+
+    try {
+      // 默认官方渠道且无后台第三方会话时：允许回收代理
+      expect(mod.hasAnyProviderUsingBackend()).toBe(false);
+
+      // 后台存在一个走第三方服务商的会话子进程（即使当前活动标签已切回官方账号）：不得回收代理
+      mod.sessionChannels.setSessionChannel('claude', 'sess-bg', { mode: 'provider', providerId: 'custom-gw' });
+      liveIds = ['sess-bg'];
+      expect(mod.hasAnyProviderUsingBackend()).toBe(true);
+
+      // 子进程退出后但该标签仍在顶部标签栏打开：同样不得回收代理
+      liveIds = [];
+      unifiedTabs.open('claude', 'sess-bg', 'index.vue', '/repo');
+      unifiedTabs.open('claude', 'sess-fg', 'official', '/repo');
+      expect(mod.hasAnyProviderUsingBackend()).toBe(true);
+
+      // 关闭该后台标签后恢复为 false
+      const bgTab = unifiedTabs.items.find((t) => t.sessionId === 'sess-bg')!;
+      unifiedTabs.close(bgTab.key);
+      expect(mod.hasAnyProviderUsingBackend()).toBe(false);
+
+      // channelSignatureFor 包含 proxyOrigin：代理启动、关闭或换端口后签名必须变化，官方渠道不受影响
+      const officialBefore = mod.channelSignatureFor('claude', { mode: 'official' });
+      const sigBeforeStart = mod.channelSignatureFor('claude', { mode: 'provider', providerId: 'custom-gw' });
+      await mod.providerProxy.ensureStarted();
+      const sigAfterStart = mod.channelSignatureFor('claude', { mode: 'provider', providerId: 'custom-gw' });
+      expect(sigAfterStart).not.toBe(sigBeforeStart);
+      expect(mod.channelSignatureFor('claude', { mode: 'official' })).toBe(officialBefore);
+
+      await mod.providerProxy.dispose();
+      const sigAfterDispose = mod.channelSignatureFor('claude', { mode: 'provider', providerId: 'custom-gw' });
+      expect(sigAfterDispose).toBe(sigBeforeStart);
+      expect(sigAfterDispose).not.toBe(sigAfterStart);
+    } finally {
+      await mod.dispose();
     }
   });
 });

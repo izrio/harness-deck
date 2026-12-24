@@ -12,6 +12,7 @@ import { prepareAccountLaunchPatch } from '../../accounts/AccountIsolation.ts';
 import { isSystemAccountId, systemAccountId } from '../../accounts/AccountStore.ts';
 import { buildProviderProxyScope } from '../../accounts/SessionIsolationStore.ts';
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
+import { buildBrowserSessionScope } from '../../browser/BrowserMcpServer.ts';
 import { prepareBackendLaunch } from '../../extensions/mcpService.ts';
 import { BUILTIN_AGENTS_MCP_ID } from '../../orchestration/AgentOrchestrationMcpServer.ts';
 import { UnattendedRunner } from '../../hub/UnattendedRunner.ts';
@@ -45,50 +46,57 @@ export interface UnattendedRunnerFactoryDeps {
   readonly readAccounts: () => readonly AccountConfig[];
   readonly readProtocolGatewayEnabled: () => boolean;
   readonly providerProxy: ProviderProxy;
+  readonly getManagedExecutable?: (id: string) => string | undefined;
 }
 
 export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): UnattendedRunner {
-  const { platform, storageRoot, log, runtimeLog, processEnv, providerProxy } = deps;
+  const { platform, storageRoot, log, runtimeLog, processEnv, providerProxy, getManagedExecutable } = deps;
 
   return new UnattendedRunner({
     getActiveDshClient: deps.getActiveDshClient,
     getDshConfig: () => ({
-      configuredPath: platform.settings.get<string>('dsh.path', ''),
+      configuredPath: getManagedExecutable?.('dsh') || platform.settings.get<string>('dsh.path', ''),
       profile: safeProfile(platform.settings.get<string>('dsh.profile', 'web') || 'web'),
       env: processEnv(),
     }),
     getZcodeConfig: () => ({
-      configuredPath: platform.settings.get<string>('zcode.path', ''),
+      configuredPath: getManagedExecutable?.('zcode') || platform.settings.get<string>('zcode.path', ''),
       env: processEnv(),
     }),
     getClaudeConfig: () => ({
-      configuredPath: platform.settings.get<string>('claude.path', ''),
+      configuredPath: getManagedExecutable?.('claude') || platform.settings.get<string>('claude.path', ''),
       env: processEnv(),
     }),
     getPiConfig: () => ({
-      configuredPath: platform.settings.get<string>('pi.path', ''),
+      configuredPath: getManagedExecutable?.('pi') || platform.settings.get<string>('pi.path', ''),
       env: processEnv(),
     }),
     getCodexConfig: () => ({
-      configuredPath: platform.settings.get<string>('codex.path', ''),
+      configuredPath: getManagedExecutable?.('codex') || platform.settings.get<string>('codex.path', ''),
       env: processEnv(),
     }),
     getCodebuddyConfig: () => ({
-      configuredPath: platform.settings.get<string>('codebuddy.path', ''),
+      configuredPath: getManagedExecutable?.('codebuddy') || platform.settings.get<string>('codebuddy.path', ''),
       env: processEnv(),
     }),
     getEnvForProfile: (profileEnv) => processEnv(profileEnv),
-    prepareBackendLaunch: async (targetProfile: BackendProfile, options?: { readonly excludeOrchestrationMcp?: boolean }) => {
+    prepareBackendLaunch: async (
+      targetProfile: BackendProfile,
+      options?: { readonly excludeOrchestrationMcp?: boolean; readonly browserSessionId?: string },
+    ) => {
       await deps.ensureBrowserMcpReady();
       if (!options?.excludeOrchestrationMcp) {
         await deps.ensureAgentsMcpReady?.();
       }
+      const browserSessionId =
+        options?.browserSessionId || buildBrowserSessionScope(targetProfile.id, `run-${randomUUID().slice(0, 8)}`);
       return prepareBackendLaunch({
         storageRoot,
         profile: targetProfile,
         skills: deps.getInstalledSkills(),
         mcpServers: await deps.resolveMcpServersForLaunch(),
         env: processEnv(),
+        browserSessionId,
         ...(options?.excludeOrchestrationMcp ? { excludeMcpIds: [BUILTIN_AGENTS_MCP_ID] } : {}),
       });
     },

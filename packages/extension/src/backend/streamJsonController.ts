@@ -360,6 +360,7 @@ export class StreamJsonController implements ChatBackendController {
   }
 
   private boundProviderSig(sessionId?: string): string {
+    if (this.options.providerSignature) return this.options.providerSignature(sessionId);
     return JSON.stringify(this.options.boundProvider?.(sessionId) ?? null);
   }
 
@@ -392,6 +393,10 @@ export class StreamJsonController implements ChatBackendController {
       if (projection.running) return true;
     }
     return false;
+  }
+
+  liveSessionIds(): readonly string[] {
+    return [...this.links.keys()];
   }
 
   async onSessionChannelChanged(sessionId?: string): Promise<void> {
@@ -717,7 +722,6 @@ export class StreamJsonController implements ChatBackendController {
     }
     // bypassPermissions 通过客户端拦截器立即放行 can_use_tool，避免 root 或环境差异下仍拦截
     const cliMode = mode === 'bypassPermissions' ? 'default' : mode;
-    const spawnProviderSig = this.boundProviderSig(currentKey);
     const pinnedCwd = this.sessionCwds.get(currentKey) ?? this.workspacePath;
 
     const link = await this.spawner({
@@ -802,7 +806,8 @@ export class StreamJsonController implements ChatBackendController {
     }
     if (link.running) {
       this.links.set(currentKey, link);
-      this.linkProviderSigs.set(currentKey, spawnProviderSig);
+      // 在 spawner 完成后记录签名，确保包含刚启动的 ProviderProxy origin
+      this.linkProviderSigs.set(currentKey, this.boundProviderSig(currentKey));
       this.sessionCwds.set(currentKey, pinnedCwd);
     }
     await this.onAfterSpawn(link, currentKey);
@@ -1037,14 +1042,16 @@ export class StreamJsonController implements ChatBackendController {
   private async selectModel(provider: string, model: string, effort?: string): Promise<void> {
     const sessionKey = this.activeId;
     const bound = this.options.boundProvider?.(sessionKey);
-    if (bound && provider === bound.id) {
+    const isRoutingGroup = Boolean(bound && model.startsWith('group/') && (provider === 'group' || provider === bound.id));
+    if (bound && (provider === bound.id || isRoutingGroup)) {
       this.options.onProviderModelSelected?.(bound.id, model, sessionKey);
     }
     const prev = this.modelEntryFor(sessionKey);
     const prevModel = prev?.model;
     const prevProvider = prev?.provider;
     const prevEffort = prev?.effort;
-    const nextModel: StreamJsonPreferredModel = { provider, model, ...(effort ? { effort } : {}) };
+    const effectiveProvider = isRoutingGroup ? 'group' : provider;
+    const nextModel: StreamJsonPreferredModel = { provider: effectiveProvider, model, ...(effort ? { effort } : {}) };
     if (sessionKey) {
       this.sessionModels.set(sessionKey, nextModel);
       this.persistSessionModels();

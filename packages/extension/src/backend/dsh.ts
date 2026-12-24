@@ -5,6 +5,7 @@
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import { DshConnection } from '../dsh/DshConnection.ts';
 import { RuntimeManager, type RuntimeConfig } from '../runtime/RuntimeManager.ts';
 import { ChatController } from '../dsh/view/ChatController.ts';
@@ -102,10 +103,12 @@ export function createDshBackend(profile: Extract<BackendProfile, { kind: 'dsh' 
 }
 
 async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' }>, host: BackendHost): Promise<RuntimeConfig> {
-  const configuredPath = host.settings.get<string>('dsh.path', '');
+  const configuredPath = host.managedExecutable?.(profile.id) || host.settings.get<string>('dsh.path', '');
   const cmdSpec = commandSpecForProfile(profile, configuredPath);
   const cachedExecutable = host.getCachedExecutable?.(profile.id, cmdSpec);
-  const prepared = await host.prepareBackendLaunch?.(profile);
+  const prepared = await host.prepareBackendLaunch?.(profile, {
+    browserSessionId: buildBrowserSessionScope(profile.id, 'default'),
+  });
   const boundProvider = host.boundProvider?.(profile.id);
   let providerPatch: Awaited<ReturnType<typeof prepareDshProviderRuntime>>;
   let launchEnv = host.processEnv();

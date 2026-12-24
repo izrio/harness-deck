@@ -315,13 +315,18 @@ export function resolveChromiumUserDataDir(
   deps?: {
     readonly platform?: NodeJS.Platform;
     readonly env?: NodeJS.ProcessEnv;
+    readonly profileSuffix?: string;
     readonly toWinPath?: (linuxPath: string) => string | undefined;
     readonly probeWinEnv?: (varName: string) => string | undefined;
     readonly scanWinBase?: () => string | undefined;
   },
 ): { readonly linuxDir?: string; readonly arg?: string; readonly isWslWinExe: boolean } {
   const platform = deps?.platform ?? process.platform;
-  const profileDir = join(storageRoot, 'browser-profile');
+  const sanitizedSuffix = deps?.profileSuffix
+    ?.trim()
+    .replace(/[^a-zA-Z0-9._-]+/gu, '_');
+  const suffix = sanitizedSuffix ? `-${sanitizedSuffix}` : '';
+  const profileDir = join(storageRoot, `browser-profile${suffix}`);
   const isWslWinExe = platform === 'linux' && /\.exe$/iu.test(execPath);
   if (!isWslWinExe) {
     return { linuxDir: profileDir, arg: profileDir, isWslWinExe: false };
@@ -350,7 +355,7 @@ export function resolveChromiumUserDataDir(
 
   const hash = createHash('sha256').update(storageRoot).digest('hex').slice(0, 12);
   const cleanBase = winBase.replace(/[\\/]+$/u, '');
-  const winProfileDir = `${cleanBase}\\Halo\\browser-profile-${hash}`;
+  const winProfileDir = `${cleanBase}\\Halo\\browser-profile-${hash}${suffix}`;
   const linuxMount = toWslLinuxPath(winProfileDir);
   return {
     ...(linuxMount ? { linuxDir: linuxMount } : {}),
@@ -359,7 +364,24 @@ export function resolveChromiumUserDataDir(
   };
 }
 
-/** 格式化浏览器过早退出时的可读错误（识别 WSL2 Windows `.exe` 互操作失效导致的 `MZ`/`Exec format error` 报错）。 */
+/**
+ * 判断 Chromium 过早退出是否由 `--user-data-dir` 已被其他浏览器进程锁定引起：
+ * - Chromium 跨平台统一使用退出码 `21`（`RESULT_CODE_PROFILE_IN_USE`），在 Windows 无头模式下往往无 stderr 输出；
+ * - Linux/macOS 下还可能输出 `ProcessSingleton` / `SingletonLock` / `profile appears to be in use` / `Opening in existing browser session`。
+ */
+export function isChromiumProfileInUseExit(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  stderrBuf: string,
+): boolean {
+  if (signal) return false;
+  if (code === 21) return true;
+  return /profile appears to be in use|ProcessSingleton|SingletonLock|Opening in existing browser session/iu.test(
+    stderrBuf,
+  );
+}
+
+/** 格式化浏览器过早退出时的可读错误（识别 WSL2 Windows `.exe` 互操作失效与配置目录锁冲突）。 */
 export function formatChromiumEarlyExitError(
   code: number | null,
   signal: NodeJS.Signals | null,
@@ -386,5 +408,14 @@ export function formatChromiumEarlyExitError(
       (tail ? `（原始输出：${tail}）` : '')
     );
   }
-  return `Browser exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuf.slice(-200)}`;
+  if (isChromiumProfileInUseExit(code, signal, stderrBuf)) {
+    return (
+      `浏览器配置目录已被其他实例占用或无法加锁（code=${String(code)}）。` +
+      `请关闭残留的浏览器进程后重试，或在连接设置中填写远程 CDP 地址。` +
+      (tail ? `（原始输出：${tail}）` : '')
+    );
+  }
+  return tail
+    ? `Browser exited early (code=${String(code)}, signal=${String(signal)}): ${tail}`
+    : `Browser exited early (code=${String(code)}, signal=${String(signal)})`;
 }

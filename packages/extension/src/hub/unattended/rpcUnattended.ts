@@ -151,17 +151,52 @@ export async function runAcpUnattended(
       }
     }
 
-    // 若请求指定了模型且底层暴露了 model 配置项，尝试切换
+    // 若请求指定了模型，尝试切换（兼容 configOptions 与 legacy `session/set_model` 协议）
     if (req.model?.trim()) {
+      const requestedModel = req.model.trim();
       const modelOpt = projection.configOptions.find((o) => o.category === 'model' || o.id === 'model');
-      if (modelOpt && modelOpt.currentValue !== req.model.trim()) {
+      const desiredModel = resolveAcpModelValue(modelOpt?.options, requestedModel);
+      if (modelOpt) {
+        if (modelOpt.currentValue !== desiredModel) {
+          const setModelPromise =
+            modelOpt.legacyMethod === 'session/set_model'
+              ? conn.request('session/set_model', { sessionId, modelId: desiredModel })
+              : conn.request('session/set_config_option', {
+                  sessionId,
+                  configId: modelOpt.id,
+                  value: desiredModel,
+                });
+          await setModelPromise.catch((err: unknown) =>
+            host.log(`设置 ACP 模型 ${desiredModel} 跳过：${describeUnattendedError(err)}`),
+          );
+        }
+      } else {
         await conn
-          .request('session/set_config_option', {
-            sessionId,
-            configId: modelOpt.id,
-            value: req.model.trim(),
-          })
-          .catch(() => undefined);
+          .request('session/set_model', { sessionId, modelId: desiredModel })
+          .catch((err: unknown) =>
+            host.log(`设置 ACP 模型 ${desiredModel} 跳过：${describeUnattendedError(err)}`),
+          );
+      }
+    }
+
+    // 若请求指定了推理强度且底层暴露了 thought_level / reasoning_effort 配置项，尝试切换
+    if (req.reasoningEffort?.trim()) {
+      const effortOpt = projection.configOptions.find(
+        (o) => o.category === 'thought_level' || o.id === 'thought_level' || o.id === 'reasoning_effort',
+      );
+      if (effortOpt) {
+        const desiredEffort = resolveAcpModelValue(effortOpt.options, req.reasoningEffort.trim());
+        if (effortOpt.currentValue !== desiredEffort) {
+          await conn
+            .request('session/set_config_option', {
+              sessionId,
+              configId: effortOpt.id,
+              value: desiredEffort,
+            })
+            .catch((err: unknown) =>
+              host.log(`设置 ACP 推理强度 ${desiredEffort} 跳过：${describeUnattendedError(err)}`),
+            );
+        }
       }
     }
 
@@ -718,4 +753,27 @@ export function pickAcpModeValue(
     return options.find((o) => /read[-_]?only|plan/iu.test(o.value))?.value;
   }
   return undefined;
+}
+
+/** 将调用方传入的模型 ID 或显示名匹配到 ACP 选项的规范值；未命中列表时保留原值交由底层校验。 */
+export function resolveAcpModelValue(
+  options: readonly { readonly value: string; readonly name?: string }[] | undefined,
+  requested: string,
+): string {
+  const clean = requested.trim();
+  if (!clean || !options?.length) return clean;
+  const exact = options.find((o) => o.value === clean);
+  if (exact) return exact.value;
+  const lower = clean.toLowerCase();
+  const byValueOrName = options.find(
+    (o) => o.value.toLowerCase() === lower || o.name?.trim().toLowerCase() === lower,
+  );
+  if (byValueOrName) return byValueOrName.value;
+  const requestedTail = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower;
+  const byTail = options.find((o) => {
+    const val = o.value.toLowerCase();
+    const tail = val.includes('/') ? val.slice(val.lastIndexOf('/') + 1) : val;
+    return tail === requestedTail;
+  });
+  return byTail ? byTail.value : clean;
 }

@@ -23,6 +23,7 @@ import { resolveWslWindowsSpawnSpec } from '../runtime/wsl.ts';
 import {
   discoverBrowserExecutable,
   formatChromiumEarlyExitError,
+  isChromiumProfileInUseExit,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
 } from './browserDiscovery.ts';
@@ -54,6 +55,7 @@ import {
 export {
   discoverBrowserExecutable,
   formatChromiumEarlyExitError,
+  isChromiumProfileInUseExit,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
   Utf8LineChunkDecoder,
@@ -73,6 +75,7 @@ const DEFAULT_HEIGHT = 720;
 const DEFAULT_DEVICE_SCALE_FACTOR = 2;
 
 export interface EmbeddedBrowserManagerOptions {
+  readonly tabId?: string;
   readonly storageRoot: string;
   readonly onStateChange: (state: BrowserState) => void;
   readonly onFrame: (frame: BrowserFramePayload) => void;
@@ -97,6 +100,7 @@ export class EmbeddedBrowserManager {
   private aiEnabled: boolean;
   private mcpUrl?: string;
   private cdpUrl?: string;
+  private ownerSession?: string;
   private executablePath?: string;
   private detectedExecutable?: string;
   private lastAiAction?: BrowserAiActionView;
@@ -185,6 +189,8 @@ export class EmbeddedBrowserManager {
 
   getState(): BrowserState {
     return {
+      ...(this.options.tabId ? { tabId: this.options.tabId } : {}),
+      ...(this.ownerSession ? { ownerSession: this.ownerSession } : {}),
       status: this.status,
       url: this.url,
       title: this.title,
@@ -231,6 +237,16 @@ export class EmbeddedBrowserManager {
   setMcpUrl(url: string | undefined): void {
     if (this.mcpUrl === url) return;
     this.mcpUrl = url;
+    this.emitState();
+  }
+
+  getOwnerSession(): string | undefined {
+    return this.ownerSession;
+  }
+
+  setOwnerSession(session: string | undefined): void {
+    if (this.ownerSession === session) return;
+    this.ownerSession = session;
     this.emitState();
   }
 
@@ -760,10 +776,13 @@ export class EmbeddedBrowserManager {
     }
 
     if (child) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        await this.waitForChildExit(child, 2_000);
       }
     }
 
@@ -775,6 +794,37 @@ export class EmbeddedBrowserManager {
     if (emit && !this.disposed) {
       this.emitState();
     }
+  }
+
+  private waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(hardTimer);
+        if (killTimer) clearTimeout(killTimer);
+        child.off('exit', finish);
+        child.off('close', finish);
+        resolve();
+      };
+      child.once('exit', finish);
+      child.once('close', finish);
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, Math.max(200, Math.floor(timeoutMs * 0.7)));
+      killTimer.unref?.();
+      const hardTimer = setTimeout(finish, timeoutMs);
+      hardTimer.unref?.();
+    });
   }
 
   private async navigateHistory(delta: -1 | 1): Promise<{ readonly url: string; readonly title: string }> {
@@ -826,7 +876,62 @@ export class EmbeddedBrowserManager {
   }
 
   private async spawnChromium(execPath: string): Promise<string> {
-    const resolved = resolveChromiumUserDataDir(this.options.storageRoot, execPath);
+    // 多个 IDE 窗口共用同一 globalStorage 时，主配置目录可能已被另一窗口的浏览器进程占用（Chromium code=21）。
+    // 优先使用主配置目录以保留登录态；若被锁则自动依次回退到独立槽位配置目录，避免多窗口互相阻塞。
+    const profileSuffixes: readonly (string | undefined)[] = [
+      undefined,
+      'slot-2',
+      'slot-3',
+      'slot-4',
+      'slot-5',
+      `run-${process.pid}-${Date.now().toString(36)}`,
+    ];
+
+    let lastError: Error | undefined;
+    for (let i = 0; i < profileSuffixes.length; i += 1) {
+      const suffix = profileSuffixes[i];
+      const attempt = await this.spawnChromiumOnce(execPath, suffix);
+      if (attempt.ok) {
+        if (suffix) {
+          this.options.log?.(
+            `EmbeddedBrowser launched with fallback profile (${suffix}) because primary profile was in use`,
+          );
+        }
+        return attempt.cdpOrigin;
+      }
+      lastError = attempt.error;
+      if (!attempt.profileInUse || !attempt.usedUserDataDir || this.disposed || this.status === 'stopped') {
+        throw attempt.error;
+      }
+      const nextSuffix = profileSuffixes[i + 1];
+      if (nextSuffix) {
+        this.options.log?.(
+          `EmbeddedBrowser profile ${suffix ?? 'primary'} is locked by another instance (code=${String(attempt.code)}); retrying with fallback profile ${nextSuffix}`,
+        );
+      }
+    }
+
+    throw lastError ?? new Error('Failed to launch Chromium');
+  }
+
+  private async spawnChromiumOnce(
+    execPath: string,
+    profileSuffix?: string,
+  ): Promise<
+    | { readonly ok: true; readonly cdpOrigin: string }
+    | {
+        readonly ok: false;
+        readonly error: Error;
+        readonly profileInUse: boolean;
+        readonly usedUserDataDir: boolean;
+        readonly code: number | null;
+      }
+  > {
+    const resolved = resolveChromiumUserDataDir(
+      this.options.storageRoot,
+      execPath,
+      profileSuffix ? { profileSuffix } : undefined,
+    );
     if (resolved.linuxDir) {
       await mkdir(resolved.linuxDir, { recursive: true }).catch(() => undefined);
     }
@@ -865,20 +970,41 @@ export class EmbeddedBrowserManager {
     });
     this.child = child;
 
-    const cdpOrigin = await new Promise<string>((resolve, reject) => {
+    const result = await new Promise<
+      | { readonly ok: true; readonly cdpOrigin: string }
+      | {
+          readonly ok: false;
+          readonly error: Error;
+          readonly profileInUse: boolean;
+          readonly usedUserDataDir: boolean;
+          readonly code: number | null;
+        }
+    >((resolve) => {
       let settled = false;
       let stderrBuf = '';
 
-      const finish = (err?: Error, origin?: string) => {
+      const finishOk = (origin: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (err) reject(err);
-        else resolve(origin!);
+        resolve({ ok: true, cdpOrigin: origin });
+      };
+
+      const finishErr = (error: Error, profileInUse: boolean, code: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          ok: false,
+          error,
+          profileInUse,
+          usedUserDataDir: Boolean(resolved.arg),
+          code,
+        });
       };
 
       const timer = setTimeout(() => {
-        finish(new Error(`Timed out waiting for Chromium CDP endpoint (${stderrBuf.slice(-240)})`));
+        finishErr(new Error(`Timed out waiting for Chromium CDP endpoint (${stderrBuf.slice(-240)})`), false, null);
       }, 15_000);
 
       const handleChunk = (chunk: Buffer) => {
@@ -886,28 +1012,40 @@ export class EmbeddedBrowserManager {
         if (stderrBuf.length > 8_192) stderrBuf = stderrBuf.slice(-8_192);
         const match = /DevTools listening on ws:\/\/([^/\s]+)/u.exec(stderrBuf);
         if (match?.[1]) {
-          finish(undefined, `http://${match[1]}`);
+          finishOk(`http://${match[1]}`);
         }
       };
 
       child.stderr?.on('data', handleChunk);
       child.stdout?.on('data', handleChunk);
-      child.once('error', (error) => finish(error));
+      child.once('error', (error) => finishErr(error, false, null));
       child.once('exit', (code, signal) => {
         if (this.child === child) this.child = undefined;
-        finish(new Error(formatChromiumEarlyExitError(code, signal, stderrBuf, execPath)));
+        const profileInUse = isChromiumProfileInUseExit(code, signal, stderrBuf);
+        finishErr(new Error(formatChromiumEarlyExitError(code, signal, stderrBuf, execPath)), profileInUse, code);
       });
     });
 
-    child.once('exit', () => {
-      if (this.child !== child) return;
+    if (result.ok) {
+      child.once('exit', () => {
+        if (this.child !== child) return;
+        this.child = undefined;
+        if (!this.disposed && this.status !== 'stopped') {
+          void this.stopInternal(true);
+        }
+      });
+    } else if (this.child === child) {
       this.child = undefined;
-      if (!this.disposed && this.status !== 'stopped') {
-        void this.stopInternal(true);
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
       }
-    });
+    }
 
-    return cdpOrigin;
+    return result;
   }
 
   private async connectCdpClient(cdpHttpOrigin: string, preferWslBridgeFallback: boolean): Promise<CdpClient> {

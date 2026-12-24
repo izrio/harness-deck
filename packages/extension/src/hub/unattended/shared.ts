@@ -22,8 +22,8 @@ export interface UnattendedRunRequest {
   readonly permission: SchedulePermissionPreset;
   /** 可选指定本次运行的模型 ID（供协作圈 Bot 或定时任务覆盖默认模型）。 */
   readonly model?: string;
-  /** 可选指定推理/思考强度（low / medium / high / max）。 */
-  readonly reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  /** 可选指定推理/思考强度（如 low / medium / high / xhigh / max，视底层运行时而定）。 */
+  readonly reasoningEffort?: string;
   /** 可选为本次运行临时附加的 MCP 服务器（如协作圈 Bot 勾选挂载的共享 MCP）。 */
   readonly extraMcpServers?: readonly McpServerConfig[];
   readonly excludeOrchestrationMcp?: boolean;
@@ -76,7 +76,7 @@ export interface UnattendedRunnerHost {
   readonly getEnvForProfile: (profileEnv?: Readonly<Record<string, string>>) => Readonly<Record<string, string | undefined>>;
   readonly prepareBackendLaunch?: (
     profile: BackendProfile,
-    options?: { readonly excludeOrchestrationMcp?: boolean },
+    options?: { readonly excludeOrchestrationMcp?: boolean; readonly browserSessionId?: string },
   ) => Promise<PreparedBackendLaunch>;
   /** 按底层隔离渠道（第三方服务商代理作用域令牌 / 独立官方账号目录）准备本次后台运行的隔离环境与清理回调。 */
   readonly prepareLaunchContext?: (

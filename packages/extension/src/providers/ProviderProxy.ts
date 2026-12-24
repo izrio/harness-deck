@@ -12,11 +12,17 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type {
+  PrivacyAuditEntry,
+  ProviderApiKeySlotView,
   ProviderConfig,
   ProviderCooldownStatus,
   ProviderFailoverAttempt,
   ProviderGatewayLogEntry,
   ProviderProtocol,
+  RoutingDecisionTrace,
+  RoutingGroupConfig,
+  RoutingGroupMember,
+  RoutingGroupView,
 } from '@harness-deck/shared';
 import { parseProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
 import { redactSecrets } from '../util/redact.ts';
@@ -36,6 +42,7 @@ import { estimateUsageCostUsd } from './modelPricing.ts';
 import {
   estimateAnthropicTokens,
   looksLikeSsePayload,
+  matchModelMapping,
   resolveMappedProviderModel,
   shouldConvertOpenaiToAnthropic,
   writeAnthropicResponseAsSse,
@@ -54,7 +61,14 @@ import {
   createAnswerTimeoutController,
   isRetryableStatus,
 } from './ProviderFailoverPool.ts';
-import { createProxyAwareFetch } from './proxyFetch.ts';
+import {
+  ProviderKeyPool,
+  type KeyCooldownStatus,
+  type ResolvedApiKeySlot,
+} from './ProviderKeyPool.ts';
+import { parseRoutingGroupIdFromModel } from './ProviderStore.ts';
+import { createProviderProxyFetch } from './proxyFetch.ts';
+import { RoutingGroupEngine } from './RoutingGroupEngine.ts';
 import {
   buildContinuationRequestBody,
   canAttemptStreamContinuation,
@@ -83,6 +97,14 @@ const SSE_RESPONSE_HEADERS = {
 export interface ProviderProxyOptions {
   readonly getProvider: (id: string) => ProviderConfig | undefined;
   readonly getApiKey: (id: string) => Promise<string | undefined>;
+  /** 可选：读取单个服务商的多 API Key 槽位池明文密钥。 */
+  readonly getApiKeysForProvider?: (
+    id: string,
+  ) => Promise<readonly { readonly id: string; readonly apiKey: string; readonly disabled?: boolean }[]>;
+  /** 可选：按 ID 查询命名路由组配置。 */
+  readonly getRoutingGroup?: (id: string) => RoutingGroupConfig | undefined;
+  /** 可选：列出全部已配置的命名路由组（用于构造运行态视图）。 */
+  readonly getRoutingGroups?: () => readonly RoutingGroupConfig[];
   /** 当前会话/工具为指定服务商选中的模型（按可选 `scope` 隔离不同工具与不同会话，避免模型串用）。 */
   readonly getSelectedModel?: (providerId: string, scope?: string) => string | undefined;
   /** 是否启用本地协议转换网关（支持 Anthropic ↔ OpenAI ↔ Gemini 双向协议转换，默认 false）。 */
@@ -91,6 +113,10 @@ export interface ProviderProxyOptions {
   readonly isStreamContinuationEnabled?: () => boolean;
   /** 可选端侧可逆隐私脱敏引擎。 */
   readonly getPrivacyMasker?: () => PrivacyMaskingEngine | undefined;
+  /** 端侧隐私脱敏触发脱敏/告警/阻断时的审计回调（不含任何原文明文）。 */
+  readonly onPrivacyAudit?: (entry: Omit<PrivacyAuditEntry, 'id' | 'timestamp'>) => void;
+  /** 命名路由组决策状态更新时回调。 */
+  readonly onRoutingChange?: () => void;
   /** 当前工作区项目路径（用于用量账本按项目归集）。 */
   readonly getProjectPath?: () => string | undefined;
   /** 可选 IDE HTTP 代理配置（供纯 Node.js Sidecar 环境访问上游外网接口）。 */
@@ -105,6 +131,35 @@ export interface ProviderProxyOptions {
   /** 可注入时钟（供单测控制冷却计时与时间戳）。 */
   readonly now?: () => number;
   readonly fetchImpl?: FetchImpl;
+}
+
+interface RoutingCandidateMeta {
+  readonly group: RoutingGroupConfig;
+  readonly member: RoutingGroupMember;
+  readonly reason: string;
+  readonly cacheStickyHit: boolean;
+  readonly allCoolingDown: boolean;
+}
+
+interface CandidatePlan {
+  readonly provider: ProviderConfig;
+  readonly routing?: RoutingCandidateMeta;
+}
+
+function isKeyRetryableStatus(status: number): boolean {
+  return status === 429 || status === 401 || status === 403 || isRetryableStatus(status);
+}
+
+function replaceModelInJsonBody(rawBody: Buffer, targetModel: string): Buffer {
+  if (rawBody.length === 0 || !targetModel) return rawBody;
+  try {
+    const parsed = JSON.parse(rawBody.toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return rawBody;
+    (parsed as Record<string, unknown>).model = targetModel;
+    return Buffer.from(JSON.stringify(parsed), 'utf8');
+  } catch {
+    return rawBody;
+  }
 }
 
 class FailoverRequestedError extends Error {
@@ -165,9 +220,14 @@ function baseUrlForProtocol(provider: ProviderConfig, protocol: ProviderProtocol
 }
 
 function parseGeminiSubPathMeta(subPath: string): { readonly model?: string; readonly stream?: boolean } {
-  const match = /(?:^|\/)models\/([^/:]+)(?::([a-zA-Z]+))?$/u.exec(subPath);
+  const match = /(?:^|\/)models\/((?:group\/)?[^/:]+)(?::([a-zA-Z]+))?$/u.exec(subPath);
   if (!match) return {};
-  const model = decodeURIComponent(match[1]!).trim() || undefined;
+  let model: string | undefined;
+  try {
+    model = decodeURIComponent(match[1]!).trim() || undefined;
+  } catch {
+    model = match[1]!.trim() || undefined;
+  }
   const action = match[2];
   const stream =
     action === 'streamGenerateContent' ? true : action === 'generateContent' ? false : undefined;
@@ -179,7 +239,7 @@ function parseGeminiSubPathMeta(subPath: string): { readonly model?: string; rea
 
 function rewriteGeminiModelInSubPath(subPath: string, mappedModel: string): string {
   return subPath.replace(
-    /((?:^|\/)models\/)([^/:]+)((?::[a-zA-Z]+)?)$/u,
+    /((?:^|\/)models\/)((?:group\/)?[^/:]+)((?::[a-zA-Z]+)?)$/u,
     `$1${encodeURIComponent(mappedModel)}$3`,
   );
 }
@@ -733,13 +793,25 @@ export class ProviderProxy {
   private starting: Promise<string> | undefined;
   private boundOrigin: string | undefined;
   private readonly openResponses = new Set<ServerResponse>();
-  private readonly fetchImpl: FetchImpl;
+  private readonly providerFetchCache = new Map<string, FetchImpl>();
   private readonly failoverPool: ProviderFailoverPool;
+  private readonly routingEngine: RoutingGroupEngine;
+  private readonly keyPool: ProviderKeyPool;
   private logs: ProviderGatewayLogEntry[] = [];
 
   constructor(private readonly options: ProviderProxyOptions) {
-    this.fetchImpl = options.fetchImpl ?? createProxyAwareFetch(options.getHttpProxy);
     this.failoverPool = new ProviderFailoverPool({
+      ...(options.now ? { now: options.now } : {}),
+      onChange: () => {
+        this.options.onCooldownChange?.();
+        this.options.onLogChange?.();
+      },
+    });
+    this.routingEngine = new RoutingGroupEngine({
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.onRoutingChange ? { onChange: options.onRoutingChange } : {}),
+    });
+    this.keyPool = new ProviderKeyPool({
       ...(options.now ? { now: options.now } : {}),
       onChange: () => {
         this.options.onCooldownChange?.();
@@ -752,8 +824,43 @@ export class ProviderProxy {
     return this.options.now ? this.options.now() : Date.now();
   }
 
+  private fetchForCandidate(candidate: ProviderConfig): FetchImpl {
+    if (this.options.fetchImpl) {
+      return this.options.fetchImpl;
+    }
+    const mode = candidate.proxyMode ?? 'follow';
+    const url = candidate.proxyUrl?.trim() ?? '';
+    const cacheKey = `${mode}::${url}`;
+    const cached = this.providerFetchCache.get(cacheKey);
+    if (cached) return cached;
+    if (this.providerFetchCache.size >= 64) {
+      this.providerFetchCache.clear();
+    }
+    const created = createProviderProxyFetch(candidate, this.options.getHttpProxy);
+    this.providerFetchCache.set(cacheKey, created);
+    return created;
+  }
+
+  private async resolveKeyAttemptsForCandidate(
+    candidate: ProviderConfig,
+  ): Promise<readonly (ResolvedApiKeySlot | undefined)[]> {
+    const poolSlots = (await this.options.getApiKeysForProvider?.(candidate.id)) ?? [];
+    const primaryKey = (await this.options.getApiKey(candidate.id))?.trim();
+    const combined: ResolvedApiKeySlot[] = [...poolSlots];
+    if (primaryKey && !combined.some((slot) => slot.id === '__primary__')) {
+      combined.push({ id: '__primary__', apiKey: primaryKey });
+    }
+    const ordered = this.keyPool.selectOrderedKeys(candidate, combined);
+    return ordered.length > 0 ? ordered : [undefined];
+  }
+
   get origin(): string | undefined {
     return this.boundOrigin;
+  }
+
+  /** 是否存在尚未结束的本地代理转发请求（避免在途请求被误销毁）。 */
+  hasActiveRequests(): boolean {
+    return this.openResponses.size > 0;
   }
 
   getLogs(): readonly ProviderGatewayLogEntry[] {
@@ -770,8 +877,47 @@ export class ProviderProxy {
     return this.failoverPool.listCooldowns();
   }
 
+  getRoutingGroupViews(): readonly RoutingGroupView[] {
+    const groups = this.options.getRoutingGroups?.() ?? [];
+    return this.routingEngine.buildGroupViews(
+      groups,
+      this.options.getProvider,
+      (pid) => this.failoverPool.isCoolingDown(pid),
+    );
+  }
+
+  getRecentRoutingDecisions(): readonly RoutingDecisionTrace[] {
+    return this.routingEngine.getRecentDecisions();
+  }
+
+  testRoutingGroup(
+    groupId: string,
+  ): { readonly ok: boolean; readonly decision?: RoutingDecisionTrace; readonly error?: string } {
+    const group = this.options.getRoutingGroup?.(groupId);
+    if (!group) {
+      return { ok: false, error: `Routing group "${groupId}" not found` };
+    }
+    return this.routingEngine.testGroup(
+      group,
+      this.options.getProvider,
+      (pid) => this.failoverPool.isCoolingDown(pid),
+    );
+  }
+
+  getKeySlotCooldown(providerId: string, keyId: string): KeyCooldownStatus | undefined {
+    return this.keyPool.getCooldown(providerId, keyId);
+  }
+
+  buildKeyPoolViews(
+    provider: ProviderConfig,
+    secretIds: ReadonlySet<string>,
+  ): readonly ProviderApiKeySlotView[] {
+    return this.keyPool.buildSlotViews(provider.id, provider.keyPool, secretIds);
+  }
+
   resetCooldown(providerId?: string): void {
     this.failoverPool.clearCooldown(providerId);
+    this.keyPool.clearCooldown(providerId);
   }
 
   private recordUsageIfPresent(params: {
@@ -786,7 +932,7 @@ export class ProviderProxy {
   }): ProviderGatewayLogEntry['usage'] {
     if (!hasNonZeroUsage(params.usage)) return undefined;
     const effectiveModel = params.usage.model || params.fallbackModel || 'unknown';
-    const costUsd = estimateUsageCostUsd(effectiveModel, params.usage);
+    const costUsd = estimateUsageCostUsd(effectiveModel, params.usage, params.candidate.priceRate);
     const projectPath = this.options.getProjectPath?.();
     const scopeRef = parseProviderProxyScope(params.scope);
 
@@ -978,6 +1124,9 @@ export class ProviderProxy {
     readonly search: string;
     readonly bodyBuf: Buffer;
     readonly scope: string | undefined;
+    readonly routingModelOverride?: string;
+    readonly keyAttempts: readonly (ResolvedApiKeySlot | undefined)[];
+    readonly fetchImpl: FetchImpl;
     readonly hasNextCandidate: boolean;
     readonly attempts: ProviderFailoverAttempt[];
     readonly hadFailoverTopology: boolean;
@@ -987,7 +1136,13 @@ export class ProviderProxy {
     readonly maskedCount: number;
     readonly sharedPendingLogId: string | undefined;
     readonly abort: AbortController;
-  }): Promise<{ readonly completed: boolean; readonly pendingLogId: string | undefined }> {
+  }): Promise<{
+    readonly completed: boolean;
+    readonly pendingLogId: string | undefined;
+    readonly succeeded: boolean;
+    readonly localSynthetic?: boolean;
+    readonly status?: number;
+  }> {
     const {
       req,
       res,
@@ -996,6 +1151,9 @@ export class ProviderProxy {
       search,
       bodyBuf,
       scope,
+      routingModelOverride,
+      keyAttempts,
+      fetchImpl: candidateFetchImpl,
       hasNextCandidate,
       attempts,
       hadFailoverTopology,
@@ -1011,101 +1169,150 @@ export class ProviderProxy {
     let fastPathSseUsage: SseUsageAccumulator | undefined;
     let fastPathJsonUsage: ExtractedUsage | undefined;
     let candidateSucceeded = false;
+    let upstreamAttempted = false;
+    let lastStatus: number | undefined;
 
-    const wrappedRes = createWrappedServerResponse(res, {
-      shouldSuppress: () => failoverTriggered,
-      ...(masker ? { masker } : {}),
-      maskMappings,
-    });
-
-    const wrappedFetch: FetchImpl = async (input, init) => {
-      const urlStr = String(input);
-      const openAiProtocol: ProviderProtocol = /\/responses(?:\?|$)/iu.test(urlStr)
-        ? 'openai-responses'
-        : 'openai-chat';
-      const parentSignal = init?.signal ?? abort.signal;
-      const useTimeout = candidate.answerTimeoutMs !== undefined || hasNextCandidate;
-      const timeoutCtrl = useTimeout
-        ? createAnswerTimeoutController(parentSignal, candidate.answerTimeoutMs)
-        : undefined;
-      let keepTimeoutAlive = false;
-
-      try {
-        const upstreamRes = await this.fetchImpl(input, {
-          ...init,
-          ...(timeoutCtrl ? { signal: timeoutCtrl.signal } : {}),
-        });
-
-        if (isRetryableStatus(upstreamRes.status)) {
-          const errText = await upstreamRes.text().catch(() => '');
-          const parsedErr = parseUpstreamErrorText(errText, upstreamRes.status);
-          this.failoverPool.recordFailure(candidate.id, `HTTP ${upstreamRes.status}: ${parsedErr}`, {
-            ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
-            retryAfterHeader: upstreamRes.headers.get('retry-after'),
-          });
-          attempts.push({
-            providerId: candidate.id,
-            providerName: candidate.name,
-            status: upstreamRes.status,
-            durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
-            error: parsedErr,
-          });
-          if (hasNextCandidate) {
-            failoverTriggered = true;
-            throw new FailoverRequestedError(parsedErr);
-          }
-          return new Response(errText, {
-            status: upstreamRes.status,
-            headers: upstreamRes.headers,
-          });
+    // 路由组目标模型已在调度层应用过一次 modelMapping，此处剥离 candidate.modelMapping 防止二次链式重写
+    const effectiveCandidate: ProviderConfig = routingModelOverride
+      ? {
+          ...candidate,
+          modelMapping: [],
+          models: candidate.models.some((m) => m.id === routingModelOverride)
+            ? candidate.models
+            : [...candidate.models, { id: routingModelOverride }],
         }
+      : candidate;
 
-        if (!upstreamRes.ok) {
-          return upstreamRes;
-        }
+    for (let keyIdx = 0; keyIdx < keyAttempts.length; keyIdx++) {
+      const currentKeySlot = keyAttempts[keyIdx];
+      const hasNextKey = keyIdx < keyAttempts.length - 1;
+      let keyRetryTriggered = false;
+      failoverTriggered = false;
+      fastPathSseUsage = undefined;
+      fastPathJsonUsage = undefined;
+      candidateSucceeded = false;
+      upstreamAttempted = false;
+      let recordedSuccessAttempt = false;
 
-        const respCt = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
-        if (upstreamRes.body && respCt.includes('text/event-stream')) {
-          const reader = upstreamRes.body.getReader();
-          let firstRead: ReadableStreamReadResult<Uint8Array>;
-          try {
-            firstRead = await reader.read();
-          } catch (readErr) {
-            reader.releaseLock();
-            throw readErr;
+      const wrappedRes = createWrappedServerResponse(res, {
+        shouldSuppress: () => failoverTriggered || keyRetryTriggered,
+        ...(masker ? { masker } : {}),
+        maskMappings,
+      });
+
+      const wrappedFetch: FetchImpl = async (input, init) => {
+        upstreamAttempted = true;
+        const urlStr = String(input);
+        const openAiProtocol: ProviderProtocol = /\/responses(?:\?|$)/iu.test(urlStr)
+          ? 'openai-responses'
+          : 'openai-chat';
+        const parentSignal = init?.signal ?? abort.signal;
+        const useTimeout = candidate.answerTimeoutMs !== undefined || hasNextCandidate;
+        const timeoutCtrl = useTimeout
+          ? createAnswerTimeoutController(parentSignal, candidate.answerTimeoutMs)
+          : undefined;
+        let keepTimeoutAlive = false;
+
+        try {
+          const upstreamRes = await candidateFetchImpl(input, {
+            ...init,
+            ...(timeoutCtrl ? { signal: timeoutCtrl.signal } : {}),
+          });
+          lastStatus = upstreamRes.status;
+
+          if (!upstreamRes.ok) {
+            if (currentKeySlot && hasNextKey && isKeyRetryableStatus(upstreamRes.status)) {
+              const errText = await upstreamRes.text().catch(() => '');
+              const parsedErr = parseUpstreamErrorText(errText, upstreamRes.status);
+              this.keyPool.recordKeyFailure(candidate.id, currentKeySlot.id, `HTTP ${upstreamRes.status}: ${parsedErr}`, {
+                ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                retryAfterHeader: upstreamRes.headers.get('retry-after'),
+              });
+              attempts.push({
+                providerId: candidate.id,
+                providerName: candidate.name,
+                status: upstreamRes.status,
+                durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                error: parsedErr,
+              });
+              keyRetryTriggered = true;
+              throw new FailoverRequestedError(parsedErr);
+            }
+
+            if (isRetryableStatus(upstreamRes.status)) {
+              const errText = await upstreamRes.text().catch(() => '');
+              const parsedErr = parseUpstreamErrorText(errText, upstreamRes.status);
+              if (currentKeySlot) {
+                this.keyPool.recordKeyFailure(candidate.id, currentKeySlot.id, `HTTP ${upstreamRes.status}: ${parsedErr}`, {
+                  ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                  retryAfterHeader: upstreamRes.headers.get('retry-after'),
+                });
+              }
+              this.failoverPool.recordFailure(candidate.id, `HTTP ${upstreamRes.status}: ${parsedErr}`, {
+                ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                retryAfterHeader: upstreamRes.headers.get('retry-after'),
+              });
+              attempts.push({
+                providerId: candidate.id,
+                providerName: candidate.name,
+                status: upstreamRes.status,
+                durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                error: parsedErr,
+              });
+              if (hasNextCandidate) {
+                failoverTriggered = true;
+                throw new FailoverRequestedError(parsedErr);
+              }
+              return new Response(errText, {
+                status: upstreamRes.status,
+                headers: upstreamRes.headers,
+              });
+            }
+
+            if (currentKeySlot && isKeyRetryableStatus(upstreamRes.status)) {
+              this.keyPool.recordKeyFailure(candidate.id, currentKeySlot.id, `HTTP ${upstreamRes.status}`, {
+                ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                retryAfterHeader: upstreamRes.headers.get('retry-after'),
+              });
+            }
+            return upstreamRes;
           }
-          timeoutCtrl?.markFirstToken();
-          this.failoverPool.recordSuccess(candidate.id);
-          candidateSucceeded = true;
 
-          const sseAcc = createSseUsageAccumulator(openAiProtocol);
-          fastPathSseUsage = sseAcc;
-          fastPathJsonUsage = undefined;
-          const tapDecoder = new TextDecoder();
-          let firstPending = !firstRead.done;
-          keepTimeoutAlive = true;
+          const respCt = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+          if (upstreamRes.body && respCt.includes('text/event-stream')) {
+            const reader = upstreamRes.body.getReader();
+            let firstRead: ReadableStreamReadResult<Uint8Array>;
+            try {
+              firstRead = await reader.read();
+            } catch (readErr) {
+              reader.releaseLock();
+              throw readErr;
+            }
+            timeoutCtrl?.markFirstToken();
+            this.failoverPool.recordSuccess(candidate.id);
+            if (currentKeySlot) {
+              this.keyPool.recordKeySuccess(candidate.id, currentKeySlot.id);
+            }
+            candidateSucceeded = true;
 
-          const tappedStream = new ReadableStream<Uint8Array>({
-            async pull(controller) {
-              if (firstPending) {
-                firstPending = false;
-                if (firstRead.value && firstRead.value.byteLength > 0) {
-                  sseAcc.pushChunk(tapDecoder.decode(firstRead.value, { stream: true }));
-                  controller.enqueue(firstRead.value);
-                  return;
+            const sseAcc = createSseUsageAccumulator(openAiProtocol);
+            fastPathSseUsage = sseAcc;
+            fastPathJsonUsage = undefined;
+            const tapDecoder = new TextDecoder();
+            let firstPending = !firstRead.done;
+            keepTimeoutAlive = true;
+
+            const tappedStream = new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                if (firstPending) {
+                  firstPending = false;
+                  if (firstRead.value && firstRead.value.byteLength > 0) {
+                    sseAcc.pushChunk(tapDecoder.decode(firstRead.value, { stream: true }));
+                    controller.enqueue(firstRead.value);
+                    return;
+                  }
                 }
-              }
-              if (firstRead.done) {
-                const tail = tapDecoder.decode();
-                if (tail) sseAcc.pushChunk(tail);
-                reader.releaseLock();
-                timeoutCtrl?.dispose();
-                controller.close();
-                return;
-              }
-              try {
-                const { done, value } = await reader.read();
-                if (done) {
+                if (firstRead.done) {
                   const tail = tapDecoder.decode();
                   if (tail) sseAcc.pushChunk(tail);
                   reader.releaseLock();
@@ -1113,164 +1320,219 @@ export class ProviderProxy {
                   controller.close();
                   return;
                 }
-                if (value && value.byteLength > 0) {
-                  sseAcc.pushChunk(tapDecoder.decode(value, { stream: true }));
-                  controller.enqueue(value);
+                try {
+                  const { done, value } = await reader.read();
+                  if (done) {
+                    const tail = tapDecoder.decode();
+                    if (tail) sseAcc.pushChunk(tail);
+                    reader.releaseLock();
+                    timeoutCtrl?.dispose();
+                    controller.close();
+                    return;
+                  }
+                  if (value && value.byteLength > 0) {
+                    sseAcc.pushChunk(tapDecoder.decode(value, { stream: true }));
+                    controller.enqueue(value);
+                  }
+                } catch (streamErr) {
+                  reader.releaseLock();
+                  timeoutCtrl?.dispose();
+                  controller.error(streamErr);
                 }
-              } catch (streamErr) {
+              },
+              cancel() {
                 reader.releaseLock();
                 timeoutCtrl?.dispose();
-                controller.error(streamErr);
-              }
-            },
-            cancel() {
-              reader.releaseLock();
-              timeoutCtrl?.dispose();
-            },
-          });
+              },
+            });
 
-          return new Response(tappedStream, {
+            return new Response(tappedStream, {
+              status: upstreamRes.status,
+              headers: upstreamRes.headers,
+            });
+          }
+
+          const rawText = await upstreamRes.text();
+          timeoutCtrl?.markFirstToken();
+          this.failoverPool.recordSuccess(candidate.id);
+          if (currentKeySlot) {
+            this.keyPool.recordKeySuccess(candidate.id, currentKeySlot.id);
+          }
+          candidateSucceeded = true;
+          fastPathSseUsage = undefined;
+
+          if (looksLikeSsePayload(rawText)) {
+            const acc = createSseUsageAccumulator(openAiProtocol);
+            acc.pushChunk(rawText);
+            fastPathJsonUsage = acc.finish();
+          } else {
+            try {
+              const parsed: unknown = JSON.parse(rawText);
+              fastPathJsonUsage = extractUsageFromJsonResponse(openAiProtocol, parsed);
+            } catch {
+              fastPathJsonUsage = undefined;
+            }
+          }
+
+          return new Response(rawText, {
             status: upstreamRes.status,
             headers: upstreamRes.headers,
           });
-        }
-
-        const rawText = await upstreamRes.text();
-        timeoutCtrl?.markFirstToken();
-        this.failoverPool.recordSuccess(candidate.id);
-        candidateSucceeded = true;
-        fastPathSseUsage = undefined;
-
-        if (looksLikeSsePayload(rawText)) {
-          const acc = createSseUsageAccumulator(openAiProtocol);
-          acc.pushChunk(rawText);
-          fastPathJsonUsage = acc.finish();
-        } else {
-          try {
-            const parsed: unknown = JSON.parse(rawText);
-            fastPathJsonUsage = extractUsageFromJsonResponse(openAiProtocol, parsed);
-          } catch {
-            fastPathJsonUsage = undefined;
+        } catch (err) {
+          if (err instanceof FailoverRequestedError) {
+            throw err;
           }
-        }
-
-        return new Response(rawText, {
-          status: upstreamRes.status,
-          headers: upstreamRes.headers,
-        });
-      } catch (err) {
-        if (err instanceof FailoverRequestedError) {
-          throw err;
-        }
-        if (abort.signal.aborted) {
-          throw err;
-        }
-        const reason = timeoutCtrl?.didTimeout()
-          ? `Answer timeout after ${candidate.answerTimeoutMs}ms`
-          : err instanceof Error
-            ? err.message
-            : String(err);
-        this.failoverPool.recordFailure(candidate.id, reason, {
-          ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
-        });
-        attempts.push({
-          providerId: candidate.id,
-          providerName: candidate.name,
-          durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
-          error: reason,
-        });
-        if (hasNextCandidate) {
-          failoverTriggered = true;
-          throw new FailoverRequestedError(reason);
-        }
-        throw err;
-      } finally {
-        if (!keepTimeoutAlive) {
-          timeoutCtrl?.dispose();
-        }
-      }
-    };
-
-    let recordedSuccessAttempt = false;
-
-    const wrappedAppendLog = (
-      entry: Omit<ProviderGatewayLogEntry, 'id' | 'timestamp'>,
-      logOpts?: { readonly replaceId?: string; readonly writeOutput?: boolean },
-    ): string => {
-      if (failoverTriggered) {
-        return currentPendingLogId ?? randomUUID();
-      }
-      if (logOpts?.writeOutput === false && !logOpts.replaceId) {
-        const id = this.appendGatewayLog(entry, {
-          ...(currentPendingLogId ? { replaceId: currentPendingLogId } : {}),
-          writeOutput: false,
-        });
-        currentPendingLogId = id;
-        return id;
-      }
-      const isFinalReplace = Boolean(logOpts?.replaceId);
-      if (isFinalReplace) {
-        if (candidateSucceeded && !recordedSuccessAttempt) {
-          recordedSuccessAttempt = true;
+          if (abort.signal.aborted) {
+            throw err;
+          }
+          const reason = timeoutCtrl?.didTimeout()
+            ? `Answer timeout after ${candidate.answerTimeoutMs}ms`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+          this.failoverPool.recordFailure(candidate.id, reason, {
+            ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+          });
           attempts.push({
             providerId: candidate.id,
             providerName: candidate.name,
-            status: entry.status ?? 200,
             durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+            error: reason,
+          });
+          if (hasNextCandidate) {
+            failoverTriggered = true;
+            throw new FailoverRequestedError(reason);
+          }
+          throw err;
+        } finally {
+          if (!keepTimeoutAlive) {
+            timeoutCtrl?.dispose();
+          }
+        }
+      };
+
+      const wrappedAppendLog = (
+        entry: Omit<ProviderGatewayLogEntry, 'id' | 'timestamp'>,
+        logOpts?: { readonly replaceId?: string; readonly writeOutput?: boolean },
+      ): string => {
+        if (failoverTriggered || keyRetryTriggered) {
+          return currentPendingLogId ?? randomUUID();
+        }
+        if (logOpts?.writeOutput === false && !logOpts.replaceId) {
+          const id = this.appendGatewayLog(entry, {
+            ...(currentPendingLogId ? { replaceId: currentPendingLogId } : {}),
+            writeOutput: false,
+          });
+          currentPendingLogId = id;
+          return id;
+        }
+        const isFinalReplace = Boolean(logOpts?.replaceId);
+        if (isFinalReplace) {
+          if (candidateSucceeded && !recordedSuccessAttempt) {
+            recordedSuccessAttempt = true;
+            attempts.push({
+              providerId: candidate.id,
+              providerName: candidate.name,
+              status: entry.status ?? 200,
+              durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+            });
+          }
+          const finalUsage = fastPathSseUsage ? fastPathSseUsage.finish() : fastPathJsonUsage;
+          const durationMs = entry.durationMs ?? Math.max(0, this.nowMs() - startedAt);
+          const failoverCount = Math.max(0, attempts.length - 1);
+          const logUsage = this.recordUsageIfPresent({
+            usage: finalUsage,
+            fallbackModel: entry.mappedModel ?? entry.requestModel,
+            candidate,
+            durationMs,
+            status: entry.status ?? 200,
+            failoverCount,
+            maskedCount,
+            scope,
+          });
+          const includeAttempts =
+            attempts.length > 1 || (entry.level === 'error' && hadFailoverTopology && attempts.length > 0);
+          const enriched: Omit<ProviderGatewayLogEntry, 'id' | 'timestamp'> = {
+            ...entry,
+            ...(maskedCount > 0 ? { maskedCount } : {}),
+            ...(logUsage ? { usage: logUsage } : {}),
+            ...(includeAttempts ? { attempts: [...attempts] } : {}),
+          };
+          return this.appendGatewayLog(enriched, {
+            ...logOpts,
+            replaceId: currentPendingLogId ?? logOpts?.replaceId,
           });
         }
-        const finalUsage = fastPathSseUsage ? fastPathSseUsage.finish() : fastPathJsonUsage;
-        const durationMs = entry.durationMs ?? Math.max(0, this.nowMs() - startedAt);
-        const failoverCount = Math.max(0, attempts.length - 1);
-        const logUsage = this.recordUsageIfPresent({
-          usage: finalUsage,
-          fallbackModel: entry.mappedModel ?? entry.requestModel,
-          candidate,
-          durationMs,
-          status: entry.status ?? 200,
-          failoverCount,
-          maskedCount,
+        return this.appendGatewayLog(
+          {
+            ...entry,
+            ...(maskedCount > 0 ? { maskedCount } : {}),
+          },
+          logOpts,
+        );
+      };
+
+      try {
+        await handleAnthropicViaOpenAi(
+          {
+            getApiKey: async () => currentKeySlot?.apiKey,
+            ...(routingModelOverride
+              ? { getSelectedModel: () => routingModelOverride }
+              : this.options.getSelectedModel
+                ? { getSelectedModel: this.options.getSelectedModel }
+                : {}),
+            fetchImpl: wrappedFetch,
+            appendGatewayLog: wrappedAppendLog,
+          },
+          req,
+          wrappedRes,
+          effectiveCandidate,
+          subPath,
+          search,
+          bodyBuf,
           scope,
-        });
-        const includeAttempts =
-          attempts.length > 1 || (entry.level === 'error' && hadFailoverTopology && attempts.length > 0);
-        const enriched: Omit<ProviderGatewayLogEntry, 'id' | 'timestamp'> = {
-          ...entry,
-          ...(maskedCount > 0 ? { maskedCount } : {}),
-          ...(logUsage ? { usage: logUsage } : {}),
-          ...(includeAttempts ? { attempts: [...attempts] } : {}),
-        };
-        return this.appendGatewayLog(enriched, {
-          ...logOpts,
-          replaceId: currentPendingLogId ?? logOpts?.replaceId,
-        });
+        );
+      } catch (err) {
+        if (err instanceof FailoverRequestedError) {
+          if (keyRetryTriggered) {
+            continue;
+          }
+          return {
+            completed: false,
+            pendingLogId: currentPendingLogId,
+            succeeded: false,
+            ...(lastStatus !== undefined ? { status: lastStatus } : {}),
+          };
+        }
+        throw err;
       }
-      return this.appendGatewayLog(
-        {
-          ...entry,
-          ...(maskedCount > 0 ? { maskedCount } : {}),
-        },
-        logOpts,
-      );
+
+      if (keyRetryTriggered) {
+        continue;
+      }
+      if (failoverTriggered) {
+        return {
+          completed: false,
+          pendingLogId: currentPendingLogId,
+          succeeded: false,
+          ...(lastStatus !== undefined ? { status: lastStatus } : {}),
+        };
+      }
+      return {
+        completed: true,
+        pendingLogId: currentPendingLogId,
+        succeeded: candidateSucceeded,
+        localSynthetic: !upstreamAttempted,
+        ...(lastStatus !== undefined ? { status: lastStatus } : {}),
+      };
+    }
+
+    return {
+      completed: false,
+      pendingLogId: currentPendingLogId,
+      succeeded: false,
+      ...(lastStatus !== undefined ? { status: lastStatus } : {}),
     };
-
-    await handleAnthropicViaOpenAi(
-      {
-        getApiKey: this.options.getApiKey,
-        ...(this.options.getSelectedModel ? { getSelectedModel: this.options.getSelectedModel } : {}),
-        fetchImpl: wrappedFetch,
-        appendGatewayLog: wrappedAppendLog,
-      },
-      req,
-      wrappedRes,
-      candidate,
-      subPath,
-      search,
-      bodyBuf,
-      scope,
-    );
-
-    return { completed: !failoverTriggered, pendingLogId: currentPendingLogId };
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1311,15 +1573,6 @@ export class ProviderProxy {
       return;
     }
 
-    const primaryProvider = this.options.getProvider(route.providerId);
-    if (!primaryProvider) {
-      writeJson(res, 404, {
-        type: 'error',
-        error: { message: `Provider "${route.providerId}" not found`, type: 'not_found_error' },
-      });
-      return;
-    }
-
     const method = req.method ?? 'POST';
     // 拦截 Claude Code 等客户端发往 ANTHROPIC_BASE_URL 的非对话遥测接口，避免阻塞或误发给第三方网关
     if (route.protocol === 'anthropic' && /^\/api\/event_logging\b/u.test(route.subPath)) {
@@ -1336,30 +1589,180 @@ export class ProviderProxy {
       (contentType.includes('json') ||
         (!contentType && rawBodyBuf.subarray(0, 32).toString('utf8').trimStart().startsWith('{')));
 
-    // 端侧可逆隐私脱敏：所有候选服务商共用同一脱敏载荷，确保跨候选与 Prompt Cache 占位符一致
+    const scopeRef = parseProviderProxyScope(route.scope);
+    const geminiMeta = route.protocol === 'gemini' ? parseGeminiSubPathMeta(route.subPath) : {};
+    const rawBodyModelHint = isJsonBody ? extractModelFromBody(rawBodyBuf) : undefined;
+    const reqModelHint = rawBodyModelHint ?? geminiMeta.model;
+    const routeSelectedModel = this.options.getSelectedModel?.(route.providerId, route.scope);
+    const routingGroupId =
+      parseRoutingGroupIdFromModel(reqModelHint) ?? parseRoutingGroupIdFromModel(routeSelectedModel);
+    const routingGroup = routingGroupId ? this.options.getRoutingGroup?.(routingGroupId) : undefined;
+    const primaryProvider = this.options.getProvider(route.providerId);
+
+    if (!primaryProvider && !routingGroup) {
+      writeJson(res, 404, {
+        type: 'error',
+        error: { message: `Provider "${route.providerId}" not found`, type: 'not_found_error' },
+      });
+      return;
+    }
+
+    const auditProvider =
+      primaryProvider ??
+      (routingGroup
+        ? routingGroup.members
+            .map((m) => this.options.getProvider(m.providerId))
+            .find((p): p is ProviderConfig => Boolean(p))
+        : undefined);
+
+    // 端侧可逆隐私脱敏与分级动作演算（mask / warn / block）：所有候选服务商共用同一脱敏载荷，确保 Prompt Cache 占位符一致
     const masker = this.options.getPrivacyMasker?.();
     let workingBodyBuf = rawBodyBuf;
     let maskedCount = 0;
     let maskMappings: ReadonlyMap<string, string> = new Map();
     if (masker && masker.getConfig().enabled && isJsonBody) {
-      const maskRes = masker.maskJsonPayload(rawBodyBuf);
-      workingBodyBuf = maskRes.body;
-      maskedCount = maskRes.maskedCount;
-      maskMappings = maskRes.mappings;
+      const evalRes = masker.evaluateJsonPayload(rawBodyBuf);
+      if (evalRes.blocked) {
+        const blockedHints = evalRes.blockedHints.length > 0 ? evalRes.blockedHints : evalRes.previewHints;
+        this.options.onPrivacyAudit?.({
+          action: 'blocked',
+          categories: evalRes.blockedCategories,
+          matchCount: evalRes.blockedCount || evalRes.blockedCategories.length,
+          ...(blockedHints.length > 0 ? { previewHints: blockedHints } : {}),
+          ...(auditProvider
+            ? { providerId: auditProvider.id, providerName: auditProvider.name }
+            : { providerId: route.providerId }),
+          ...(scopeRef?.backendId ? { backendId: scopeRef.backendId } : {}),
+          ...(reqModelHint ? { model: reqModelHint } : {}),
+        });
+        this.appendGatewayLog({
+          level: 'error',
+          providerId: auditProvider?.id ?? route.providerId,
+          ...(auditProvider?.name ? { providerName: auditProvider.name } : {}),
+          protocol: route.protocol,
+          converted: false,
+          method,
+          path: route.subPath,
+          ...(reqModelHint ? { requestModel: reqModelHint } : {}),
+          status: 503,
+          durationMs: 0,
+          message: `Request blocked by local privacy masking policy (${evalRes.blockedCategories.join(', ')})`,
+        });
+        writeProtocolError(
+          res,
+          route.protocol,
+          503,
+          'Request blocked by local privacy masking policy',
+          'privacy_blocked',
+        );
+        return;
+      }
+
+      workingBodyBuf = evalRes.body;
+      maskedCount = evalRes.maskedCount;
+      maskMappings = evalRes.mappings;
+
+      if (evalRes.maskedCount > 0 || evalRes.warnedCount > 0) {
+        this.options.onPrivacyAudit?.({
+          action: evalRes.maskedCount > 0 ? 'masked' : 'warned',
+          categories: evalRes.categories,
+          matchCount: evalRes.maskedCount + evalRes.warnedCount,
+          ...(evalRes.previewHints.length > 0 ? { previewHints: evalRes.previewHints } : {}),
+          ...(auditProvider
+            ? { providerId: auditProvider.id, providerName: auditProvider.name }
+            : { providerId: route.providerId }),
+          ...(scopeRef?.backendId ? { backendId: scopeRef.backendId } : {}),
+          ...(reqModelHint ? { model: reqModelHint } : {}),
+        });
+      }
     }
     const hasMaskMappings = maskMappings.size > 0;
 
-    const geminiMeta = route.protocol === 'gemini' ? parseGeminiSubPathMeta(route.subPath) : {};
-    const bodyModelHint = isJsonBody ? extractModelFromBody(workingBodyBuf) : undefined;
-    const reqModelHint = bodyModelHint ?? geminiMeta.model;
     const gatewayEnabled = this.options.isProtocolGatewayEnabled?.() ?? false;
     const continuationEnabled = this.options.isStreamContinuationEnabled?.() ?? false;
     const startedAt = this.nowMs();
 
-    const resolution = this.failoverPool.resolveCandidateOrder(route.providerId, this.options.getProvider);
-    const candidates = resolution.candidates.length > 0 ? resolution.candidates : [primaryProvider];
-    const attempts: ProviderFailoverAttempt[] = [...resolution.skippedAttempts];
-    const hadFailoverTopology = candidates.length > 1 || resolution.skippedAttempts.length > 0;
+    const candidatePlans: CandidatePlan[] = [];
+    const attempts: ProviderFailoverAttempt[] = [];
+    let hadFailoverTopology = false;
+
+    if (routingGroup) {
+      const groupResolution = this.routingEngine.resolveOrderedMembers(routingGroup, {
+        getProvider: this.options.getProvider,
+        isCoolingDown: (pid) => this.failoverPool.isCoolingDown(pid),
+        ...(route.scope ? { scope: route.scope } : {}),
+      });
+      for (const skipped of groupResolution.skipped) {
+        if (skipped.cooldownUntil !== undefined) {
+          attempts.push({
+            providerId: skipped.member.providerId,
+            ...(skipped.provider?.name ? { providerName: skipped.provider.name } : {}),
+            error: skipped.reason,
+            skippedCooldown: true,
+          });
+        }
+      }
+      for (const item of groupResolution.candidates) {
+        candidatePlans.push({
+          provider: item.provider,
+          routing: {
+            group: routingGroup,
+            member: item.member,
+            reason: item.reason,
+            cacheStickyHit: item.cacheStickyHit,
+            allCoolingDown: groupResolution.allCoolingDown,
+          },
+        });
+      }
+      hadFailoverTopology = candidatePlans.length > 1 || attempts.length > 0;
+      if (candidatePlans.length === 0) {
+        const msg = `No healthy or enabled provider available in routing group "${routingGroup.name}"`;
+        this.appendGatewayLog({
+          level: 'error',
+          providerId: route.providerId,
+          ...(auditProvider?.name ? { providerName: auditProvider.name } : {}),
+          protocol: route.protocol,
+          converted: false,
+          method,
+          path: route.subPath,
+          ...(reqModelHint ? { requestModel: reqModelHint } : {}),
+          status: 503,
+          durationMs: Math.max(0, this.nowMs() - startedAt),
+          message: msg,
+        });
+        writeProtocolError(res, route.protocol, 503, msg, 'routing_unavailable');
+        return;
+      }
+    } else if (primaryProvider) {
+      const resolution = this.failoverPool.resolveCandidateOrder(route.providerId, this.options.getProvider);
+      const resolvedProviders = resolution.candidates.length > 0 ? resolution.candidates : [primaryProvider];
+      for (const provider of resolvedProviders) {
+        candidatePlans.push({ provider });
+      }
+      attempts.push(...resolution.skippedAttempts);
+      hadFailoverTopology = candidatePlans.length > 1 || resolution.skippedAttempts.length > 0;
+    }
+
+    const recordRoutingOutcome = (
+      routing: RoutingCandidateMeta | undefined,
+      provider: ProviderConfig,
+      opts: { readonly ok: boolean; readonly latencyMs?: number; readonly status?: number; readonly fallbackUsed: boolean },
+    ): void => {
+      if (!routing) return;
+      this.routingEngine.recordOutcome({
+        group: routing.group,
+        member: routing.member,
+        provider,
+        reason: routing.reason,
+        ...(routing.cacheStickyHit ? { cacheStickyHit: true } : {}),
+        ...(opts.latencyMs !== undefined ? { latencyMs: opts.latencyMs } : {}),
+        ...(opts.status !== undefined ? { status: opts.status } : {}),
+        ...(opts.fallbackUsed ? { fallbackUsed: true } : {}),
+        ...(scopeRef?.backendId ? { backendId: scopeRef.backendId } : {}),
+        ...(route.scope ? { scope: route.scope } : {}),
+        ok: opts.ok,
+      });
+    };
 
     const abort = new AbortController();
     const onClose = () => {
@@ -1370,16 +1773,31 @@ export class ProviderProxy {
     let sharedPendingLogId: string | undefined;
 
     try {
-      for (let candidateIdx = 0; candidateIdx < candidates.length; candidateIdx++) {
-        const candidate = candidates[candidateIdx]!;
-        const hasNextCandidate = candidateIdx < candidates.length - 1;
+      for (let candidateIdx = 0; candidateIdx < candidatePlans.length; candidateIdx++) {
+        const plan = candidatePlans[candidateIdx]!;
+        const candidate = plan.provider;
+        const routing = plan.routing;
+        const hasNextCandidate = candidateIdx < candidatePlans.length - 1;
         const candidateStartedAt = this.nowMs();
-        const candidateSelectedModel = this.options.getSelectedModel?.(candidate.id, route.scope);
+        const candidateFetchImpl = this.fetchForCandidate(candidate);
+        const keyAttempts = await this.resolveKeyAttemptsForCandidate(candidate);
+        const routingFallbackUsed = candidateIdx > 0 || Boolean(routing?.allCoolingDown);
+
+        const routingTargetModel = routing
+          ? (matchModelMapping(routing.member.model, candidate.modelMapping) ?? routing.member.model)
+          : undefined;
+        const candidateSelectedModel =
+          routingTargetModel ?? this.options.getSelectedModel?.(candidate.id, route.scope);
+        const effectiveReqModelHint = routingTargetModel ?? reqModelHint;
+        const candidateBodyBuf =
+          routingTargetModel && isJsonBody
+            ? replaceModelInJsonBody(workingBodyBuf, routingTargetModel)
+            : workingBodyBuf;
 
         // 快速路径：Anthropic -> OpenAI Chat / Responses 沿用现有高兼容处理器（含参数降级重试与 Responses 回退）
         if (
           route.protocol === 'anthropic' &&
-          shouldConvertOpenaiToAnthropic(candidate, gatewayEnabled, reqModelHint, candidateSelectedModel)
+          shouldConvertOpenaiToAnthropic(candidate, gatewayEnabled, effectiveReqModelHint, candidateSelectedModel)
         ) {
           const fastResult = await this.runAnthropicViaOpenAiCandidate({
             req,
@@ -1387,8 +1805,11 @@ export class ProviderProxy {
             candidate,
             subPath: route.subPath,
             search: parsedUrl.search,
-            bodyBuf: workingBodyBuf,
+            bodyBuf: candidateBodyBuf,
             scope: route.scope,
+            ...(routingTargetModel ? { routingModelOverride: routingTargetModel } : {}),
+            keyAttempts,
+            fetchImpl: candidateFetchImpl,
             hasNextCandidate,
             attempts,
             hadFailoverTopology,
@@ -1400,6 +1821,14 @@ export class ProviderProxy {
             abort,
           });
           sharedPendingLogId = fastResult.pendingLogId;
+          if (!fastResult.localSynthetic) {
+            recordRoutingOutcome(routing, candidate, {
+              ok: fastResult.succeeded,
+              latencyMs: Math.max(0, this.nowMs() - candidateStartedAt),
+              ...(fastResult.status !== undefined ? { status: fastResult.status } : {}),
+              fallbackUsed: routingFallbackUsed,
+            });
+          }
           if (fastResult.completed) {
             return;
           }
@@ -1407,8 +1836,11 @@ export class ProviderProxy {
         }
 
         const previewMappedModel =
-          (reqModelHint ? resolveMappedProviderModel(reqModelHint, candidate, candidateSelectedModel) : undefined) ??
-          reqModelHint ??
+          routingTargetModel ??
+          (effectiveReqModelHint
+            ? resolveMappedProviderModel(effectiveReqModelHint, candidate, candidateSelectedModel)
+            : undefined) ??
+          effectiveReqModelHint ??
           candidateSelectedModel ??
           candidate.defaultModel ??
           candidate.models[0]?.id;
@@ -1433,6 +1865,12 @@ export class ProviderProxy {
             status: 400,
             durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
             error: msg,
+          });
+          recordRoutingOutcome(routing, candidate, {
+            ok: false,
+            latencyMs: Math.max(0, this.nowMs() - candidateStartedAt),
+            status: 400,
+            fallbackUsed: routingFallbackUsed,
           });
           if (hasNextCandidate) {
             continue;
@@ -1468,7 +1906,7 @@ export class ProviderProxy {
         // 跨协议转换时的本地辅助端点（count_tokens / models 列表）
         if (converted) {
           if (route.protocol === 'anthropic' && method === 'POST' && /\/(?:messages\/)?count_tokens$/u.test(route.subPath)) {
-            const estimate = estimateAnthropicTokens(workingBodyBuf);
+            const estimate = estimateAnthropicTokens(candidateBodyBuf);
             this.appendGatewayLog(
               {
                 level: 'info',
@@ -1517,9 +1955,9 @@ export class ProviderProxy {
           }
         }
 
-        let upstreamBodyBuf = workingBodyBuf;
+        let upstreamBodyBuf = candidateBodyBuf;
         let requestModel = reqModelHint;
-        let mappedModel = reqModelHint;
+        let mappedModel = routingTargetModel ?? reqModelHint;
         let isStreamingRequest = false;
         let targetUrl: string;
         let headers: Record<string, string>;
@@ -1537,8 +1975,8 @@ export class ProviderProxy {
           }
           let translated: ReturnType<typeof translateRequestPayload>;
           try {
-            translated = translateRequestPayload(route.protocol, upstreamProtocol, workingBodyBuf, {
-              ...(reqModelHint ? { sourceModel: reqModelHint } : {}),
+            translated = translateRequestPayload(route.protocol, upstreamProtocol, candidateBodyBuf, {
+              ...(effectiveReqModelHint ? { sourceModel: effectiveReqModelHint } : {}),
               ...(previewMappedModel ? { targetModel: previewMappedModel } : {}),
               ...(geminiMeta.stream !== undefined ? { stream: geminiMeta.stream } : {}),
             });
@@ -1573,18 +2011,26 @@ export class ProviderProxy {
           headers = buildTranslatedForwardHeaders(req.headers, upstreamProtocol, isStreamingRequest);
         } else {
           let effectiveSubPath = route.subPath;
-          if (isJsonBody) {
-            const rewritten = rewriteModelDetailsInPayload(workingBodyBuf, candidate, candidateSelectedModel);
-            upstreamBodyBuf = rewritten.body;
-            requestModel = rewritten.requestModel ?? requestModel;
-            mappedModel = rewritten.mappedModel ?? mappedModel;
-          }
-          if (route.protocol === 'gemini' && geminiMeta.model) {
-            const geminiMapped =
-              resolveMappedProviderModel(geminiMeta.model, candidate, candidateSelectedModel) ?? geminiMeta.model;
-            mappedModel = geminiMapped;
-            if (geminiMapped !== geminiMeta.model) {
-              effectiveSubPath = rewriteGeminiModelInSubPath(effectiveSubPath, geminiMapped);
+          if (routingTargetModel) {
+            upstreamBodyBuf = candidateBodyBuf;
+            mappedModel = routingTargetModel;
+            if (route.protocol === 'gemini' && geminiMeta.model && routingTargetModel !== geminiMeta.model) {
+              effectiveSubPath = rewriteGeminiModelInSubPath(effectiveSubPath, routingTargetModel);
+            }
+          } else {
+            if (isJsonBody) {
+              const rewritten = rewriteModelDetailsInPayload(workingBodyBuf, candidate, candidateSelectedModel);
+              upstreamBodyBuf = rewritten.body;
+              requestModel = rewritten.requestModel ?? requestModel;
+              mappedModel = rewritten.mappedModel ?? mappedModel;
+            }
+            if (route.protocol === 'gemini' && geminiMeta.model) {
+              const geminiMapped =
+                resolveMappedProviderModel(geminiMeta.model, candidate, candidateSelectedModel) ?? geminiMeta.model;
+              mappedModel = geminiMapped;
+              if (geminiMapped !== geminiMeta.model) {
+                effectiveSubPath = rewriteGeminiModelInSubPath(effectiveSubPath, geminiMapped);
+              }
             }
           }
           isStreamingRequest =
@@ -1595,9 +2041,6 @@ export class ProviderProxy {
           targetUrl = joinUpstreamUrl(resolved.baseUrl, effectiveSubPath, cleanedSearch);
           headers = buildDirectForwardHeaders(req.headers);
         }
-
-        const realApiKey = (await this.options.getApiKey(candidate.id))?.trim();
-        injectUpstreamAuthHeaders(headers, upstreamProtocol, targetUrl, realApiKey);
 
         sharedPendingLogId = this.appendGatewayLog(
           {
@@ -1622,334 +2065,566 @@ export class ProviderProxy {
           },
         );
 
-        const useTimeout = candidate.answerTimeoutMs !== undefined || hasNextCandidate;
-        const timeoutCtrl = useTimeout
-          ? createAnswerTimeoutController(abort.signal, candidate.answerTimeoutMs)
-          : undefined;
+        let shouldFailoverCandidate = false;
+        for (let keyIdx = 0; keyIdx < keyAttempts.length; keyIdx++) {
+          const currentKeySlot = keyAttempts[keyIdx];
+          const hasNextKey = keyIdx < keyAttempts.length - 1;
+          const attemptHeaders: Record<string, string> = { ...headers };
+          injectUpstreamAuthHeaders(attemptHeaders, upstreamProtocol, targetUrl, currentKeySlot?.apiKey);
 
-        try {
-          const hasBody = method !== 'GET' && method !== 'HEAD' && upstreamBodyBuf.length > 0;
-          const upstreamRes = await this.fetchImpl(targetUrl, {
-            method,
-            headers,
-            ...(hasBody ? { body: new Uint8Array(upstreamBodyBuf) } : {}),
-            signal: timeoutCtrl ? timeoutCtrl.signal : abort.signal,
-          });
+          const useTimeout = candidate.answerTimeoutMs !== undefined || hasNextCandidate;
+          const timeoutCtrl = useTimeout
+            ? createAnswerTimeoutController(abort.signal, candidate.answerTimeoutMs)
+            : undefined;
 
-          const outHeaders = filterResponseHeaders(upstreamRes.headers);
+          try {
+            const hasBody = method !== 'GET' && method !== 'HEAD' && upstreamBodyBuf.length > 0;
+            const upstreamRes = await candidateFetchImpl(targetUrl, {
+              method,
+              headers: attemptHeaders,
+              ...(hasBody ? { body: new Uint8Array(upstreamBodyBuf) } : {}),
+              signal: timeoutCtrl ? timeoutCtrl.signal : abort.signal,
+            });
 
-          if (!upstreamRes.ok) {
-            const errText = await upstreamRes.text().catch(() => '');
-            const parsedErrMsg = parseUpstreamErrorText(errText, upstreamRes.status);
-            if (isRetryableStatus(upstreamRes.status)) {
-              this.failoverPool.recordFailure(candidate.id, `HTTP ${upstreamRes.status}: ${parsedErrMsg}`, {
-                ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
-                retryAfterHeader: upstreamRes.headers.get('retry-after'),
-              });
-              attempts.push({
-                providerId: candidate.id,
-                providerName: candidate.name,
-                status: upstreamRes.status,
-                durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
-                error: parsedErrMsg,
-              });
-              if (hasNextCandidate) {
+            const outHeaders = filterResponseHeaders(upstreamRes.headers);
+
+            if (!upstreamRes.ok) {
+              const errText = await upstreamRes.text().catch(() => '');
+              const parsedErrMsg = parseUpstreamErrorText(errText, upstreamRes.status);
+
+              if (currentKeySlot && hasNextKey && isKeyRetryableStatus(upstreamRes.status)) {
+                this.keyPool.recordKeyFailure(
+                  candidate.id,
+                  currentKeySlot.id,
+                  `HTTP ${upstreamRes.status}: ${parsedErrMsg}`,
+                  {
+                    ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                    retryAfterHeader: upstreamRes.headers.get('retry-after'),
+                  },
+                );
+                attempts.push({
+                  providerId: candidate.id,
+                  providerName: candidate.name,
+                  status: upstreamRes.status,
+                  durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                  error: parsedErrMsg,
+                });
                 continue;
               }
-            } else {
+
+              if (currentKeySlot && isKeyRetryableStatus(upstreamRes.status)) {
+                this.keyPool.recordKeyFailure(
+                  candidate.id,
+                  currentKeySlot.id,
+                  `HTTP ${upstreamRes.status}: ${parsedErrMsg}`,
+                  {
+                    ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                    retryAfterHeader: upstreamRes.headers.get('retry-after'),
+                  },
+                );
+              }
+
+              if (isRetryableStatus(upstreamRes.status)) {
+                this.failoverPool.recordFailure(candidate.id, `HTTP ${upstreamRes.status}: ${parsedErrMsg}`, {
+                  ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+                  retryAfterHeader: upstreamRes.headers.get('retry-after'),
+                });
+                attempts.push({
+                  providerId: candidate.id,
+                  providerName: candidate.name,
+                  status: upstreamRes.status,
+                  durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                  error: parsedErrMsg,
+                });
+                recordRoutingOutcome(routing, candidate, {
+                  ok: false,
+                  latencyMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                  status: upstreamRes.status,
+                  fallbackUsed: routingFallbackUsed,
+                });
+                if (hasNextCandidate) {
+                  shouldFailoverCandidate = true;
+                  break;
+                }
+              } else {
+                attempts.push({
+                  providerId: candidate.id,
+                  providerName: candidate.name,
+                  status: upstreamRes.status,
+                  durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                  error: parsedErrMsg,
+                });
+                recordRoutingOutcome(routing, candidate, {
+                  ok: false,
+                  latencyMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                  status: upstreamRes.status,
+                  fallbackUsed: routingFallbackUsed,
+                });
+              }
+
+              const includeAttempts = attempts.length > 1 || (hadFailoverTopology && attempts.length > 0);
+              this.appendGatewayLog(
+                {
+                  level: 'error',
+                  providerId: candidate.id,
+                  providerName: candidate.name,
+                  protocol: route.protocol,
+                  converted,
+                  method,
+                  path: route.subPath,
+                  targetUrl,
+                  ...(requestModel ? { requestModel } : {}),
+                  ...(mappedModel ? { mappedModel } : {}),
+                  status: upstreamRes.status,
+                  durationMs: Math.max(0, this.nowMs() - startedAt),
+                  message: parsedErrMsg,
+                  ...(errText ? { detail: errText.slice(0, 500) } : {}),
+                  ...(maskedCount > 0 ? { maskedCount } : {}),
+                  ...(includeAttempts ? { attempts: [...attempts] } : {}),
+                },
+                { replaceId: sharedPendingLogId },
+              );
+              if (converted) {
+                writeProtocolError(res, route.protocol, upstreamRes.status, parsedErrMsg);
+              } else {
+                res.writeHead(upstreamRes.status, outHeaders);
+                res.end(errText);
+              }
+              return;
+            }
+
+            const respContentType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+            const isSseResponse = Boolean(upstreamRes.body) && respContentType.includes('text/event-stream');
+
+            if (isSseResponse && upstreamRes.body) {
+              // 首字节预读：确保在触发首包超时或断连前尚未向客户端提交响应头，以便无感故障转移
+              const reader = upstreamRes.body.getReader();
+              let firstRead: ReadableStreamReadResult<Uint8Array>;
+              try {
+                firstRead = await reader.read();
+              } catch (readErr) {
+                reader.releaseLock();
+                throw readErr;
+              }
+              timeoutCtrl?.markFirstToken();
+              this.failoverPool.recordSuccess(candidate.id);
+              if (currentKeySlot) {
+                this.keyPool.recordKeySuccess(candidate.id, currentKeySlot.id);
+              }
+
+              if (converted) {
+                res.writeHead(200, SSE_RESPONSE_HEADERS);
+              } else {
+                res.writeHead(upstreamRes.status, outHeaders);
+              }
+
+              const effectiveModel = mappedModel ?? requestModel ?? '';
+              const textDecoder = new TextDecoder();
+              const sseUsage = createSseUsageAccumulator(upstreamProtocol);
+              const sseRestorer = hasMaskMappings
+                ? new SsePrivacyRestorer(route.protocol, maskMappings)
+                : undefined;
+              const translator = converted
+                ? createStreamTranslator(upstreamProtocol, route.protocol, { model: effectiveModel })
+                : continuationEnabled
+                  ? createStreamTranslator(upstreamProtocol, upstreamProtocol, { model: effectiveModel })
+                  : undefined;
+
+              const writeClientText = (text: string): void => {
+                if (!text || res.destroyed || res.writableEnded) return;
+                if (sseRestorer) {
+                  const restored = sseRestorer.push(text);
+                  if (restored) res.write(restored);
+                } else {
+                  res.write(text);
+                }
+              };
+
+              const processUpstreamChunk = (chunkBytes: Uint8Array): void => {
+                const decoded = textDecoder.decode(chunkBytes, { stream: true });
+                if (!decoded) return;
+                sseUsage.pushChunk(decoded);
+                if (converted) {
+                  for (const ev of translator!.pushChunk(decoded)) {
+                    writeClientText(ev);
+                  }
+                } else {
+                  translator?.pushChunk(decoded);
+                  if (sseRestorer) {
+                    writeClientText(decoded);
+                  } else if (!res.destroyed && !res.writableEnded) {
+                    res.write(Buffer.from(chunkBytes));
+                  }
+                }
+              };
+
+              let streamError: unknown;
+              try {
+                if (!firstRead.done && firstRead.value && firstRead.value.byteLength > 0) {
+                  processUpstreamChunk(firstRead.value);
+                }
+                if (!firstRead.done) {
+                  while (!res.destroyed) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value && value.byteLength > 0) {
+                      processUpstreamChunk(value);
+                    }
+                  }
+                }
+              } catch (err) {
+                if (abort.signal.aborted || res.destroyed) {
+                  throw err;
+                }
+                if (!continuationEnabled) {
+                  throw err;
+                }
+                streamError = err;
+              } finally {
+                reader.releaseLock();
+              }
+
+              const tailText = textDecoder.decode();
+              if (tailText) {
+                sseUsage.pushChunk(tailText);
+                if (converted) {
+                  for (const ev of translator!.pushChunk(tailText)) {
+                    writeClientText(ev);
+                  }
+                } else {
+                  translator?.pushChunk(tailText);
+                  writeClientText(tailText);
+                }
+              }
+              if (translator) {
+                const flushedEvents = translator.flush();
+                if (converted) {
+                  for (const ev of flushedEvents) {
+                    writeClientText(ev);
+                  }
+                }
+              }
+
+              // 流式截断自动续传（Mid-Stream Continuation）
+              let continuedCount = 0;
+              if (continuationEnabled && translator && !res.destroyed && !res.writableEnded && !abort.signal.aborted) {
+                let sawTerminal = translator.sawTerminalEvent();
+                let accumulatedText = translator.getAccumulatedText();
+                let hasTools = translator.hasToolCalls();
+                let continuationAttempts = 0;
+
+                while (
+                  !res.destroyed &&
+                  !res.writableEnded &&
+                  !abort.signal.aborted &&
+                  canAttemptStreamContinuation({
+                    enabled: true,
+                    protocol: upstreamProtocol,
+                    targetUrl,
+                    sawTerminalEvent: sawTerminal,
+                    accumulatedText,
+                    hasToolCalls: hasTools,
+                    attemptCount: continuationAttempts,
+                  })
+                ) {
+                  const contBody = buildContinuationRequestBody(
+                    upstreamProtocol,
+                    upstreamBodyBuf,
+                    accumulatedText,
+                    targetUrl,
+                  );
+                  if (!contBody) break;
+                  continuationAttempts += 1;
+
+                  let contRes: Response;
+                  try {
+                    contRes = await candidateFetchImpl(targetUrl, {
+                      method: 'POST',
+                      headers: attemptHeaders,
+                      body: new Uint8Array(contBody),
+                      signal: abort.signal,
+                    });
+                  } catch {
+                    break;
+                  }
+                  if (!contRes.ok || !contRes.body) break;
+
+                  continuedCount += 1;
+                  streamError = undefined;
+                  const contDecoder = new TextDecoder();
+                  const contInspector = converted
+                    ? undefined
+                    : createStreamTranslator(upstreamProtocol, upstreamProtocol, { model: effectiveModel });
+                  let contPending = '';
+                  let strippingStartEvents = true;
+
+                  const emitContBlocks = (completeChunk: string): void => {
+                    if (!completeChunk) return;
+                    sseUsage.pushChunk(completeChunk);
+                    const cleaned = strippingStartEvents
+                      ? stripDuplicateStreamStartEvents(upstreamProtocol, completeChunk)
+                      : completeChunk;
+                    if (cleaned.trim().length > 0) {
+                      strippingStartEvents = false;
+                    }
+                    if (converted) {
+                      for (const ev of translator.pushChunk(cleaned)) {
+                        writeClientText(ev);
+                      }
+                    } else {
+                      contInspector!.pushChunk(completeChunk);
+                      if (cleaned) {
+                        writeClientText(cleaned);
+                      }
+                    }
+                  };
+
+                  const pushContText = (chunkText: string): void => {
+                    if (!chunkText) return;
+                    contPending += chunkText;
+                    const boundaryEnd = findLastSseBoundaryEnd(contPending);
+                    if (boundaryEnd > 0) {
+                      const complete = contPending.slice(0, boundaryEnd);
+                      contPending = contPending.slice(boundaryEnd);
+                      emitContBlocks(complete);
+                    }
+                  };
+
+                  const contReader = contRes.body.getReader();
+                  try {
+                    while (!res.destroyed) {
+                      const { done, value } = await contReader.read();
+                      if (done) break;
+                      if (value && value.byteLength > 0) {
+                        pushContText(contDecoder.decode(value, { stream: true }));
+                      }
+                    }
+                  } catch {
+                    // 续传流自身意外中断时保留已发送增量并交由外层循环判断是否还能重试
+                  } finally {
+                    contReader.releaseLock();
+                  }
+
+                  const contTail = contDecoder.decode();
+                  if (contTail) contPending += contTail;
+                  if (contPending) {
+                    emitContBlocks(contPending);
+                    contPending = '';
+                  }
+
+                  if (converted) {
+                    for (const ev of translator.flush()) {
+                      writeClientText(ev);
+                    }
+                    sawTerminal = translator.sawTerminalEvent();
+                    accumulatedText = translator.getAccumulatedText();
+                    hasTools = translator.hasToolCalls();
+                  } else {
+                    contInspector!.flush();
+                    sawTerminal = contInspector!.sawTerminalEvent();
+                    accumulatedText += contInspector!.getAccumulatedText();
+                    hasTools = hasTools || contInspector!.hasToolCalls();
+                  }
+                }
+              }
+
+              if (sseRestorer && !res.destroyed && !res.writableEnded) {
+                const remaining = sseRestorer.flush();
+                if (remaining) res.write(remaining);
+              }
+              if (!res.destroyed && !res.writableEnded) res.end();
+
+              if (streamError !== undefined && continuedCount === 0) {
+                throw streamError;
+              }
+
+              const candidateLatencyMs = Math.max(0, this.nowMs() - candidateStartedAt);
               attempts.push({
                 providerId: candidate.id,
                 providerName: candidate.name,
                 status: upstreamRes.status,
-                durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
-                error: parsedErrMsg,
+                durationMs: candidateLatencyMs,
               });
-            }
-
-            const includeAttempts = attempts.length > 1 || (hadFailoverTopology && attempts.length > 0);
-            this.appendGatewayLog(
-              {
-                level: 'error',
-                providerId: candidate.id,
-                providerName: candidate.name,
-                protocol: route.protocol,
-                converted,
-                method,
-                path: route.subPath,
-                targetUrl,
-                ...(requestModel ? { requestModel } : {}),
-                ...(mappedModel ? { mappedModel } : {}),
+              recordRoutingOutcome(routing, candidate, {
+                ok: true,
+                latencyMs: candidateLatencyMs,
                 status: upstreamRes.status,
-                durationMs: Math.max(0, this.nowMs() - startedAt),
-                message: parsedErrMsg,
-                ...(errText ? { detail: errText.slice(0, 500) } : {}),
-                ...(maskedCount > 0 ? { maskedCount } : {}),
-                ...(includeAttempts ? { attempts: [...attempts] } : {}),
-              },
-              { replaceId: sharedPendingLogId },
-            );
-            if (converted) {
-              writeProtocolError(res, route.protocol, upstreamRes.status, parsedErrMsg);
-            } else {
-              res.writeHead(upstreamRes.status, outHeaders);
-              res.end(errText);
+                fallbackUsed: routingFallbackUsed,
+              });
+              const totalDurationMs = Math.max(0, this.nowMs() - startedAt);
+              const failoverCount = Math.max(0, attempts.length - 1);
+              const finalUsage = sseUsage.finish() ?? canonicalToExtractedUsage(translator?.getUsage());
+              const logUsage = this.recordUsageIfPresent({
+                usage: finalUsage,
+                fallbackModel: mappedModel ?? requestModel,
+                candidate,
+                durationMs: totalDurationMs,
+                status: upstreamRes.status,
+                failoverCount,
+                maskedCount,
+                scope: route.scope,
+              });
+              const includeAttempts = attempts.length > 1;
+              this.appendGatewayLog(
+                {
+                  level: 'info',
+                  providerId: candidate.id,
+                  providerName: candidate.name,
+                  protocol: route.protocol,
+                  converted,
+                  method,
+                  path: route.subPath,
+                  targetUrl,
+                  ...(requestModel ? { requestModel } : {}),
+                  ...(mappedModel ? { mappedModel } : {}),
+                  status: upstreamRes.status,
+                  durationMs: totalDurationMs,
+                  message: converted
+                    ? `Streamed response converted (${upstreamProtocol} -> ${route.protocol})`
+                    : continuedCount > 0
+                      ? `Direct proxy stream completed (continued ${continuedCount}x)`
+                      : 'Direct proxy response completed',
+                  ...(maskedCount > 0 ? { maskedCount } : {}),
+                  ...(continuedCount > 0 ? { continuedCount } : {}),
+                  ...(logUsage ? { usage: logUsage } : {}),
+                  ...(includeAttempts ? { attempts: [...attempts] } : {}),
+                },
+                { replaceId: sharedPendingLogId },
+              );
+              return;
             }
-            return;
-          }
 
-          const respContentType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
-          const isSseResponse = Boolean(upstreamRes.body) && respContentType.includes('text/event-stream');
-
-          if (isSseResponse && upstreamRes.body) {
-            // 首字节预读：确保在触发首包超时或断连前尚未向客户端提交响应头，以便无感故障转移
-            const reader = upstreamRes.body.getReader();
-            let firstRead: ReadableStreamReadResult<Uint8Array>;
-            try {
-              firstRead = await reader.read();
-            } catch (readErr) {
-              reader.releaseLock();
-              throw readErr;
-            }
+            // 非 SSE 响应（JSON、空体、或误标 text/plain 的 SSE 文本）
+            const respBuf = upstreamRes.body ? Buffer.from(await upstreamRes.arrayBuffer()) : Buffer.alloc(0);
             timeoutCtrl?.markFirstToken();
             this.failoverPool.recordSuccess(candidate.id);
+            if (currentKeySlot) {
+              this.keyPool.recordKeySuccess(candidate.id, currentKeySlot.id);
+            }
+
+            let extractedUsage: ExtractedUsage | undefined;
 
             if (converted) {
-              res.writeHead(200, SSE_RESPONSE_HEADERS);
-            } else {
-              res.writeHead(upstreamRes.status, outHeaders);
-            }
+              const rawRespText = respBuf.toString('utf8');
+              if (isStreamingRequest && looksLikeSsePayload(rawRespText)) {
+                const effectiveModel = mappedModel ?? requestModel ?? '';
+                const translator = createStreamTranslator(upstreamProtocol, route.protocol, {
+                  model: effectiveModel,
+                });
+                const sseUsage = createSseUsageAccumulator(upstreamProtocol);
+                const sseRestorer = hasMaskMappings
+                  ? new SsePrivacyRestorer(route.protocol, maskMappings)
+                  : undefined;
 
-            const effectiveModel = mappedModel ?? requestModel ?? '';
-            const textDecoder = new TextDecoder();
-            const sseUsage = createSseUsageAccumulator(upstreamProtocol);
-            const sseRestorer = hasMaskMappings
-              ? new SsePrivacyRestorer(route.protocol, maskMappings)
-              : undefined;
-            const translator = converted
-              ? createStreamTranslator(upstreamProtocol, route.protocol, { model: effectiveModel })
-              : continuationEnabled
-                ? createStreamTranslator(upstreamProtocol, upstreamProtocol, { model: effectiveModel })
-                : undefined;
-
-            const writeClientText = (text: string): void => {
-              if (!text || res.destroyed || res.writableEnded) return;
-              if (sseRestorer) {
-                const restored = sseRestorer.push(text);
-                if (restored) res.write(restored);
-              } else {
-                res.write(text);
-              }
-            };
-
-            const processUpstreamChunk = (chunkBytes: Uint8Array): void => {
-              const decoded = textDecoder.decode(chunkBytes, { stream: true });
-              if (!decoded) return;
-              sseUsage.pushChunk(decoded);
-              if (converted) {
-                for (const ev of translator!.pushChunk(decoded)) {
-                  writeClientText(ev);
-                }
-              } else {
-                translator?.pushChunk(decoded);
-                if (sseRestorer) {
-                  writeClientText(decoded);
-                } else if (!res.destroyed && !res.writableEnded) {
-                  res.write(Buffer.from(chunkBytes));
-                }
-              }
-            };
-
-            let streamError: unknown;
-            try {
-              if (!firstRead.done && firstRead.value && firstRead.value.byteLength > 0) {
-                processUpstreamChunk(firstRead.value);
-              }
-              if (!firstRead.done) {
-                while (!res.destroyed) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value && value.byteLength > 0) {
-                    processUpstreamChunk(value);
-                  }
-                }
-              }
-            } catch (err) {
-              if (abort.signal.aborted || res.destroyed) {
-                throw err;
-              }
-              if (!continuationEnabled) {
-                throw err;
-              }
-              streamError = err;
-            } finally {
-              reader.releaseLock();
-            }
-
-            const tailText = textDecoder.decode();
-            if (tailText) {
-              sseUsage.pushChunk(tailText);
-              if (converted) {
-                for (const ev of translator!.pushChunk(tailText)) {
-                  writeClientText(ev);
-                }
-              } else {
-                translator?.pushChunk(tailText);
-                writeClientText(tailText);
-              }
-            }
-            if (translator) {
-              const flushedEvents = translator.flush();
-              if (converted) {
-                for (const ev of flushedEvents) {
-                  writeClientText(ev);
-                }
-              }
-            }
-
-            // 流式截断自动续传（Mid-Stream Continuation）
-            let continuedCount = 0;
-            if (continuationEnabled && translator && !res.destroyed && !res.writableEnded && !abort.signal.aborted) {
-              let sawTerminal = translator.sawTerminalEvent();
-              let accumulatedText = translator.getAccumulatedText();
-              let hasTools = translator.hasToolCalls();
-              let continuationAttempts = 0;
-
-              while (
-                !res.destroyed &&
-                !res.writableEnded &&
-                !abort.signal.aborted &&
-                canAttemptStreamContinuation({
-                  enabled: true,
-                  protocol: upstreamProtocol,
-                  targetUrl,
-                  sawTerminalEvent: sawTerminal,
-                  accumulatedText,
-                  hasToolCalls: hasTools,
-                  attemptCount: continuationAttempts,
-                })
-              ) {
-                const contBody = buildContinuationRequestBody(
-                  upstreamProtocol,
-                  upstreamBodyBuf,
-                  accumulatedText,
-                  targetUrl,
-                );
-                if (!contBody) break;
-                continuationAttempts += 1;
-
-                let contRes: Response;
-                try {
-                  contRes = await this.fetchImpl(targetUrl, {
-                    method: 'POST',
-                    headers,
-                    body: new Uint8Array(contBody),
-                    signal: abort.signal,
-                  });
-                } catch {
-                  break;
-                }
-                if (!contRes.ok || !contRes.body) break;
-
-                continuedCount += 1;
-                streamError = undefined;
-                const contDecoder = new TextDecoder();
-                const contInspector = converted
-                  ? undefined
-                  : createStreamTranslator(upstreamProtocol, upstreamProtocol, { model: effectiveModel });
-                let contPending = '';
-                let strippingStartEvents = true;
-
-                const emitContBlocks = (completeChunk: string): void => {
-                  if (!completeChunk) return;
-                  sseUsage.pushChunk(completeChunk);
-                  const cleaned = strippingStartEvents
-                    ? stripDuplicateStreamStartEvents(upstreamProtocol, completeChunk)
-                    : completeChunk;
-                  if (cleaned.trim().length > 0) {
-                    strippingStartEvents = false;
-                  }
-                  if (converted) {
-                    for (const ev of translator.pushChunk(cleaned)) {
-                      writeClientText(ev);
-                    }
+                sseUsage.pushChunk(rawRespText);
+                const events = [...translator.pushChunk(rawRespText), ...translator.flush()];
+                res.writeHead(200, SSE_RESPONSE_HEADERS);
+                for (const ev of events) {
+                  if (sseRestorer) {
+                    const restored = sseRestorer.push(ev);
+                    if (restored) res.write(restored);
                   } else {
-                    contInspector!.pushChunk(completeChunk);
-                    if (cleaned) {
-                      writeClientText(cleaned);
-                    }
+                    res.write(ev);
                   }
-                };
-
-                const pushContText = (chunkText: string): void => {
-                  if (!chunkText) return;
-                  contPending += chunkText;
-                  const boundaryEnd = findLastSseBoundaryEnd(contPending);
-                  if (boundaryEnd > 0) {
-                    const complete = contPending.slice(0, boundaryEnd);
-                    contPending = contPending.slice(boundaryEnd);
-                    emitContBlocks(complete);
-                  }
-                };
-
-                const contReader = contRes.body.getReader();
+                }
+                if (sseRestorer) {
+                  const remaining = sseRestorer.flush();
+                  if (remaining) res.write(remaining);
+                }
+                if (!res.destroyed && !res.writableEnded) res.end();
+                extractedUsage = sseUsage.finish() ?? canonicalToExtractedUsage(translator.getUsage());
+              } else {
+                let upstreamJson: unknown;
                 try {
-                  while (!res.destroyed) {
-                    const { done, value } = await contReader.read();
-                    if (done) break;
-                    if (value && value.byteLength > 0) {
-                      pushContText(contDecoder.decode(value, { stream: true }));
-                    }
-                  }
-                } catch {
-                  // 续传流自身意外中断时保留已发送增量并交由外层循环判断是否还能重试
-                } finally {
-                  contReader.releaseLock();
+                  upstreamJson = JSON.parse(rawRespText);
+                } catch (parseErr) {
+                  const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+                  recordRoutingOutcome(routing, candidate, {
+                    ok: false,
+                    latencyMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                    status: 502,
+                    fallbackUsed: routingFallbackUsed,
+                  });
+                  this.appendGatewayLog(
+                    {
+                      level: 'error',
+                      providerId: candidate.id,
+                      providerName: candidate.name,
+                      protocol: route.protocol,
+                      converted: true,
+                      method,
+                      path: route.subPath,
+                      targetUrl,
+                      ...(requestModel ? { requestModel } : {}),
+                      ...(mappedModel ? { mappedModel } : {}),
+                      status: 502,
+                      durationMs: Math.max(0, this.nowMs() - startedAt),
+                      message: `Invalid upstream JSON response: ${msg}`,
+                      ...(rawRespText ? { detail: rawRespText.slice(0, 400) } : {}),
+                    },
+                    { replaceId: sharedPendingLogId },
+                  );
+                  writeProtocolError(res, route.protocol, 502, msg);
+                  return;
                 }
 
-                const contTail = contDecoder.decode();
-                if (contTail) contPending += contTail;
-                if (contPending) {
-                  emitContBlocks(contPending);
-                  contPending = '';
+                extractedUsage = extractUsageFromJsonResponse(upstreamProtocol, upstreamJson);
+                const canonicalResp = decodeResponse(
+                  upstreamProtocol,
+                  upstreamJson as Record<string, unknown>,
+                  { fallbackModel: mappedModel ?? requestModel ?? '' },
+                );
+                const encodedObj = encodeResponse(route.protocol, canonicalResp);
+                let outBuf: Buffer = Buffer.from(JSON.stringify(encodedObj), 'utf8');
+                if (hasMaskMappings && masker) {
+                  outBuf = masker.restoreJsonPayload(outBuf, maskMappings);
                 }
 
-                if (converted) {
-                  for (const ev of translator.flush()) {
-                    writeClientText(ev);
-                  }
-                  sawTerminal = translator.sawTerminalEvent();
-                  accumulatedText = translator.getAccumulatedText();
-                  hasTools = translator.hasToolCalls();
+                if (isStreamingRequest && route.protocol === 'anthropic') {
+                  const restoredObj = JSON.parse(outBuf.toString('utf8')) as Record<string, unknown>;
+                  writeAnthropicResponseAsSse(res, restoredObj);
+                  if (!res.destroyed && !res.writableEnded) res.end();
                 } else {
-                  contInspector!.flush();
-                  sawTerminal = contInspector!.sawTerminalEvent();
-                  accumulatedText += contInspector!.getAccumulatedText();
-                  hasTools = hasTools || contInspector!.hasToolCalls();
+                  res.writeHead(upstreamRes.status, { 'content-type': 'application/json; charset=utf-8' });
+                  res.end(outBuf);
                 }
               }
+            } else {
+              let finalBuf: Buffer = respBuf;
+              if (respContentType.includes('json') && respBuf.length > 0) {
+                try {
+                  const parsed: unknown = JSON.parse(respBuf.toString('utf8'));
+                  extractedUsage = extractUsageFromJsonResponse(upstreamProtocol, parsed);
+                } catch {
+                  // 非法 JSON 不阻断透传
+                }
+                if (hasMaskMappings && masker) {
+                  finalBuf = masker.restoreJsonPayload(respBuf, maskMappings);
+                }
+              } else if (hasMaskMappings && masker && respBuf.length > 0 && respContentType.startsWith('text/')) {
+                finalBuf = Buffer.from(masker.restoreText(respBuf.toString('utf8'), maskMappings), 'utf8');
+              }
+              res.writeHead(upstreamRes.status, outHeaders);
+              res.end(finalBuf);
             }
 
-            if (sseRestorer && !res.destroyed && !res.writableEnded) {
-              const remaining = sseRestorer.flush();
-              if (remaining) res.write(remaining);
-            }
-            if (!res.destroyed && !res.writableEnded) res.end();
-
-            if (streamError !== undefined && continuedCount === 0) {
-              throw streamError;
-            }
-
+            const candidateLatencyMs = Math.max(0, this.nowMs() - candidateStartedAt);
             attempts.push({
               providerId: candidate.id,
               providerName: candidate.name,
               status: upstreamRes.status,
-              durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+              durationMs: candidateLatencyMs,
+            });
+            recordRoutingOutcome(routing, candidate, {
+              ok: true,
+              latencyMs: candidateLatencyMs,
+              status: upstreamRes.status,
+              fallbackUsed: routingFallbackUsed,
             });
             const totalDurationMs = Math.max(0, this.nowMs() - startedAt);
             const failoverCount = Math.max(0, attempts.length - 1);
-            const finalUsage = sseUsage.finish() ?? canonicalToExtractedUsage(translator?.getUsage());
             const logUsage = this.recordUsageIfPresent({
-              usage: finalUsage,
+              usage: extractedUsage,
               fallbackModel: mappedModel ?? requestModel,
               candidate,
               durationMs: totalDurationMs,
@@ -1974,173 +2649,70 @@ export class ProviderProxy {
                 status: upstreamRes.status,
                 durationMs: totalDurationMs,
                 message: converted
-                  ? `Streamed response converted (${upstreamProtocol} -> ${route.protocol})`
-                  : continuedCount > 0
-                    ? `Direct proxy stream completed (continued ${continuedCount}x)`
-                    : 'Direct proxy response completed',
+                  ? `Non-stream response converted (${upstreamProtocol} -> ${route.protocol})`
+                  : 'Direct proxy response completed',
                 ...(maskedCount > 0 ? { maskedCount } : {}),
-                ...(continuedCount > 0 ? { continuedCount } : {}),
                 ...(logUsage ? { usage: logUsage } : {}),
                 ...(includeAttempts ? { attempts: [...attempts] } : {}),
               },
               { replaceId: sharedPendingLogId },
             );
             return;
-          }
-
-          // 非 SSE 响应（JSON、空体、或误标 text/plain 的 SSE 文本）
-          const respBuf = upstreamRes.body ? Buffer.from(await upstreamRes.arrayBuffer()) : Buffer.alloc(0);
-          timeoutCtrl?.markFirstToken();
-          this.failoverPool.recordSuccess(candidate.id);
-
-          let extractedUsage: ExtractedUsage | undefined;
-
-          if (converted) {
-            const rawRespText = respBuf.toString('utf8');
-            if (isStreamingRequest && looksLikeSsePayload(rawRespText)) {
-              const effectiveModel = mappedModel ?? requestModel ?? '';
-              const translator = createStreamTranslator(upstreamProtocol, route.protocol, {
-                model: effectiveModel,
-              });
-              const sseUsage = createSseUsageAccumulator(upstreamProtocol);
-              const sseRestorer = hasMaskMappings
-                ? new SsePrivacyRestorer(route.protocol, maskMappings)
-                : undefined;
-
-              sseUsage.pushChunk(rawRespText);
-              const events = [...translator.pushChunk(rawRespText), ...translator.flush()];
-              res.writeHead(200, SSE_RESPONSE_HEADERS);
-              for (const ev of events) {
-                if (sseRestorer) {
-                  const restored = sseRestorer.push(ev);
-                  if (restored) res.write(restored);
-                } else {
-                  res.write(ev);
-                }
-              }
-              if (sseRestorer) {
-                const remaining = sseRestorer.flush();
-                if (remaining) res.write(remaining);
-              }
-              if (!res.destroyed && !res.writableEnded) res.end();
-              extractedUsage = sseUsage.finish() ?? canonicalToExtractedUsage(translator.getUsage());
-            } else {
-              let upstreamJson: unknown;
-              try {
-                upstreamJson = JSON.parse(rawRespText);
-              } catch (parseErr) {
-                const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-                this.appendGatewayLog(
-                  {
-                    level: 'error',
-                    providerId: candidate.id,
-                    providerName: candidate.name,
-                    protocol: route.protocol,
-                    converted: true,
-                    method,
-                    path: route.subPath,
-                    targetUrl,
-                    ...(requestModel ? { requestModel } : {}),
-                    ...(mappedModel ? { mappedModel } : {}),
-                    status: 502,
-                    durationMs: Math.max(0, this.nowMs() - startedAt),
-                    message: `Invalid upstream JSON response: ${msg}`,
-                    ...(rawRespText ? { detail: rawRespText.slice(0, 400) } : {}),
-                  },
-                  { replaceId: sharedPendingLogId },
-                );
-                writeProtocolError(res, route.protocol, 502, msg);
-                return;
-              }
-
-              extractedUsage = extractUsageFromJsonResponse(upstreamProtocol, upstreamJson);
-              const canonicalResp = decodeResponse(
-                upstreamProtocol,
-                upstreamJson as Record<string, unknown>,
-                { fallbackModel: mappedModel ?? requestModel ?? '' },
+          } catch (err) {
+            if (abort.signal.aborted) {
+              this.appendGatewayLog(
+                {
+                  level: 'warn',
+                  providerId: candidate.id,
+                  providerName: candidate.name,
+                  protocol: route.protocol,
+                  converted,
+                  method,
+                  path: route.subPath,
+                  targetUrl,
+                  ...(requestModel ? { requestModel } : {}),
+                  ...(mappedModel ? { mappedModel } : {}),
+                  status: 502,
+                  durationMs: Math.max(0, this.nowMs() - startedAt),
+                  message: 'Client closed connection',
+                },
+                { replaceId: sharedPendingLogId },
               );
-              const encodedObj = encodeResponse(route.protocol, canonicalResp);
-              let outBuf: Buffer = Buffer.from(JSON.stringify(encodedObj), 'utf8');
-              if (hasMaskMappings && masker) {
-                outBuf = masker.restoreJsonPayload(outBuf, maskMappings);
-              }
+              return;
+            }
 
-              if (isStreamingRequest && route.protocol === 'anthropic') {
-                const restoredObj = JSON.parse(outBuf.toString('utf8')) as Record<string, unknown>;
-                writeAnthropicResponseAsSse(res, restoredObj);
-                if (!res.destroyed && !res.writableEnded) res.end();
-              } else {
-                res.writeHead(upstreamRes.status, { 'content-type': 'application/json; charset=utf-8' });
-                res.end(outBuf);
+            const reason = timeoutCtrl?.didTimeout()
+              ? `Answer timeout after ${candidate.answerTimeoutMs}ms`
+              : err instanceof Error
+                ? err.message
+                : String(err);
+
+            if (!res.headersSent) {
+              this.failoverPool.recordFailure(candidate.id, reason, {
+                ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
+              });
+              attempts.push({
+                providerId: candidate.id,
+                providerName: candidate.name,
+                durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                error: reason,
+              });
+              recordRoutingOutcome(routing, candidate, {
+                ok: false,
+                latencyMs: Math.max(0, this.nowMs() - candidateStartedAt),
+                status: 502,
+                fallbackUsed: routingFallbackUsed,
+              });
+              if (hasNextCandidate) {
+                shouldFailoverCandidate = true;
+                break;
               }
             }
-          } else {
-            let finalBuf: Buffer = respBuf;
-            if (respContentType.includes('json') && respBuf.length > 0) {
-              try {
-                const parsed: unknown = JSON.parse(respBuf.toString('utf8'));
-                extractedUsage = extractUsageFromJsonResponse(upstreamProtocol, parsed);
-              } catch {
-                // 非法 JSON 不阻断透传
-              }
-              if (hasMaskMappings && masker) {
-                finalBuf = masker.restoreJsonPayload(respBuf, maskMappings);
-              }
-            } else if (hasMaskMappings && masker && respBuf.length > 0 && respContentType.startsWith('text/')) {
-              finalBuf = Buffer.from(masker.restoreText(respBuf.toString('utf8'), maskMappings), 'utf8');
-            }
-            res.writeHead(upstreamRes.status, outHeaders);
-            res.end(finalBuf);
-          }
 
-          attempts.push({
-            providerId: candidate.id,
-            providerName: candidate.name,
-            status: upstreamRes.status,
-            durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
-          });
-          const totalDurationMs = Math.max(0, this.nowMs() - startedAt);
-          const failoverCount = Math.max(0, attempts.length - 1);
-          const logUsage = this.recordUsageIfPresent({
-            usage: extractedUsage,
-            fallbackModel: mappedModel ?? requestModel,
-            candidate,
-            durationMs: totalDurationMs,
-            status: upstreamRes.status,
-            failoverCount,
-            maskedCount,
-            scope: route.scope,
-          });
-          const includeAttempts = attempts.length > 1;
-          this.appendGatewayLog(
-            {
-              level: 'info',
-              providerId: candidate.id,
-              providerName: candidate.name,
-              protocol: route.protocol,
-              converted,
-              method,
-              path: route.subPath,
-              targetUrl,
-              ...(requestModel ? { requestModel } : {}),
-              ...(mappedModel ? { mappedModel } : {}),
-              status: upstreamRes.status,
-              durationMs: totalDurationMs,
-              message: converted
-                ? `Non-stream response converted (${upstreamProtocol} -> ${route.protocol})`
-                : 'Direct proxy response completed',
-              ...(maskedCount > 0 ? { maskedCount } : {}),
-              ...(logUsage ? { usage: logUsage } : {}),
-              ...(includeAttempts ? { attempts: [...attempts] } : {}),
-            },
-            { replaceId: sharedPendingLogId },
-          );
-          return;
-        } catch (err) {
-          if (abort.signal.aborted) {
+            const includeAttempts = attempts.length > 1 || (hadFailoverTopology && attempts.length > 0);
             this.appendGatewayLog(
               {
-                level: 'warn',
+                level: 'error',
                 providerId: candidate.id,
                 providerName: candidate.name,
                 protocol: route.protocol,
@@ -2152,63 +2724,24 @@ export class ProviderProxy {
                 ...(mappedModel ? { mappedModel } : {}),
                 status: 502,
                 durationMs: Math.max(0, this.nowMs() - startedAt),
-                message: 'Client closed connection',
+                message: reason,
+                ...(maskedCount > 0 ? { maskedCount } : {}),
+                ...(includeAttempts ? { attempts: [...attempts] } : {}),
               },
               { replaceId: sharedPendingLogId },
             );
-            return;
-          }
-
-          const reason = timeoutCtrl?.didTimeout()
-            ? `Answer timeout after ${candidate.answerTimeoutMs}ms`
-            : err instanceof Error
-              ? err.message
-              : String(err);
-
-          if (!res.headersSent) {
-            this.failoverPool.recordFailure(candidate.id, reason, {
-              ...(candidate.cooldownSeconds !== undefined ? { baseCooldownSeconds: candidate.cooldownSeconds } : {}),
-            });
-            attempts.push({
-              providerId: candidate.id,
-              providerName: candidate.name,
-              durationMs: Math.max(0, this.nowMs() - candidateStartedAt),
-              error: reason,
-            });
-            if (hasNextCandidate) {
-              continue;
+            if (!res.headersSent) {
+              writeProtocolError(res, route.protocol, 502, reason, 'proxy_error');
+            } else if (!res.destroyed && !res.writableEnded) {
+              res.end();
             }
+            return;
+          } finally {
+            timeoutCtrl?.dispose();
           }
-
-          const includeAttempts = attempts.length > 1 || (hadFailoverTopology && attempts.length > 0);
-          this.appendGatewayLog(
-            {
-              level: 'error',
-              providerId: candidate.id,
-              providerName: candidate.name,
-              protocol: route.protocol,
-              converted,
-              method,
-              path: route.subPath,
-              targetUrl,
-              ...(requestModel ? { requestModel } : {}),
-              ...(mappedModel ? { mappedModel } : {}),
-              status: 502,
-              durationMs: Math.max(0, this.nowMs() - startedAt),
-              message: reason,
-              ...(maskedCount > 0 ? { maskedCount } : {}),
-              ...(includeAttempts ? { attempts: [...attempts] } : {}),
-            },
-            { replaceId: sharedPendingLogId },
-          );
-          if (!res.headersSent) {
-            writeProtocolError(res, route.protocol, 502, reason, 'proxy_error');
-          } else if (!res.destroyed && !res.writableEnded) {
-            res.end();
-          }
-          return;
-        } finally {
-          timeoutCtrl?.dispose();
+        }
+        if (shouldFailoverCandidate) {
+          continue;
         }
       }
     } finally {

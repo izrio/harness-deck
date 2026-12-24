@@ -5,6 +5,7 @@
   "command.compactSession": "Compact Context",
   "command.interrupt": "Stop",
   "command.selectModel": "Switch Model",
+  "command.switchSceneProfile": "Switch Scene Profile",
   "command.openWebUI": "Open the dsh Web UI in Browser",
   "command.restartRuntime": "Restart Agent",
   "command.showLogs": "Show Logs",

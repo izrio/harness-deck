@@ -87,6 +87,7 @@ const ALL_COMMANDS: readonly HostCommandId[] = [
   'interrupt',
   'selectBackend',
   'selectChannel',
+  'switchSceneProfile',
   'loginAccount',
   'selectModel',
   'explainSelection',

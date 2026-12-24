@@ -12,6 +12,7 @@ import {
   BUILTIN_AGENTS_MCP_ID,
   buildBuiltinAgentsMcpConfig,
 } from '../src/orchestration/AgentOrchestrationMcpServer.ts';
+import { resolveAcpModelValue } from '../src/hub/unattended/rpcUnattended.ts';
 import {
   classifyParentPermission,
   resolveSubSessionPermission,
@@ -499,5 +500,169 @@ describe('AgentOrchestrationMcpServer & MCP config filtering', () => {
       excludeMcpIds: [BUILTIN_AGENTS_MCP_ID],
     });
     expect(childLaunch.mcpServers).toHaveLength(0);
+  });
+
+  it('forwards model and reasoningEffort through MCP start_session, list_agents, agent profiles, and retry', async () => {
+    const runCalls: UnattendedRunRequest[] = [];
+    const runner: Pick<UnattendedRunner, 'run'> = {
+      run: async (req) => {
+        runCalls.push(req);
+        return { status: 'succeeded', sessionId: `child-${runCalls.length}`, output: `Ran on ${req.model ?? 'default'}` };
+      },
+    };
+    const profiles: readonly BackendProfile[] = [
+      ...TEST_PROFILES,
+      { id: 'antigravity', name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], env: {} },
+    ];
+    const agentsWithModel: readonly AgentProfile[] = [
+      {
+        ...TEST_AGENTS[0]!,
+        id: 'gemini-reviewer',
+        name: 'Gemini Reviewer',
+        backendId: 'antigravity',
+        model: 'gemini-4-neon',
+        reasoningEffort: 'medium',
+      },
+    ];
+    const orch = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => profiles,
+      getAgentProfiles: () => agentsWithModel,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      onChange: () => {},
+      log: () => {},
+    });
+    const mcpServer = new AgentOrchestrationMcpServer({
+      orchestrator: orch,
+      getProfiles: () => profiles,
+      getBackendAvailability: () => true,
+      getBackendModels: (backendId) =>
+        backendId === 'antigravity'
+          ? {
+              current: { provider: 'antigravity', model: 'gemini-4-neon' },
+              options: [
+                { provider: 'antigravity', model: 'gemini-4-neon', name: 'Gemini 4 Neon', group: 'Gemini', efforts: [] },
+                { provider: 'antigravity', model: 'gemini-helium', name: 'Gemini Helium', group: 'Gemini', efforts: [] },
+              ],
+            }
+          : undefined,
+      getAgentProfiles: () => agentsWithModel,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      resolveParentContext: (callerBackendId) => ({
+        parentKey: `${callerBackendId ?? 'claude'}:parent-1`,
+        parentBackendId: callerBackendId ?? 'claude',
+        parentSessionId: 'parent-1',
+        projectPath: '/repo/demo',
+        parentPermission: 'workspace-write',
+      }),
+      version: '1.0.0',
+    });
+    const url = await mcpServer.ensureStarted();
+    cleanups.push(() => mcpServer.stop());
+    const authHeader = { Authorization: `Bearer ${mcpServer.token}`, 'X-Halo-Backend-Id': 'claude' };
+
+    const toolsRes = (await postLoopbackJson(url, { jsonrpc: '2.0', id: 10, method: 'tools/list' }, authHeader)) as {
+      json: { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> } };
+    };
+    const startTool = toolsRes.json.result.tools.find((t) => t.name === 'start_session');
+    expect(startTool?.inputSchema.properties).toHaveProperty('model');
+    expect(startTool?.inputSchema.properties).toHaveProperty('reasoningEffort');
+
+    const listRes = (await postLoopbackJson(
+      url,
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'list_agents', arguments: {} } },
+      authHeader,
+    )) as { json: { result: { content: Array<{ text: string }> } } };
+    const listed = JSON.parse(listRes.json.result.content[0]!.text) as {
+      runtimes: Array<{ id: string; defaultModel?: string; models?: Array<{ id: string; name: string }> }>;
+      profiles: Array<{ id: string; model?: string; reasoningEffort?: string }>;
+    };
+    const agyRuntime = listed.runtimes.find((r) => r.id === 'antigravity');
+    expect(agyRuntime?.defaultModel).toBe('gemini-4-neon');
+    expect(agyRuntime?.models?.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-helium']);
+    expect(listed.profiles[0]).toMatchObject({ id: 'gemini-reviewer', model: 'gemini-4-neon', reasoningEffort: 'medium' });
+
+    // Explicit model overrides backend default
+    const started = (await postLoopbackJson(
+      url,
+      {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'start_session',
+          arguments: {
+            backendId: 'antigravity',
+            model: 'gemini-helium',
+            reasoningEffort: 'high',
+            prompt: 'Analyze performance',
+            wait: true,
+          },
+        },
+      },
+      authHeader,
+    )) as { json: { result: { content: Array<{ text: string }> } } };
+    const summary = JSON.parse(started.json.result.content[0]!.text) as {
+      subSessionId: string;
+      model?: string;
+      reasoningEffort?: string;
+      output?: string;
+    };
+    expect(summary.model).toBe('gemini-helium');
+    expect(summary.reasoningEffort).toBe('high');
+    expect(summary.output).toBe('Ran on gemini-helium');
+    expect(runCalls[0]?.model).toBe('gemini-helium');
+    expect(runCalls[0]?.reasoningEffort).toBe('high');
+
+    // Retry preserves model & reasoningEffort
+    const retried = await orch.retry(summary.subSessionId);
+    await orch.waitFor([retried.id], { mode: 'all', timeoutMs: 2_000 });
+    expect(retried.model).toBe('gemini-helium');
+    expect(retried.reasoningEffort).toBe('high');
+    expect(runCalls[1]?.model).toBe('gemini-helium');
+    expect(runCalls[1]?.reasoningEffort).toBe('high');
+
+    // Inheriting agent profile model on same backend, but not leaking across different backend overrides
+    const inherited = await orch.start({
+      parentKey: 'claude:parent-1',
+      parentBackendId: 'claude',
+      projectPath: '/repo/demo',
+      agentId: 'gemini-reviewer',
+      prompt: 'Use agent default model',
+      origin: 'agent-mcp',
+      wait: true,
+    });
+    expect(inherited.model).toBe('gemini-4-neon');
+    expect(inherited.reasoningEffort).toBe('medium');
+    expect(runCalls[2]?.model).toBe('gemini-4-neon');
+
+    const crossBackend = await orch.start({
+      parentKey: 'claude:parent-1',
+      parentBackendId: 'claude',
+      projectPath: '/repo/demo',
+      agentId: 'gemini-reviewer',
+      backendId: 'claude',
+      prompt: 'Override backend without leaking antigravity model',
+      origin: 'agent-mcp',
+      wait: true,
+    });
+    expect(crossBackend.model).toBeUndefined();
+    expect(runCalls[3]?.model).toBeUndefined();
+  });
+});
+
+describe('resolveAcpModelValue', () => {
+  it('matches exact value, display name, provider-prefixed tail, and falls back to raw input', () => {
+    const options = [
+      { value: 'antigravity/gemini-helium', name: 'Gemini Helium' },
+      { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    ];
+    expect(resolveAcpModelValue(options, 'gemini-4-neon')).toBe('gemini-4-neon');
+    expect(resolveAcpModelValue(options, 'Gemini Helium')).toBe('antigravity/gemini-helium');
+    expect(resolveAcpModelValue(options, 'gemini-helium')).toBe('antigravity/gemini-helium');
+    expect(resolveAcpModelValue(options, 'custom-model-v1')).toBe('custom-model-v1');
+    expect(resolveAcpModelValue(undefined, '  gemini-helium  ')).toBe('gemini-helium');
   });
 });

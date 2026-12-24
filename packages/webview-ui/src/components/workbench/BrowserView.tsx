@@ -133,8 +133,7 @@ export default function BrowserView({ panelTabId = 'browser' }: { readonly panel
     return currentTabAnnotations.filter((ann) => canonicalBrowserUrl(ann.url) === currentCanon);
   }, [isRunning, hasRealUrl, browser.url, currentTabAnnotations]);
 
-  const lockedAnnotation = currentPageAnnotations[0];
-  const hasLockedSelection = Boolean(lockedAnnotation);
+  const hasLockedSelection = currentPageAnnotations.length > 0;
   const pendingAnnotateMultiRef = useRef(false);
 
   const viewportBoxRef = useRef<HTMLDivElement>(null);
@@ -716,12 +715,8 @@ export default function BrowserView({ panelTabId = 'browser' }: { readonly panel
           <span className="flex min-w-0 items-center gap-1.5 truncate">
             <AnnotateElementIcon className="size-3.5 shrink-0 text-brand" />
             <span className="truncate">
-              {hasLockedSelection && lockedAnnotation
-                ? t(
-                    'wb.browser.annotateLockedHint',
-                    currentPageAnnotations.length,
-                    lockedAnnotation.selector || lockedAnnotation.label || lockedAnnotation.tag,
-                  )
+              {hasLockedSelection
+                ? t('wb.browser.annotateLockedHint', currentPageAnnotations.length)
                 : t('wb.browser.annotateActiveHint')}
             </span>
           </span>

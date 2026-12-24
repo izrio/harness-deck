@@ -46,6 +46,7 @@ export interface SettingsWatcherDeps {
   readonly activateBackend: (id: string, forceReload?: boolean) => Promise<void>;
   readonly selectBackendForCurrentTab: (id: string, persistDefault?: boolean) => Promise<void>;
   readonly checkAvailability: () => Promise<void>;
+  readonly clearManagedOverride?: (id: string) => void;
   readonly isQuotaFetchEnabled: () => boolean;
   readonly readPreferences: () => PreferencesState;
   readonly readAppearance: () => AppearanceState;
@@ -196,14 +197,22 @@ export function registerHostSettingsWatcher(deps: SettingsWatcherDeps): () => vo
       void deps.checkAvailability();
     }
 
-    if (
-      affects('dsh.path') ||
-      affects('zcode.path') ||
-      affects('claude.path') ||
-      affects('pi.path') ||
-      affects('codex.path') ||
-      affects('codebuddy.path')
-    ) {
+    const pathSettings: readonly (readonly [string, string])[] = [
+      ['dsh.path', 'dsh'],
+      ['zcode.path', 'zcode'],
+      ['claude.path', 'claude'],
+      ['pi.path', 'pi'],
+      ['codex.path', 'codex'],
+      ['codebuddy.path', 'codebuddy'],
+    ];
+    let anyPathAffected = false;
+    for (const [settingKey, backendId] of pathSettings) {
+      if (affects(settingKey)) {
+        anyPathAffected = true;
+        deps.clearManagedOverride?.(backendId);
+      }
+    }
+    if (anyPathAffected) {
       void deps.checkAvailability();
     }
 
@@ -263,16 +272,11 @@ export function registerHostSettingsWatcher(deps: SettingsWatcherDeps): () => vo
 
     if (affects('providers') || affects('protocolGateway') || affects('accounts') || affects('backendChannels')) {
       void (async () => {
-        const anyUsesProvider = deps
-          .getAllLiveManagedBackends()
-          .some((entry) =>
-            Boolean(entry.pinnedChannel?.mode === 'provider' || accountsProviders.effectiveProviderFor(entry.backend.profile.id)),
-          );
         if (accountsProviders.readProtocolGatewayEnabled()) {
           await accountsProviders.providerProxy
             .ensureStarted()
             .catch((err: unknown) => log(`启动本地协议转换网关失败：${String(err)}`));
-        } else if (!anyUsesProvider) {
+        } else if (!accountsProviders.hasAnyProviderUsingBackend()) {
           await accountsProviders.providerProxy.dispose();
         }
         await accountsProviders.refreshProviderSecretFlags();

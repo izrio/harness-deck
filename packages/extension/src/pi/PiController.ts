@@ -357,6 +357,10 @@ export class PiController implements ChatBackendController {
     this.scheduleRender();
   }
 
+  liveSessionIds(): readonly string[] {
+    return [...this.sessionLinks.keys()];
+  }
+
   private boundProviderSig(sessionId?: string): string {
     if (this.options.providerSignature) return this.options.providerSignature(sessionId);
     const bound = this.options.boundProvider?.(sessionId);
@@ -1405,11 +1409,18 @@ export class PiController implements ChatBackendController {
       ...(mergedCatalog[0]!.defaultEffort ? { effort: mergedCatalog[0]!.defaultEffort } : {}),
     };
     const picked = this.resolveModelEntry(sessionId);
-    const current: PiPreferredModel =
-      picked && (bound ? picked.provider === bound.id : true)
+    const isPickedRoutingGroup = Boolean(
+      bound &&
+        picked &&
+        picked.model.startsWith('group/') &&
+        (picked.provider === 'group' || picked.provider === bound.id),
+    );
+    const current: PiPreferredModel = isPickedRoutingGroup
+      ? { ...picked!, provider: 'group' }
+      : picked && (bound ? picked.provider === bound.id : true)
         ? picked
         : (defaultFromBound ?? fallbackFirst);
-    if (bound && current.provider === bound.id) {
+    if (bound && (current.provider === bound.id || (current.provider === 'group' && current.model.startsWith('group/')))) {
       this.options.onProviderModelSelected?.(bound.id, current.model, sessionId);
     }
 
@@ -1440,10 +1451,15 @@ export class PiController implements ChatBackendController {
   private async selectModel(provider: string, model: string, effort?: string): Promise<void> {
     const sessionId = this.activeId;
     const bound = this.options.boundProvider?.(sessionId);
-    if (bound && provider === bound.id) {
+    const isRoutingGroup = Boolean(bound && model.startsWith('group/') && (provider === 'group' || provider === bound.id));
+    if (bound && (provider === bound.id || isRoutingGroup)) {
       this.options.onProviderModelSelected?.(bound.id, model, sessionId);
     }
-    const nextModel: PiPreferredModel = { provider, model, ...(effort ? { effort } : {}) };
+    const nextModel: PiPreferredModel = {
+      provider: isRoutingGroup ? 'group' : provider,
+      model,
+      ...(effort ? { effort } : {}),
+    };
     if (sessionId) {
       this.sessionModels.set(sessionId, nextModel);
       this.persistSessionModels();
@@ -1463,8 +1479,14 @@ export class PiController implements ChatBackendController {
   private async applySelectedModelToLink(link: PiLink, sessionId: string | undefined = this.activeId): Promise<void> {
     const sel = this.resolveModelEntry(sessionId);
     if (!sel) return;
+    const bound = this.options.boundProvider?.(sessionId);
+    const linkProvider = bound && sel.provider === 'group' ? bound.id : sel.provider;
+    const linkModelId =
+      bound && sel.provider === 'group'
+        ? (bound.defaultModel ?? bound.models[0]?.id ?? sel.model)
+        : sel.model;
     const setRes = await link
-      .request<{ contextWindow?: number }>('set_model', { provider: sel.provider, modelId: sel.model })
+      .request<{ contextWindow?: number }>('set_model', { provider: linkProvider, modelId: linkModelId })
       .catch(() => undefined);
     const targetId = sessionId ?? this.activeId;
     if (setRes?.contextWindow && targetId) {

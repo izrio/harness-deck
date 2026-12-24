@@ -175,6 +175,11 @@ export function SubSessionBoard({ items, parentKey }: SubSessionBoardProps) {
 
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-caption text-ink-3">
                   <span>{sub.agentName ? `${sub.agentName} · ${sub.backendName}` : sub.backendName}</span>
+                  {sub.model ? (
+                    <span className="font-mono" data-testid={`subsession-model-${sub.id}`}>
+                      {sub.reasoningEffort ? `${sub.model} · ${sub.reasoningEffort}` : sub.model}
+                    </span>
+                  ) : null}
                   <span>
                     {sub.origin === 'agent-mcp' ? t('subsession.origin.agent') : t('subsession.origin.user')}
                   </span>

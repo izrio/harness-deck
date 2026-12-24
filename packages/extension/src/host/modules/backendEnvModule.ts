@@ -18,22 +18,30 @@ import {
 } from '../../backend/envCache.ts';
 import { setNpmGlobalBin } from '../../backend/host.ts';
 import {
+  MANAGED_BACKEND_VERSIONS_KEY,
   checkNpmOwnership,
   detectNodeEnv,
+  fetchAntigravityLatestVersion,
   fetchNpmVersions,
+  installManagedNpmPackage,
   installNpmPackage,
   installOrUpdateNativeBackend,
   isValidNpmVersion,
   listNpmGlobalPackages,
+  parseManagedBackendVersions,
   probeCommandVersion,
+  removeManagedNpmPackage,
   uninstallNpmPackage,
+  type ManagedBackendVersionRecord,
 } from '../../backend/npmManager.ts';
 import {
   DSH_PROFILE,
   deleteBackendSetting,
   nativeInstallerFor,
   npmPackageFor,
+  npmPackageForProfile,
   parseProfiles,
+  preferredBinNamesFor,
   profileView,
   upsertBackendSetting,
 } from '../../backend/profiles.ts';
@@ -86,6 +94,8 @@ export interface BackendEnvModule {
   readonly availability: Map<string, boolean>;
   readonly installedVersions: Map<string, string>;
   readonly cachedExecutables: Map<string, CachedExecutableRecord>;
+  readonly getManagedExecutable: (id: string) => string | undefined;
+  readonly clearManagedOverride: (id: string) => void;
   readonly isBusy: (id: string) => boolean;
   readonly persistEnvCache: () => void;
   readonly isCacheComplete: () => boolean;
@@ -113,13 +123,35 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
   );
   const versionsLoading = new Set<string>();
   const versionsError = new Map<string, string>();
-  const backendBusy = new Map<string, 'installing' | 'uninstalling' | 'switching' | 'updating'>();
+  const backendBusy = new Map<string, 'installing' | 'uninstalling' | 'switching' | 'updating' | 'restoring'>();
   const npmOwnership = new Map<string, boolean>();
+  const managedVersions = new Map<string, ManagedBackendVersionRecord>(
+    Object.entries(
+      parseManagedBackendVersions(platform.globalState.get<unknown>(MANAGED_BACKEND_VERSIONS_KEY), {
+        platform: process.platform,
+        isWsl: inWsl,
+      }),
+    ),
+  );
   let acpRegistry: AcpRegistryState | undefined;
   let nodeEnv: NodeEnvState = restoredEnvCache?.nodeEnv ?? { checked: false, hasNode: false, hasNpm: false };
   let npmCommand: string | undefined = restoredEnvCache?.npmCommand;
   let npmGlobalBin: string | undefined = restoredEnvCache?.npmGlobalBin;
   if (npmGlobalBin) setNpmGlobalBin(npmGlobalBin);
+
+  const persistManagedVersions = (): void => {
+    void platform.globalState.update(MANAGED_BACKEND_VERSIONS_KEY, Object.fromEntries(managedVersions));
+  };
+
+  const getManagedExecutable = (id: string): string | undefined => managedVersions.get(id)?.executable;
+
+  const clearManagedOverride = (id: string): void => {
+    const existing = managedVersions.get(id);
+    if (!existing) return;
+    managedVersions.delete(id);
+    cachedExecutables.delete(id);
+    persistManagedVersions();
+  };
 
   const persistEnvCache = (): void => {
     const snapshot: PersistedBackendEnvCache = {
@@ -138,16 +170,23 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
     void platform.globalState.update(BACKEND_ENV_CACHE_KEY, snapshot);
   };
 
+  const effectiveProfilesForCache = (): readonly BackendProfile[] =>
+    deps.getProfiles().map((p) => {
+      if (p.kind !== 'acp') return p;
+      const managedExec = managedVersions.get(p.id)?.executable;
+      return managedExec ? { ...p, command: managedExec } : p;
+    });
+
   const isCacheComplete = (): boolean =>
     isBackendEnvCacheComplete(
       { nodeEnv, availability, executables: cachedExecutables },
-      deps.getProfiles(),
-      platform.settings.get<string>('dsh.path', ''),
-      platform.settings.get<string>('zcode.path', ''),
-      platform.settings.get<string>('claude.path', ''),
-      platform.settings.get<string>('pi.path', ''),
-      platform.settings.get<string>('codex.path', ''),
-      platform.settings.get<string>('codebuddy.path', ''),
+      effectiveProfilesForCache(),
+      managedVersions.get('dsh')?.executable || platform.settings.get<string>('dsh.path', ''),
+      managedVersions.get('zcode')?.executable || platform.settings.get<string>('zcode.path', ''),
+      managedVersions.get('claude')?.executable || platform.settings.get<string>('claude.path', ''),
+      managedVersions.get('pi')?.executable || platform.settings.get<string>('pi.path', ''),
+      managedVersions.get('codex')?.executable || platform.settings.get<string>('codex.path', ''),
+      managedVersions.get('codebuddy')?.executable || platform.settings.get<string>('codebuddy.path', ''),
     );
 
   let checking: Promise<void> | undefined;
@@ -174,69 +213,103 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
 
         await Promise.all(
           deps.getProfiles().map(async (p) => {
-            const cmdSpec = commandSpecForProfile(p, dshPath, zcodePath, claudePath, piPath, codexPath, codebuddyPath);
             let isAvailable = false;
             let resolvedTarget: string | undefined;
             let isZcodeScript = false;
+            let activeManaged = managedVersions.get(p.id);
+            if (activeManaged) {
+              const verifiedManaged = await verifyExecutableFile(activeManaged.executable, osPlatform);
+              if (verifiedManaged) {
+                isAvailable = true;
+                resolvedTarget = verifiedManaged.command;
+              } else {
+                managedVersions.delete(p.id);
+                persistManagedVersions();
+                activeManaged = undefined;
+              }
+            }
 
-            if (p.kind === 'dsh') {
-              const located = await locateDsh({ configuredPath: dshPath, env: deps.processEnv(), platform: osPlatform });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.command;
-              }
-            } else if (p.kind === 'zcode') {
-              const located = await locateZcode({
-                configuredPath: zcodePath,
-                env: deps.processEnv(),
-                platform: osPlatform,
-                fallbackNodePath: process.execPath,
-              });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.targetPath;
-                isZcodeScript = located.scriptArgs.length > 0;
-              }
-            } else if (p.kind === 'claude') {
-              const located = await locateClaude({ configuredPath: claudePath, env: deps.processEnv(), platform: osPlatform });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.command;
-              }
-            } else if (p.kind === 'pi') {
-              const located = await locatePi({ configuredPath: piPath, env: deps.processEnv(), platform: osPlatform });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.command;
-              }
-            } else if (p.kind === 'codex') {
-              const located = await locateCodex({ configuredPath: codexPath, env: deps.processEnv(), platform: osPlatform });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.command;
-              }
-            } else if (p.kind === 'codebuddy') {
-              const located = await locateCodebuddy({ configuredPath: codebuddyPath, env: deps.processEnv(), platform: osPlatform });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.command;
-              }
-            } else {
-              const acpEnv = deps.processEnv(p.env);
-              const located = await locateExecutable(p.command, {
-                env: acpEnv,
-                platform: osPlatform,
-                extraDirs: extraSearchDirsForCommand(p.command, acpEnv, osPlatform),
-              });
-              if (located.kind === 'found') {
-                isAvailable = true;
-                resolvedTarget = located.command;
+            const effectiveDshPath = p.kind === 'dsh' && activeManaged ? activeManaged.executable : dshPath;
+            const effectiveZcodePath = p.kind === 'zcode' && activeManaged ? activeManaged.executable : zcodePath;
+            const effectiveClaudePath = p.kind === 'claude' && activeManaged ? activeManaged.executable : claudePath;
+            const effectivePiPath = p.kind === 'pi' && activeManaged ? activeManaged.executable : piPath;
+            const effectiveCodexPath = p.kind === 'codex' && activeManaged ? activeManaged.executable : codexPath;
+            const effectiveCodebuddyPath =
+              p.kind === 'codebuddy' && activeManaged ? activeManaged.executable : codebuddyPath;
+            const effectiveProfile =
+              p.kind === 'acp' && activeManaged ? { ...p, command: activeManaged.executable } : p;
+            const cmdSpec = commandSpecForProfile(
+              effectiveProfile,
+              effectiveDshPath,
+              effectiveZcodePath,
+              effectiveClaudePath,
+              effectivePiPath,
+              effectiveCodexPath,
+              effectiveCodebuddyPath,
+            );
+
+            if (!activeManaged) {
+              if (p.kind === 'dsh') {
+                const located = await locateDsh({ configuredPath: dshPath, env: deps.processEnv(), platform: osPlatform });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.command;
+                }
+              } else if (p.kind === 'zcode') {
+                const located = await locateZcode({
+                  configuredPath: zcodePath,
+                  env: deps.processEnv(),
+                  platform: osPlatform,
+                  fallbackNodePath: process.execPath,
+                });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.targetPath;
+                  isZcodeScript = located.scriptArgs.length > 0;
+                }
+              } else if (p.kind === 'claude') {
+                const located = await locateClaude({ configuredPath: claudePath, env: deps.processEnv(), platform: osPlatform });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.command;
+                }
+              } else if (p.kind === 'pi') {
+                const located = await locatePi({ configuredPath: piPath, env: deps.processEnv(), platform: osPlatform });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.command;
+                }
+              } else if (p.kind === 'codex') {
+                const located = await locateCodex({ configuredPath: codexPath, env: deps.processEnv(), platform: osPlatform });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.command;
+                }
+              } else if (p.kind === 'codebuddy') {
+                const located = await locateCodebuddy({ configuredPath: codebuddyPath, env: deps.processEnv(), platform: osPlatform });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.command;
+                }
+              } else {
+                const acpEnv = deps.processEnv(p.env);
+                const located = await locateExecutable(p.command, {
+                  env: acpEnv,
+                  platform: osPlatform,
+                  extraDirs: extraSearchDirsForCommand(p.command, acpEnv, osPlatform),
+                });
+                if (located.kind === 'found') {
+                  isAvailable = true;
+                  resolvedTarget = located.command;
+                }
               }
             }
 
             availability.set(p.id, isAvailable);
-            const pkg = npmPackageFor(p.id);
-            if (isAvailable && pkg) {
+            const pkg = npmPackageForProfile(p);
+            if (activeManaged) {
+              npmOwnership.set(p.id, false);
+            } else if (isAvailable && pkg) {
               const owned = await checkNpmOwnership({
                 packageName: pkg,
                 installedPackages: npmPackages,
@@ -248,9 +321,11 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
             } else {
               npmOwnership.delete(p.id);
             }
-            let version = pkg
-              ? (npmPackages[pkg] ?? (p.id === 'pi' ? npmPackages['@mariozechner/pi-coding-agent'] : undefined))
-              : undefined;
+            let version = activeManaged
+              ? activeManaged.version
+              : pkg && npmOwnership.get(p.id) !== false
+                ? (npmPackages[pkg] ?? (p.id === 'pi' ? npmPackages['@mariozechner/pi-coding-agent'] : undefined))
+                : undefined;
             if (
               !version &&
               isAvailable &&
@@ -261,6 +336,7 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
                 p.kind === 'codex' ||
                 p.kind === 'codebuddy' ||
                 p.id === 'antigravity' ||
+                p.id === 'opencode' ||
                 (p.kind === 'zcode' && !isZcodeScript))
             ) {
               version = await probeCommandVersion(
@@ -269,12 +345,15 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
                 osPlatform,
               );
             }
+            if (!version && !activeManaged && pkg) {
+              version = npmPackages[pkg] ?? (p.id === 'pi' ? npmPackages['@mariozechner/pi-coding-agent'] : undefined);
+            }
             if (version) installedVersions.set(p.id, version);
             else installedVersions.delete(p.id);
 
             if (isAvailable && resolvedTarget) {
               const statMeta =
-                p.kind === 'zcode'
+                p.kind === 'zcode' && !activeManaged
                   ? await verifyZcodeTarget(resolvedTarget, osPlatform)
                   : await verifyExecutableFile(resolvedTarget, osPlatform);
               const mergedVer = version ?? cachedExecutables.get(p.id)?.version;
@@ -308,8 +387,35 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
   };
 
   const fetchVersions = async (id: string): Promise<void> => {
-    const pkg = npmPackageFor(id);
-    if (!pkg || versionsLoading.has(id)) return;
+    const profile = deps.getProfiles().find((p) => p.id === id);
+    const pkg = profile ? npmPackageForProfile(profile) : npmPackageFor(id);
+    const nativeMode = !pkg ? nativeInstallerFor(id) : undefined;
+    if ((!pkg && !nativeMode) || versionsLoading.has(id)) return;
+
+    if (nativeMode) {
+      versionsLoading.add(id);
+      versionsError.delete(id);
+      deps.pushBackends();
+      try {
+        const fetchImpl = deps.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
+        const versions =
+          id === 'antigravity'
+            ? await fetchAntigravityLatestVersion({ fetchImpl, platform: process.platform, arch: process.arch })
+            : [];
+        availableVersions.set(id, versions);
+        persistEnvCache();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        versionsError.set(id, message);
+        log(`读取 ${id} 官方版本信息失败：${message}`);
+      } finally {
+        versionsLoading.delete(id);
+        deps.pushBackends();
+      }
+      return;
+    }
+
+    if (!pkg) return;
     if (!nodeEnv.checked) await checkAvailability();
     if (!nodeEnv.hasNpm || !npmCommand) {
       deps.pushBackends();
@@ -332,8 +438,8 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
     }
   };
 
-  const ensureNpmOwned = async (id: string, name: string, pkg: string): Promise<boolean> => {
-    if (!npmCommand) return false;
+  const checkNpmOwned = async (id: string, pkg: string): Promise<{ readonly owned: boolean; readonly executable?: string }> => {
+    if (!npmCommand) return { owned: false };
     const installed = await listNpmGlobalPackages(npmCommand, deps.processEnv(), process.platform);
     const executable = cachedExecutables.get(id)?.command;
     const owned = await checkNpmOwnership({
@@ -343,11 +449,51 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
       ...(npmGlobalBin ? { npmGlobalBin } : {}),
       platform: process.platform,
     });
+    return { owned, ...(executable ? { executable } : {}) };
+  };
+
+  const ensureNpmOwned = async (id: string, name: string, pkg: string): Promise<boolean> => {
+    const { owned, executable } = await checkNpmOwned(id, pkg);
     if (!owned) {
       log(`拒绝用 npm 覆盖 ${id}：不是 npm 安装（${executable ?? '未找到可执行文件'}）`);
       post({ type: 'toast', payload: { level: 'error', text: t('backend.notNpmOwned', name, executable ?? pkg) } });
     }
     return owned;
+  };
+
+  const resetManagedBackendVersion = async (id: string): Promise<void> => {
+    if (!platform.isWorkspaceTrusted()) {
+      post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+      return;
+    }
+    const existing = managedVersions.get(id);
+    if (!existing || backendBusy.has(id)) return;
+    const profile = deps.getProfiles().find((p) => p.id === id);
+    const name = profile?.name ?? id;
+    backendBusy.set(id, 'restoring');
+    deps.pushBackends();
+    try {
+      await deps.enqueueBackendTransition(async () => {
+        await deps.stopAndDeleteManagedBackend(id);
+      });
+      managedVersions.delete(id);
+      persistManagedVersions();
+      await removeManagedNpmPackage(existing.installDir);
+      cachedExecutables.delete(id);
+      await checkAvailability();
+      await deps.enqueueBackendTransition(async () => {
+        if (!deps.getActive() && deps.getTargetBackendId() === id) {
+          await deps.activateBackend(id);
+        }
+      });
+      post({ type: 'toast', payload: { level: 'info', text: t('backend.restoreSystemOk', name) } });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      post({ type: 'toast', payload: { level: 'error', text: t('backend.restoreSystemFailed', name, detail) } });
+    } finally {
+      backendBusy.delete(id);
+      deps.pushBackends();
+    }
   };
 
   const installOrSwitchBackend = async (id: string, version?: string): Promise<void> => {
@@ -357,7 +503,7 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
     }
     const profile = deps.getProfiles().find((p) => p.id === id);
     const name = profile?.name ?? id;
-    const pkg = npmPackageFor(id);
+    const pkg = profile ? npmPackageForProfile(profile) : npmPackageFor(id);
     const nativeMode = !pkg ? nativeInstallerFor(id) : undefined;
     if (!pkg && !nativeMode) {
       post({ type: 'toast', payload: { level: 'error', text: t('backend.noNpmPackage', name) } });
@@ -421,8 +567,9 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
       return;
     }
 
+    const hasManaged = managedVersions.has(id);
     const wasInstalled = availability.get(id) === true;
-    if (wasInstalled && !(await ensureNpmOwned(id, name, pkg))) return;
+    const useManagedIsolated = hasManaged || (wasInstalled && !(await checkNpmOwned(id, pkg)).owned);
     backendBusy.set(id, wasInstalled && version ? 'switching' : 'installing');
     deps.pushBackends();
 
@@ -430,21 +577,56 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
       await deps.enqueueBackendTransition(async () => {
         await deps.stopAndDeleteManagedBackend(id);
       });
-      const res = await installNpmPackage(npmCommand, pkg, version, deps.processEnv(), process.platform, runtimeLog);
-      await checkAvailability();
-      await deps.enqueueBackendTransition(async () => {
-        if (!deps.getActive() && deps.getTargetBackendId() === id) {
-          await deps.activateBackend(id);
-        }
-      });
-      if (res.ok) {
-        const text = version ? t('backend.installVersionOk', name, version) : t('backend.installOk', name);
-        post({ type: 'toast', payload: { level: 'info', text } });
-      } else {
-        post({
-          type: 'toast',
-          payload: { level: 'error', text: t('backend.installFailed', name, res.message ?? 'unknown error') },
+      if (useManagedIsolated) {
+        const res = await installManagedNpmPackage({
+          npmCommand,
+          storageRoot: platform.storageRoot,
+          backendId: id,
+          pkg,
+          version,
+          preferredBinNames: profile ? preferredBinNamesFor(profile) : [id],
+          env: deps.processEnv(),
+          platform: process.platform,
+          onLog: runtimeLog,
         });
+        if (res.ok && res.record) {
+          managedVersions.set(id, res.record);
+          persistManagedVersions();
+          cachedExecutables.delete(id);
+          await checkAvailability();
+          await deps.enqueueBackendTransition(async () => {
+            if (!deps.getActive() && deps.getTargetBackendId() === id) {
+              await deps.activateBackend(id);
+            }
+          });
+          post({
+            type: 'toast',
+            payload: { level: 'info', text: t('backend.managedVersionOk', name, res.record.version) },
+          });
+        } else {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('backend.installFailed', name, res.message ?? 'unknown error') },
+          });
+        }
+      } else {
+        const res = await installNpmPackage(npmCommand, pkg, version, deps.processEnv(), process.platform, runtimeLog);
+        cachedExecutables.delete(id);
+        await checkAvailability();
+        await deps.enqueueBackendTransition(async () => {
+          if (!deps.getActive() && deps.getTargetBackendId() === id) {
+            await deps.activateBackend(id);
+          }
+        });
+        if (res.ok) {
+          const text = version ? t('backend.installVersionOk', name, version) : t('backend.installOk', name);
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } else {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('backend.installFailed', name, res.message ?? 'unknown error') },
+          });
+        }
       }
     } finally {
       backendBusy.delete(id);
@@ -453,13 +635,17 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
   };
 
   const uninstallBackend = async (id: string): Promise<void> => {
+    if (managedVersions.has(id)) {
+      await resetManagedBackendVersion(id);
+      return;
+    }
     if (!platform.isWorkspaceTrusted()) {
       post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
       return;
     }
     const profile = deps.getProfiles().find((p) => p.id === id);
     const name = profile?.name ?? id;
-    const pkg = npmPackageFor(id);
+    const pkg = profile ? npmPackageForProfile(profile) : npmPackageFor(id);
     if (!pkg) {
       post({ type: 'toast', payload: { level: 'error', text: t('backend.noNpmPackage', name) } });
       return;
@@ -481,6 +667,7 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
         await deps.stopAndDeleteManagedBackend(id);
       });
       const res = await uninstallNpmPackage(npmCommand, pkg, deps.processEnv(), process.platform, runtimeLog);
+      cachedExecutables.delete(id);
       await checkAvailability();
       await deps.enqueueBackendTransition(async () => {
         if (!deps.getActive() && deps.getTargetBackendId() === id) {
@@ -535,6 +722,7 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
           ...profileView(p, {
             ...(availability.has(p.id) ? { available: availability.get(p.id) } : {}),
             ...(npmOwnership.has(p.id) ? { npmOwned: npmOwnership.get(p.id) } : {}),
+            ...(managedVersions.has(p.id) ? { managedVersion: true } : {}),
             ...(installedVersions.has(p.id) ? { version: installedVersions.get(p.id) } : {}),
             ...(availableVersions.has(p.id) ? { versions: availableVersions.get(p.id) } : {}),
             ...(versionsLoading.has(p.id) ? { versionsLoading: true } : {}),
@@ -682,6 +870,11 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
       return true;
     }
 
+    if (message.type === 'resetBackendManagedVersion') {
+      void resetManagedBackendVersion(message.payload.id);
+      return true;
+    }
+
     if (message.type === 'upsertBackendProfile') {
       void (async () => {
         const next = upsertBackendSetting(platform.settings.get<unknown>('backends', []), message.payload);
@@ -705,6 +898,8 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
     availability,
     installedVersions,
     cachedExecutables,
+    getManagedExecutable,
+    clearManagedOverride,
     isBusy: (id) => backendBusy.has(id),
     persistEnvCache,
     isCacheComplete,

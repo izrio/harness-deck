@@ -9,17 +9,34 @@
  * - 响应返回（支持 JSON 载荷与跨 chunk 切分的 SSE 流式响应）时，利用内存双向映射表还原原始值，
  *   并在 `jsonStringSafe` 模式下正确转义换行/引号/反斜杠，避免多行 PEM 私钥破坏 SSE JSON 帧。
  */
-import { createHmac, randomBytes } from 'node:crypto';
-import type { PrivacyMaskingConfig } from '@harness-deck/shared';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import type {
+  PrivacyAuditEntry,
+  PrivacyCategoryActions,
+  PrivacyCategoryKey,
+  PrivacyMaskAction,
+  PrivacyMaskingConfig,
+  PrivacyPreviewMatch,
+  PrivacyPreviewResult,
+} from '@harness-deck/shared';
 
 export const PRIVACY_MASKING_CONFIG_KEY = 'harnessDeck.privacyMasking';
 export const PRIVACY_MASKING_SECRET_KEY = 'harnessDeck.privacyMasking.hmacKey';
 
 export const MAX_PRIVACY_TERMS = 200;
 export const DEFAULT_MAX_MAPPING_ENTRIES = 4096;
+export const DEFAULT_MAX_AUDIT_ENTRIES = 50;
+const MAX_PREVIEW_HINTS = 6;
 
 /** `{{SECRET_0123456789}}` 最大长度 21，预留至 24 字符作为流式前缀缓冲上限。 */
 const MAX_PLACEHOLDER_BUFFER_LEN = 24;
+
+export const DEFAULT_PRIVACY_CATEGORY_ACTIONS: PrivacyCategoryActions = {
+  secrets: 'mask',
+  emails: 'off',
+  ips: 'off',
+  custom: 'mask',
+};
 
 export const DEFAULT_PRIVACY_MASKING_CONFIG: PrivacyMaskingConfig = {
   enabled: false,
@@ -50,6 +67,27 @@ export interface MaskJsonPayloadResult {
   readonly mappings: ReadonlyMap<string, string>;
 }
 
+export interface EvaluateJsonPayloadResult {
+  readonly body: Buffer;
+  readonly maskedCount: number;
+  readonly warnedCount: number;
+  readonly blocked: boolean;
+  readonly blockedCount: number;
+  readonly blockedCategories: readonly PrivacyCategoryKey[];
+  readonly blockedHints: readonly string[];
+  readonly categories: readonly PrivacyCategoryKey[];
+  readonly previewHints: readonly string[];
+  readonly mappings: ReadonlyMap<string, string>;
+}
+
+export interface PreviewTextOptions {
+  /**
+   * 为 `true`（默认）时，即使 `config.enabled === false` 仍按各分类动作演算，
+   * 方便用户在开启全局脱敏开关前通过实时沙盒验证规则效果。
+   */
+  readonly ignoreGlobalEnabled?: boolean;
+}
+
 export interface StreamingMaskRestorerOptions {
   /**
    * 为 `true` 时，在还原占位符内容时按 JSON 字符串内容规则转义引号、反斜杠、换行符与控制字符，
@@ -73,6 +111,8 @@ const AWS_ACCESS_KEY_RE = /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/gu;
 const GOOGLE_API_KEY_RE = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/gu;
 const SLACK_TOKEN_RE = /(?<![A-Za-z0-9_-])xox[baprs]-[0-9A-Za-z-]{10,}/gu;
 const BEARER_TOKEN_RE = /(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})/giu;
+const DB_CONN_SECRET_RE =
+  /((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?):\/\/[^:\s'"`/@]+:)([^@\s'"`]{3,})(@)/giu;
 
 const KV_SECRET_RE =
   /((['"]?)\b[A-Za-z0-9_.-]*?(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\2[ \t]*[:=][ \t]*)(?:(['"])([^'"\r\n]{4,})\3|([^\s'",;(){}[\]<>`&]{4,}))/giu;
@@ -207,23 +247,131 @@ function isPlaceholderStrictPrefix(s: string): boolean {
   return false;
 }
 
-/** 校验并归一化隐私脱敏配置：清理布尔字段，去重并裁剪 `customTerms` / `neverMask` 至最多 200 项。 */
+function isPrivacyMaskAction(value: unknown): value is PrivacyMaskAction {
+  return value === 'mask' || value === 'warn' || value === 'block' || value === 'off';
+}
+
+function kindToCategory(kind: PrivacyMaskKind): PrivacyCategoryKey {
+  switch (kind) {
+    case 'SECRET':
+      return 'secrets';
+    case 'EMAIL':
+      return 'emails';
+    case 'IP':
+      return 'ips';
+    case 'TERM':
+      return 'custom';
+  }
+}
+
+function overlapsClaimed(
+  start: number,
+  end: number,
+  spans: ReadonlyArray<readonly [number, number]>,
+): boolean {
+  for (const [s, e] of spans) {
+    if (start < e && end > s) return true;
+  }
+  return false;
+}
+
+/**
+ * 解析并校验隐私脱敏各敏感类别的分级动作策略：
+ * - 若 `config.actions` 存在，逐项校验 `secrets` / `emails` / `ips` / `custom` 是否为 `'mask' | 'warn' | 'block' | 'off'`；
+ * - 缺失或非法项自动从旧版布尔开关（`maskSecrets` / `maskEmails` / `maskIps`）推导，`custom` 默认为 `'mask'`。
+ */
+export function resolvePrivacyCategoryActions(config: PrivacyMaskingConfig): PrivacyCategoryActions {
+  const fallback: PrivacyCategoryActions = {
+    secrets: config.maskSecrets ? 'mask' : 'off',
+    emails: config.maskEmails ? 'mask' : 'off',
+    ips: config.maskIps ? 'mask' : 'off',
+    custom: 'mask',
+  };
+  const raw = config.actions as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return fallback;
+  }
+  return {
+    secrets: isPrivacyMaskAction(raw.secrets) ? raw.secrets : fallback.secrets,
+    emails: isPrivacyMaskAction(raw.emails) ? raw.emails : fallback.emails,
+    ips: isPrivacyMaskAction(raw.ips) ? raw.ips : fallback.ips,
+    custom: isPrivacyMaskAction(raw.custom) ? raw.custom : fallback.custom,
+  };
+}
+
+/**
+ * 生成绝不泄露完整明文的安全脱敏提示（供审计流与沙盒预览展示）。
+ *
+ * - 短值（`<= 6` 字符）不暴露任何明文字符，返回 `*** (<len> chars)`；
+ * - PEM 私钥仅返回 `PEM*** (<len> chars)`；
+ * - 其余长值仅保留极短安全前缀（最多 4 字符且不超过总长的 1/4）并拼接 `*** (<len> chars)`。
+ */
+export function formatPrivacySafeHint(kind: PrivacyMaskKind, rawValue: string): string {
+  const len = rawValue.length;
+  if (len <= 6) {
+    return `*** (${len} chars)`;
+  }
+  if (kind === 'SECRET' && rawValue.startsWith('-----BEGIN')) {
+    return `PEM*** (${len} chars)`;
+  }
+  let prefixLen = len <= 10 ? 2 : Math.min(4, Math.floor(len / 4));
+  if (kind === 'EMAIL') {
+    const atIdx = rawValue.indexOf('@');
+    if (atIdx > 0 && atIdx < prefixLen) {
+      prefixLen = atIdx;
+    }
+  }
+  const safePrefix = rawValue
+    .slice(0, prefixLen)
+    .replace(/[\r\n\t\u0000-\u001f]/gu, ' ')
+    .trimEnd();
+  if (!safePrefix) {
+    return `*** (${len} chars)`;
+  }
+  return `${safePrefix}*** (${len} chars)`;
+}
+
+/**
+ * 校验并归一化隐私脱敏配置：
+ * - 解析可选 `actions` 分级策略，始终在返回值上填充规范化的 `actions`；
+ * - 若提供了 `actions`，同步归一化旧版布尔字段（`actions.<k> !== 'off'`）；
+ * - 清理、去重并裁剪 `customTerms` / `neverMask` 至最多 200 项。
+ */
 export function parsePrivacyMaskingConfig(raw: unknown): PrivacyMaskingConfig {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
       ...DEFAULT_PRIVACY_MASKING_CONFIG,
+      actions: { ...DEFAULT_PRIVACY_CATEGORY_ACTIONS },
       customTerms: [],
       neverMask: [],
     };
   }
   const obj = raw as Record<string, unknown>;
+  const rawMaskSecrets =
+    typeof obj.maskSecrets === 'boolean' ? obj.maskSecrets : DEFAULT_PRIVACY_MASKING_CONFIG.maskSecrets;
+  const rawMaskEmails =
+    typeof obj.maskEmails === 'boolean' ? obj.maskEmails : DEFAULT_PRIVACY_MASKING_CONFIG.maskEmails;
+  const rawMaskIps =
+    typeof obj.maskIps === 'boolean' ? obj.maskIps : DEFAULT_PRIVACY_MASKING_CONFIG.maskIps;
+
+  const hasActionsObj =
+    Boolean(obj.actions) && typeof obj.actions === 'object' && !Array.isArray(obj.actions);
+  const actions = resolvePrivacyCategoryActions({
+    enabled: false,
+    maskSecrets: rawMaskSecrets,
+    maskEmails: rawMaskEmails,
+    maskIps: rawMaskIps,
+    ...(hasActionsObj ? { actions: obj.actions as PrivacyCategoryActions } : {}),
+    customTerms: [],
+    neverMask: [],
+  });
+
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_PRIVACY_MASKING_CONFIG.enabled,
-    maskSecrets:
-      typeof obj.maskSecrets === 'boolean' ? obj.maskSecrets : DEFAULT_PRIVACY_MASKING_CONFIG.maskSecrets,
-    maskEmails:
-      typeof obj.maskEmails === 'boolean' ? obj.maskEmails : DEFAULT_PRIVACY_MASKING_CONFIG.maskEmails,
-    maskIps: typeof obj.maskIps === 'boolean' ? obj.maskIps : DEFAULT_PRIVACY_MASKING_CONFIG.maskIps,
+    maskSecrets: hasActionsObj ? actions.secrets !== 'off' : rawMaskSecrets,
+    maskEmails: hasActionsObj ? actions.emails !== 'off' : rawMaskEmails,
+    maskIps: hasActionsObj ? actions.ips !== 'off' : rawMaskIps,
+    actions,
     customTerms: cleanTermList(obj.customTerms),
     neverMask: cleanTermList(obj.neverMask),
   };
@@ -240,10 +388,12 @@ export function generatePrivacyHmacKey(): string {
  */
 export class PrivacyMaskingEngine {
   private readonly config: PrivacyMaskingConfig;
+  private readonly actions: PrivacyCategoryActions;
   private readonly hmacKey: string;
   private readonly maxEntries: number;
   private readonly neverMaskLower: ReadonlySet<string>;
   private readonly customTermsRe: RegExp | undefined;
+  private readonly customRegexes: readonly RegExp[] = [];
 
   /** placeholder -> original（按访问/写入顺序维护 LRU，末尾为最新）。 */
   private readonly placeholderToOriginal = new Map<string, string>();
@@ -254,18 +404,42 @@ export class PrivacyMaskingEngine {
 
   constructor(options: PrivacyMaskingEngineOptions) {
     this.config = parsePrivacyMaskingConfig(options.config);
+    this.actions = resolvePrivacyCategoryActions(this.config);
     this.hmacKey = options.hmacKey;
     this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_MAPPING_ENTRIES);
     this.neverMaskLower = new Set(this.config.neverMask.map((term) => term.toLowerCase()));
 
     if (this.config.customTerms.length > 0) {
-      const sorted = [...this.config.customTerms].sort((a, b) => b.length - a.length);
-      this.customTermsRe = new RegExp(sorted.map(escapeRegExp).join('|'), 'gu');
+      const literals: string[] = [];
+      const compiledRegexes: RegExp[] = [];
+      for (const term of this.config.customTerms) {
+        const regexMatch = /^\/(.+)\/([gimsuy]*)$/u.exec(term);
+        if (regexMatch && regexMatch[1] && regexMatch[1].length <= 200) {
+          try {
+            const rawFlags = regexMatch[2] ?? '';
+            const safeFlags = Array.from(new Set(['g', 'u', ...rawFlags.replace(/[^imsu]/g, '').split('')])).join('');
+            compiledRegexes.push(new RegExp(regexMatch[1], safeFlags));
+            continue;
+          } catch {
+            // 无效正则回退为字面量匹配，不阻断引擎初始化
+          }
+        }
+        literals.push(term);
+      }
+      if (literals.length > 0) {
+        const sorted = [...literals].sort((a, b) => b.length - a.length);
+        this.customTermsRe = new RegExp(sorted.map(escapeRegExp).join('|'), 'gu');
+      }
+      this.customRegexes = compiledRegexes;
     }
   }
 
   getConfig(): PrivacyMaskingConfig {
     return this.config;
+  }
+
+  getActions(): PrivacyCategoryActions {
+    return { ...this.actions };
   }
 
   getMappingCount(): number {
@@ -329,12 +503,23 @@ export class PrivacyMaskingEngine {
     return placeholder;
   }
 
-  private collectExistingPlaceholders(text: string, requestMappings?: Map<string, string>): void {
-    if (!requestMappings || !text.includes('{{')) return;
+  private findExistingPlaceholders(text: string): string[] {
+    if (!text.includes('{{')) return [];
+    const found: string[] = [];
     PLACEHOLDER_GLOBAL_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = PLACEHOLDER_GLOBAL_RE.exec(text)) !== null) {
       const placeholder = match[0];
+      if (this.placeholderToOriginal.has(placeholder)) {
+        found.push(placeholder);
+      }
+    }
+    return found;
+  }
+
+  private commitExistingPlaceholders(placeholders: readonly string[], requestMappings?: Map<string, string>): void {
+    if (!requestMappings || placeholders.length === 0) return;
+    for (const placeholder of placeholders) {
       const existing = this.placeholderToOriginal.get(placeholder);
       if (existing !== undefined) {
         // 刷新 LRU 热度并带入本次请求的还原表
@@ -363,49 +548,133 @@ export class PrivacyMaskingEngine {
     return changed ? parts.join('') : text;
   }
 
-  private maskTextInternal(text: string, requestMappings?: Map<string, string>): MaskTextResult {
-    if (!this.config.enabled || !text) {
-      return { text, maskedCount: 0 };
+  private scanText(
+    text: string,
+    opts: {
+      readonly mutateSession: boolean;
+      readonly requestMappings?: Map<string, string>;
+      readonly stagedMasks?: Array<{ readonly kind: PrivacyMaskKind; readonly value: string }>;
+      readonly ignoreGlobalEnabled?: boolean;
+    },
+  ): {
+    readonly text: string;
+    readonly maskedCount: number;
+    readonly warnedCount: number;
+    readonly blocked: boolean;
+    readonly blockedCategories: readonly PrivacyCategoryKey[];
+    readonly categories: readonly PrivacyCategoryKey[];
+    readonly matches: readonly PrivacyPreviewMatch[];
+    readonly existingPlaceholders: readonly string[];
+  } {
+    if ((!opts.ignoreGlobalEnabled && !this.config.enabled) || !text) {
+      return {
+        text,
+        maskedCount: 0,
+        warnedCount: 0,
+        blocked: false,
+        blockedCategories: [],
+        categories: [],
+        matches: [],
+        existingPlaceholders: [],
+      };
     }
 
-    this.collectExistingPlaceholders(text, requestMappings);
+    const existingPlaceholders = this.findExistingPlaceholders(text);
+    if (opts.mutateSession) {
+      this.commitExistingPlaceholders(existingPlaceholders, opts.requestMappings);
+    }
 
     let current = text;
     let maskedCount = 0;
+    let warnedCount = 0;
+    let blocked = false;
+    const blockedCatSet = new Set<PrivacyCategoryKey>();
+    const catSet = new Set<PrivacyCategoryKey>();
+    const matches: PrivacyPreviewMatch[] = [];
 
-    const replaceSimple = (regex: RegExp, kind: PrivacyMaskKind, extraSkip?: (val: string) => boolean): void => {
+    const recordMatch = (kind: PrivacyMaskKind, action: PrivacyMaskAction, value: string): string => {
+      const category = kindToCategory(kind);
+      catSet.add(category);
+      const hint = formatPrivacySafeHint(kind, value);
+      if (action === 'mask') {
+        maskedCount += 1;
+        const placeholder = opts.mutateSession
+          ? this.touchAndRegister(kind, value, opts.requestMappings)
+          : this.computePlaceholder(kind, value);
+        opts.stagedMasks?.push({ kind, value });
+        matches.push({ category, action, placeholder, hint });
+        return placeholder;
+      }
+      if (action === 'warn') {
+        warnedCount += 1;
+        matches.push({ category, action, hint });
+        return value;
+      }
+      if (action === 'block') {
+        blocked = true;
+        blockedCatSet.add(category);
+        matches.push({ category, action, hint });
+        return value;
+      }
+      return value;
+    };
+
+    const runSimpleCategory = (
+      regex: RegExp,
+      kind: PrivacyMaskKind,
+      action: PrivacyMaskAction,
+      extraSkip?: (val: string) => boolean,
+    ): void => {
+      if (action === 'off') return;
       current = this.applyToUnmaskedSegments(current, (segment) => {
         regex.lastIndex = 0;
-        return segment.replace(regex, (match) => {
-          if (this.isNeverMasked(match) || extraSkip?.(match)) {
-            return match;
-          }
-          maskedCount += 1;
-          return this.touchAndRegister(kind, match, requestMappings);
-        });
+        if (action === 'mask') {
+          return segment.replace(regex, (match) => {
+            if (this.isNeverMasked(match) || extraSkip?.(match)) {
+              return match;
+            }
+            return recordMatch(kind, action, match);
+          });
+        }
+        let m: RegExpExecArray | null;
+        while ((m = regex.exec(segment)) !== null) {
+          const val = m[0];
+          if (this.isNeverMasked(val) || extraSkip?.(val)) continue;
+          recordMatch(kind, action, val);
+        }
+        return segment;
       });
     };
 
-    if (this.config.maskSecrets) {
+    const secretsAction = this.actions.secrets;
+    if (secretsAction === 'mask') {
       // 1. 多行 PEM 私钥块优先，避免内部 base64 片段被其它规则误切
       if (current.includes('PRIVATE KEY-----')) {
-        replaceSimple(PEM_PRIVATE_KEY_RE, 'SECRET');
+        runSimpleCategory(PEM_PRIVATE_KEY_RE, 'SECRET', secretsAction);
       }
       // 2. 高精度结构化凭据（JWT、sk-、GitHub、AWS、Google、Slack）
-      replaceSimple(JWT_RE, 'SECRET');
-      replaceSimple(SK_KEY_RE, 'SECRET');
-      replaceSimple(GITHUB_TOKEN_RE, 'SECRET');
-      replaceSimple(AWS_ACCESS_KEY_RE, 'SECRET');
-      replaceSimple(GOOGLE_API_KEY_RE, 'SECRET');
-      replaceSimple(SLACK_TOKEN_RE, 'SECRET');
+      runSimpleCategory(JWT_RE, 'SECRET', secretsAction);
+      runSimpleCategory(SK_KEY_RE, 'SECRET', secretsAction);
+      runSimpleCategory(GITHUB_TOKEN_RE, 'SECRET', secretsAction);
+      runSimpleCategory(AWS_ACCESS_KEY_RE, 'SECRET', secretsAction);
+      runSimpleCategory(GOOGLE_API_KEY_RE, 'SECRET', secretsAction);
+      runSimpleCategory(SLACK_TOKEN_RE, 'SECRET', secretsAction);
 
       // 3. Bearer <token>（保留 Bearer 前缀，仅脱敏令牌本体）
       current = this.applyToUnmaskedSegments(current, (segment) => {
         BEARER_TOKEN_RE.lastIndex = 0;
         return segment.replace(BEARER_TOKEN_RE, (full, prefix: string, token: string) => {
           if (this.isNeverMasked(token)) return full;
-          maskedCount += 1;
-          return `${prefix}${this.touchAndRegister('SECRET', token, requestMappings)}`;
+          return `${prefix}${recordMatch('SECRET', secretsAction, token)}`;
+        });
+      });
+
+      // 3.5 数据库连接串凭据（保留 scheme/user/host，仅脱敏密码段）
+      current = this.applyToUnmaskedSegments(current, (segment) => {
+        DB_CONN_SECRET_RE.lastIndex = 0;
+        return segment.replace(DB_CONN_SECRET_RE, (full, prefix: string, secret: string, at: string) => {
+          if (this.isNeverMasked(secret)) return full;
+          return `${prefix}${recordMatch('SECRET', secretsAction, secret)}${at}`;
         });
       });
 
@@ -426,8 +695,7 @@ export class PrivacyMaskingEngine {
               if (quotedVal.startsWith('$') || quotedVal.startsWith('{{') || this.isNeverMasked(quotedVal)) {
                 return full;
               }
-              maskedCount += 1;
-              return `${keyPrefix}${valQuote}${this.touchAndRegister('SECRET', quotedVal, requestMappings)}${valQuote}`;
+              return `${keyPrefix}${valQuote}${recordMatch('SECRET', secretsAction, quotedVal)}${valQuote}`;
             }
             if (unquotedVal !== undefined) {
               if (
@@ -439,58 +707,229 @@ export class PrivacyMaskingEngine {
               ) {
                 return full;
               }
-              maskedCount += 1;
-              return `${keyPrefix}${this.touchAndRegister('SECRET', unquotedVal, requestMappings)}`;
+              return `${keyPrefix}${recordMatch('SECRET', secretsAction, unquotedVal)}`;
             }
             return full;
           },
         );
       });
+    } else if (secretsAction === 'warn' || secretsAction === 'block') {
+      // 非替换模式下记录已命中区间，避免 `Bearer sk-...` 或 `api_key="sk-..."` 被多条密钥规则重复计数
+      this.applyToUnmaskedSegments(current, (segment) => {
+        const claimed: Array<[number, number]> = [];
+        const scanRegex = (regex: RegExp): void => {
+          regex.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = regex.exec(segment)) !== null) {
+            const val = m[0];
+            const start = m.index;
+            const end = start + val.length;
+            if (this.isNeverMasked(val) || overlapsClaimed(start, end, claimed)) continue;
+            claimed.push([start, end]);
+            recordMatch('SECRET', secretsAction, val);
+          }
+        };
+
+        if (segment.includes('PRIVATE KEY-----')) {
+          scanRegex(PEM_PRIVATE_KEY_RE);
+        }
+        scanRegex(JWT_RE);
+        scanRegex(SK_KEY_RE);
+        scanRegex(GITHUB_TOKEN_RE);
+        scanRegex(AWS_ACCESS_KEY_RE);
+        scanRegex(GOOGLE_API_KEY_RE);
+        scanRegex(SLACK_TOKEN_RE);
+
+        BEARER_TOKEN_RE.lastIndex = 0;
+        let bearerMatch: RegExpExecArray | null;
+        while ((bearerMatch = BEARER_TOKEN_RE.exec(segment)) !== null) {
+          const prefix = bearerMatch[1] ?? '';
+          const token = bearerMatch[2] ?? '';
+          const start = bearerMatch.index + prefix.length;
+          const end = start + token.length;
+          if (!token || this.isNeverMasked(token) || overlapsClaimed(start, end, claimed)) continue;
+          claimed.push([start, end]);
+          recordMatch('SECRET', secretsAction, token);
+        }
+
+        DB_CONN_SECRET_RE.lastIndex = 0;
+        let dbMatch: RegExpExecArray | null;
+        while ((dbMatch = DB_CONN_SECRET_RE.exec(segment)) !== null) {
+          const prefix = dbMatch[1] ?? '';
+          const secret = dbMatch[2] ?? '';
+          const start = dbMatch.index + prefix.length;
+          const end = start + secret.length;
+          if (!secret || this.isNeverMasked(secret) || overlapsClaimed(start, end, claimed)) continue;
+          claimed.push([start, end]);
+          recordMatch('SECRET', secretsAction, secret);
+        }
+
+        KV_SECRET_RE.lastIndex = 0;
+        let kvMatch: RegExpExecArray | null;
+        while ((kvMatch = KV_SECRET_RE.exec(segment)) !== null) {
+          const keyPrefix = kvMatch[1] ?? '';
+          const valQuote = kvMatch[3];
+          const quotedVal = kvMatch[4];
+          const unquotedVal = kvMatch[5];
+          if (quotedVal !== undefined && valQuote !== undefined) {
+            if (quotedVal.startsWith('$') || quotedVal.startsWith('{{') || this.isNeverMasked(quotedVal)) {
+              continue;
+            }
+            const start = kvMatch.index + keyPrefix.length + valQuote.length;
+            const end = start + quotedVal.length;
+            if (overlapsClaimed(start, end, claimed)) continue;
+            claimed.push([start, end]);
+            recordMatch('SECRET', secretsAction, quotedVal);
+          } else if (unquotedVal !== undefined) {
+            if (
+              unquotedVal.startsWith('$') ||
+              unquotedVal.startsWith('{{') ||
+              SAFE_UNQUOTED_KV_VALUES.has(unquotedVal.toLowerCase()) ||
+              ENV_REF_VALUE_RE.test(unquotedVal) ||
+              this.isNeverMasked(unquotedVal)
+            ) {
+              continue;
+            }
+            const start = kvMatch.index + keyPrefix.length;
+            const end = start + unquotedVal.length;
+            if (overlapsClaimed(start, end, claimed)) continue;
+            claimed.push([start, end]);
+            recordMatch('SECRET', secretsAction, unquotedVal);
+          }
+        }
+        return segment;
+      });
     }
 
-    if (this.config.maskEmails && current.includes('@')) {
-      replaceSimple(EMAIL_RE, 'EMAIL');
+    if (this.actions.emails !== 'off' && current.includes('@')) {
+      runSimpleCategory(EMAIL_RE, 'EMAIL', this.actions.emails);
     }
 
-    if (this.config.maskIps) {
-      replaceSimple(IPV4_RE, 'IP', (ip) => EXCLUDED_IPS.has(ip));
+    if (this.actions.ips !== 'off') {
+      runSimpleCategory(IPV4_RE, 'IP', this.actions.ips, (ip) => EXCLUDED_IPS.has(ip));
     }
 
-    if (this.customTermsRe) {
-      replaceSimple(this.customTermsRe, 'TERM');
+    if (this.actions.custom !== 'off') {
+      if (this.customTermsRe) {
+        runSimpleCategory(this.customTermsRe, 'TERM', this.actions.custom);
+      }
+      for (const re of this.customRegexes) {
+        runSimpleCategory(re, 'TERM', this.actions.custom);
+      }
     }
 
-    return { text: current, maskedCount };
+    return {
+      text: current,
+      maskedCount,
+      warnedCount,
+      blocked,
+      blockedCategories: Array.from(blockedCatSet),
+      categories: Array.from(catSet),
+      matches,
+      existingPlaceholders,
+    };
   }
 
   /** 对纯文本执行可逆脱敏。 */
   maskText(text: string): MaskTextResult {
-    return this.maskTextInternal(text);
+    const res = this.scanText(text, { mutateSession: true });
+    return { text: res.text, maskedCount: res.maskedCount };
   }
 
   /**
-   * 安全遍历 JSON 请求体，仅脱敏对话/指令/工具输出等文本内容，
-   * 绝不修改 `model` / `role` / `type` / `id` / `tool_use_id` / `call_id` / `name` / `media_type` / `mime_type` / `stop_reason` 等结构化字段。
+   * 实时沙盒预览：按各分类动作分级演算，返回脱敏后文本、命中明细与阻断状态，
+   * 绝不修改引擎内部会话映射表（`getMappingCount()` 不变）。
    */
-  maskJsonPayload(rawBody: Buffer): MaskJsonPayloadResult {
+  previewText(text: string, options?: PreviewTextOptions): PrivacyPreviewResult {
+    const ignoreGlobalEnabled = options?.ignoreGlobalEnabled ?? true;
+    const res = this.scanText(text, { mutateSession: false, ignoreGlobalEnabled });
+    return {
+      outputText: res.text,
+      maskedCount: res.maskedCount,
+      warnedCount: res.warnedCount,
+      blocked: res.blocked,
+      blockedCategories: res.blockedCategories,
+      matches: res.matches,
+    };
+  }
+
+  /**
+   * 安全遍历 JSON 请求体并按类别动作分级执行（`mask` / `warn` / `block` / `off`）：
+   * - 绝不修改 `model` / `role` / `type` / `id` / `tool_use_id` / `call_id` / `name` / `media_type` / `mime_type` / `stop_reason` 等结构化字段；
+   * - 命中 `block` 类别时仍继续扫描其余类别以汇总全部阻断原因，且保持原始 `rawBody` 零修改、不污染会话映射表。
+   */
+  evaluateJsonPayload(rawBody: Buffer): EvaluateJsonPayloadResult {
     if (!this.config.enabled || rawBody.length === 0) {
-      return { body: rawBody, maskedCount: 0, mappings: new Map() };
+      return {
+        body: rawBody,
+        maskedCount: 0,
+        warnedCount: 0,
+        blocked: false,
+        blockedCount: 0,
+        blockedCategories: [],
+        blockedHints: [],
+        categories: [],
+        previewHints: [],
+        mappings: new Map(),
+      };
     }
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawBody.toString('utf8'));
     } catch {
-      return { body: rawBody, maskedCount: 0, mappings: new Map() };
+      return {
+        body: rawBody,
+        maskedCount: 0,
+        warnedCount: 0,
+        blocked: false,
+        blockedCount: 0,
+        blockedCategories: [],
+        blockedHints: [],
+        categories: [],
+        previewHints: [],
+        mappings: new Map(),
+      };
     }
 
-    const requestMappings = new Map<string, string>();
+    const stagedMasks: Array<{ readonly kind: PrivacyMaskKind; readonly value: string }> = [];
+    const existingPlaceholders: string[] = [];
+    const blockedCatSet = new Set<PrivacyCategoryKey>();
+    const catSet = new Set<PrivacyCategoryKey>();
+    const previewHintSet = new Set<string>();
+    const previewHints: string[] = [];
+    const blockedHintSet = new Set<string>();
+    const blockedHints: string[] = [];
     let totalMasked = 0;
+    let totalWarned = 0;
+    let totalBlocked = 0;
+    let blocked = false;
 
     const walk = (node: unknown, isRoot: boolean): unknown => {
       if (typeof node === 'string') {
-        const res = this.maskTextInternal(node, requestMappings);
+        const res = this.scanText(node, {
+          mutateSession: false,
+          stagedMasks,
+        });
         totalMasked += res.maskedCount;
+        totalWarned += res.warnedCount;
+        if (res.blocked) blocked = true;
+        for (const cat of res.blockedCategories) blockedCatSet.add(cat);
+        for (const cat of res.categories) catSet.add(cat);
+        for (const ph of res.existingPlaceholders) existingPlaceholders.push(ph);
+        for (const match of res.matches) {
+          if (match.action === 'block') {
+            totalBlocked += 1;
+            if (blockedHints.length < MAX_PREVIEW_HINTS && !blockedHintSet.has(match.hint)) {
+              blockedHintSet.add(match.hint);
+              blockedHints.push(match.hint);
+            }
+          }
+          if (previewHints.length < MAX_PREVIEW_HINTS && !previewHintSet.has(match.hint)) {
+            previewHintSet.add(match.hint);
+            previewHints.push(match.hint);
+          }
+        }
         return res.text;
       }
       if (Array.isArray(node)) {
@@ -526,13 +965,51 @@ export class PrivacyMaskingEngine {
     };
 
     const masked = walk(parsed, true);
-    if (totalMasked === 0) {
-      return { body: rawBody, maskedCount: 0, mappings: requestMappings };
+    if (blocked) {
+      return {
+        body: rawBody,
+        maskedCount: 0,
+        warnedCount: totalWarned,
+        blocked: true,
+        blockedCount: totalBlocked,
+        blockedCategories: Array.from(blockedCatSet),
+        blockedHints,
+        categories: Array.from(catSet),
+        previewHints,
+        mappings: new Map(),
+      };
     }
+
+    const requestMappings = new Map<string, string>();
+    this.commitExistingPlaceholders(existingPlaceholders, requestMappings);
+    for (const entry of stagedMasks) {
+      this.touchAndRegister(entry.kind, entry.value, requestMappings);
+    }
+
     return {
-      body: Buffer.from(JSON.stringify(masked), 'utf8'),
+      body: totalMasked === 0 ? rawBody : Buffer.from(JSON.stringify(masked), 'utf8'),
       maskedCount: totalMasked,
+      warnedCount: totalWarned,
+      blocked: false,
+      blockedCount: 0,
+      blockedCategories: [],
+      blockedHints: [],
+      categories: Array.from(catSet),
+      previewHints,
       mappings: requestMappings,
+    };
+  }
+
+  /**
+   * 安全遍历 JSON 请求体，仅脱敏对话/指令/工具输出等文本内容，
+   * 绝不修改 `model` / `role` / `type` / `id` / `tool_use_id` / `call_id` / `name` / `media_type` / `mime_type` / `stop_reason` 等结构化字段。
+   */
+  maskJsonPayload(rawBody: Buffer): MaskJsonPayloadResult {
+    const evaluated = this.evaluateJsonPayload(rawBody);
+    return {
+      body: evaluated.body,
+      maskedCount: evaluated.maskedCount,
+      mappings: evaluated.mappings,
     };
   }
 
@@ -614,6 +1091,66 @@ export class PrivacyMaskingEngine {
 }
 
 export { PrivacyMaskingEngine as PrivacyMaskingSession };
+
+export type PrivacyAuditRecordInput = Omit<PrivacyAuditEntry, 'id' | 'timestamp'> & {
+  readonly timestamp?: number;
+};
+
+/**
+ * 纯内存环形隐私审计缓冲（默认保留最近 50 条）：
+ * - 绝不写入磁盘或持久化设置；
+ * - 仅保存脱敏动作、命中类别、计数与经 `formatPrivacySafeHint` 脱敏后的安全提示，绝不存储原始明文。
+ */
+export class PrivacyAuditBuffer {
+  private readonly maxEntries: number;
+  private readonly onChange?: () => void;
+  private readonly entries: PrivacyAuditEntry[] = [];
+
+  constructor(maxEntries = DEFAULT_MAX_AUDIT_ENTRIES, onChange?: () => void) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+    this.onChange = onChange;
+  }
+
+  record(entry: PrivacyAuditRecordInput): PrivacyAuditEntry {
+    const timestamp =
+      typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp)
+        ? Math.round(entry.timestamp)
+        : Date.now();
+    const categories = Array.from(new Set(entry.categories));
+    const previewHints = entry.previewHints
+      ?.map((hint) => hint.trim())
+      .filter(Boolean)
+      .slice(0, MAX_PREVIEW_HINTS);
+    const full: PrivacyAuditEntry = {
+      id: randomUUID(),
+      timestamp,
+      action: entry.action,
+      categories,
+      matchCount: Math.max(0, Math.floor(entry.matchCount)),
+      ...(previewHints && previewHints.length > 0 ? { previewHints } : {}),
+      ...(entry.providerId ? { providerId: entry.providerId } : {}),
+      ...(entry.providerName ? { providerName: entry.providerName } : {}),
+      ...(entry.backendId ? { backendId: entry.backendId } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+    };
+    this.entries.unshift(full);
+    if (this.entries.length > this.maxEntries) {
+      this.entries.length = this.maxEntries;
+    }
+    this.onChange?.();
+    return full;
+  }
+
+  list(): readonly PrivacyAuditEntry[] {
+    return [...this.entries];
+  }
+
+  clear(): void {
+    if (this.entries.length === 0) return;
+    this.entries.length = 0;
+    this.onChange?.();
+  }
+}
 
 /**
  * 跨 chunk 边界安全的流式占位符还原器。

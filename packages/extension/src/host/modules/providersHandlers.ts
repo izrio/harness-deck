@@ -2,17 +2,27 @@ import type {
   BackendChannelBinding,
   HostToWebview,
   ProviderConfig,
+  RoutingGroupConfig,
+  SceneProfilesState,
   WebviewToHost,
 } from '@harness-deck/shared';
 import { setBackendChannelSetting } from '../../accounts/AccountStore.ts';
+import { pruneDeletedReferencesFromProfiles } from '../../accounts/SceneProfileStore.ts';
 import type { ScopedProviderModelRegistry, SessionChannelStore } from '../../accounts/SessionIsolationStore.ts';
 import type { WorkbenchHub } from '../../hub/WorkbenchHub.ts';
+import { t } from '../../i18n.ts';
 import { fetchRemoteProviderModels, type ProviderProxy } from '../../providers/ProviderProxy.ts';
+import { createProviderProxyFetch } from '../../providers/proxyFetch.ts';
 import {
   bindProviderSetting,
   deleteProviderSetting,
+  deleteRoutingGroupSetting,
+  normalizeProviderId,
+  providerPoolSecretKey,
   providerSecretKey,
+  pruneProviderFromRoutingGroups,
   upsertProviderSetting,
+  upsertRoutingGroupSetting,
 } from '../../providers/ProviderStore.ts';
 import type { HostPlatform } from '../HostPlatform.ts';
 
@@ -21,10 +31,16 @@ export interface ProvidersHandlersDeps {
   readonly post: (message: HostToWebview) => void;
   readonly log: (line: string) => void;
   readonly readProviders: () => readonly ProviderConfig[];
+  readonly readRoutingGroups: () => readonly RoutingGroupConfig[];
+  readonly saveRoutingGroups: (groups: readonly RoutingGroupConfig[]) => Promise<void>;
+  readonly readSceneProfiles: () => SceneProfilesState;
+  readonly saveSceneProfiles: (state: SceneProfilesState) => Promise<void>;
   readonly readBackendChannels: () => Readonly<Record<string, BackendChannelBinding>>;
   readonly readProtocolGatewayEnabled: () => boolean;
   readonly apiKeyCache: Map<string, string>;
   readonly providerHasKey: Set<string>;
+  readonly providerPoolHasKey: Map<string, Set<string>>;
+  readonly providerPoolKeyCache: Map<string, Map<string, string>>;
   readonly scopedProviderModels: ScopedProviderModelRegistry;
   readonly sessionChannels: SessionChannelStore;
   readonly providerProxy: ProviderProxy;
@@ -43,7 +59,10 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
   return (message: WebviewToHost): boolean => {
     if (message.type === 'upsertProvider') {
       void (async () => {
-        const { providers: nextProviders, provider: saved } = upsertProviderSetting(deps.readProviders(), message.payload);
+        const existingProviders = deps.readProviders();
+        const { providers: nextProviders, provider: saved } = upsertProviderSetting(existingProviders, message.payload);
+        const prevProvider = existingProviders.find((p) => p.id === saved.id);
+
         if (message.payload.apiKey !== undefined) {
           const cleanKey = message.payload.apiKey.trim();
           if (cleanKey) {
@@ -54,6 +73,78 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
             await platform.secrets.delete(providerSecretKey(saved.id));
             deps.apiKeyCache.delete(saved.id);
             deps.providerHasKey.delete(saved.id);
+          }
+        }
+
+        // 多 API Key 槽位池密钥增删与同步（明文仅存 SecretStorage）
+        if (message.payload.keyPool !== undefined) {
+          const savedSlots = saved.keyPool ?? [];
+          const savedSlotIds = new Set(savedSlots.map((slot) => slot.id));
+          const poolHas = deps.providerPoolHasKey.get(saved.id) ?? new Set<string>();
+          const poolCache = deps.providerPoolKeyCache.get(saved.id) ?? new Map<string, string>();
+          const incomingActive = message.payload.keyPool.filter((entry) => entry.remove !== true);
+          const usedIncoming = new Set<number>();
+
+          for (const slot of savedSlots) {
+            let matchIdx = incomingActive.findIndex(
+              (entry, idx) =>
+                !usedIncoming.has(idx) &&
+                typeof entry.id === 'string' &&
+                entry.id.trim().length > 0 &&
+                normalizeProviderId(entry.id) === slot.id,
+            );
+            if (matchIdx < 0) {
+              matchIdx = incomingActive.findIndex(
+                (entry, idx) =>
+                  !usedIncoming.has(idx) && (!entry.id || normalizeProviderId(entry.id).length === 0),
+              );
+            }
+            if (matchIdx < 0) continue;
+            usedIncoming.add(matchIdx);
+            const incoming = incomingActive[matchIdx]!;
+            if (incoming.apiKey !== undefined) {
+              const cleanSlotKey = incoming.apiKey.trim();
+              if (cleanSlotKey) {
+                await platform.secrets.store(providerPoolSecretKey(saved.id, slot.id), cleanSlotKey);
+                poolHas.add(slot.id);
+                poolCache.set(slot.id, cleanSlotKey);
+              } else {
+                await platform.secrets.delete(providerPoolSecretKey(saved.id, slot.id));
+                poolHas.delete(slot.id);
+                poolCache.delete(slot.id);
+              }
+            }
+          }
+
+          const removedSlotIds = new Set<string>();
+          for (const prevSlot of prevProvider?.keyPool ?? []) {
+            if (!savedSlotIds.has(prevSlot.id)) {
+              removedSlotIds.add(prevSlot.id);
+            }
+          }
+          for (const entry of message.payload.keyPool) {
+            if (entry.remove === true && entry.id?.trim()) {
+              const normalized = normalizeProviderId(entry.id);
+              if (normalized && !savedSlotIds.has(normalized)) {
+                removedSlotIds.add(normalized);
+              }
+            }
+          }
+          for (const removedId of removedSlotIds) {
+            await platform.secrets.delete(providerPoolSecretKey(saved.id, removedId));
+            poolHas.delete(removedId);
+            poolCache.delete(removedId);
+          }
+
+          if (poolHas.size > 0) {
+            deps.providerPoolHasKey.set(saved.id, poolHas);
+          } else {
+            deps.providerPoolHasKey.delete(saved.id);
+          }
+          if (poolCache.size > 0) {
+            deps.providerPoolKeyCache.set(saved.id, poolCache);
+          } else {
+            deps.providerPoolKeyCache.delete(saved.id);
           }
         }
         const hasOpenAiUrl = Boolean(saved.openaiChatUrl?.trim() || saved.openaiResponsesUrl?.trim());
@@ -101,13 +192,41 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
     if (message.type === 'deleteProvider') {
       void (async () => {
         const id = message.payload.id;
+        const existingProviders = deps.readProviders();
+        const existingProvider = existingProviders.find((p) => p.id === id);
         await platform.secrets.delete(providerSecretKey(id));
+        const slotIdsToDelete = new Set<string>();
+        for (const slot of existingProvider?.keyPool ?? []) {
+          slotIdsToDelete.add(slot.id);
+        }
+        for (const cachedSlotId of deps.providerPoolHasKey.get(id) ?? []) {
+          slotIdsToDelete.add(cachedSlotId);
+        }
+        await Promise.all(
+          [...slotIdsToDelete].map((slotId) => platform.secrets.delete(providerPoolSecretKey(id, slotId))),
+        );
         deps.apiKeyCache.delete(id);
         deps.providerHasKey.delete(id);
+        deps.providerPoolHasKey.delete(id);
+        deps.providerPoolKeyCache.delete(id);
+        deps.providerProxy.resetCooldown(id);
         deps.scopedProviderModels.deleteProvider(id);
         deps.sessionChannels.pruneProvider(id);
-        const nextProviders = deleteProviderSetting(deps.readProviders(), id);
+        const nextProviders = deleteProviderSetting(existingProviders, id);
         await deps.writeSetting(undefined, 'providers', nextProviders.length > 0 ? nextProviders : undefined);
+
+        const currentGroups = deps.readRoutingGroups();
+        const prunedGroups = pruneProviderFromRoutingGroups(currentGroups, id);
+        if (prunedGroups !== currentGroups) {
+          await deps.saveRoutingGroups(prunedGroups);
+        }
+
+        const currentProfiles = deps.readSceneProfiles();
+        const prunedProfiles = pruneDeletedReferencesFromProfiles(currentProfiles, { deletedProviderId: id });
+        if (prunedProfiles !== currentProfiles) {
+          await deps.saveSceneProfiles(prunedProfiles);
+        }
+
         let nextChannels = deps.readBackendChannels();
         let channelsChanged = false;
         for (const [bid, binding] of Object.entries(nextChannels)) {
@@ -136,7 +255,7 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
         await deps.writeSetting(undefined, 'protocolGateway', enabled ? true : undefined);
         if (enabled) {
           await deps.providerProxy.ensureStarted().catch((err: unknown) => log(`启动本地协议转换网关失败：${String(err)}`));
-        } else if (!deps.hasAnyProviderUsingBackend()) {
+        } else if (!deps.hasAnyProviderUsingBackend() && deps.readRoutingGroups().length === 0) {
           await deps.providerProxy.dispose();
         }
         deps.pushProviders();
@@ -196,16 +315,42 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
       void (async () => {
         const { requestId, providerId, apiKey, anthropicUrl, openaiChatUrl, openaiResponsesUrl } = message.payload;
         try {
-          const effectiveKey =
+          const existingProvider = providerId
+            ? deps.readProviders().find((p) => p.id === providerId)
+            : undefined;
+          let effectiveKey =
             apiKey?.trim() ||
             (providerId
               ? (deps.apiKeyCache.get(providerId) ?? (await platform.secrets.get(providerSecretKey(providerId)))?.trim())
               : undefined);
+          if (!effectiveKey && existingProvider?.keyPool?.length) {
+            const poolCache = deps.providerPoolKeyCache.get(existingProvider.id);
+            for (const slot of existingProvider.keyPool) {
+              if (slot.disabled) continue;
+              const slotKey =
+                poolCache?.get(slot.id)?.trim() ??
+                (await platform.secrets.get(providerPoolSecretKey(existingProvider.id, slot.id)))?.trim();
+              if (slotKey) {
+                effectiveKey = slotKey;
+                break;
+              }
+            }
+          }
+          const fetchImpl = createProviderProxyFetch(
+            existingProvider
+              ? {
+                  ...(existingProvider.proxyMode ? { proxyMode: existingProvider.proxyMode } : {}),
+                  ...(existingProvider.proxyUrl ? { proxyUrl: existingProvider.proxyUrl } : {}),
+                }
+              : {},
+            () => platform.settings.getHttpProxy(),
+          );
           const models = await fetchRemoteProviderModels({
             ...(effectiveKey ? { apiKey: effectiveKey } : {}),
             ...(anthropicUrl ? { anthropicUrl } : {}),
             ...(openaiChatUrl ? { openaiChatUrl } : {}),
             ...(openaiResponsesUrl ? { openaiResponsesUrl } : {}),
+            fetchImpl,
           });
           post({ type: 'providerModelsFetched', payload: { requestId, models } });
         } catch (error) {
@@ -213,6 +358,62 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
           post({ type: 'providerModelsFetched', payload: { requestId, models: [], error: errMsg } });
         }
       })();
+      return true;
+    }
+
+    if (message.type === 'upsertRoutingGroup') {
+      void (async () => {
+        try {
+          const { groups: nextGroups, group: saved } = upsertRoutingGroupSetting(
+            deps.readRoutingGroups(),
+            message.payload,
+          );
+          await deps.saveRoutingGroups(nextGroups);
+          await deps.providerProxy
+            .ensureStarted()
+            .catch((err: unknown) => log(`启动本地协议转换网关失败：${String(err)}`));
+          deps.pushProviders();
+          post({ type: 'toast', payload: { level: 'info', text: t('routing.saved', saved.name) } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'deleteRoutingGroup') {
+      void (async () => {
+        try {
+          const currentGroups = deps.readRoutingGroups();
+          const target = currentGroups.find((g) => g.id === message.payload.id);
+          const nextGroups = deleteRoutingGroupSetting(currentGroups, message.payload.id);
+          await deps.saveRoutingGroups(nextGroups);
+          deps.pushProviders();
+          if (target) {
+            post({ type: 'toast', payload: { level: 'info', text: t('routing.deleted', target.name) } });
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'testRoutingGroup') {
+      const { requestId, id } = message.payload;
+      const result = deps.providerProxy.testRoutingGroup(id);
+      post({
+        type: 'routingGroupTested',
+        payload: {
+          requestId,
+          groupId: id,
+          ok: result.ok,
+          ...(result.decision ? { decision: result.decision } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        },
+      });
       return true;
     }
 

@@ -77,6 +77,8 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'accountsExported':
     case 'extensions':
     case 'providerModelsFetched':
+    case 'routingGroupTested':
+    case 'privacyMaskingPreviewed':
     case 'usageSummaryFetched':
     case 'usageCsvExported':
     case 'configSyncDone':

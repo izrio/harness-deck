@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { backendCapabilities, type HostSnapshot } from '@harness-deck/shared';
 import { applyHostMessage, getState, resetStoreForTests } from '../src/store.ts';
 import { AccountSettings } from '../src/components/settings/AccountSettings.tsx';
@@ -107,28 +107,30 @@ describe('AccountSettings & ModelPicker channel switching', () => {
   beforeEach(() => {
     resetStoreForTests();
     vscodeMock.reset();
+    globalThis.localStorage?.clear();
     applyHostMessage({ type: 'snapshot', payload: makeSnapshot() });
   });
 
-  it('renders official accounts, switches between official accounts and providers, and disables providers for account-only agents', () => {
+  it('renders unified grouped agent pools, switches between official accounts and providers, and disables providers for account-only agents', () => {
     render(<AccountSettings />);
 
-    // 挂载时触发一次状态与额度刷新；不展示筛选条，且每个运行时为独立 Card
+    // 挂载时触发一次状态与额度刷新；每个智能体为统一分组池 Card（含头部路由与子账号列表）
     expect(vscodeMock.posted.some((m) => m.type === 'refreshAccounts')).toBe(true);
-    expect(screen.queryByTestId('accounts-filter-bar')).toBeNull();
+    expect(screen.getByTestId('accounts-summary-strip')).toBeTruthy();
+    expect(screen.getByTestId('accounts-pool-list')).toBeTruthy();
     expect(screen.getByTestId('account-backend-card-claude').getAttribute('data-slot')).toBe('card');
     expect(screen.getByTestId('account-backend-card-antigravity').getAttribute('data-slot')).toBe('card');
     expect(screen.getByTestId('account-row-system:claude')).toBeTruthy();
     expect(screen.getByTestId('account-row-claude-work')).toBeTruthy();
 
-    // 选中账号卡片带系统默认高亮，前面显示绿色圆点（不显示「当前使用」胶囊文字），未选中账号显示灰色圆点
-    const activeCard = screen.getByTestId('account-row-system:claude');
-    const inactiveCard = screen.getByTestId('account-row-claude-work');
-    expect(activeCard.className).toContain('bento-card-default');
-    expect(inactiveCard.className).not.toContain('bento-card-default');
+    // 选中账号行带活跃标记与绿色圆点，未选中账号显示灰色圆点
+    const activeRow = screen.getByTestId('account-row-system:claude');
+    const inactiveRow = screen.getByTestId('account-row-claude-work');
+    expect(activeRow.getAttribute('data-active')).toBe('true');
+    expect(inactiveRow.getAttribute('data-active')).toBe('false');
     const activeDot = screen.getByTestId('account-active-system:claude');
     expect(activeDot.className).toContain('bg-green');
-    expect(activeCard.textContent).not.toContain('当前使用');
+    expect(activeRow.textContent).not.toContain('当前');
     const inactiveDot = screen.getByTestId('account-dot-claude-work');
     expect(inactiveDot.className).toContain('bg-ink-4');
 
@@ -140,12 +142,11 @@ describe('AccountSettings & ModelPicker channel switching', () => {
     expect(claudeOfficialBtn.className).toContain('text-accent-ink');
     expect(claudeProviderBtn.getAttribute('aria-pressed')).toBe('false');
     expect(claudeProviderBtn.className).not.toContain('bg-accent-tint');
-    expect(screen.getByTestId('accounts-quota-cockpit')).toBeTruthy();
-    expect(screen.getByTestId('accounts-routing-matrix')).toBeTruthy();
 
-    // Antigravity 为 account-only，服务商按钮置灰
+    // Antigravity 为 account-only，服务商按钮置灰且显示「仅官方」标识
     const agyProviderBtn = screen.getByTestId('channel-provider-antigravity') as HTMLButtonElement;
     expect(agyProviderBtn.disabled).toBe(true);
+    expect(screen.getByTestId('account-backend-card-antigravity').textContent).toContain('仅官方');
 
     // 切换 Claude Code 到另一个官方账号
     openActionsMenu('account-actions-claude-work');
@@ -163,13 +164,20 @@ describe('AccountSettings & ModelPicker channel switching', () => {
     });
   });
 
-  it('adds a new account via modal and confirms before deleting', () => {
+  it('adds a new account via Magpie subscription grid picker and confirms before deleting', () => {
     render(<AccountSettings />);
     vscodeMock.reset();
 
     fireEvent.click(screen.getByTestId('add-account-claude'));
-    const backendTrigger = screen.getByTestId('account-form-backend');
-    expect(backendTrigger.querySelector('[data-logo="claude"]')).toBeTruthy();
+    const backendSummary = screen.getByTestId('account-form-backend');
+    expect(backendSummary.querySelector('[data-logo="claude"]')).toBeTruthy();
+    expect(screen.getByTestId('account-picker-card-claude').getAttribute('aria-checked')).toBe('true');
+
+    // 支持在网格卡片间切换目标智能体
+    fireEvent.click(screen.getByTestId('account-picker-card-antigravity'));
+    expect(screen.getByTestId('account-picker-card-antigravity').getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByTestId('account-picker-card-claude'));
+
     const labelInput = screen.getByTestId('account-form-label');
     fireEvent.change(labelInput, { target: { value: '备用号' } });
     fireEvent.click(screen.getByTestId('account-form-save-login'));
@@ -356,6 +364,41 @@ describe('AccountSettings & ModelPicker channel switching', () => {
         label: '',
         isolateSessions: false,
         setActive: true,
+      },
+    });
+  });
+
+  it('supports deleting system default accounts with confirmation and restoring when empty', () => {
+    render(<AccountSettings />);
+    vscodeMock.reset();
+
+    openActionsMenu('account-actions-system:antigravity');
+    fireEvent.click(screen.getByTestId('account-delete-system:antigravity'));
+    expect(screen.getByTestId('account-delete-dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('account-delete-confirm'));
+    expect(vscodeMock.posted).toContainEqual({
+      type: 'deleteAccount',
+      payload: { id: 'system:antigravity' },
+    });
+
+    // When backend has 0 accounts after deleting system default, restore button brings it back
+    act(() => {
+      applyHostMessage({
+        type: 'accounts',
+        payload: {
+          items: makeSnapshot().accounts!.items.filter((a) => a.backendId !== 'antigravity'),
+          channels: makeSnapshot().accounts!.channels,
+        },
+      });
+    });
+    vscodeMock.reset();
+    fireEvent.click(screen.getByTestId('restore-system-account-antigravity'));
+    expect(vscodeMock.posted).toContainEqual({
+      type: 'setBackendChannel',
+      payload: {
+        backendId: 'antigravity',
+        mode: 'official',
+        accountId: 'system:antigravity',
       },
     });
   });

@@ -74,6 +74,10 @@
             <action id="HarnessDeck.SelectModel"
                     class="io.harnessdeck.jetbrains.actions.SelectModelAction"
                     text="Switch Model"/>
+            <action id="HarnessDeck.SwitchSceneProfile"
+                    class="io.harnessdeck.jetbrains.actions.SwitchSceneProfileAction"
+                    text="Switch Scene Profile"
+                    description="Switch all Halo agents to a saved scene profile"/>
             <action id="HarnessDeck.SelectFolder"
                     class="io.harnessdeck.jetbrains.actions.SelectFolderAction"
                     text="Select Folder for Chat"/>

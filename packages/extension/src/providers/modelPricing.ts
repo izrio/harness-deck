@@ -207,8 +207,16 @@ function nonNegativeTokens(value: number | undefined): number {
   return value;
 }
 
-/** 按内置价格表估算单次调用费用（美元，保留 6 位小数）；未知模型或用量为 0 时返回 0。 */
-export function estimateUsageCostUsd(modelId: string | undefined, usage: ModelUsageTokens): number {
+/** 按内置价格表估算单次调用费用（美元，保留 6 位小数，支持可选自定义计费倍率）；未知模型或用量为 0 时返回 0。 */
+export function estimateUsageCostUsd(
+  modelId: string | undefined,
+  usage: ModelUsageTokens,
+  priceRate?: number,
+): number {
+  const effectiveRate =
+    typeof priceRate === 'number' && Number.isFinite(priceRate) && priceRate >= 0 ? priceRate : 1;
+  if (effectiveRate === 0) return 0;
+
   const rates = lookupModelPricing(modelId);
   if (!rates) return 0;
 
@@ -240,6 +248,6 @@ export function estimateUsageCostUsd(modelId: string | undefined, usage: ModelUs
       reasoningTokens * reasoningRate) /
     TOKENS_PER_MILLION;
 
-  const rounded = Number(rawUsd.toFixed(6));
+  const rounded = Number((rawUsd * effectiveRate).toFixed(6));
   return rounded === 0 ? 0 : rounded;
 }

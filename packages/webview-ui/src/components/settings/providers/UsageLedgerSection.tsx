@@ -1,17 +1,26 @@
 /**
  * 设置 -> Agent -> 服务商：本地持久化用量与费用账本面板。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { UsageBreakdownRow, UsageLedgerRange } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../../../i18n.ts';
 import { copyTextToClipboard } from '../../../lib/clipboard.ts';
+import { cn } from '../../../lib/utils.ts';
 import { useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
 import { AlertTriangleIcon, CoinsIcon, DownloadIcon, RefreshIcon, TrashIcon } from '../../icons.tsx';
-import { SettingsSection } from '../SettingsSection.tsx';
 
 type BreakdownTab = 'byModel' | 'byProvider' | 'byBackend' | 'byProject';
 
@@ -61,10 +70,35 @@ function rowCacheHitRate(row: UsageBreakdownRow): number {
   return row.cacheReadTokens / denom;
 }
 
+function pickAxisIndices(length: number): number[] {
+  if (length <= 0) return [];
+  if (length <= 4) {
+    return Array.from({ length }, (_, i) => i);
+  }
+  const indices = [
+    0,
+    Math.round((length - 1) / 3),
+    Math.round(((length - 1) * 2) / 3),
+    length - 1,
+  ];
+  return Array.from(new Set(indices));
+}
+
 export function UsageLedgerSection() {
   const t = useT();
   const summary = useView((s) => s.providers.usageSummary);
+  const providers = useView((s) => s.providers.items);
   const csvResult = useView((s) => s.usageCsvExportResult);
+
+  const providerRateById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of providers) {
+      if (p.priceRate !== undefined && Number.isFinite(p.priceRate) && p.priceRate !== 1) {
+        map.set(p.id, Number(p.priceRate.toFixed(2)));
+      }
+    }
+    return map;
+  }, [providers]);
 
   const [range, setRange] = useState<UsageLedgerRange>(summary?.range ?? '7d');
   const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('byModel');
@@ -169,6 +203,30 @@ export function UsageLedgerSection() {
       summary.totalReasoningTokens
     : 0;
 
+  const byDay = summary?.byDay ?? [];
+  const maxDayTokens = useMemo(() => {
+    let max = 0;
+    for (const day of byDay) {
+      const total = Math.max(0, day.inputTokens) + Math.max(0, day.cacheReadTokens) + Math.max(0, day.outputTokens);
+      if (total > max) max = total;
+    }
+    return max;
+  }, [byDay]);
+
+  const axisLabels = useMemo(() => {
+    const indices = pickAxisIndices(byDay.length);
+    return indices.map((idx) => ({
+      idx,
+      date: byDay[idx]?.date ?? '',
+    }));
+  }, [byDay]);
+
+  const savedMonthlyLimit = summary?.budget?.monthlyUsd;
+  const monthRatio =
+    savedMonthlyLimit !== undefined && savedMonthlyLimit > 0
+      ? (summary?.monthCostUsd ?? 0) / savedMonthlyLimit
+      : 0;
+
   const activeRows: readonly UsageBreakdownRow[] = summary ? summary[breakdownTab] : [];
 
   const rangeLabel = (r: UsageLedgerRange) => {
@@ -198,139 +256,252 @@ export function UsageLedgerSection() {
   };
 
   return (
-    <SettingsSection
-      title={t('settings.usage.title')}
-      testId="settings-usage-ledger"
-      actions={
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Tabs value={range} onValueChange={handleRangeChange}>
-            <TabsList
-              className="h-ctl-xs rounded-lg bg-field/70 p-0.5 dark:bg-surface/80"
-              data-testid="usage-range-tabs"
-            >
-              {RANGES.map((r) => (
-                <TabsTrigger
-                  key={r}
-                  value={r}
-                  data-testid={`usage-range-${r}`}
-                  className="px-2 py-0 text-micro"
-                >
-                  {rangeLabel(r)}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            data-testid="usage-refresh-btn"
-            onClick={() => requestSummary(range)}
+    <div className="flex flex-col gap-4" data-testid="settings-usage-ledger">
+      {/* 顶部时间范围与操作栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <Tabs value={range} onValueChange={handleRangeChange}>
+          <TabsList
+            className="rounded-lg bg-field/70 p-0.5 group-data-[orientation=horizontal]/tabs:h-ctl-sm dark:bg-surface/80"
+            data-testid="usage-range-tabs"
           >
-            <RefreshIcon className="size-3" />
-            <span>{t('settings.usage.refresh')}</span>
-          </Button>
+            {RANGES.map((r) => (
+              <TabsTrigger
+                key={r}
+                value={r}
+                data-testid={`usage-range-${r}`}
+                className="px-2.5 text-caption"
+              >
+                {rangeLabel(r)}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-body-sm font-semibold text-ink tabular-nums">
+            {t('settings.usage.estimateLabel', formatUsd(summary?.totalCostUsd ?? 0))}
+          </span>
           <Button
             type="button"
             variant="outline"
-            size="xs"
+            size="sm"
             data-testid="usage-export-csv-btn"
             onClick={handleExportCsv}
           >
-            <DownloadIcon className="size-3" />
+            <DownloadIcon className="size-3.5" />
             <span>{t('settings.usage.exportCsv')}</span>
           </Button>
           <Button
             type="button"
             variant="outline"
-            size="xs"
+            size="sm"
+            data-testid="usage-refresh-btn"
+            onClick={() => requestSummary(range)}
+          >
+            <RefreshIcon className="size-3.5" />
+            <span>{t('settings.usage.refresh')}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
             className="text-destructive hover:text-destructive"
             data-testid="usage-clear-btn"
             onClick={handleClear}
           >
-            <TrashIcon className="size-3" />
+            <TrashIcon className="size-3.5" />
             <span>{t('settings.usage.clear')}</span>
           </Button>
         </div>
-      }
-    >
-      <div className="flex flex-col divide-y divide-line/55 px-4">
-        {/* 概览指标与预算超限告警 */}
-        <div className="flex flex-col gap-3 py-4">
-          <p className="m-0 text-caption leading-5 text-ink-3">{t('settings.usage.desc')}</p>
+      </div>
 
-          {summary?.budgetAlert ? (
-            <div
-              role="alert"
-              data-testid="usage-budget-alert"
-              className="flex items-center gap-2 rounded-xl bg-red-tint px-3 py-2 text-body-sm font-medium text-destructive ring-1 ring-inset ring-red/25"
-            >
-              <AlertTriangleIcon className="size-4 shrink-0" />
-              <span>
-                {summary.budgetAlert === 'daily'
-                  ? t('settings.usage.budgetAlertDaily')
-                  : t('settings.usage.budgetAlertMonthly')}
-              </span>
-            </div>
-          ) : null}
+      {/* 预算超限告警条 */}
+      {summary?.budgetAlert ? (
+        <div
+          role="alert"
+          data-testid="usage-budget-alert"
+          className="flex items-center gap-2 rounded-xl bg-red-tint px-3.5 py-2.5 text-body-sm font-medium text-destructive ring-1 ring-inset ring-red/25"
+        >
+          <AlertTriangleIcon className="size-4 shrink-0" />
+          <span>
+            {summary.budgetAlert === 'daily'
+              ? t('settings.usage.budgetAlertDaily')
+              : t('settings.usage.budgetAlertMonthly')}
+          </span>
+        </div>
+      ) : null}
 
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4" data-testid="usage-metrics-grid">
-            <div
-              data-testid="usage-metric-requests"
-              className="flex flex-col gap-1 rounded-xl bg-canvas/70 px-3 py-2.5 dark:bg-page/50"
-            >
-              <span className="text-micro font-medium text-ink-3">{t('settings.usage.requests')}</span>
-              <span className="font-mono text-heading font-semibold text-ink tabular-nums">
-                {summary?.totalRequests ?? 0}
-              </span>
-            </div>
+      {/* Magpie 标志性单卡 4 列等分 KPI 汇总卡 */}
+      <Card className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85">
+        <div
+          className="grid grid-cols-2 sm:grid-cols-4 sm:divide-x sm:divide-line/55"
+          data-testid="usage-metrics-grid"
+        >
+          <div
+            data-testid="usage-metric-tokens"
+            className="flex min-w-0 flex-col gap-1 border-r border-b border-line/55 px-4 py-4 sm:border-r-0 sm:border-b-0"
+          >
+            <span className="text-title leading-tight font-semibold tracking-tight text-ink tabular-nums">
+              {formatCompactTokens(totalTokens)}
+            </span>
+            <span className="text-caption font-medium text-ink-2">
+              {t('settings.usage.tokens')}
+            </span>
+            <span className="truncate font-mono text-micro text-ink-3 tabular-nums">
+              {t(
+                'settings.usage.tokensSplit',
+                formatCompactTokens(summary?.totalInputTokens ?? 0),
+                formatCompactTokens(summary?.totalOutputTokens ?? 0),
+              )}
+            </span>
+          </div>
 
-            <div
-              data-testid="usage-metric-cost"
-              className="flex flex-col gap-1 rounded-xl bg-canvas/70 px-3 py-2.5 dark:bg-page/50"
-            >
-              <span className="inline-flex items-center gap-1 text-micro font-medium text-ink-3">
-                <CoinsIcon className="size-3 shrink-0" />
-                <span>{t('settings.usage.totalCost')}</span>
-              </span>
-              <span className="font-mono text-heading font-semibold text-ink tabular-nums">
-                {formatUsd(summary?.totalCostUsd ?? 0)}
-              </span>
-              <span className="truncate font-mono text-micro text-ink-3 tabular-nums">
-                {t(
-                  'settings.usage.todayMonth',
-                  formatUsd(summary?.todayCostUsd ?? 0),
-                  formatUsd(summary?.monthCostUsd ?? 0),
-                )}
-              </span>
-            </div>
+          <div
+            data-testid="usage-metric-cache-hit"
+            className="flex min-w-0 flex-col gap-1 border-b border-line/55 px-4 py-4 sm:border-b-0"
+          >
+            <span className="text-title leading-tight font-semibold tracking-tight text-ink tabular-nums">
+              {formatPercent(summary?.cacheHitRate ?? 0)}
+            </span>
+            <span className="text-caption font-medium text-ink-2">
+              {t('settings.usage.cacheHit')}
+            </span>
+            <span className="truncate font-mono text-micro text-ink-3 tabular-nums">
+              {t(
+                'settings.usage.cacheReadSub',
+                formatCompactTokens(summary?.totalCacheReadTokens ?? 0),
+              )}
+            </span>
+          </div>
 
-            <div
-              data-testid="usage-metric-cache-hit"
-              className="flex flex-col gap-1 rounded-xl bg-canvas/70 px-3 py-2.5 dark:bg-page/50"
-            >
-              <span className="text-micro font-medium text-ink-3">{t('settings.usage.cacheHit')}</span>
-              <span className="font-mono text-heading font-semibold text-ink tabular-nums">
-                {formatPercent(summary?.cacheHitRate ?? 0)}
-              </span>
-            </div>
+          <div
+            data-testid="usage-metric-requests"
+            className="flex min-w-0 flex-col gap-1 border-r border-line/55 px-4 py-4 sm:border-r-0"
+          >
+            <span className="text-title leading-tight font-semibold tracking-tight text-ink tabular-nums">
+              {summary?.totalRequests ?? 0}
+            </span>
+            <span className="text-caption font-medium text-ink-2">
+              {t('settings.usage.requests')}
+            </span>
+            <span className="truncate font-mono text-micro text-ink-3 tabular-nums">
+              {t('settings.usage.providersSub', summary?.byProvider.length ?? 0)}
+            </span>
+          </div>
 
-            <div
-              data-testid="usage-metric-tokens"
-              className="flex flex-col gap-1 rounded-xl bg-canvas/70 px-3 py-2.5 dark:bg-page/50"
-            >
-              <span className="text-micro font-medium text-ink-3">{t('settings.usage.tokens')}</span>
-              <span className="font-mono text-heading font-semibold text-ink tabular-nums">
-                {formatCompactTokens(totalTokens)}
-              </span>
-            </div>
+          <div
+            data-testid="usage-metric-cost"
+            className="flex min-w-0 flex-col gap-1 px-4 py-4"
+          >
+            <span className="text-title leading-tight font-semibold tracking-tight text-ink tabular-nums">
+              {formatUsd(summary?.totalCostUsd ?? 0)}
+            </span>
+            <span className="text-caption font-medium text-ink-2">
+              {t('settings.usage.totalCost')}
+            </span>
+            <span className="truncate font-mono text-micro text-ink-3 tabular-nums">
+              {t(
+                'settings.usage.todayMonth',
+                formatUsd(summary?.todayCostUsd ?? 0),
+                formatUsd(summary?.monthCostUsd ?? 0),
+              )}
+            </span>
           </div>
         </div>
+      </Card>
 
-        {/* 日/月费用预算告警配置 */}
-        <div className="flex flex-wrap items-end gap-3 py-3.5">
-          <label className="flex min-w-36 flex-1 flex-col gap-1.5">
-            <span className="text-caption font-medium text-ink-2">{t('settings.usage.budgetDaily')}</span>
+      {/* 每日堆叠 Token 趋势柱状图 */}
+      <Card
+        data-testid="usage-daily-chart"
+        className="gap-3 overflow-hidden rounded-2xl border border-line/75 bg-surface p-4 shadow-none dark:bg-surface/85"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-caption font-medium text-ink-2">
+            {t('settings.usage.dailyChartTitle')}
+          </span>
+          {byDay.length > 0 ? (
+            <span className="font-mono text-micro text-ink-3 tabular-nums">
+              {formatCompactTokens(maxDayTokens)}
+            </span>
+          ) : null}
+        </div>
+
+        {byDay.length > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            <div
+              className={cn(
+                'flex h-32 items-end border-b border-line/55',
+                byDay.length > 24 ? 'gap-0.5' : 'gap-1.5',
+              )}
+            >
+              {byDay.map((day) => {
+                const baseTokens = Math.max(0, day.inputTokens) + Math.max(0, day.cacheReadTokens);
+                const outTokens = Math.max(0, day.outputTokens);
+                const total = baseTokens + outTokens;
+                const totalPct = maxDayTokens > 0 ? (total / maxDayTokens) * 100 : 0;
+                const outSharePct = total > 0 ? (outTokens / total) * 100 : 0;
+                return (
+                  <div
+                    key={day.date}
+                    title={t(
+                      'settings.usage.dayTooltip',
+                      day.date,
+                      formatCompactTokens(total),
+                      day.requests,
+                      formatUsd(day.costUsd),
+                    )}
+                    className="flex h-full min-w-0 max-w-12 flex-1 flex-col justify-end"
+                  >
+                    {total > 0 ? (
+                      <div
+                        className="flex w-full flex-col justify-end overflow-hidden rounded-t-[2px]"
+                        style={{ height: `${Math.max(4, totalPct)}%` }}
+                      >
+                        {outTokens > 0 ? (
+                          <div
+                            className="w-full shrink-0 rounded-t-xs bg-brand"
+                            style={{
+                              height: `${outSharePct}%`,
+                              minHeight: '2px',
+                            }}
+                          />
+                        ) : null}
+                        {baseTokens > 0 ? (
+                          <div className="min-h-0 w-full flex-1 rounded-b-xs bg-brand/30 dark:bg-brand/40" />
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="h-0.5 w-full rounded-t-xs bg-field dark:bg-hover-2/60" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-between text-micro font-mono text-ink-3 tabular-nums">
+              {axisLabels.map((item) => (
+                <span key={`${item.idx}-${item.date}`}>{item.date}</span>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="py-6 text-center text-caption text-ink-3">
+            {t('settings.usage.dailyChartEmpty')}
+          </div>
+        )}
+      </Card>
+
+      {/* 紧凑行内费用预算告警条 */}
+      <Card className="flex flex-row flex-wrap items-center justify-between gap-3 rounded-2xl border border-line/75 bg-surface px-4 py-3 shadow-none dark:bg-surface/85">
+        <div className="flex items-center gap-2 text-body-sm font-medium text-ink">
+          <CoinsIcon className="size-4 shrink-0 text-ink-3" />
+          <span>{t('settings.usage.budgetTitle')}</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2">
+            <span className="whitespace-nowrap text-caption text-ink-2">
+              {t('settings.usage.budgetDailyShort')}
+            </span>
             <Input
               size="sm"
               type="number"
@@ -338,13 +509,16 @@ export function UsageLedgerSection() {
               step="0.5"
               placeholder="10"
               data-testid="usage-budget-daily"
-              className="font-mono text-body-sm tabular-nums"
+              className="w-24 font-mono text-body-sm tabular-nums"
               value={dailyBudget}
               onChange={(e) => setDailyBudget(e.target.value)}
             />
           </label>
-          <label className="flex min-w-36 flex-1 flex-col gap-1.5">
-            <span className="text-caption font-medium text-ink-2">{t('settings.usage.budgetMonthly')}</span>
+
+          <label className="flex items-center gap-2">
+            <span className="whitespace-nowrap text-caption text-ink-2">
+              {t('settings.usage.budgetMonthlyShort')}
+            </span>
             <Input
               size="sm"
               type="number"
@@ -352,11 +526,32 @@ export function UsageLedgerSection() {
               step="1"
               placeholder="100"
               data-testid="usage-budget-monthly"
-              className="font-mono text-body-sm tabular-nums"
+              className="w-24 font-mono text-body-sm tabular-nums"
               value={monthlyBudget}
               onChange={(e) => setMonthlyBudget(e.target.value)}
             />
           </label>
+
+          {savedMonthlyLimit !== undefined && savedMonthlyLimit > 0 ? (
+            <div className="flex items-center gap-2">
+              <span className="whitespace-nowrap text-micro font-medium text-ink-2 tabular-nums">
+                {t('settings.usage.budgetMonthUsed', formatPercent(monthRatio))}
+              </span>
+              <span
+                aria-hidden="true"
+                className="flex h-1.5 w-20 overflow-hidden rounded-full bg-field dark:bg-page"
+              >
+                <span
+                  className={cn(
+                    'h-full rounded-full transition-all',
+                    monthRatio >= 1 ? 'bg-destructive' : 'bg-brand',
+                  )}
+                  style={{ width: `${Math.min(100, Math.max(0, monthRatio * 100))}%` }}
+                />
+              </span>
+            </div>
+          ) : null}
+
           <Button
             type="button"
             variant="outline"
@@ -367,12 +562,14 @@ export function UsageLedgerSection() {
             {t('settings.usage.budgetSave')}
           </Button>
         </div>
+      </Card>
 
-        {/* 多维度明细表格 */}
-        <div className="flex flex-col gap-3 py-4">
+      {/* 四维度明细表格卡片 */}
+      <Card className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85">
+        <div className="border-b border-line/55 px-4 py-3">
           <Tabs value={breakdownTab} onValueChange={(v) => setBreakdownTab(v as BreakdownTab)}>
             <TabsList
-              className="h-ctl-sm rounded-lg bg-canvas/75 p-0.5 dark:bg-page/60"
+              className="rounded-lg bg-field/70 p-0.5 group-data-[orientation=horizontal]/tabs:h-ctl-sm dark:bg-page/60"
               data-testid="usage-breakdown-tabs"
             >
               <TabsTrigger value="byModel" className="px-2.5 text-caption" data-testid="usage-tab-model">
@@ -389,52 +586,74 @@ export function UsageLedgerSection() {
               </TabsTrigger>
             </TabsList>
           </Tabs>
-
-          {activeRows.length === 0 ? (
-            <div
-              data-testid="usage-breakdown-empty"
-              className="rounded-xl bg-canvas/70 px-3 py-6 text-center text-caption text-ink-3 dark:bg-page/50"
-            >
-              {t('settings.usage.empty')}
-            </div>
-          ) : (
-            <div className="overflow-x-auto rounded-xl bg-canvas/70 dark:bg-page/50">
-              <table className="w-full border-collapse text-caption" data-testid="usage-breakdown-table">
-                <thead>
-                  <tr className="border-b border-line/55 text-ink-3">
-                    <th className="px-3 py-2 text-left font-medium">{breakdownLabel(breakdownTab)}</th>
-                    <th className="px-3 py-2 text-right font-medium">{t('settings.usage.requests')}</th>
-                    <th className="px-3 py-2 text-right font-medium">{t('settings.usage.tokens')}</th>
-                    <th className="px-3 py-2 text-right font-medium">{t('settings.usage.cacheHit')}</th>
-                    <th className="px-3 py-2 text-right font-medium">{t('settings.usage.totalCost')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line/40">
-                  {activeRows.map((row) => (
-                    <tr key={row.key} data-testid={`usage-row-${breakdownTab}-${row.key}`}>
-                      <td className="max-w-52 truncate px-3 py-2 font-medium text-ink" title={row.label}>
-                        {row.label}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-ink-2 tabular-nums">
-                        {row.requests}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-ink-2 tabular-nums">
-                        {formatCompactTokens(rowTotalTokens(row))}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-ink-2 tabular-nums">
-                        {formatPercent(rowCacheHitRate(row))}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono font-medium text-ink tabular-nums">
-                        {formatUsd(row.costUsd)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
         </div>
-      </div>
-    </SettingsSection>
+
+        {activeRows.length === 0 ? (
+          <div
+            data-testid="usage-breakdown-empty"
+            className="px-4 py-8 text-center text-caption text-ink-3"
+          >
+            {t('settings.usage.empty')}
+          </div>
+        ) : (
+          <Table data-testid="usage-breakdown-table" className="text-caption">
+            <TableHeader>
+              <TableRow className="border-line/55 hover:bg-transparent">
+                <TableHead className="px-4 text-left text-micro font-medium text-ink-3">
+                  {breakdownLabel(breakdownTab)}
+                </TableHead>
+                <TableHead className="px-4 text-right text-micro font-medium text-ink-3">
+                  {t('settings.usage.requests')}
+                </TableHead>
+                <TableHead className="px-4 text-right text-micro font-medium text-ink-3">
+                  {t('settings.usage.tokens')}
+                </TableHead>
+                <TableHead className="px-4 text-right text-micro font-medium text-ink-3">
+                  {t('settings.usage.cacheHit')}
+                </TableHead>
+                <TableHead className="px-4 text-right text-micro font-medium text-ink-3">
+                  {t('settings.usage.totalCost')}
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {activeRows.map((row) => (
+                <TableRow
+                  key={row.key}
+                  data-testid={`usage-row-${breakdownTab}-${row.key}`}
+                  className="border-line/40 hover:bg-field/45 dark:hover:bg-page/40"
+                >
+                  <TableCell
+                    className="max-w-60 truncate px-4 py-2.5 font-medium text-ink"
+                    title={row.label}
+                  >
+                    <span className="inline-flex max-w-full items-center gap-1.5">
+                      <span className="truncate">{row.label}</span>
+                      {breakdownTab === 'byProvider' && providerRateById.has(row.key) ? (
+                        <span className="shrink-0 rounded-md bg-green-tint px-1.5 py-0 font-mono text-micro text-green tabular-nums">
+                          {t('settings.providers.gov.priceRateBadge', providerRateById.get(row.key)!)}
+                        </span>
+                      ) : null}
+                    </span>
+                  </TableCell>
+                  <TableCell className="px-4 py-2.5 text-right font-mono text-ink-2 tabular-nums">
+                    {row.requests}
+                  </TableCell>
+                  <TableCell className="px-4 py-2.5 text-right font-mono text-ink-2 tabular-nums">
+                    {formatCompactTokens(rowTotalTokens(row))}
+                  </TableCell>
+                  <TableCell className="px-4 py-2.5 text-right font-mono text-ink-2 tabular-nums">
+                    {formatPercent(rowCacheHitRate(row))}
+                  </TableCell>
+                  <TableCell className="px-4 py-2.5 text-right font-mono font-medium text-ink tabular-nums">
+                    {formatUsd(row.costUsd)}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </Card>
+    </div>
   );
 }

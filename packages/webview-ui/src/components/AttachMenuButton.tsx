@@ -4,7 +4,7 @@
  * - 移动端 Web 模式：提供「选择图片」「引用文件（@）」「斜杠命令（/）」与「委派给智能体」，
  *   让手机端单手点按即可快速调起文件补全、命令补全、图片上传与子智能体委派。
  */
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FilePickKind } from '@harness-deck/shared';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useT } from '../i18n.ts';
@@ -45,10 +45,18 @@ export function AttachMenuButton({
 }: AttachMenuButtonProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  /** 切换到其他浮层或输入框聚焦时阻止 Popover 关闭动画结束后把焦点抢回 `+` 按钮（避免误触发新浮层关闭）。 */
+  const suppressCloseAutoFocusRef = useRef(false);
 
   const select = (kind: FilePickKind) => {
     setOpen(false);
     onPick(kind);
+  };
+
+  const closeAndRun = (action: () => void, suppressFocusReturn = false) => {
+    suppressCloseAutoFocusRef.current = suppressFocusReturn;
+    setOpen(false);
+    action();
   };
 
   return (
@@ -74,6 +82,12 @@ export function AttachMenuButton({
         align="start"
         sideOffset={6}
         aria-label={t('composer.attach')}
+        onCloseAutoFocus={(event) => {
+          if (suppressCloseAutoFocusRef.current) {
+            suppressCloseAutoFocusRef.current = false;
+            event.preventDefault();
+          }
+        }}
         className="w-48 min-w-[176px] rounded-xl p-1.5 shadow-overlay"
       >
         <div role="menu" data-testid={menuTestId}>
@@ -97,20 +111,14 @@ export function AttachMenuButton({
                     <MenuItem
                       icon={<AtSignIcon className="size-3.5" />}
                       data-testid={`${menuTestId}-mention`}
-                      onSelect={() => {
-                        setOpen(false);
-                        onInsertTrigger('@');
-                      }}
+                      onSelect={() => closeAndRun(() => onInsertTrigger('@'), true)}
                     >
                       {t('mobile.composer.mentionFile')}
                     </MenuItem>
                     <MenuItem
                       icon={<SlashIcon className="size-3.5" />}
                       data-testid={`${menuTestId}-slash`}
-                      onSelect={() => {
-                        setOpen(false);
-                        onInsertTrigger('/');
-                      }}
+                      onSelect={() => closeAndRun(() => onInsertTrigger('/'), true)}
                     >
                       {t('mobile.composer.slashCommand')}
                     </MenuItem>
@@ -120,10 +128,7 @@ export function AttachMenuButton({
                   <MenuItem
                     icon={<AgentIcon className="size-3.5" />}
                     data-testid={`${menuTestId}-delegate`}
-                    onSelect={() => {
-                      setOpen(false);
-                      onOpenDelegate();
-                    }}
+                    onSelect={() => closeAndRun(onOpenDelegate, true)}
                   >
                     {t('mobile.composer.delegateAgent')}
                   </MenuItem>
@@ -149,10 +154,7 @@ export function AttachMenuButton({
                   <MenuItem
                     icon={<AgentIcon className="size-3.5" />}
                     data-testid={`${menuTestId}-delegate`}
-                    onSelect={() => {
-                      setOpen(false);
-                      onOpenDelegate();
-                    }}
+                    onSelect={() => closeAndRun(onOpenDelegate, true)}
                   >
                     {t('composer.delegateAction')}
                   </MenuItem>

@@ -17,6 +17,8 @@ export const settingsMessages = [
   }),
   /** 通过 npm 卸载某个底层。 */
   z.object({ type: z.literal('uninstallBackend'), payload: z.object({ id: z.string().min(1).max(100) }) }),
+  /** 清除由 Halo 独立托管的版本覆盖，恢复使用系统/外部安装的底层。 */
+  z.object({ type: z.literal('resetBackendManagedVersion'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   /** 新增或更新外部 ACP 智能体配置（写入 harnessDeck.backends）。 */
   z.object({
     type: z.literal('upsertBackendProfile'),

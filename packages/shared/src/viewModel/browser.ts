@@ -212,6 +212,10 @@ export interface BrowserNetworkEntry {
 }
 
 export interface BrowserState {
+  /** 该浏览器实例所属标签页 ID（默认 `'browser'`，多会话独立浏览器为 `session-...`）。 */
+  readonly tabId?: string;
+  /** 绑定占用该浏览器实例的会话作用域标识（若由特定会话独占）。 */
+  readonly ownerSession?: string;
   readonly status: BrowserStatus;
   readonly url: string;
   readonly title: string;

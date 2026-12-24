@@ -44,14 +44,20 @@ export function allocateWorkbenchTabId(
 export function normalizeWorkbenchTabs(raw: unknown): readonly WorkbenchTabItem[] {
   if (!Array.isArray(raw)) return [];
   const out: WorkbenchTabItem[] = [];
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenModules = new Set<WorkbenchTabModule>();
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as { id?: unknown; module?: unknown };
     if (!isWorkbenchTabModule(typeof obj.module === 'string' ? obj.module : undefined)) continue;
     const mod = obj.module as WorkbenchTabModule;
-    const id = typeof obj.id === 'string' && obj.id.trim() && !seen.has(obj.id) ? obj.id : allocateWorkbenchTabId(out, mod);
-    seen.add(id);
+    if (seenModules.has(mod)) continue;
+    const id =
+      typeof obj.id === 'string' && obj.id.trim() && !seenIds.has(obj.id)
+        ? obj.id
+        : allocateWorkbenchTabId(out, mod);
+    seenIds.add(id);
+    seenModules.add(mod);
     out.push({ id, module: mod });
   }
   return out;
@@ -135,7 +141,7 @@ export function setExtensionsLocal(extensions: ExtensionsState): void {
   set({ extensions });
 }
 
-/** 在顶部标签栏新开一个工作台模块页签实例（支持同模块多开）并立即激活。 */
+/** 在顶部标签栏打开工作台模块页签：若同模块页签已存在则直接跳转选中，不再重复打开。 */
 export function openWorkbenchTab(
   module: WorkbenchTabModule,
   options?: {
@@ -144,6 +150,35 @@ export function openWorkbenchTab(
   },
 ): WorkbenchTabItem {
   const state = getState();
+  const existing =
+    (state.activeWorkbenchTabId !== undefined
+      ? state.workbenchTabs.find((item) => item.id === state.activeWorkbenchTabId && item.module === module)
+      : undefined) ?? state.workbenchTabs.find((item) => item.module === module);
+
+  if (existing) {
+    const updated: WorkbenchTabItem =
+      options?.inspectScheduleRuleId !== undefined
+        ? { ...existing, inspectScheduleRuleId: options.inspectScheduleRuleId }
+        : existing;
+    const nextTabs =
+      options?.inspectScheduleRuleId !== undefined
+        ? state.workbenchTabs.map((item) => (item.id === existing.id ? updated : item))
+        : state.workbenchTabs;
+    set({
+      activeModule: module,
+      workbenchTabs: nextTabs,
+      activeWorkbenchTabId: existing.id,
+      moduleExplicit: true,
+      pendingCreateSchedule: Boolean(options?.pendingCreateSchedule),
+      settingsOpen: false,
+      markdownPreview: undefined,
+      diffContent: undefined,
+      inspectScheduleRuleId: options?.inspectScheduleRuleId,
+    });
+    persistWorkbenchTabState(module, nextTabs, existing.id, state.tabOrder);
+    return updated;
+  }
+
   const created: WorkbenchTabItem = {
     id: allocateWorkbenchTabId(state.workbenchTabs, module),
     module,
@@ -371,37 +406,6 @@ export function setActiveModule(activeModule: WorkbenchModule, inspectScheduleRu
     activateSessionTab();
     return;
   }
-  const state = getState();
-  const currentActive =
-    state.activeWorkbenchTabId !== undefined
-      ? state.workbenchTabs.find((item) => item.id === state.activeWorkbenchTabId && item.module === activeModule)
-      : undefined;
-  const existing =
-    currentActive ??
-    [...state.workbenchTabs].reverse().find((item) => item.module === activeModule);
-
-  if (existing) {
-    const nextTabs =
-      inspectScheduleRuleId !== undefined
-        ? state.workbenchTabs.map((item) =>
-            item.id === existing.id ? { ...item, inspectScheduleRuleId } : item,
-          )
-        : state.workbenchTabs;
-    set({
-      activeModule,
-      workbenchTabs: nextTabs,
-      activeWorkbenchTabId: existing.id,
-      moduleExplicit: true,
-      pendingCreateSchedule: false,
-      settingsOpen: false,
-      markdownPreview: undefined,
-      diffContent: undefined,
-      inspectScheduleRuleId,
-    });
-    persistWorkbenchTabState(activeModule, nextTabs, existing.id, state.tabOrder);
-    return;
-  }
-
   openWorkbenchTab(activeModule, inspectScheduleRuleId ? { inspectScheduleRuleId } : undefined);
 }
 

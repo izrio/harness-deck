@@ -93,31 +93,34 @@ export function BackendCard({
   const npmReady = Boolean(nodeEnv?.checked && nodeEnv.hasNode && nodeEnv.hasNpm);
   const isBusy = Boolean(backend.busy);
   const versionsError = backend.versionsError;
+  const hasNpmVersionMgmt = Boolean(backend.npmPackage);
+  const hasNativeVersionMgmt = Boolean(!backend.npmPackage && backend.nativeInstaller === 'install-and-update');
   const canSwitchVersion = npmReady && !isBusy && pickedVersion.length > 0 && pickedVersion !== backend.version;
 
   const showSetDefault = !isDefault;
   const showCopyInstall = Boolean(
     backend.installCommand &&
-      ((backend.npmPackage && backend.available && backend.npmOwned === false) || (!backend.npmPackage && backend.nativeInstaller)),
+      ((backend.npmPackage && backend.available && backend.npmOwned === false && !backend.managedVersion) ||
+        (!backend.npmPackage && backend.nativeInstaller)),
   );
-  const showSwitchVersion = Boolean(backend.npmPackage && backend.available && backend.npmOwned !== false);
+  const showSwitchVersion = Boolean(backend.available && (hasNpmVersionMgmt || hasNativeVersionMgmt));
+  const showRestoreSystem = Boolean(backend.managedVersion);
   const showInstall = Boolean(backend.npmPackage && !backend.available);
   const showNativeInstall = Boolean(!backend.npmPackage && backend.nativeInstaller && !backend.available);
-  const showNativeUpdate = Boolean(!backend.npmPackage && backend.nativeInstaller === 'install-and-update' && backend.available);
   const showApiKey = Boolean(active && capabilities.apiKeySetup);
   const showWebUi = Boolean(active && capabilities.webUi && backend.webUrl);
   const showEdit = backend.kind === 'acp';
   const showReset = !backend.custom && Boolean(backend.overridden);
-  const showUninstall = Boolean(backend.npmPackage && backend.available && backend.npmOwned !== false);
+  const showUninstall = Boolean(backend.npmPackage && backend.available && backend.npmOwned !== false && !backend.managedVersion);
   const showDelete = Boolean(backend.custom);
 
   const hasPrimaryActions =
     showSetDefault ||
     showCopyInstall ||
     showSwitchVersion ||
+    showRestoreSystem ||
     showInstall ||
     showNativeInstall ||
-    showNativeUpdate ||
     showApiKey ||
     showWebUi ||
     showEdit ||
@@ -201,14 +204,32 @@ export function BackendCard({
                   <DropdownMenuItem
                     className="gap-2 text-body-sm"
                     data-testid={`switch-version-menu-${backend.id}`}
-                    disabled={!npmReady || isBusy}
+                    disabled={isBusy || (hasNpmVersionMgmt && !npmReady)}
                     onSelect={() => {
-                      setPickedVersion(backend.version ?? '');
+                      setPickedVersion(hasNativeVersionMgmt ? (backend.versions?.[0] ?? backend.version ?? '') : (backend.version ?? ''));
+                      if (
+                        backend.versions === undefined &&
+                        !backend.versionsLoading &&
+                        (hasNativeVersionMgmt || npmReady)
+                      ) {
+                        postToHost({ type: 'fetchBackendVersions', payload: { id: backend.id } });
+                      }
                       setVersionDialogOpen(true);
                     }}
                   >
                     <HistoryIcon className="size-3.5 text-ink-2" />
                     <span>{t('settings.backend.switchVersion')}</span>
+                  </DropdownMenuItem>
+                ) : null}
+                {showRestoreSystem ? (
+                  <DropdownMenuItem
+                    className="gap-2 text-body-sm"
+                    data-testid={`restore-system-menu-${backend.id}`}
+                    disabled={isBusy}
+                    onSelect={() => postToHost({ type: 'resetBackendManagedVersion', payload: { id: backend.id } })}
+                  >
+                    <ReplyIcon className="size-3.5 text-ink-2" />
+                    <span>{t('settings.backend.restoreSystem')}</span>
                   </DropdownMenuItem>
                 ) : null}
                 {showInstall ? (
@@ -234,17 +255,6 @@ export function BackendCard({
                   >
                     <DownloadIcon className="size-3.5 text-ink-2" />
                     <span>{t('settings.backend.install')}</span>
-                  </DropdownMenuItem>
-                ) : null}
-                {showNativeUpdate ? (
-                  <DropdownMenuItem
-                    className="gap-2 text-body-sm"
-                    data-testid={`update-backend-menu-${backend.id}`}
-                    disabled={isBusy}
-                    onSelect={() => postToHost({ type: 'installBackend', payload: { id: backend.id } })}
-                  >
-                    <DownloadIcon className="size-3.5 text-ink-2" />
-                    <span>{t('settings.backend.updateLatest')}</span>
                   </DropdownMenuItem>
                 ) : null}
                 {showCopyInstall ? (
@@ -385,6 +395,15 @@ export function BackendCard({
                 {protocolLabel}
               </span>
             ) : null}
+
+            {backend.managedVersion ? (
+              <span
+                data-testid={`backend-managed-badge-${backend.id}`}
+                className="inline-flex shrink-0 items-center rounded-md bg-accent/12 px-1.5 py-0.5 text-[11px] leading-tight font-medium text-accent-ink"
+              >
+                {t('settings.backend.managedBadge')}
+              </span>
+            ) : null}
           </div>
 
           {isMissing ? (
@@ -426,9 +445,9 @@ export function BackendCard({
         </div>
       </Card>
 
-      {backend.npmPackage && backend.npmOwned !== false ? (
+      {hasNpmVersionMgmt || hasNativeVersionMgmt ? (
         <Dialog open={versionDialogOpen} onOpenChange={setVersionDialogOpen}>
-          <DialogContent className="sm:max-w-[400px]" data-testid={`version-dialog-${backend.id}`}>
+          <DialogContent className="sm:max-w-[420px]" data-testid={`version-dialog-${backend.id}`}>
             <DialogHeader>
               <DialogTitle>
                 {backend.available
@@ -444,11 +463,14 @@ export function BackendCard({
 
             <div className="flex flex-col gap-2.5">
               {(() => {
-                const showLatestOption = !backend.available || (!backend.version && versionOptions.length === 0);
+                const showLatestOption =
+                  !backend.available ||
+                  hasNativeVersionMgmt ||
+                  (!backend.version && versionOptions.length === 0);
                 const selectValue = pickedVersion || (showLatestOption ? LATEST_VERSION_VALUE : undefined);
                 return (
                   <Select
-                    disabled={!npmReady || isBusy}
+                    disabled={(hasNpmVersionMgmt && !npmReady) || isBusy}
                     value={selectValue}
                     onValueChange={(value) => setPickedVersion(value === LATEST_VERSION_VALUE ? '' : value)}
                   >
@@ -497,28 +519,72 @@ export function BackendCard({
                     {versionsError}
                   </span>
                 </div>
-              ) : !npmReady && nodeEnv?.checked ? (
+              ) : hasNpmVersionMgmt && !npmReady && nodeEnv?.checked ? (
                 <div className="text-caption text-ink-3">{t('settings.backend.needNpm')}</div>
+              ) : null}
+
+              {backend.managedVersion ? (
+                <div className="rounded-xl bg-canvas/70 px-3 py-2 text-caption leading-relaxed text-ink-2 dark:bg-page/50">
+                  {t('settings.backend.managedHint')}
+                </div>
+              ) : hasNpmVersionMgmt && backend.available && backend.npmOwned === false ? (
+                <div className="rounded-xl bg-canvas/70 px-3 py-2 text-caption leading-relaxed text-ink-2 dark:bg-page/50">
+                  {t('settings.backend.externalSwitchHint')}
+                </div>
+              ) : hasNativeVersionMgmt && backend.available ? (
+                <div className="rounded-xl bg-canvas/70 px-3 py-2 text-caption leading-relaxed text-ink-2 dark:bg-page/50">
+                  {t('settings.backend.nativeVersionHint')}
+                </div>
               ) : null}
             </div>
 
             <DialogFooter>
+              {backend.managedVersion ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid={`restore-system-version-${backend.id}`}
+                  disabled={isBusy}
+                  onClick={() => {
+                    postToHost({ type: 'resetBackendManagedVersion', payload: { id: backend.id } });
+                    setVersionDialogOpen(false);
+                  }}
+                >
+                  {t('settings.backend.restoreSystem')}
+                </Button>
+              ) : null}
               <Button type="button" variant="outline" size="sm" onClick={() => setVersionDialogOpen(false)}>
                 {t('common.cancel')}
               </Button>
               {backend.available ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  data-testid={`switch-version-${backend.id}`}
-                  disabled={!canSwitchVersion}
-                  onClick={() => {
-                    postToHost({ type: 'installBackend', payload: { id: backend.id, version: pickedVersion } });
-                    setVersionDialogOpen(false);
-                  }}
-                >
-                  {t('settings.backend.switchVersion')}
-                </Button>
+                hasNativeVersionMgmt ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid={`switch-version-${backend.id}`}
+                    disabled={isBusy}
+                    onClick={() => {
+                      postToHost({ type: 'installBackend', payload: { id: backend.id } });
+                      setVersionDialogOpen(false);
+                    }}
+                  >
+                    {t('settings.backend.updateLatest')}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid={`switch-version-${backend.id}`}
+                    disabled={!canSwitchVersion}
+                    onClick={() => {
+                      postToHost({ type: 'installBackend', payload: { id: backend.id, version: pickedVersion } });
+                      setVersionDialogOpen(false);
+                    }}
+                  >
+                    {t('settings.backend.switchVersion')}
+                  </Button>
+                )
               ) : (
                 <Button
                   type="button"

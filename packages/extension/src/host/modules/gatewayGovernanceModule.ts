@@ -16,6 +16,7 @@ import type {
   ConfigSyncConfig,
   HostToWebview,
   McpServerConfig,
+  PrivacyAuditEntry,
   PrivacyMaskingConfig,
   ProviderConfig,
   RecentProject,
@@ -43,6 +44,7 @@ import {
 import {
   PRIVACY_MASKING_CONFIG_KEY,
   PRIVACY_MASKING_SECRET_KEY,
+  PrivacyAuditBuffer,
   PrivacyMaskingEngine,
   generatePrivacyHmacKey,
   parsePrivacyMaskingConfig,
@@ -118,6 +120,9 @@ export interface GatewayGovernanceModule {
   readonly isStreamContinuationEnabled: () => boolean;
   readonly getPrivacyMaskingConfig: () => PrivacyMaskingConfig;
   readonly getPrivacyMasker: () => PrivacyMaskingEngine | undefined;
+  readonly getPrivacyAudit: () => readonly PrivacyAuditEntry[];
+  readonly recordPrivacyAudit: (entry: Omit<PrivacyAuditEntry, 'id' | 'timestamp'>) => void;
+  readonly setPrivacyMaskingEnabled: (enabled: boolean) => Promise<void>;
   readonly recordUsage: (entry: UsageLedgerAppendInput) => void;
   readonly getUsageSummary: () => UsageSummaryView | undefined;
   readonly getUsageBudget: () => UsageBudgetConfig;
@@ -144,6 +149,9 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
   let privacyHmacKey: string | undefined;
   let privacyHmacKeyLoading: Promise<string> | undefined;
   let privacyMasker: PrivacyMaskingEngine | undefined;
+  const privacyAudit = new PrivacyAuditBuffer(50, () => {
+    if (!disposed) deps.pushProviders();
+  });
 
   const usageLedger = new UsageLedgerStore(storageRoot);
   let usageBudget: UsageBudgetConfig = parseUsageBudgetConfig(
@@ -217,6 +225,23 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
       config: privacyMasking,
       hmacKey: key,
     });
+  };
+
+  const setPrivacyMaskingEnabled = async (enabled: boolean): Promise<void> => {
+    const nextEnabled = enabled === true;
+    if (privacyMasking.enabled === nextEnabled) return;
+    privacyMasking = parsePrivacyMaskingConfig({
+      ...privacyMasking,
+      enabled: nextEnabled,
+    });
+    await rebuildPrivacyMasker();
+    await platform.globalState.update(PRIVACY_MASKING_CONFIG_KEY, privacyMasking);
+    if (!disposed) deps.pushProviders();
+  };
+
+  const recordPrivacyAudit = (entry: Omit<PrivacyAuditEntry, 'id' | 'timestamp'>): void => {
+    if (disposed) return;
+    privacyAudit.record(entry);
   };
 
   const maybeEmitBudgetAlert = (summary: UsageSummaryView): void => {
@@ -466,6 +491,26 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
         deps.pushProviders();
         post({ type: 'toast', payload: { level: 'info', text: t('gateway.privacySaved') } });
       });
+      return true;
+    }
+
+    if (message.type === 'previewPrivacyMasking') {
+      trackTask(async () => {
+        const { requestId, text, config } = message.payload;
+        const effectiveConfig = parsePrivacyMaskingConfig(config ?? privacyMasking);
+        const hmacKey = await ensurePrivacyHmacKey();
+        const engine = new PrivacyMaskingEngine({
+          config: effectiveConfig,
+          hmacKey,
+        });
+        const result = engine.previewText(text);
+        post({ type: 'privacyMaskingPreviewed', payload: { requestId, result } });
+      });
+      return true;
+    }
+
+    if (message.type === 'clearPrivacyAudit') {
+      privacyAudit.clear();
       return true;
     }
 
@@ -789,6 +834,9 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     isStreamContinuationEnabled: () => streamContinuationEnabled,
     getPrivacyMaskingConfig: () => privacyMasking,
     getPrivacyMasker: () => privacyMasker,
+    getPrivacyAudit: () => privacyAudit.list(),
+    recordPrivacyAudit,
+    setPrivacyMaskingEnabled,
     recordUsage,
     getUsageSummary: () => cachedUsageSummary,
     getUsageBudget: () => usageBudget,

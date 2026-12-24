@@ -82,12 +82,12 @@
   --effort-max: oklch(0.55 0.22 312);
   --effort-max-tint: oklch(0.55 0.22 312 / 0.12);
 
-  /* 思考轨迹时间轴语义节点色（低饱和矿物色系，Light） */
-  --timeline-reasoning: oklch(0.56 0.105 276);
-  --timeline-command: oklch(0.54 0.095 216);
-  --timeline-edit: oklch(0.54 0.105 158);
-  --timeline-explore: oklch(0.62 0.014 256);
-  --timeline-tool: oklch(0.60 0.105 72);
+  /* 思考轨迹时间轴：极简点状态语义色（Light） */
+  --timeline-rail: color-mix(in oklch, var(--line-strong) 72%, transparent);
+  --timeline-dot-muted: var(--ink-4);
+  --timeline-dot-ring: var(--ink-3);
+  --timeline-dot-ok: oklch(0.6 0.145 154);
+  --timeline-row-active: color-mix(in oklch, var(--field) 72%, transparent);
 
   /* CodeMirror 语法高亮 token（Light） */
   --syntax-keyword: #a626a4;
@@ -225,12 +225,12 @@
   --effort-max: oklch(0.74 0.2 312);
   --effort-max-tint: oklch(0.74 0.2 312 / 0.18);
 
-  /* 思考轨迹时间轴语义节点色（低饱和矿物色系，Dark） */
-  --timeline-reasoning: oklch(0.68 0.09 276);
-  --timeline-command: oklch(0.69 0.085 214);
-  --timeline-edit: oklch(0.69 0.09 158);
-  --timeline-explore: oklch(0.54 0.012 260);
-  --timeline-tool: oklch(0.72 0.09 72);
+  /* 思考轨迹时间轴：极简点状态语义色（Dark） */
+  --timeline-rail: color-mix(in oklch, var(--line-strong) 68%, transparent);
+  --timeline-dot-muted: var(--ink-4);
+  --timeline-dot-ring: var(--ink-3);
+  --timeline-dot-ok: oklch(0.69 0.145 154);
+  --timeline-row-active: color-mix(in oklch, var(--surface) 62%, transparent);
 
   /* CodeMirror 语法高亮 token（Dark） */
   --syntax-keyword: #c792ea;
@@ -1352,23 +1352,56 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   }
 }
 
-.timeline-dot__halo {
-  background: color-mix(in oklch, var(--accent) 42%, transparent);
-  animation: timeline-node-pulse 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+/* 思考轨迹时间轴：极简点状态（无图标徽章、1px 分段竖轨、语义圆点与柔光运行态） */
+.timeline-row--active {
+  background: var(--timeline-row-active);
 }
 
-@keyframes timeline-node-pulse {
-  0% {
-    opacity: 0.85;
-    transform: scale(0.85);
+.timeline-dot--neutral {
+  background: var(--timeline-dot-muted);
+}
+
+.timeline-dot--success {
+  background: var(--timeline-dot-ok);
+}
+
+.timeline-dot--hollow {
+  background: transparent;
+  border: 1.5px solid var(--timeline-dot-ring);
+}
+
+.timeline-dot--running {
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in oklch, var(--accent) 46%, transparent);
+}
+
+.timeline-dot--error {
+  background: var(--red);
+  box-shadow: 0 0 0 2.5px color-mix(in oklch, var(--red) 18%, transparent);
+}
+
+.timeline-dot__halo {
+  background: color-mix(in oklch, var(--accent) 22%, transparent);
+  box-shadow: 0 0 8px color-mix(in oklch, var(--accent) 26%, transparent);
+  animation: timeline-dot-pulse 2.2s steps(6) infinite;
+}
+
+@keyframes timeline-dot-pulse {
+  0%,
+  38% {
+    opacity: 0.95;
+    transform: scale(1);
+    animation-timing-function: steps(6);
   }
-  70% {
-    opacity: 0.15;
-    transform: scale(2.1);
+  50%,
+  88% {
+    opacity: 0.45;
+    transform: scale(0.84);
+    animation-timing-function: steps(6);
   }
   100% {
-    opacity: 0;
-    transform: scale(2.25);
+    opacity: 0.95;
+    transform: scale(1);
   }
 }
 

@@ -276,11 +276,11 @@ export function SettingsPage() {
           >
             <div
               className={
-                activeTab === 'agents' ||
-                activeTab === 'accounts' ||
-                activeTab === 'providers'
-                  ? 'mx-auto flex w-full max-w-[820px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
-                  : 'mx-auto flex w-full max-w-[680px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
+                activeTab === 'accounts' || activeTab === 'providers'
+                  ? 'mx-auto flex w-full max-w-[920px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
+                  : activeTab === 'agents'
+                    ? 'mx-auto flex w-full max-w-[820px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
+                    : 'mx-auto flex w-full max-w-[680px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
               }
             >
               {renderActiveTab(activeTab)}

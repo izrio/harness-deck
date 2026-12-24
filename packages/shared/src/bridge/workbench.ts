@@ -149,6 +149,8 @@ export const workbenchMessages = [
     payload: z.object({
       backendId: z.string().min(1).max(100).optional(),
       agentId: z.string().min(1).max(100).optional(),
+      model: z.string().min(1).max(200).optional(),
+      reasoningEffort: z.string().min(1).max(100).optional(),
       prompt: z.string().min(1).max(100_000),
       title: z.string().max(200).optional(),
       permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),

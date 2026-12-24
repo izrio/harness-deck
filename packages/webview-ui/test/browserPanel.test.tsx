@@ -1084,6 +1084,8 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     // 选中后进入单元素锁定态：持续展示动效选中边框，提示条切换为「退出选中」
     const lockedBanner = screen.getByTestId('browser-annotate-banner');
     expect(lockedBanner.getAttribute('data-locked')).toBe('true');
+    expect(lockedBanner.textContent).toContain('已选中 1 个元素');
+    expect(lockedBanner.textContent).not.toContain('#coverage-card');
     const selectedOverlay = await screen.findByTestId('browser-selected-overlay');
     expect(selectedOverlay.className).toContain('halo-browser-selection-ring');
     expect(selectedOverlay.textContent).toContain('#coverage-card');
@@ -1519,5 +1521,71 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     fireEvent.click(screen.getByTestId('right-panel-close-tab-browser-2'));
     expect(posted).toContainEqual({ type: 'browserCloseTab', payload: { tabId: 'browser-2' } });
     expect(screen.getByAltText('Page A')).toBeTruthy();
+  });
+
+  it('多个会话并发调用独立浏览器 MCP 时，右侧栏自动分别创建对应浏览器标签页且状态互不覆盖', async () => {
+    host({ type: 'snapshot', payload: baseSnapshot() });
+    render(createElement(App));
+
+    fireEvent.click(screen.getByTestId('toggle-right-panel'));
+
+    // 会话 1 的独立浏览器触发导航
+    host({
+      type: 'browserState',
+      tabId: 'session-claude-1',
+      payload: {
+        tabId: 'session-claude-1',
+        ownerSession: 'session-claude-1',
+        status: 'running',
+        url: 'http://localhost:3000/login',
+        title: 'Login Verify',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1024,
+        viewportHeight: 720,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        lastAiAction: { tool: 'browser_navigate', summary: 'http://localhost:3000/login', at: 1001 },
+        consoleLogs: [],
+      },
+    });
+
+    // 会话 2 的独立浏览器同时触发导航
+    host({
+      type: 'browserState',
+      tabId: 'session-claude-2',
+      payload: {
+        tabId: 'session-claude-2',
+        ownerSession: 'session-claude-2',
+        status: 'running',
+        url: 'http://localhost:3000/checkout',
+        title: 'Checkout Verify',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1024,
+        viewportHeight: 720,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        lastAiAction: { tool: 'browser_navigate', summary: 'http://localhost:3000/checkout', at: 1002 },
+        consoleLogs: [],
+      },
+    });
+
+    const tab1 = await screen.findByTestId('right-panel-tab-session-claude-1');
+    const tab2 = await screen.findByTestId('right-panel-tab-session-claude-2');
+    expect(tab1.getAttribute('title')).toBe('Login Verify');
+    expect(tab2.getAttribute('title')).toBe('Checkout Verify');
+
+    // 切换到会话 2 的浏览器标签页，展示会话 2 自己的 URL
+    posted.length = 0;
+    fireEvent.click(tab2);
+    expect(posted).toContainEqual({ type: 'browserSelectTab', payload: { tabId: 'session-claude-2' } });
+    expect((await screen.findByTestId('browser-url-input') as HTMLInputElement).value).toBe('http://localhost:3000/checkout');
+
+    // 切回会话 1 的浏览器标签页，仍保持会话 1 的 URL
+    fireEvent.click(tab1);
+    expect((await screen.findByTestId('browser-url-input') as HTMLInputElement).value).toBe('http://localhost:3000/login');
   });
 });

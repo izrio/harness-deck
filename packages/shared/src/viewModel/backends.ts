@@ -108,10 +108,12 @@ export interface BackendView {
   readonly available?: boolean;
   /** 当前已安装的版本（通过 npm list 或命令行探测）。 */
   readonly version?: string;
-  /** 支持通过 npm 安装/卸载/切换版本的包名（内置底层）。 */
+  /** 支持通过 npm 安装/卸载/切换版本的包名（内置底层或带有 npm 安装提示的外部 ACP 底层）。 */
   readonly npmPackage?: string;
-  /** 本机已找到的底层是否归当前 npm 管理；false 表示由 Homebrew/mise 等外部方式安装，界面只提供手动命令。 */
+  /** 本机已找到的底层是否归当前 npm 全局管理；false 表示由 Homebrew/原生安装包/mise 等外部方式安装，切换版本时将使用 Halo 独立托管目录。 */
   readonly npmOwned?: boolean;
+  /** 当前是否正在使用由 Halo 独立托管的版本覆盖（用于外部安装底层的版本切换，支持一键恢复系统版本）。 */
+  readonly managedVersion?: boolean;
   /** 可用的版本列表（从新到旧）；undefined 表示尚未拉取。 */
   readonly versions?: readonly string[];
   /** 正在拉取版本列表。 */
@@ -120,8 +122,8 @@ export interface BackendView {
   readonly versionsError?: string;
   /** 支持通过官方独立安装脚本/内置命令安装或更新（如 Antigravity 的 install.sh / agy update，非 npm 包）。 */
   readonly nativeInstaller?: 'install-only' | 'install-and-update';
-  /** 正在进行安装、卸载、更新或切换版本。 */
-  readonly busy?: 'installing' | 'uninstalling' | 'switching' | 'updating';
+  /** 正在进行安装、卸载、更新、切换或恢复版本。 */
+  readonly busy?: 'installing' | 'uninstalling' | 'switching' | 'updating' | 'restoring';
   /** 找不到时的安装命令（内置底层），可以复制。 */
   readonly installCommand?: string;
   /** 找不到时的安装提示（设置里写的 installHint）。 */

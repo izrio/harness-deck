@@ -147,18 +147,23 @@ export function handleTerminalBrowserMessage(message: TerminalBrowserHostMessage
       const shouldClearActive = isActiveBrowserTab && state.activeBrowserSelection !== undefined && pageInvalidated;
       const aiTriggeredBrowser =
         Boolean(nextBrowser.lastAiAction) && nextBrowser.lastAiAction?.at !== prevBrowser?.lastAiAction?.at;
-      const shouldAddBrowserTab = aiTriggeredBrowser && !state.rightPanelTabItems.some((item) => item.kind === 'browser');
+      const hasTargetTab = state.rightPanelTabItems.some((item) => item.id === targetTabId);
+      const shouldAddBrowserTab =
+        aiTriggeredBrowser &&
+        (message.tabId ? !hasTargetTab : !state.rightPanelTabItems.some((item) => item.kind === 'browser'));
       const createdBrowserItem: RightPanelTabItem | undefined = shouldAddBrowserTab
-        ? { id: allocateRightPanelTabId(state.rightPanelTabItems, 'browser'), kind: 'browser' }
+        ? {
+            id: message.tabId && !hasTargetTab ? targetTabId : allocateRightPanelTabId(state.rightPanelTabItems, 'browser'),
+            kind: 'browser',
+          }
         : undefined;
       const nextRightPanelTabItems = createdBrowserItem ? [...state.rightPanelTabItems, createdBrowserItem] : undefined;
       const nextRightPanelTabs = nextRightPanelTabItems ? nextRightPanelTabItems.map((item) => item.kind) : undefined;
-      const nextRightPanelTab =
-        createdBrowserItem && state.rightPanelTabItems.length === 0 ? ('browser' as const) : undefined;
-      const nextRightPanelActiveTabId =
-        createdBrowserItem && state.rightPanelTabItems.length === 0 ? createdBrowserItem.id : undefined;
+      const becomeActiveCreated = Boolean(createdBrowserItem && state.rightPanelTabItems.length === 0);
+      const nextRightPanelTab = becomeActiveCreated ? ('browser' as const) : undefined;
+      const nextRightPanelActiveTabId = becomeActiveCreated ? createdBrowserItem?.id : undefined;
       set({
-        ...(isActiveBrowserTab ? { browser: nextBrowser } : {}),
+        ...(isActiveBrowserTab || becomeActiveCreated ? { browser: nextBrowser } : {}),
         browsersByTab: { ...state.browsersByTab, [targetTabId]: nextBrowser },
         ...(nextRightPanelTabs ? { rightPanelTabs: nextRightPanelTabs } : {}),
         ...(nextRightPanelTabItems ? { rightPanelTabItems: nextRightPanelTabItems } : {}),

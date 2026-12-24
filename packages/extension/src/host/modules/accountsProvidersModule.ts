@@ -6,9 +6,13 @@ import type {
   AccountView,
   BackendChannelBinding,
   ConfigSyncConfig,
+  PrivacyAuditEntry,
   PrivacyMaskingConfig,
+  ProviderApiKeySlotView,
   ProviderConfig,
   ProvidersState,
+  RoutingGroupConfig,
+  SceneProfilesState,
   SessionRelocationRecord,
   UsageSummaryView,
   HostToWebview,
@@ -31,19 +35,31 @@ import {
   systemAccountId,
   upsertAccountSetting,
 } from '../../accounts/AccountStore.ts';
+import {
+  SCENE_PROFILES_STORAGE_KEY,
+  parseSceneProfilesState,
+} from '../../accounts/SceneProfileStore.ts';
 import { ScopedProviderModelRegistry, SessionChannelStore, SESSION_CHANNELS_STORAGE_KEY } from '../../accounts/SessionIsolationStore.ts';
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
 import { t } from '../../i18n.ts';
 import { ProviderProxy } from '../../providers/ProviderProxy.ts';
 import type { PrivacyMaskingEngine } from '../../providers/privacyMasking.ts';
 import type { UsageLedgerAppendInput } from '../../providers/usageLedger.ts';
-import { buildProvidersState, parseProvidersSetting, providerSecretKey } from '../../providers/ProviderStore.ts';
+import {
+  ROUTING_GROUPS_STORAGE_KEY,
+  buildProvidersState,
+  parseProvidersSetting,
+  parseRoutingGroupsSetting,
+  providerPoolSecretKey,
+  providerSecretKey,
+} from '../../providers/ProviderStore.ts';
 import { clearQuotaCacheFor, quotaProviderFor, type QuotaServiceOptions } from '../../quota/provider.ts';
 import { extraSearchDirsForCommand, locateExecutable } from '../../runtime/locate.ts';
 import type { UnifiedTabsModel } from '../../vm/UnifiedTabs.ts';
 import type { HostPlatform } from '../HostPlatform.ts';
 
 const SYSTEM_ACCOUNT_LABELS_KEY = 'harnessDeck.systemAccountLabels';
+const HIDDEN_SYSTEM_ACCOUNTS_KEY = 'harnessDeck.hiddenSystemAccounts';
 
 export interface AccountsManagedEntry {
   readonly backend: RunningBackend;
@@ -56,6 +72,9 @@ export interface ProviderGovernanceHooks {
   readonly isStreamContinuationEnabled: () => boolean;
   readonly getPrivacyMaskingConfig: () => PrivacyMaskingConfig;
   readonly getPrivacyMasker: () => PrivacyMaskingEngine | undefined;
+  readonly getPrivacyAudit?: () => readonly PrivacyAuditEntry[];
+  readonly recordPrivacyAudit?: (entry: Omit<PrivacyAuditEntry, 'id' | 'timestamp'>) => void;
+  readonly setPrivacyMaskingEnabled?: (enabled: boolean) => Promise<void>;
   readonly recordUsage: (entry: UsageLedgerAppendInput) => void;
   readonly getUsageSummary: () => UsageSummaryView | undefined;
   readonly getConfigSyncConfig: () => ConfigSyncConfig;
@@ -77,6 +96,7 @@ export interface AccountsProvidersModuleDeps {
   readonly isBackendRunningTurn: (entry: AccountsManagedEntry) => boolean;
   readonly unifiedTabs: UnifiedTabsModel;
   readonly getCachedExecutableCommand: (profileId: string) => string | undefined;
+  readonly getManagedExecutable?: (backendId: string) => string | undefined;
   readonly isQuotaFetchEnabled: () => boolean;
   readonly writeSetting: (sub: string | undefined, key: string, value: unknown) => Promise<void>;
   readonly pushBackends: () => void;
@@ -90,6 +110,8 @@ export interface AccountsProvidersModuleDeps {
 export interface AccountsProvidersModule {
   readonly providerHasKey: Set<string>;
   readonly apiKeyCache: Map<string, string>;
+  readonly providerPoolHasKey: Map<string, Set<string>>;
+  readonly providerPoolKeyCache: Map<string, Map<string, string>>;
   readonly scopedProviderModels: ScopedProviderModelRegistry;
   readonly sessionChannels: SessionChannelStore;
   readonly accountInspections: Map<string, AccountInspectionResult & { readonly checkedAt: number }>;
@@ -98,6 +120,10 @@ export interface AccountsProvidersModule {
   readonly accountAuthFlow: AccountAuthFlowManager;
   readonly providerProxy: ProviderProxy;
   readonly readProviders: () => readonly ProviderConfig[];
+  readonly readRoutingGroups: () => readonly RoutingGroupConfig[];
+  readonly saveRoutingGroups: (groups: readonly RoutingGroupConfig[]) => Promise<void>;
+  readonly readSceneProfiles: () => SceneProfilesState;
+  readonly saveSceneProfiles: (state: SceneProfilesState) => Promise<void>;
   readonly readAccounts: () => readonly AccountConfig[];
   readonly readBackendChannels: () => Readonly<Record<string, BackendChannelBinding>>;
   readonly readProtocolGatewayEnabled: () => boolean;
@@ -105,6 +131,8 @@ export interface AccountsProvidersModule {
   readonly persistAccountAutomation: (next: AccountAutomationConfig) => Promise<void>;
   readonly readSystemAccountLabels: () => Record<string, string>;
   readonly saveSystemAccountLabel: (sysId: string, rawLabel: string) => Promise<void>;
+  readonly readHiddenSystemAccounts: () => ReadonlySet<string>;
+  readonly setSystemAccountHidden: (sysId: string, hidden: boolean) => Promise<void>;
   readonly nextAutoAccountLabel: (backendId: string, existing: readonly AccountConfig[]) => string;
   readonly getLastActiveAntigravityAccountId: () => string | undefined;
   readonly setLastActiveAntigravityAccountId: (id: string | undefined) => void;
@@ -127,6 +155,7 @@ export interface AccountsProvidersModule {
     backendId: string,
     ref?: { readonly sessionId?: string; readonly tabKey?: string },
   ) => string;
+  readonly hasAnyProviderUsingBackend: () => boolean;
   readonly accountsState: () => AccountsState;
   readonly pushAccounts: () => void;
   readonly providersState: () => ProvidersState;
@@ -156,6 +185,8 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
 
   const providerHasKey = new Set<string>();
   const apiKeyCache = new Map<string, string>();
+  const providerPoolHasKey = new Map<string, Set<string>>();
+  const providerPoolKeyCache = new Map<string, Map<string, string>>();
   const scopedProviderModels = new ScopedProviderModelRegistry();
   const sessionChannels = new SessionChannelStore({
     load: () => platform.globalState.get<unknown>(SESSION_CHANNELS_STORAGE_KEY),
@@ -163,6 +194,16 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
   });
 
   const readProviders = () => parseProvidersSetting(platform.settings.get<unknown>('providers', []));
+  const readRoutingGroups = (): RoutingGroupConfig[] =>
+    parseRoutingGroupsSetting(platform.globalState.get<unknown>(ROUTING_GROUPS_STORAGE_KEY));
+  const saveRoutingGroups = async (groups: readonly RoutingGroupConfig[]): Promise<void> => {
+    await platform.globalState.update(ROUTING_GROUPS_STORAGE_KEY, groups.length > 0 ? [...groups] : undefined);
+  };
+  const readSceneProfiles = (): SceneProfilesState =>
+    parseSceneProfilesState(platform.globalState.get<unknown>(SCENE_PROFILES_STORAGE_KEY));
+  const saveSceneProfiles = async (state: SceneProfilesState): Promise<void> => {
+    await platform.globalState.update(SCENE_PROFILES_STORAGE_KEY, state);
+  };
   const readAccounts = () => parseAccountsSetting(platform.settings.get<unknown>('accounts', []));
   const readBackendChannels = () =>
     parseBackendChannelsSetting(platform.settings.get<unknown>('backendChannels', {}));
@@ -201,6 +242,25 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       delete next[sysId];
     }
     await platform.globalState.update(SYSTEM_ACCOUNT_LABELS_KEY, next);
+  };
+
+  const readHiddenSystemAccounts = (): ReadonlySet<string> => {
+    const raw = platform.globalState.get<unknown>(HIDDEN_SYSTEM_ACCOUNTS_KEY);
+    if (!Array.isArray(raw)) return new Set();
+    return new Set(
+      raw.filter((item): item is string => typeof item === 'string' && isSystemAccountId(item)),
+    );
+  };
+
+  const setSystemAccountHidden = async (sysId: string, hidden: boolean): Promise<void> => {
+    if (!isSystemAccountId(sysId)) return;
+    const next = new Set(readHiddenSystemAccounts());
+    if (hidden) next.add(sysId);
+    else next.delete(sysId);
+    await platform.globalState.update(
+      HIDDEN_SYSTEM_ACCOUNTS_KEY,
+      next.size > 0 ? Array.from(next) : undefined,
+    );
   };
 
   const isAutoAccountLabel = (label: string, backendName: string): boolean => {
@@ -307,6 +367,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       account: activeAcc ?? null,
       rev: accountRevision.get(backendId) ?? 0,
       gateway: readProtocolGatewayEnabled(),
+      ...(provider ? { proxyOrigin: providerProxy.origin ?? null } : {}),
     });
   };
 
@@ -316,12 +377,38 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
   ): string =>
     channelSignatureFor(backendId, ref ? resolveSessionEffectiveChannel(backendId, ref) : effectiveChannelFor(backendId));
 
+  /** 判断当前是否仍有任意运行中请求、存活底层进程、按会话子进程或已打开标签依赖本机服务商代理。 */
+  const hasAnyProviderUsingBackend = (): boolean => {
+    if (providerProxy.hasActiveRequests()) return true;
+    if (readRoutingGroups().length > 0) return true;
+    for (const entry of deps.getAllLiveManagedBackends()) {
+      const bid = entry.backend.profile.id;
+      if (entry.pinnedChannel?.mode === 'provider') return true;
+      if (effectiveProviderFor(bid)) return true;
+      const liveSessions = entry.backend.controller.liveSessionIds?.() ?? [];
+      for (const sid of liveSessions) {
+        if (resolveSessionEffectiveChannel(bid, { sessionId: sid }).mode === 'provider') {
+          return true;
+        }
+      }
+    }
+    for (const tab of deps.unifiedTabs.items) {
+      const ch = resolveSessionEffectiveChannel(
+        tab.backendId,
+        tab.sessionId ? { sessionId: tab.sessionId } : { tabKey: tab.key },
+      );
+      if (ch.mode === 'provider') return true;
+    }
+    return false;
+  };
+
   let accountAuthFlow!: AccountAuthFlowManager;
 
   const accountsState = (): AccountsState => {
     const profileList = deps.getProfiles();
     const configured = readAccounts();
     const systemLabels = readSystemAccountLabels();
+    const hiddenSystemAccounts = readHiddenSystemAccounts();
     const providers = readProviders();
     const rawChannels = readBackendChannels();
     const loginProg = accountAuthFlow.progress;
@@ -331,37 +418,51 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     const items: AccountView[] = [];
 
     for (const profile of profileList) {
-      channels[profile.id] = resolveBackendChannel(profile.id, rawChannels, providers, configured);
-
+      const backendCustomAccounts = configured.filter((a) => a.backendId === profile.id);
       const sysId = systemAccountId(profile.id);
-      const sysInsp = accountInspections.get(sysId);
-      const sysLoggingIn =
-        loginProg?.accountId === sysId &&
-        (loginProg.phase === 'starting' ||
-          loginProg.phase === 'waiting-browser' ||
-          loginProg.phase === 'waiting-terminal' ||
-          loginProg.phase === 'verifying');
-      const sysDisplayLabel =
-        systemLabels[sysId] ||
-        (sysInsp?.identity && !sysInsp.identity.includes('…') ? sysInsp.identity : undefined) ||
-        t('account.systemDefault');
-      items.push({
-        id: sysId,
-        backendId: profile.id,
-        label: sysDisplayLabel,
-        isSystemDefault: true,
-        status: sysLoggingIn ? 'logging-in' : (sysInsp?.status ?? 'unknown'),
-        ...(sysInsp?.identity ? { identity: sysInsp.identity } : {}),
-        ...(sysInsp?.plan ? { plan: sysInsp.plan } : {}),
-        ...(sysInsp?.expiresAt !== undefined ? { expiresAt: sysInsp.expiresAt } : {}),
-        ...(sysInsp?.hasSecret !== undefined ? { hasSecret: sysInsp.hasSecret } : {}),
-        ...(sysInsp?.hasUsageCookie !== undefined ? { hasUsageCookie: sysInsp.hasUsageCookie } : {}),
-        ...(quotaEnabled && sysInsp?.quota ? { quota: sysInsp.quota } : {}),
-        ...(sysInsp?.checkedAt !== undefined ? { checkedAt: sysInsp.checkedAt } : {}),
-        ...(sysInsp?.error ? { error: sysInsp.error } : {}),
-      });
+      const isSysHidden = hiddenSystemAccounts.has(sysId);
+      let resolvedChannel = resolveBackendChannel(profile.id, rawChannels, providers, configured);
+      if (
+        isSysHidden &&
+        resolvedChannel.mode === 'official' &&
+        (!resolvedChannel.accountId || resolvedChannel.accountId === sysId) &&
+        backendCustomAccounts.length > 0
+      ) {
+        const fallbackAcc = backendCustomAccounts.find((a) => !a.disabled) ?? backendCustomAccounts[0]!;
+        resolvedChannel = { mode: 'official', accountId: fallbackAcc.id };
+      }
+      channels[profile.id] = resolvedChannel;
 
-      for (const acc of configured.filter((a) => a.backendId === profile.id)) {
+      if (!isSysHidden) {
+        const sysInsp = accountInspections.get(sysId);
+        const sysLoggingIn =
+          loginProg?.accountId === sysId &&
+          (loginProg.phase === 'starting' ||
+            loginProg.phase === 'waiting-browser' ||
+            loginProg.phase === 'waiting-terminal' ||
+            loginProg.phase === 'verifying');
+        const sysDisplayLabel =
+          systemLabels[sysId] ||
+          (sysInsp?.identity && !sysInsp.identity.includes('…') ? sysInsp.identity : undefined) ||
+          t('account.systemDefault');
+        items.push({
+          id: sysId,
+          backendId: profile.id,
+          label: sysDisplayLabel,
+          isSystemDefault: true,
+          status: sysLoggingIn ? 'logging-in' : (sysInsp?.status ?? 'unknown'),
+          ...(sysInsp?.identity ? { identity: sysInsp.identity } : {}),
+          ...(sysInsp?.plan ? { plan: sysInsp.plan } : {}),
+          ...(sysInsp?.expiresAt !== undefined ? { expiresAt: sysInsp.expiresAt } : {}),
+          ...(sysInsp?.hasSecret !== undefined ? { hasSecret: sysInsp.hasSecret } : {}),
+          ...(sysInsp?.hasUsageCookie !== undefined ? { hasUsageCookie: sysInsp.hasUsageCookie } : {}),
+          ...(quotaEnabled && sysInsp?.quota ? { quota: sysInsp.quota } : {}),
+          ...(sysInsp?.checkedAt !== undefined ? { checkedAt: sysInsp.checkedAt } : {}),
+          ...(sysInsp?.error ? { error: sysInsp.error } : {}),
+        });
+      }
+
+      for (const acc of backendCustomAccounts) {
         const insp = accountInspections.get(acc.id);
         const loggingIn =
           loginProg?.accountId === acc.id &&
@@ -400,6 +501,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       items,
       channels,
       automation: accountAutomation,
+      profiles: readSceneProfiles(),
       ...(loginProg ? { loginProgress: loginProg } : {}),
       ...(accountsChecking ? { checking: true } : {}),
       ...(refreshingAccountIds.size > 0 ? { refreshingIds: [...refreshingAccountIds] } : {}),
@@ -571,13 +673,16 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     pushAccounts();
     try {
       const configured = readAccounts();
+      const hiddenSystemAccounts = readHiddenSystemAccounts();
       const targets = options?.backendId
         ? deps.getProfiles().filter((p) => p.id === options.backendId)
         : deps.getProfiles();
       const jobs: Promise<void>[] = [];
       for (const p of targets) {
         const sysId = systemAccountId(p.id);
-        jobs.push(inspectOneAccount(p.id, sysId, undefined, options?.includeQuota === true));
+        if (!hiddenSystemAccounts.has(sysId)) {
+          jobs.push(inspectOneAccount(p.id, sysId, undefined, options?.includeQuota === true));
+        }
         for (const acc of configured.filter((a) => a.backendId === p.id)) {
           jobs.push(inspectOneAccount(p.id, acc.id, acc, options?.includeQuota === true));
         }
@@ -614,6 +719,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     workspacePath: deps.getWorkspacePath,
     processEnv: () => processEnv(),
     settingsGet: (k, def) => platform.settings.get(k, def),
+    ...(deps.getManagedExecutable ? { getManagedExecutable: deps.getManagedExecutable } : {}),
     secrets: platform.secrets,
     openExternal: (url) => platform.openExternal(url),
     runInTerminal: (opts) => platform.runInTerminal(opts),
@@ -668,10 +774,42 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       }
       return stored;
     },
+    getApiKeysForProvider: async (id) => {
+      const provider = readProviders().find((p) => p.id === id);
+      if (!provider?.keyPool?.length) return [];
+      const cacheMap = providerPoolKeyCache.get(id) ?? new Map<string, string>();
+      const hasSet = providerPoolHasKey.get(id) ?? new Set<string>();
+      const out: { readonly id: string; readonly apiKey: string; readonly disabled?: boolean }[] = [];
+      for (const slot of provider.keyPool) {
+        let key = cacheMap.get(slot.id);
+        if (key === undefined) {
+          const stored = (await platform.secrets.get(providerPoolSecretKey(id, slot.id)))?.trim();
+          if (stored) {
+            key = stored;
+            cacheMap.set(slot.id, stored);
+            hasSet.add(slot.id);
+            providerPoolKeyCache.set(id, cacheMap);
+            providerPoolHasKey.set(id, hasSet);
+          }
+        }
+        if (key) {
+          out.push({
+            id: slot.id,
+            apiKey: key,
+            ...(slot.disabled ? { disabled: true } : {}),
+          });
+        }
+      }
+      return out;
+    },
+    getRoutingGroup: (id) => readRoutingGroups().find((g) => g.id === id),
+    getRoutingGroups: () => readRoutingGroups(),
     getSelectedModel: (id, scope) => scopedProviderModels.resolve(id, scope),
     isProtocolGatewayEnabled: readProtocolGatewayEnabled,
     isStreamContinuationEnabled: () => deps.getGovernance?.()?.isStreamContinuationEnabled() ?? false,
     getPrivacyMasker: () => deps.getGovernance?.()?.getPrivacyMasker(),
+    onPrivacyAudit: (entry) => deps.getGovernance?.()?.recordPrivacyAudit?.(entry),
+    onRoutingChange: () => scheduleGatewayLogPush(),
     getProjectPath: () => deps.getWorkspacePath(),
     onUsageRecorded: (entry) => deps.getGovernance?.()?.recordUsage(entry),
     onCooldownChange: () => pushProviders(),
@@ -683,15 +821,28 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
   const providersState = (): ProvidersState => {
     const governance = deps.getGovernance?.();
     const usageSummary = governance?.getUsageSummary();
-    return buildProvidersState(readProviders(), providerHasKey, {
+    const privacyAudit = governance?.getPrivacyAudit?.();
+    const providersList = readProviders();
+    const keyPoolViewsByProvider = new Map<string, readonly ProviderApiKeySlotView[]>();
+    for (const p of providersList) {
+      if (p.keyPool?.length) {
+        const secretIds = providerPoolHasKey.get(p.id) ?? new Set<string>();
+        keyPoolViewsByProvider.set(p.id, providerProxy.buildKeyPoolViews(p, secretIds));
+      }
+    }
+    return buildProvidersState(providersList, providerHasKey, {
       protocolGatewayEnabled: readProtocolGatewayEnabled(),
       ...(providerProxy.origin ? { protocolGatewayOrigin: providerProxy.origin } : {}),
       gatewayLogs: providerProxy.getLogs(),
       cooldowns: providerProxy.getCooldowns(),
+      keyPoolViewsByProvider,
+      routingGroups: providerProxy.getRoutingGroupViews(),
+      recentRoutingDecisions: providerProxy.getRecentRoutingDecisions(),
       ...(governance
         ? {
             streamContinuationEnabled: governance.isStreamContinuationEnabled(),
             privacyMasking: governance.getPrivacyMaskingConfig(),
+            ...(privacyAudit ? { privacyAudit } : {}),
             ...(usageSummary ? { usageSummary } : {}),
             configSync: governance.getConfigSyncConfig(),
             relocationHistory: governance.getRelocationHistory(),
@@ -736,6 +887,29 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
           apiKeyCache.delete(p.id);
           providerHasKey.delete(p.id);
         }
+        if (p.keyPool?.length) {
+          const poolHas = new Set<string>();
+          const poolCache = new Map<string, string>();
+          await Promise.all(
+            p.keyPool.map(async (slot) => {
+              const sk = (await platform.secrets.get(providerPoolSecretKey(p.id, slot.id)))?.trim();
+              if (sk) {
+                poolHas.add(slot.id);
+                poolCache.set(slot.id, sk);
+              }
+            }),
+          );
+          if (poolHas.size > 0) {
+            providerPoolHasKey.set(p.id, poolHas);
+            providerPoolKeyCache.set(p.id, poolCache);
+          } else {
+            providerPoolHasKey.delete(p.id);
+            providerPoolKeyCache.delete(p.id);
+          }
+        } else {
+          providerPoolHasKey.delete(p.id);
+          providerPoolKeyCache.delete(p.id);
+        }
       }),
     );
   };
@@ -753,6 +927,27 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
             providerHasKey.delete(p.id);
           }
           pushProviders();
+          continue;
+        }
+        for (const slot of p.keyPool ?? []) {
+          if (changedKey === providerPoolSecretKey(p.id, slot.id)) {
+            const val = (await platform.secrets.get(changedKey))?.trim();
+            const poolHas = providerPoolHasKey.get(p.id) ?? new Set<string>();
+            const poolCache = providerPoolKeyCache.get(p.id) ?? new Map<string, string>();
+            if (val) {
+              poolHas.add(slot.id);
+              poolCache.set(slot.id, val);
+              providerPoolHasKey.set(p.id, poolHas);
+              providerPoolKeyCache.set(p.id, poolCache);
+            } else {
+              poolHas.delete(slot.id);
+              poolCache.delete(slot.id);
+              if (poolHas.size === 0) providerPoolHasKey.delete(p.id);
+              if (poolCache.size === 0) providerPoolKeyCache.delete(p.id);
+            }
+            pushProviders();
+            break;
+          }
         }
       }
     })();
@@ -775,7 +970,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
   };
 
   const startOnBoot = (): void => {
-    if (readProtocolGatewayEnabled()) {
+    if (readProtocolGatewayEnabled() || readRoutingGroups().length > 0) {
       void providerProxy
         .ensureStarted()
         .then(() => pushProviders())
@@ -787,6 +982,8 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
   return {
     providerHasKey,
     apiKeyCache,
+    providerPoolHasKey,
+    providerPoolKeyCache,
     scopedProviderModels,
     sessionChannels,
     accountInspections,
@@ -795,6 +992,10 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     accountAuthFlow,
     providerProxy,
     readProviders,
+    readRoutingGroups,
+    saveRoutingGroups,
+    readSceneProfiles,
+    saveSceneProfiles,
     readAccounts,
     readBackendChannels,
     readProtocolGatewayEnabled,
@@ -802,6 +1003,8 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     persistAccountAutomation,
     readSystemAccountLabels,
     saveSystemAccountLabel,
+    readHiddenSystemAccounts,
+    setSystemAccountHidden,
     nextAutoAccountLabel,
     getLastActiveAntigravityAccountId: () => lastActiveAntigravityAccountId,
     setLastActiveAntigravityAccountId: (id) => {
@@ -822,6 +1025,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     activeOfficialAccountIdForSession,
     channelSignatureFor,
     boundProviderSignatureFor,
+    hasAnyProviderUsingBackend,
     accountsState,
     pushAccounts,
     providersState,

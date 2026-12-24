@@ -308,7 +308,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     });
     render(createElement(SettingsPage));
     const agentsTab = screen.getByTestId('settings-tab-agents');
-    expect(agentsTab.textContent).toContain('运行时');
+    expect(agentsTab.textContent).toContain('智能体');
     fireEvent.click(agentsTab);
 
     expect(screen.getByTestId('settings-runtime-env')).toBeTruthy();
@@ -463,12 +463,15 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     fireEvent.click(screen.getByTestId('agent-filter-all'));
     expect(screen.getByTestId('settings-backend-antigravity')).toBeTruthy();
 
-    // 3. 已安装的 Antigravity（即使没有 npm）支持一键点击「更新到最新版本」
+    // 3. 已安装的 Antigravity（即使没有 npm）也支持统一的「切换版本」入口，打开版本弹窗并更新到最新官方版本
     openActionsMenu('backend-actions-antigravity');
-    const updateItem = screen.getByTestId('update-backend-menu-antigravity');
-    expect(updateItem.getAttribute('aria-disabled')).toBeNull();
-    fireEvent.click(updateItem);
+    const switchAntigravityItem = screen.getByTestId('switch-version-menu-antigravity');
+    expect(switchAntigravityItem.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(switchAntigravityItem);
+    expect(screen.getByTestId('version-dialog-antigravity')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('switch-version-antigravity'));
     expect(posted).toContainEqual({ type: 'installBackend', payload: { id: 'antigravity' } });
+    expect(screen.queryByTestId('version-dialog-antigravity')).toBeNull();
 
     // 4. 未安装的原生安装项支持直接点击「安装」（无需 npm）
     openActionsMenu('backend-actions-antigravity-missing');
@@ -476,6 +479,67 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(installItem.getAttribute('aria-disabled')).toBeNull();
     fireEvent.click(installItem);
     expect(posted).toContainEqual({ type: 'installBackend', payload: { id: 'antigravity-missing' } });
+  });
+
+  it('非 npm 外部安装（如 Homebrew）的智能体同样支持切换版本，切换后支持恢复系统版本', () => {
+    const snap = baseSnapshot();
+    host({
+      type: 'snapshot',
+      payload: {
+        ...snap,
+        backends: {
+          ...snap.backends,
+          active: 'claude',
+          defaultBackend: 'claude',
+          nodeEnv: { checked: true, hasNode: true, hasNpm: true, nodeVersion: 'v22.22.2', npmVersion: '10.9.7' },
+          items: [
+            {
+              id: 'claude',
+              name: 'Claude Code',
+              kind: 'claude',
+              builtin: true,
+              available: true,
+              npmOwned: false,
+              version: '2.1.311',
+              npmPackage: '@anthropic-ai/claude-code',
+              versions: ['2.1.357', '2.1.352', '2.1.311'],
+              installCommand: 'npm install -g @anthropic-ai/claude-code',
+            },
+            {
+              id: 'codex',
+              name: 'Codex',
+              kind: 'codex',
+              builtin: true,
+              available: true,
+              npmOwned: false,
+              managedVersion: true,
+              version: '0.180.0',
+              npmPackage: '@openai/codex',
+              versions: ['0.180.0', '0.177.4'],
+              installCommand: 'npm install -g @openai/codex',
+            },
+          ],
+        },
+      },
+    });
+    render(createElement(SettingsPage));
+    fireEvent.click(screen.getByTestId('settings-tab-agents'));
+
+    // Homebrew 安装的 Claude Code 也显示「切换版本」并可打开版本弹窗切换
+    openActionsMenu('backend-actions-claude');
+    fireEvent.click(screen.getByTestId('switch-version-menu-claude'));
+    const claudeDialog = screen.getByTestId('version-dialog-claude');
+    expect(claudeDialog.textContent).toContain('Halo 独立目录');
+    chooseSelectOption('version-select-claude', 'v2.1.357');
+    fireEvent.click(screen.getByTestId('switch-version-claude'));
+    expect(posted).toContainEqual({ type: 'installBackend', payload: { id: 'claude', version: '2.1.357' } });
+
+    // 已处于 Halo 独立托管状态的 Codex 显示「托管」标签，并可在菜单或弹窗中一键「恢复系统版本」
+    expect(screen.getByTestId('backend-managed-badge-codex').textContent).toBe('托管');
+    openActionsMenu('backend-actions-codex');
+    fireEvent.click(screen.getByTestId('switch-version-menu-codex'));
+    fireEvent.click(screen.getByTestId('restore-system-version-codex'));
+    expect(posted).toContainEqual({ type: 'resetBackendManagedVersion', payload: { id: 'codex' } });
   });
 
   it('会话 -> 会话支持交互与上下文开关配置', () => {
@@ -820,11 +884,11 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
       },
     });
     expect(screen.getByTestId('provider-protocol-gateway-card').textContent).toContain('http://127.0.0.1:43123');
-    expect(screen.getByTestId('providers-bento-grid')).toBeTruthy();
+    expect(screen.getByTestId('providers-list-card')).toBeTruthy();
     const volcCard = screen.getByTestId('provider-card-volcengine');
     const openaiGwCard = screen.getByTestId('provider-card-openai-gw');
-    expect(volcCard.className).toContain('bento-card-default');
-    expect(openaiGwCard.className).not.toContain('bento-card-default');
+    expect(volcCard.getAttribute('data-bound')).toBe('true');
+    expect(openaiGwCard.getAttribute('data-bound')).toBe('false');
     expect(volcCard.textContent).toContain('ark-code-latest');
     expect(volcCard.textContent).not.toContain('已存 Key');
     expect(volcCard.textContent).toContain('Claude Code');
@@ -832,26 +896,28 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(openaiGwCard.textContent).toContain('OpenAI → Claude');
     expect(screen.getByTestId('provider-bind-cta-openai-gw')).toBeTruthy();
 
-    // 底部常用套餐快捷胶囊使用各厂商真实品牌图标而非纯色圆点，点击可直接带预设打开编辑器
+    // 列表底部不展示冗余的快捷预设胶囊条；厂商预设与品牌图标统一收纳在「添加服务商」弹窗内
+    expect(screen.queryByTestId('provider-quick-presets')).toBeNull();
+    fireEvent.click(screen.getByTestId('provider-add-btn'));
     expect(
-      screen.getByTestId('provider-quick-preset-volcengine-coding').querySelector('[data-provider-icon="volcengine"]'),
+      screen.getByTestId('provider-preset-volcengine-coding').querySelector('[data-provider-icon="volcengine"]'),
     ).toBeTruthy();
     expect(
-      screen.getByTestId('provider-quick-preset-zhipu-coding').querySelector('[data-provider-icon="zhipu"]'),
+      screen.getByTestId('provider-preset-zhipu-coding').querySelector('[data-provider-icon="zhipu"]'),
     ).toBeTruthy();
     expect(
-      screen.getByTestId('provider-quick-preset-bailian-coding').querySelector('[data-provider-icon="aliyun"]'),
+      screen.getByTestId('provider-preset-bailian-coding').querySelector('[data-provider-icon="aliyun"]'),
     ).toBeTruthy();
     expect(
-      screen.getByTestId('provider-quick-preset-kimi-coding').querySelector('[data-provider-icon="kimi"]'),
+      screen.getByTestId('provider-preset-kimi-coding').querySelector('[data-provider-icon="kimi"]'),
     ).toBeTruthy();
     expect(
-      screen.getByTestId('provider-quick-preset-minimax-coding').querySelector('[data-provider-icon="minimax"]'),
+      screen.getByTestId('provider-preset-minimax-coding').querySelector('[data-provider-icon="minimax"]'),
     ).toBeTruthy();
     expect(
-      screen.getByTestId('provider-quick-preset-cliproxyapi').querySelector('[data-provider-icon="cliproxyapi"]'),
+      screen.getByTestId('provider-preset-cliproxyapi').querySelector('[data-provider-icon="cliproxyapi"]'),
     ).toBeTruthy();
-    fireEvent.click(screen.getByTestId('provider-quick-preset-zhipu-coding'));
+    fireEvent.click(screen.getByTestId('provider-preset-zhipu-coding'));
     expect((screen.getByTestId('provider-form-name') as HTMLInputElement).value).toBe('智谱 GLM');
     fireEvent.click(screen.getByTestId('provider-cancel-btn'));
 

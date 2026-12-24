@@ -938,7 +938,15 @@ export function createHarnessHostRuntime(
     createManagedEntry: (profile) => createManagedEntryRef(profile),
     ...(runtimeOptions.fetchImpl ? { fetchImpl: runtimeOptions.fetchImpl } : {}),
   });
-  const { availability, installedVersions, cachedExecutables, persistEnvCache, checkAvailability } = backendEnvModule;
+  const {
+    availability,
+    installedVersions,
+    cachedExecutables,
+    getManagedExecutable,
+    clearManagedOverride,
+    persistEnvCache,
+    checkAvailability,
+  } = backendEnvModule;
 
   const savedBackend = (): string | undefined => {
     const raw =
@@ -1426,6 +1434,7 @@ export function createHarnessHostRuntime(
     isBackendRunningTurn: (entry) => isBackendRunningTurn(entry as ManagedBackend),
     unifiedTabs,
     getCachedExecutableCommand: (profileId) => cachedExecutables.get(profileId)?.command,
+    getManagedExecutable,
     isQuotaFetchEnabled,
     writeSetting,
     pushBackends,
@@ -1438,6 +1447,8 @@ export function createHarnessHostRuntime(
   const {
     providerHasKey,
     apiKeyCache,
+    providerPoolHasKey,
+    providerPoolKeyCache,
     scopedProviderModels,
     sessionChannels,
     accountInspections,
@@ -1446,6 +1457,10 @@ export function createHarnessHostRuntime(
     accountAuthFlow,
     providerProxy,
     readProviders,
+    readRoutingGroups,
+    saveRoutingGroups,
+    readSceneProfiles,
+    saveSceneProfiles,
     readAccounts,
     readBackendChannels,
     readProtocolGatewayEnabled,
@@ -2182,6 +2197,7 @@ export function createHarnessHostRuntime(
         availability,
         installedVersions,
         cachedExecutables,
+        getManagedExecutable,
         persistEnvCache,
         accountsProviders,
       },
@@ -3223,6 +3239,7 @@ export function createHarnessHostRuntime(
     readAccounts,
     readProtocolGatewayEnabled,
     providerProxy,
+    getManagedExecutable,
   });
 
   const contextForManaged = (entry: ManagedBackend) => ({
@@ -3457,6 +3474,11 @@ export function createHarnessHostRuntime(
     getProfiles: profiles,
     getBackendAvailability: (backendId) => availability.get(backendId),
     getBackendVersion: (backendId) => installedVersions.get(backendId),
+    getBackendModels: (backendId) => {
+      const live = managedBackends.get(backendId)?.backend.controller.modelState();
+      if (live && live.options.length > 0) return live;
+      return warmCatalogCache.get(backendId)?.models ?? live;
+    },
     getAgentProfiles: () => hub?.getAgents() ?? [],
     getPreferences: readOrchestrationPreferences,
     isWorkspaceTrusted: () => platform.isWorkspaceTrusted(),
@@ -3605,6 +3627,7 @@ export function createHarnessHostRuntime(
       activateBackend,
       selectBackendForCurrentTab,
       checkAvailability,
+      clearManagedOverride,
       isQuotaFetchEnabled,
       readPreferences,
       readAppearance,
@@ -3680,19 +3703,22 @@ export function createHarnessHostRuntime(
     post,
     log,
     readProviders,
+    readRoutingGroups,
+    saveRoutingGroups,
+    readSceneProfiles,
+    saveSceneProfiles,
     readBackendChannels,
     readProtocolGatewayEnabled,
     apiKeyCache,
     providerHasKey,
+    providerPoolHasKey,
+    providerPoolKeyCache,
     scopedProviderModels,
     sessionChannels,
     providerProxy,
     writeSetting,
     getHub: () => hub,
-    hasAnyProviderUsingBackend: () =>
-      allLiveManagedBackends().some((entry) =>
-        Boolean(entry.pinnedChannel?.mode === 'provider' || effectiveProviderFor(entry.backend.profile.id)),
-      ),
+    hasAnyProviderUsingBackend: accountsProviders.hasAnyProviderUsingBackend,
     clearGatewayLogTimer,
     pushProviders,
     pushAccounts,
@@ -3717,8 +3743,14 @@ export function createHarnessHostRuntime(
     readProviders,
     readBackendChannels,
     readProtocolGatewayEnabled,
+    readSceneProfiles,
+    saveSceneProfiles,
+    getPrivacyMaskingEnabled: () => gatewayGovernanceModule.getPrivacyMaskingConfig().enabled,
+    setPrivacyMaskingEnabled: (enabled) => gatewayGovernanceModule.setPrivacyMaskingEnabled(enabled),
     readSystemAccountLabels,
     saveSystemAccountLabel,
+    readHiddenSystemAccounts: accountsProviders.readHiddenSystemAccounts,
+    setSystemAccountHidden: accountsProviders.setSystemAccountHidden,
     nextAutoAccountLabel,
     currentSlotOwner,
     activeSessionRefFor,
@@ -3997,6 +4029,8 @@ export function createHarnessHostRuntime(
           projectPath: baseCtx.projectPath,
           ...(p.backendId ? { backendId: p.backendId } : {}),
           ...(p.agentId ? { agentId: p.agentId } : {}),
+          ...(p.model ? { model: p.model } : {}),
+          ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
           ...(p.title ? { title: p.title } : {}),
           prompt: p.prompt,
           ...(p.permission ? { permission: p.permission } : {}),

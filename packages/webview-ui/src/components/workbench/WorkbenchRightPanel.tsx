@@ -86,6 +86,7 @@ export function WorkbenchRightPanel() {
   const dirtyFiles = useView((s) => s.workspace.dirtyFiles);
   const terminalSessions = useView((s) => s.terminal.sessions);
   const browser = useView((s) => s.browser);
+  const browsersByTab = useView((s) => s.browsersByTab);
   const openFileTabsCount = useView((s) => s.openFileTabs.length);
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
@@ -353,17 +354,32 @@ export function WorkbenchRightPanel() {
               const multi = (tabKindCounts.get(item.kind) ?? 0) > 1;
               const ordinal = tabOrdinalById.get(item.id) ?? 1;
               const tabLabel = multi ? `${meta.label} ${ordinal}` : meta.label;
+              const tabBrowser =
+                item.kind === 'browser'
+                  ? (browsersByTab[item.id] ?? (item.id === activeTabId ? browser : undefined))
+                  : undefined;
+              const tabBadge =
+                item.kind === 'browser'
+                  ? tabBrowser?.status === 'running'
+                    ? <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-green" />
+                    : undefined
+                  : meta.badge;
+              const tabTitle =
+                item.kind === 'browser'
+                  ? tabBrowser?.title || (tabBrowser?.url && tabBrowser.url !== 'about:blank' ? tabBrowser.url : tabLabel)
+                  : tabLabel;
               return (
                 <div key={item.id} className="group/tab relative inline-flex h-ctl-default flex-none items-center">
                   <TabsTrigger
                     value={item.id}
                     data-testid={`right-panel-tab-${item.id}`}
+                    title={tabTitle}
                     className="h-ctl-default flex-none gap-1.5 rounded-none pl-2.5 pr-7 text-body-sm leading-4 after:bg-brand group-data-[orientation=horizontal]/tabs:after:bottom-0"
                     onClick={() => selectRightPanelTabId(item.id)}
                   >
                     <TabIcon className="size-3.5 shrink-0" />
                     <span>{tabLabel}</span>
-                    {meta.badge}
+                    {tabBadge}
                   </TabsTrigger>
                   <button
                     type="button"

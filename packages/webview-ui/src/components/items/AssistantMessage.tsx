@@ -3,9 +3,9 @@ import { cn } from '../../lib/utils.ts';
 import { CollapsibleDrawer } from '../beautifului/index.ts';
 import { Markdown } from '../Markdown.tsx';
 import { AssistantActions } from '../RunStatus.tsx';
-import { BrainIcon, ChevronDownIcon } from '../icons.tsx';
+import { BrainIcon, ChevronDownIcon, ChevronRightIcon } from '../icons.tsx';
 import { useT } from '../../i18n.ts';
-import { TimelineNode } from './ActivityRows.tsx';
+import { TimelineEllipsis, TimelineNode } from './ActivityRows.tsx';
 import type { Of } from './types.ts';
 
 export function AssistantMessage({
@@ -28,54 +28,83 @@ export function AssistantMessage({
   );
 }
 
-/** 对齐 Beautiful UI ThinkingState：星芒、流光标题、旋转箭头、垂直引导线 + CSS grid 平滑展开；在轨迹内切换为时间轴紫节点。 */
+/** 对齐 Beautiful UI ThinkingState：独立行保留脑图标与下拉箭头；进入轨迹时间轴后切换为空心圆点行。 */
 export function Reasoning({ text, active, timeline = false }: { text: string; active: boolean; timeline?: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   return (
     <div className={cn('reasoning relative', !timeline && 'mb-1.5')}>
-      {timeline ? <TimelineNode kind="reasoning" status={active ? 'running' : 'ok'} /> : null}
       <button
         type="button"
         className={cn(
-          'reasoning__toggle flex items-center gap-2 leading-4 font-medium transition-colors duration-100 hover:text-ink',
+          'reasoning__toggle group/row relative flex items-center gap-2 leading-4 transition-colors duration-100 hover:text-ink',
           timeline
-            ? 'h-row w-full rounded-md px-1.5 text-body-sm text-ink-2 hover:bg-hover'
-            : 'w-fit py-1 text-body text-ink-2',
+            ? cn(
+                'timeline-row h-row w-full rounded-lg pl-[30px] pr-2.5 text-left text-body-sm text-ink-2 hover:bg-hover/65',
+                active && 'timeline-row--active text-ink',
+              )
+            : 'w-fit py-1 text-body font-medium text-ink-2',
         )}
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        {!timeline ? (
+        {timeline ? (
+          <TimelineNode kind="reasoning" status={active ? 'running' : 'ok'} />
+        ) : (
           <BrainIcon
             width={14}
             height={14}
             strokeWidth={1.8}
             className={cn('shrink-0', active ? 'text-accent-ink' : 'text-ink-3')}
           />
-        ) : null}
-        <span className={cn('leading-4', active && (timeline ? 'text-ink' : 'text-accent-ink'))}>
+        )}
+        <span
+          className={cn(
+            'leading-4',
+            active
+              ? timeline
+                ? 'font-medium text-ink'
+                : 'font-medium text-accent-ink'
+              : timeline
+                ? 'text-ink-2 group-hover/row:text-ink'
+                : 'font-medium',
+          )}
+        >
           {active ? t('reasoning.active') : t('reasoning.done')}
         </span>
-        <ChevronDownIcon
-          width={12}
-          height={12}
-          strokeWidth={2}
-          className={cn('text-ink-3 transition-transform duration-300', timeline && 'ml-auto')}
-          style={{ transform: open ? 'rotate(180deg)' : 'rotate(0)' }}
-        />
+        {timeline && active ? (
+          <TimelineEllipsis />
+        ) : timeline ? (
+          <ChevronRightIcon
+            width={13}
+            height={13}
+            strokeWidth={1.75}
+            className={cn(
+              'chevron ml-auto shrink-0 text-ink-3 transition-[opacity,transform] duration-150',
+              open ? 'chevron--open rotate-90 opacity-100' : 'opacity-45 group-hover/row:opacity-100',
+            )}
+          />
+        ) : (
+          <ChevronDownIcon
+            width={12}
+            height={12}
+            strokeWidth={2}
+            className="text-ink-3 transition-transform duration-200"
+            style={{ transform: open ? 'rotate(180deg)' : 'rotate(0)' }}
+          />
+        )}
       </button>
       <CollapsibleDrawer open={open}>
-          {open ? (
-            <div
-              className={cn(
-                'reasoning__body mt-1 border-l border-line/65 py-1 pl-3.5 text-body-sm leading-relaxed whitespace-pre-wrap text-ink-2',
-                timeline ? 'mb-1.5 ml-1.5' : 'ml-[5px]',
-              )}
-            >
-              {text}
-            </div>
-          ) : null}
+        {open ? (
+          <div
+            className={cn(
+              'reasoning__body mt-1 border-l border-line/60 py-1 pl-3 text-body-sm leading-relaxed whitespace-pre-wrap text-ink-2',
+              timeline ? 'mb-1.5 ml-[30px] mr-2' : 'ml-[5px]',
+            )}
+          >
+            {text}
+          </div>
+        ) : null}
       </CollapsibleDrawer>
     </div>
   );

@@ -70,6 +70,8 @@ export interface ChatBackendController {
   isSessionRunning?(sessionId?: string): boolean;
   /** 该底层是否有任意会话正在执行回复（含非活动标签、跨项目与后台会话）。 */
   hasRunningSession?(): boolean;
+  /** 按会话起子进程的底层当前存活的会话 id 列表（用于判断是否仍有会话依赖本机服务商代理）。 */
+  liveSessionIds?(): readonly string[];
   /** 项目与 Worktree 配置变化（推送给 Webview）。 */
   projectsChanged(): void;
   /** 扩展（Agent Skills 与 MCP 服务器）配置变化（推送给 Webview）。 */

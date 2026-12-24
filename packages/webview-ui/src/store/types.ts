@@ -27,6 +27,7 @@ import type {
   PendingInteraction,
   PermissionState,
   PreferencesState,
+  PrivacyPreviewResult,
   ProjectsState,
   PromptImage,
   ProviderModelItem,
@@ -37,6 +38,7 @@ import type {
   RemoteState,
   RemoteStorageBreadcrumb,
   RemoteStoragesState,
+  RoutingDecisionTrace,
   RuntimeStatus,
   SessionHeader,
   SessionListItem,
@@ -261,6 +263,19 @@ export interface ViewState {
     readonly requestId: number;
     readonly models: readonly ProviderModelItem[];
     readonly error?: string;
+  };
+  /** 最近一次「测试路由组」的结果。 */
+  readonly routingGroupTestResult?: {
+    readonly requestId: number;
+    readonly groupId: string;
+    readonly ok: boolean;
+    readonly decision?: RoutingDecisionTrace;
+    readonly error?: string;
+  };
+  /** 最近一次「隐私脱敏实时沙盒预览」的结果。 */
+  readonly privacyPreviewResult?: {
+    readonly requestId: number;
+    readonly result: PrivacyPreviewResult;
   };
   /** 最近一次「导出官方账号」的结果。 */
   readonly accountsExportResult?: {

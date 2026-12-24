@@ -5,6 +5,7 @@
   "command.compactSession": "压缩上下文",
   "command.interrupt": "停止生成",
   "command.selectModel": "切换模型",
+  "command.switchSceneProfile": "切换场景方案",
   "command.openWebUI": "在浏览器中打开 dsh 网页",
   "command.restartRuntime": "重启智能体",
   "command.showLogs": "查看日志",

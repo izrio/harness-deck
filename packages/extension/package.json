@@ -2,7 +2,7 @@
   "name": "harness-deck",
   "displayName": "Halo",
   "description": "%extension.description%",
-  "version": "0.31.0",
+  "version": "0.32.0",
   "publisher": "izrio",
   "icon": "media/icon.png",
   "private": true,
@@ -139,6 +139,11 @@
       {
         "command": "harnessDeck.selectChannel",
         "title": "%command.selectChannel%",
+        "category": "Halo"
+      },
+      {
+        "command": "harnessDeck.switchSceneProfile",
+        "title": "%command.switchSceneProfile%",
         "category": "Halo"
       },
       {

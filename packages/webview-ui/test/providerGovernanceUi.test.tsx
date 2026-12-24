@@ -85,7 +85,32 @@ function makeUsageSummary(overrides: Partial<UsageSummaryView> = {}): UsageSumma
         costUsd: 12.34,
       },
     ],
-    byDay: [],
+    byDay: [
+      {
+        date: '2026-12-20',
+        requests: 12,
+        inputTokens: 40_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 120_000,
+        costUsd: 3.1,
+      },
+      {
+        date: '2026-12-21',
+        requests: 18,
+        inputTokens: 50_000,
+        outputTokens: 12_000,
+        cacheReadTokens: 200_000,
+        costUsd: 4.74,
+      },
+      {
+        date: '2026-12-22',
+        requests: 12,
+        inputTokens: 30_000,
+        outputTokens: 8_000,
+        cacheReadTokens: 160_000,
+        costUsd: 4.5,
+      },
+    ],
     ...overrides,
   };
 }
@@ -174,6 +199,21 @@ function makeGovernanceSnapshot(overrides: Partial<HostSnapshot> = {}): HostSnap
         customTerms: ['secret.corp.local'],
         neverMask: ['public@example.com'],
       },
+      gatewayLogs: [
+        {
+          id: 'log-mask-1',
+          timestamp: FIXED_TS,
+          level: 'info',
+          providerId: 'p-primary',
+          providerName: '主力网关',
+          protocol: 'anthropic',
+          method: 'POST',
+          path: '/v1/messages',
+          status: 200,
+          message: 'Masked request',
+          maskedCount: 5,
+        },
+      ],
       usageSummary: makeUsageSummary(),
     },
     ...overrides,
@@ -190,17 +230,40 @@ describe('Provider Governance UI (Wave 2A)', () => {
   it('renders Magpie preset icon, Gemini URL, failover fallback picker, and saves failover policy', () => {
     render(<ProviderSettings />);
 
-    // 快捷预设与已保存卡片均展示离线 Magpie 品牌图标
-    const quickMagpie = screen.getByTestId('provider-quick-preset-magpie');
-    expect(quickMagpie.querySelector('[data-provider-icon="magpie"]')).toBeTruthy();
+    // 列表页不展示底部快捷预设条，已保存卡片展示离线 Magpie 品牌图标
+    expect(screen.queryByTestId('provider-quick-presets')).toBeNull();
     expect(screen.getByTestId('provider-card-p-primary').querySelector('[data-provider-icon="magpie"]')).toBeTruthy();
 
-    // 点击 Magpie 快捷预设打开表单，自动预填 Gemini 地址
-    fireEvent.click(quickMagpie);
+    // 支持在列表页按关键字搜索与筛选已绑定/协议转换服务商
+    fireEvent.change(screen.getByTestId('provider-search-input'), { target: { value: '备用二号' } });
+    expect(screen.getByTestId('provider-card-p-backup-2')).toBeTruthy();
+    expect(screen.queryByTestId('provider-card-p-primary')).toBeNull();
+    fireEvent.change(screen.getByTestId('provider-search-input'), { target: { value: '' } });
+
+    fireEvent.click(screen.getByTestId('provider-filter-bound'));
+    expect(screen.getByTestId('provider-card-p-primary')).toBeTruthy();
+    expect(screen.queryByTestId('provider-card-p-backup-2')).toBeNull();
+    fireEvent.click(screen.getByTestId('provider-filter-all'));
+
+    // 点击「添加服务商」并在弹窗内选择 Magpie 预设，自动预填 Gemini 地址，并支持密钥显示切换与预设搜索
+    fireEvent.click(screen.getByTestId('provider-add-btn'));
     expect(screen.getByTestId('provider-editor')).toBeTruthy();
+    const presetMagpie = screen.getByTestId('provider-preset-magpie');
+    expect(presetMagpie.querySelector('[data-provider-icon="magpie"]')).toBeTruthy();
+    fireEvent.click(presetMagpie);
     expect((screen.getByTestId('provider-form-gemini-url') as HTMLInputElement).value).toBe(
       'http://127.0.0.1:3425/v1beta',
     );
+    const keyInput = screen.getByTestId('provider-form-apikey') as HTMLInputElement;
+    expect(keyInput.type).toBe('password');
+    fireEvent.click(screen.getByTestId('provider-toggle-apikey-visibility'));
+    expect(keyInput.type).toBe('text');
+    fireEvent.change(screen.getByTestId('provider-preset-search'), { target: { value: 'magpie' } });
+    expect(screen.getByTestId('provider-preset-magpie')).toBeTruthy();
+    // 搜索未内置名称时，仍保留自定义兼容服务商卡片作为兜底
+    fireEvent.change(screen.getByTestId('provider-preset-search'), { target: { value: 'unlisted-vendor-xyz' } });
+    expect(screen.getByTestId('provider-preset-custom')).toBeTruthy();
+    fireEvent.change(screen.getByTestId('provider-preset-search'), { target: { value: '' } });
 
     // 顺序勾选备用服务商池并填写熔断冷却与首包超时
     fireEvent.click(screen.getByTestId('provider-fallback-p-backup-2'));
@@ -226,8 +289,9 @@ describe('Provider Governance UI (Wave 2A)', () => {
       }),
     );
 
-    // 编辑已有服务商时，备用池排除其自身并回显已保存的策略值
+    // 编辑已有服务商时，隐藏新增预设网格避免误覆盖配置，且备用池排除其自身
     fireEvent.click(screen.getByTestId('provider-bind-cta-p-backup-1'));
+    expect(screen.queryByTestId('provider-presets')).toBeNull();
     expect(screen.queryByTestId('provider-fallback-p-backup-1')).toBeNull();
     expect(screen.getByTestId('provider-fallback-p-primary')).toBeTruthy();
     expect(screen.getByTestId('provider-fallback-p-backup-2')).toBeTruthy();
@@ -265,10 +329,15 @@ describe('Provider Governance UI (Wave 2A)', () => {
     });
   });
 
-  it('configures and saves PrivacyMaskingSection rules', () => {
+  it('configures and saves PrivacyMaskingSection rules via privacy subtab', () => {
     render(<ProviderSettings />);
 
-    expect(screen.getByTestId('settings-privacy-masking')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('provider-subtab-privacy'));
+    const privacySection = screen.getByTestId('settings-privacy-masking');
+    expect(privacySection).toBeTruthy();
+    expect(privacySection.textContent).toContain('5');
+    expect(screen.getByTestId('privacy-masking-sparkline')).toBeTruthy();
+    expect(screen.getByTestId('privacy-masking-flow')).toBeTruthy();
     expect(screen.getByTestId('privacy-masking-enable').getAttribute('aria-checked')).toBe('false');
     expect(screen.getByTestId('privacy-masking-secrets').getAttribute('aria-checked')).toBe('true');
     expect(screen.getByTestId('privacy-masking-ips').getAttribute('aria-checked')).toBe('false');
@@ -284,6 +353,34 @@ describe('Provider Governance UI (Wave 2A)', () => {
       target: { value: 'docs@example.com\n' },
     });
 
+    // 后台收到新的 providers 快照（例如新增一条网关日志，但脱敏配置未变）不得覆盖未保存的表单草稿
+    act(() => {
+      applyHostMessage({
+        type: 'providers',
+        payload: {
+          ...makeGovernanceSnapshot().providers!,
+          gatewayLogs: [
+            ...(makeGovernanceSnapshot().providers?.gatewayLogs ?? []),
+            {
+              id: 'log-mask-2',
+              timestamp: FIXED_TS + 1_000,
+              level: 'info',
+              providerId: 'p-primary',
+              providerName: '主力网关',
+              protocol: 'anthropic',
+              method: 'POST',
+              path: '/v1/messages',
+              status: 200,
+              message: 'Masked request 2',
+              maskedCount: 2,
+            },
+          ],
+        },
+      });
+    });
+    expect((screen.getByTestId('privacy-masking-custom') as HTMLTextAreaElement).value).toContain('ProjectApollo');
+    expect(screen.getByTestId('privacy-masking-enable').getAttribute('aria-checked')).toBe('true');
+
     fireEvent.click(screen.getByTestId('privacy-masking-save'));
     expect(vscodeMock.posted).toContainEqual({
       type: 'setPrivacyMasking',
@@ -292,6 +389,12 @@ describe('Provider Governance UI (Wave 2A)', () => {
         maskSecrets: true,
         maskEmails: false,
         maskIps: true,
+        actions: {
+          secrets: 'mask',
+          emails: 'off',
+          ips: 'mask',
+          custom: 'mask',
+        },
         customTerms: ['internal.corp.example', 'ProjectApollo'],
         neverMask: ['docs@example.com'],
       },
@@ -299,10 +402,13 @@ describe('Provider Governance UI (Wave 2A)', () => {
     expect(screen.getByTestId('privacy-masking-saved')).toBeTruthy();
   });
 
-  it('renders UsageLedgerSection metrics, switches ranges/tabs, saves budget, exports CSV, and clears ledger', () => {
+  it('renders UsageLedgerSection metrics, daily chart, switches ranges/tabs, saves budget, exports CSV, and clears ledger via usage subtab', () => {
     render(<ProviderSettings />);
 
+    fireEvent.click(screen.getByTestId('provider-subtab-usage'));
     expect(screen.getByTestId('settings-usage-ledger')).toBeTruthy();
+    expect(screen.getByTestId('usage-daily-chart')).toBeTruthy();
+    expect(screen.getByTestId('usage-daily-chart').textContent).toContain('2026-12-20');
     expect(screen.getByTestId('usage-metric-requests').textContent).toContain('42');
     expect(screen.getByTestId('usage-metric-cost').textContent).toContain('$12.34');
     expect(screen.getByTestId('usage-metric-cost').textContent).toContain('今日 $4.50');

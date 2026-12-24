@@ -8,6 +8,87 @@ import type { QuotaView } from './chat.ts';
 
 export type ProviderProtocol = 'anthropic' | 'openai-chat' | 'openai-responses' | 'gemini';
 
+export type ProviderProxyMode = 'follow' | 'direct' | 'custom';
+
+export type ProviderKeyRotation = 'rotate' | 'order';
+
+/** 多 API Key 池的持久化非敏感槽位元数据（明文 Key 仅存宿主 SecretStorage）。 */
+export interface ProviderApiKeySlotConfig {
+  readonly id: string;
+  readonly label?: string;
+  /** 仅展示前缀+尾号的脱敏预览（如 `sk-a...9f4a`），不含完整密钥。 */
+  readonly maskedPreview?: string;
+  readonly disabled?: boolean;
+}
+
+/** 下发给 Webview 的多 API Key 槽位状态视图。 */
+export interface ProviderApiKeySlotView extends ProviderApiKeySlotConfig {
+  readonly hasSecret: boolean;
+  readonly cooldownUntil?: number;
+  readonly cooldownReason?: string;
+}
+
+/** 灵活模型映射规则（支持精确匹配与通配符，如 `claude-opus-*` -> `anthropic/claude-opus-4.6`）。 */
+export interface ProviderModelMappingRule {
+  readonly pattern: string;
+  readonly target: string;
+}
+
+export type RoutingStrategy = 'smart' | 'order' | 'rotate' | 'usage' | 'pace';
+
+export interface RoutingGroupMember {
+  readonly id: string;
+  readonly providerId: string;
+  readonly model: string;
+  readonly weight?: number;
+  readonly disabled?: boolean;
+}
+
+/** 命名路由组配置（虚拟模型 ID 为 `group/<id>`）。 */
+export interface RoutingGroupConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly strategy: RoutingStrategy;
+  /** 会话级 Prompt Cache 粘性保护（默认 true）：命中健康缓存成员时优先留在同一上游。 */
+  readonly cacheSticky?: boolean;
+  readonly members: readonly RoutingGroupMember[];
+  readonly description?: string;
+}
+
+export interface RoutingDecisionTrace {
+  readonly id: string;
+  readonly timestamp: number;
+  readonly groupId: string;
+  readonly groupName: string;
+  readonly strategy: RoutingStrategy;
+  readonly selectedProviderId: string;
+  readonly selectedProviderName?: string;
+  readonly selectedModel: string;
+  readonly reason: string;
+  readonly cacheStickyHit?: boolean;
+  readonly latencyMs?: number;
+  readonly status?: number;
+  readonly fallbackUsed?: boolean;
+  readonly backendId?: string;
+}
+
+export interface RoutingGroupMemberRuntime {
+  readonly memberId: string;
+  readonly providerId: string;
+  readonly model: string;
+  readonly healthy: boolean;
+  readonly latencyMs?: number;
+  readonly cooldownUntil?: number;
+  readonly recentRequests?: number;
+  readonly active?: boolean;
+}
+
+export interface RoutingGroupView extends RoutingGroupConfig {
+  readonly virtualModelId: string;
+  readonly lastDecision?: RoutingDecisionTrace;
+  readonly memberStats?: readonly RoutingGroupMemberRuntime[];
+}
+
 export interface ProviderFailoverAttempt {
   readonly providerId: string;
   readonly providerName?: string;
@@ -24,13 +105,57 @@ export interface ProviderCooldownStatus {
   readonly consecutiveFailures: number;
 }
 
+export type PrivacyMaskAction = 'mask' | 'warn' | 'block' | 'off';
+
+export type PrivacyCategoryKey = 'secrets' | 'emails' | 'ips' | 'custom';
+
+export interface PrivacyCategoryActions {
+  readonly secrets: PrivacyMaskAction;
+  readonly emails: PrivacyMaskAction;
+  readonly ips: PrivacyMaskAction;
+  readonly custom: PrivacyMaskAction;
+}
+
 export interface PrivacyMaskingConfig {
   readonly enabled: boolean;
   readonly maskSecrets: boolean;
   readonly maskEmails: boolean;
   readonly maskIps: boolean;
+  /** 分级动作策略（缺省时由布尔开关推导为 `mask` / `off`）。 */
+  readonly actions?: PrivacyCategoryActions;
   readonly customTerms: readonly string[];
   readonly neverMask: readonly string[];
+}
+
+/** 近期隐私脱敏/拦截审计记录（仅驻留内存环形缓冲，绝不落盘或保留原始明文）。 */
+export interface PrivacyAuditEntry {
+  readonly id: string;
+  readonly timestamp: number;
+  readonly action: 'masked' | 'warned' | 'blocked';
+  readonly categories: readonly PrivacyCategoryKey[];
+  readonly matchCount: number;
+  /** 安全脱敏摘要（仅类型、脱敏前缀与长度，绝无完整原文）。 */
+  readonly previewHints?: readonly string[];
+  readonly providerId?: string;
+  readonly providerName?: string;
+  readonly backendId?: string;
+  readonly model?: string;
+}
+
+export interface PrivacyPreviewMatch {
+  readonly category: PrivacyCategoryKey;
+  readonly action: PrivacyMaskAction;
+  readonly placeholder?: string;
+  readonly hint: string;
+}
+
+export interface PrivacyPreviewResult {
+  readonly outputText: string;
+  readonly maskedCount: number;
+  readonly warnedCount: number;
+  readonly blocked: boolean;
+  readonly blockedCategories: readonly PrivacyCategoryKey[];
+  readonly matches: readonly PrivacyPreviewMatch[];
 }
 
 export type UsageLedgerRange = '24h' | '7d' | '30d' | 'all';
@@ -153,6 +278,18 @@ export interface ProviderConfig {
   readonly cooldownSeconds?: number;
   /** 故障转移前的首包响应超时（毫秒，防止卡在空思考/保活流上阻塞切换）。 */
   readonly answerTimeoutMs?: number;
+  /** 单服务商独立代理模式：`follow` 跟随全局、`direct` 直连绕过代理、`custom` 使用 `proxyUrl`。 */
+  readonly proxyMode?: ProviderProxyMode;
+  /** 当 `proxyMode === 'custom'` 时的代理地址（支持 http / https / socks5 / socks5h）。 */
+  readonly proxyUrl?: string;
+  /** 自定义计费倍率（如 0.5 表示官方标价 5 折，0 表示免费额度；缺省为 1）。 */
+  readonly priceRate?: number;
+  /** 灵活模型映射规则表（支持精确名与 `*` 通配符），优先于默认/小模型回退。 */
+  readonly modelMapping?: readonly ProviderModelMappingRule[];
+  /** 多 API Key 槽位池（非敏感元数据；明文仅存本机 SecretStorage）。 */
+  readonly keyPool?: readonly ProviderApiKeySlotConfig[];
+  /** 多 Key 池调度策略：`rotate` 轮询或 `order` 顺序故障转移。 */
+  readonly keyRotation?: ProviderKeyRotation;
   readonly models: readonly ProviderModelItem[];
   readonly defaultModel?: string;
   readonly smallModel?: string;
@@ -163,8 +300,12 @@ export interface ProviderConfig {
 }
 
 export interface ProviderView extends ProviderConfig {
-  /** 本机安全凭据存储中是否已保存 API Key（明文绝不下发到 Webview）。 */
+  /** 本机安全凭据存储中是否已保存 API Key（含主 Key 或多 Key 池任一有效 Key；明文绝不下发到 Webview）。 */
   readonly hasApiKey: boolean;
+  /** 多 Key 池各槽位的运行时状态（脱敏预览、是否已有密钥、429 冷却倒计时）。 */
+  readonly keyPoolViews?: readonly ProviderApiKeySlotView[];
+  /** 当前已启用且配置了密钥的活跃 Key 数量。 */
+  readonly activeKeyCount?: number;
 }
 
 export interface ProviderGatewayLogEntry {
@@ -209,6 +350,12 @@ export interface ProvidersState {
   readonly streamContinuationEnabled?: boolean;
   /** 端侧可逆隐私脱敏网关配置（默认关闭）。 */
   readonly privacyMasking?: PrivacyMaskingConfig;
+  /** 近期隐私脱敏/告警/拦截审计流（纯内存环形缓冲，不含明文）。 */
+  readonly privacyAudit?: readonly PrivacyAuditEntry[];
+  /** 命名路由组（虚拟模型 `group/<id>`）列表与实时运行态。 */
+  readonly routingGroups?: readonly RoutingGroupView[];
+  /** 最近若干次路由组决策轨迹（供拓扑页实时展示）。 */
+  readonly recentRoutingDecisions?: readonly RoutingDecisionTrace[];
   /** 当前处于 429/5xx 冷却期的服务商状态列表。 */
   readonly cooldowns?: readonly ProviderCooldownStatus[];
   /** 本地持久化用量与成本账本汇总（最近 7 天默认快照）。 */
@@ -316,12 +463,41 @@ export interface AccountLoginProgress {
   readonly needsAuthCode?: boolean;
 }
 
+/** 一键场景方案中单个底层智能体的快照配置。 */
+export interface SceneProfileBackendEntry {
+  readonly backendId: string;
+  readonly channel: BackendChannelBinding;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+}
+
+/** 一键场景方案（Profile）：保存多底层渠道/账号/模型/推理强度及可选隐私开关快照。 */
+export interface SceneProfile {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly icon?: 'bolt' | 'wallet' | 'layers' | 'shield' | 'sparkles';
+  readonly entries: readonly SceneProfileBackendEntry[];
+  /** 可选：切换该方案时同步开启/关闭端侧隐私脱敏；undefined 表示保持现状。 */
+  readonly privacyMaskingEnabled?: boolean;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface SceneProfilesState {
+  readonly items: readonly SceneProfile[];
+  readonly activeProfileId?: string;
+  readonly previousProfileId?: string;
+}
+
 export interface AccountsState {
   readonly items: readonly AccountView[];
   /** 每个底层智能体当前激活的渠道路由（backendId -> official/provider）。 */
   readonly channels: Readonly<Record<string, BackendChannelBinding>>;
   /** 低配额自动切号与后台定时刷新策略。 */
   readonly automation?: AccountAutomationConfig;
+  /** 一键场景方案列表与当前激活态。 */
+  readonly profiles?: SceneProfilesState;
   /** 正在进行的官方登录任务状态。 */
   readonly loginProgress?: AccountLoginProgress;
   /** 正在批量刷新账号状态与额度。 */

@@ -5,6 +5,7 @@
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import type { PreparedBackendLaunch } from '../extensions/mcpService.ts';
 import { t } from '../i18n.ts';
 import { prepareZcodeProviderRuntime } from '../providers/ProviderRuntime.ts';
@@ -64,7 +65,7 @@ export function createZcodeBackend(
     }
     if (connection?.running) return;
     const current = ++generation;
-    const configuredPath = host.settings.get<string>('zcode.path', '');
+    const configuredPath = host.managedExecutable?.(profile.id) || host.settings.get<string>('zcode.path', '');
     const baseEnv = host.processEnv();
     const cmdSpec = commandSpecForProfile(profile, '', configuredPath);
 
@@ -142,6 +143,7 @@ export function createZcodeBackend(
     const ext = await prepareBackendExtensions(host, profile, 'ZCode 扩展/MCP 配置', {
       tracker: cleanups,
       isCurrent: () => current === generation,
+      browserSessionId: buildBrowserSessionScope(profile.id, 'default'),
     });
     if (ext.cancelled) return;
     latestPrepared = ext.prepared;

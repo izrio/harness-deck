@@ -1,5 +1,6 @@
 import { backendCapabilities } from '@harness-deck/shared';
 import type {
+  AccountsState,
   AgentProfile,
   ArtifactItem,
   BackendsState,
@@ -118,6 +119,9 @@ export const PREVIEW_COMMANDS: readonly CommandView[] = [
 ];
 
 export const PREVIEW_PROVIDERS: ProvidersState = {
+  protocolGatewayEnabled: true,
+  protocolGatewayOrigin: 'http://127.0.0.1:43210',
+  streamContinuationEnabled: true,
   items: [
     {
       id: 'prov-deepseek',
@@ -125,6 +129,22 @@ export const PREVIEW_PROVIDERS: ProvidersState = {
       presetId: 'deepseek',
       openaiChatUrl: 'https://api.deepseek.com/v1/chat/completions',
       hasApiKey: true,
+      proxyMode: 'direct',
+      priceRate: 0.5,
+      keyRotation: 'rotate',
+      keyPool: [
+        { id: 'ds-main', label: '主力 Key', maskedPreview: 'sk-ds...1024' },
+        { id: 'ds-bak', label: '备用 Key', maskedPreview: 'sk-ds...8899' },
+      ],
+      keyPoolViews: [
+        { id: 'ds-main', label: '主力 Key', maskedPreview: 'sk-ds...1024', hasSecret: true },
+        { id: 'ds-bak', label: '备用 Key', maskedPreview: 'sk-ds...8899', hasSecret: true },
+      ],
+      activeKeyCount: 2,
+      modelMapping: [
+        { pattern: 'claude-opus-*', target: 'deepseek-reasoner' },
+        { pattern: 'claude-sonnet-*', target: 'deepseek-chat' },
+      ],
       defaultModel: 'deepseek-reasoner',
       smallModel: 'deepseek-chat',
       boundBackendIds: ['dsh', 'opencode'],
@@ -134,7 +154,190 @@ export const PREVIEW_PROVIDERS: ProvidersState = {
         { id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: '128k', maxOutputTokens: '8k' },
       ],
     },
+    {
+      id: 'prov-volc',
+      name: '火山方舟 Coding',
+      presetId: 'volcengine',
+      anthropicUrl: 'https://ark.cn-beijing.volces.com/api/coding',
+      hasApiKey: true,
+      proxyMode: 'direct',
+      priceRate: 0.75,
+      defaultModel: 'ark-code-latest',
+      smallModel: 'ark-code-latest',
+      boundBackendIds: ['claude'],
+      models: [{ id: 'ark-code-latest', name: 'Ark Code Latest', contextWindow: '256k' }],
+    },
   ],
+  routingGroups: [
+    {
+      id: 'coding-fast',
+      name: '主力编程',
+      strategy: 'smart',
+      cacheSticky: true,
+      virtualModelId: 'group/coding-fast',
+      description: '火山方舟与 DeepSeek 混合高可用代码池',
+      members: [
+        { id: 'm-volc', providerId: 'prov-volc', model: 'ark-code-latest', weight: 2 },
+        { id: 'm-ds', providerId: 'prov-deepseek', model: 'deepseek-reasoner', weight: 1 },
+      ],
+      lastDecision: {
+        id: 'preview-dec-1',
+        timestamp: now - 2 * min,
+        groupId: 'coding-fast',
+        groupName: '主力编程',
+        strategy: 'smart',
+        selectedProviderId: 'prov-volc',
+        selectedProviderName: '火山方舟 Coding',
+        selectedModel: 'ark-code-latest',
+        reason: 'smart latency (210ms)',
+        cacheStickyHit: true,
+        latencyMs: 210,
+        status: 200,
+      },
+      memberStats: [
+        {
+          memberId: 'm-volc',
+          providerId: 'prov-volc',
+          model: 'ark-code-latest',
+          healthy: true,
+          latencyMs: 210,
+          recentRequests: 18,
+          active: true,
+        },
+        {
+          memberId: 'm-ds',
+          providerId: 'prov-deepseek',
+          model: 'deepseek-reasoner',
+          healthy: true,
+          latencyMs: 390,
+          recentRequests: 6,
+        },
+      ],
+    },
+  ],
+  recentRoutingDecisions: [
+    {
+      id: 'preview-dec-1',
+      timestamp: now - 2 * min,
+      groupId: 'coding-fast',
+      groupName: '主力编程',
+      strategy: 'smart',
+      selectedProviderId: 'prov-volc',
+      selectedProviderName: '火山方舟 Coding',
+      selectedModel: 'ark-code-latest',
+      reason: 'smart latency (210ms)',
+      cacheStickyHit: true,
+      latencyMs: 210,
+      status: 200,
+    },
+  ],
+  privacyMasking: {
+    enabled: true,
+    maskSecrets: true,
+    maskEmails: true,
+    maskIps: false,
+    actions: {
+      secrets: 'block',
+      emails: 'mask',
+      ips: 'warn',
+      custom: 'mask',
+    },
+    customTerms: ['prod-db.corp.local'],
+    neverMask: ['docs@example.com'],
+  },
+  privacyAudit: [
+    {
+      id: 'preview-aud-1',
+      timestamp: now - 4 * min,
+      action: 'masked',
+      categories: ['emails'],
+      matchCount: 2,
+      previewHints: ['a***@corp.io (12 chars)'],
+      providerId: 'prov-volc',
+      providerName: '火山方舟 Coding',
+      backendId: 'claude',
+      model: 'ark-code-latest',
+    },
+    {
+      id: 'preview-aud-2',
+      timestamp: now - 11 * min,
+      action: 'blocked',
+      categories: ['secrets'],
+      matchCount: 1,
+      previewHints: ['sk-p*** (34 chars)'],
+      providerId: 'prov-deepseek',
+      providerName: 'DeepSeek Official',
+      backendId: 'dsh',
+      model: 'deepseek-reasoner',
+    },
+  ],
+};
+
+export const PREVIEW_ACCOUNTS: AccountsState = {
+  items: [
+    {
+      id: 'system:claude',
+      backendId: 'claude',
+      label: '本机默认',
+      isSystemDefault: true,
+      status: 'authenticated',
+      identity: 'alice@example.com',
+      plan: 'Max 5x',
+    },
+    {
+      id: 'system:codex',
+      backendId: 'codex',
+      label: '本机默认',
+      isSystemDefault: true,
+      status: 'authenticated',
+      identity: 'alice@example.com',
+      plan: 'Pro',
+    },
+    {
+      id: 'system:dsh',
+      backendId: 'dsh',
+      label: '本机默认',
+      isSystemDefault: true,
+      status: 'authenticated',
+    },
+  ],
+  channels: {
+    claude: { mode: 'provider', providerId: 'prov-volc' },
+    codex: { mode: 'official', accountId: 'system:codex' },
+    dsh: { mode: 'provider', providerId: 'prov-deepseek' },
+  },
+  profiles: {
+    activeProfileId: 'sprint',
+    previousProfileId: 'budget',
+    items: [
+      {
+        id: 'sprint',
+        name: '主力冲刺',
+        description: 'Claude 走路由组 + Codex 官方主力',
+        icon: 'bolt',
+        privacyMaskingEnabled: false,
+        entries: [
+          { backendId: 'claude', channel: { mode: 'provider', providerId: 'prov-volc' }, model: 'group/coding-fast' },
+          { backendId: 'codex', channel: { mode: 'official', accountId: 'system:codex' }, reasoningEffort: 'high' },
+        ],
+        createdAt: now - 2 * day,
+        updatedAt: now - 1 * hour,
+      },
+      {
+        id: 'budget',
+        name: '省钱日常',
+        description: '全员切 DeepSeek 低倍率渠道 + 开启脱敏',
+        icon: 'wallet',
+        privacyMaskingEnabled: true,
+        entries: [
+          { backendId: 'claude', channel: { mode: 'provider', providerId: 'prov-deepseek' }, model: 'deepseek-chat' },
+          { backendId: 'dsh', channel: { mode: 'provider', providerId: 'prov-deepseek' }, model: 'deepseek-chat' },
+        ],
+        createdAt: now - 3 * day,
+        updatedAt: now - 6 * hour,
+      },
+    ],
+  },
 };
 
 export const PREVIEW_EXTENSIONS: ExtensionsState = {

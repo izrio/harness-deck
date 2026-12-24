@@ -1,4 +1,12 @@
-import { type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
+import {
+  type ProviderApiKeySlotConfig,
+  type ProviderApiKeySlotView,
+  type ProviderKeyRotation,
+  type ProviderModelItem,
+  type ProviderPreset,
+  type ProviderProxyMode,
+  type ProviderView,
+} from '@harness-deck/shared';
 
 export interface EditableModelRow {
   readonly rowKey: number;
@@ -8,6 +16,24 @@ export interface EditableModelRow {
   readonly maxOutputTokens: string;
   readonly effortsText: string;
   readonly vision: boolean;
+}
+
+export interface EditableModelMappingRow {
+  readonly rowKey: number;
+  readonly pattern: string;
+  readonly target: string;
+}
+
+export interface EditableKeyPoolRow {
+  readonly rowKey: number;
+  readonly id?: string;
+  readonly label: string;
+  readonly apiKey: string;
+  readonly maskedPreview?: string;
+  readonly hasSecret: boolean;
+  readonly disabled: boolean;
+  readonly cooldownUntil?: number;
+  readonly cooldownReason?: string;
 }
 
 export interface ProviderEditorState {
@@ -25,6 +51,13 @@ export interface ProviderEditorState {
   readonly fallbackProviderIds: readonly string[];
   readonly cooldownSeconds: string;
   readonly answerTimeoutMs: string;
+  readonly proxyMode: ProviderProxyMode;
+  readonly proxyUrl: string;
+  readonly priceRate: string;
+  readonly modelMapping: readonly EditableModelMappingRow[];
+  readonly keyRotation: ProviderKeyRotation;
+  readonly keyPool: readonly EditableKeyPoolRow[];
+  readonly removedKeyPoolIds: readonly string[];
   readonly models: readonly EditableModelRow[];
   readonly defaultModel: string;
   readonly smallModel: string;
@@ -47,6 +80,24 @@ export function emptyModelRow(): EditableModelRow {
     maxOutputTokens: '',
     effortsText: '',
     vision: false,
+  };
+}
+
+export function emptyModelMappingRow(): EditableModelMappingRow {
+  return {
+    rowKey: nextRowKey(),
+    pattern: '',
+    target: '',
+  };
+}
+
+export function emptyKeyPoolRow(): EditableKeyPoolRow {
+  return {
+    rowKey: nextRowKey(),
+    label: '',
+    apiKey: '',
+    hasSecret: false,
+    disabled: false,
   };
 }
 
@@ -80,6 +131,13 @@ export function editorFromPreset(preset: ProviderPreset, locale: 'zh' | 'en', pr
     fallbackProviderIds: prev?.fallbackProviderIds ?? [],
     cooldownSeconds: prev?.cooldownSeconds ?? '',
     answerTimeoutMs: prev?.answerTimeoutMs ?? '',
+    proxyMode: prev?.proxyMode ?? 'follow',
+    proxyUrl: prev?.proxyUrl ?? '',
+    priceRate: prev?.priceRate ?? '',
+    modelMapping: prev?.modelMapping ?? [],
+    keyRotation: prev?.keyRotation ?? 'rotate',
+    keyPool: prev?.keyPool ?? [],
+    removedKeyPoolIds: prev?.removedKeyPoolIds ?? [],
     models: rows,
     defaultModel: preset.defaultModel ?? preset.models[0]?.id ?? '',
     smallModel: preset.smallModel ?? preset.defaultModel ?? preset.models[0]?.id ?? '',
@@ -105,6 +163,34 @@ export function editorFromProvider(provider: ProviderView): ProviderEditorState 
     fallbackProviderIds: [...(provider.fallbackProviderIds ?? [])],
     cooldownSeconds: provider.cooldownSeconds !== undefined ? String(provider.cooldownSeconds) : '',
     answerTimeoutMs: provider.answerTimeoutMs !== undefined ? String(provider.answerTimeoutMs) : '',
+    proxyMode: provider.proxyMode ?? 'follow',
+    proxyUrl: provider.proxyUrl ?? '',
+    priceRate: provider.priceRate !== undefined ? String(provider.priceRate) : '',
+    modelMapping: (provider.modelMapping ?? []).map((rule) => ({
+      rowKey: nextRowKey(),
+      pattern: rule.pattern,
+      target: rule.target,
+    })),
+    keyRotation: provider.keyRotation ?? 'rotate',
+    keyPool: (provider.keyPoolViews ?? provider.keyPool ?? []).map(
+      (slot: ProviderApiKeySlotConfig | ProviderApiKeySlotView): EditableKeyPoolRow => {
+        const hasSecret = 'hasSecret' in slot ? slot.hasSecret : Boolean(slot.maskedPreview);
+        const cooldownUntil = 'cooldownUntil' in slot ? slot.cooldownUntil : undefined;
+        const cooldownReason = 'cooldownReason' in slot ? slot.cooldownReason : undefined;
+        return {
+          rowKey: nextRowKey(),
+          id: slot.id,
+          label: slot.label ?? '',
+          apiKey: '',
+          ...(slot.maskedPreview ? { maskedPreview: slot.maskedPreview } : {}),
+          hasSecret,
+          disabled: slot.disabled === true,
+          ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+          ...(cooldownReason ? { cooldownReason } : {}),
+        };
+      },
+    ),
+    removedKeyPoolIds: [],
     models: rows,
     defaultModel: provider.defaultModel ?? '',
     smallModel: provider.smallModel ?? '',

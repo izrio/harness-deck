@@ -1907,12 +1907,13 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
       type: 'fetchQuota',
       payload: { requestId: 102, backendId: 'antigravity', accountId: 'agy-b' },
     });
-    await flushAsync();
 
-    const qA = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 101);
-    const qB = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 102);
-    expect(qA?.type === 'quotaFetched' ? qA.payload.quota?.windows[0]?.remainingPercent : undefined).toBe(40);
-    expect(qB?.type === 'quotaFetched' ? qB.payload.quota?.windows[0]?.remainingPercent : undefined).toBe(90);
+    await vi.waitFor(() => {
+      const qA = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 101);
+      const qB = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 102);
+      expect(qA?.type === 'quotaFetched' ? qA.payload.quota?.windows[0]?.remainingPercent : undefined).toBe(40);
+      expect(qB?.type === 'quotaFetched' ? qB.payload.quota?.windows[0]?.remainingPercent : undefined).toBe(90);
+    });
     expect(quotaCalls.some((h) => h.includes('agy-a'))).toBe(true);
     expect(quotaCalls.some((h) => h.includes('agy-b'))).toBe(true);
   });

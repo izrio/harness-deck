@@ -11,8 +11,16 @@ mockVsCodeApi();
 const session = { id: 'sess-trace', title: '轨迹', running: false, hasOlder: false, loadingOlder: false, sync: 'live' as const };
 
 const reasoning: Item = { kind: 'assistant', id: 'r1', markdown: '', reasoning: '先看文件', streaming: false };
+const explore: Item = {
+  kind: 'explore',
+  id: 'x1',
+  summary: '读取 1 个文件',
+  status: 'ok',
+  entries: [{ id: 'e1', label: 'read src/a.ts', status: 'ok', path: 'src/a.ts' }],
+};
 const edit: Item = { kind: 'activity', id: 'a1', tool: 'edit', variant: 'edit', label: 'src/a.ts', status: 'ok' };
 const run: Item = { kind: 'activity', id: 'a2', tool: 'bash', variant: 'command', label: 'bash pnpm test', status: 'ok', output: '3 passed' };
+const failedRun: Item = { kind: 'activity', id: 'a-err', tool: 'bash', variant: 'command', label: 'bash pnpm lint', status: 'error', output: '1 error' };
 const answer: Item = { kind: 'assistant', id: 'm1', markdown: '改好了', streaming: false };
 const prompt: Item = { kind: 'user', id: 'u1', text: '继续处理' };
 
@@ -30,21 +38,31 @@ describe('思考轨迹卡片', () => {
     resetStoreForTests();
   });
 
-  it('连续的工具操作收进一张折叠卡片，展开后显示原有活动行', () => {
-    pushItems([reasoning, edit, run, answer]);
+  it('连续的工具操作收进一张折叠卡片，展开后以极简点状态时间线展示（无节点与标题图标徽章）', () => {
+    pushItems([explore, reasoning, edit, run, failedRun, answer]);
     const { container } = render(<Thread />);
 
     const card = screen.getByTestId('thinking-trace');
-    expect(card.textContent).toContain('已执行 2 项操作');
+    expect(card.textContent).toContain('已执行 4 项操作');
+    // 标题栏无前置星芒图标，仅保留折叠箭头
+    const toggle = screen.getByTestId('thinking-toggle');
+    expect(toggle.querySelector('.thinking__spark')).toBeNull();
     // 默认折叠：卡片内条目未渲染
     expect(container.querySelectorAll('.activity')).toHaveLength(0);
 
-    fireEvent.click(screen.getByTestId('thinking-toggle'));
-    expect(container.querySelectorAll('.activity')).toHaveLength(2);
+    fireEvent.click(toggle);
+    expect(container.querySelectorAll('.activity')).toHaveLength(4);
     expect(container.querySelector('.thinking__body')?.textContent).toContain('思考过程');
     const nodes = screen.getAllByTestId('timeline-node');
-    expect(nodes.map((n) => n.getAttribute('data-node-kind'))).toEqual(['reasoning', 'edit', 'command']);
-    expect(nodes.every((n) => n.getAttribute('data-node-status') === 'ok')).toBe(true);
+    expect(nodes.map((n) => n.getAttribute('data-node-kind'))).toEqual(['explore', 'reasoning', 'edit', 'command', 'command']);
+    expect(nodes.map((n) => n.getAttribute('data-node-status'))).toEqual(['ok', 'ok', 'ok', 'ok', 'error']);
+    // 所有时间轴节点均为纯几何状态圆点，不含任何图标 SVG
+    expect(nodes.every((n) => n.querySelector('svg') === null)).toBe(true);
+    expect(nodes[0]!.querySelector('.timeline-dot--neutral')).not.toBeNull();
+    expect(nodes[1]!.querySelector('.timeline-dot--hollow')).not.toBeNull();
+    expect(nodes[2]!.querySelector('.timeline-dot--success')).not.toBeNull();
+    expect(nodes[3]!.querySelector('.timeline-dot--success')).not.toBeNull();
+    expect(nodes[4]!.querySelector('.timeline-dot--error')).not.toBeNull();
   });
 
   it('运行中自动展开且不重复渲染 loading 动效，结束后自动收起', () => {
@@ -58,7 +76,11 @@ describe('思考轨迹卡片', () => {
     const runningNode = screen
       .getAllByTestId('timeline-node')
       .find((n) => n.getAttribute('data-node-status') === 'running');
+    expect(runningNode?.querySelector('.timeline-dot--running')).not.toBeNull();
     expect(runningNode?.querySelector('.timeline-dot__halo')).not.toBeNull();
+    expect(runningNode?.querySelector('svg')).toBeNull();
+    expect(runningNode?.closest('.timeline-row')?.classList.contains('timeline-row--active')).toBe(true);
+    expect(runningNode?.closest('.timeline-row')?.querySelector('.timeline-row__ellipsis')).not.toBeNull();
     // 轨迹头和运行中的活动行都不再叠加额外 spinner / loader，由底部 RunStatus 统一承载唯一 loading
     expect(trace.querySelector('.thinking__loader')).toBeNull();
     expect(trace.querySelector('.spin')).toBeNull();

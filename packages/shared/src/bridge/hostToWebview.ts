@@ -29,6 +29,7 @@ import type {
   PendingInteraction,
   PermissionState,
   PreferencesState,
+  PrivacyPreviewResult,
   ProjectsState,
   ProviderModelItem,
   ProvidersState,
@@ -38,6 +39,7 @@ import type {
   RemoteStorageAuthState,
   RemoteStorageListResult,
   RemoteStoragesState,
+  RoutingDecisionTrace,
   SessionHeader,
   SessionListItem,
   SessionRelocationPlan,
@@ -136,6 +138,20 @@ export type HostToWebview =
   | {
       readonly type: 'providerModelsFetched';
       readonly payload: { readonly requestId: number; readonly models: readonly ProviderModelItem[]; readonly error?: string };
+    }
+  | {
+      readonly type: 'routingGroupTested';
+      readonly payload: {
+        readonly requestId: number;
+        readonly groupId: string;
+        readonly ok: boolean;
+        readonly decision?: RoutingDecisionTrace;
+        readonly error?: string;
+      };
+    }
+  | {
+      readonly type: 'privacyMaskingPreviewed';
+      readonly payload: { readonly requestId: number; readonly result: PrivacyPreviewResult };
     }
   | {
       readonly type: 'usageSummaryFetched';

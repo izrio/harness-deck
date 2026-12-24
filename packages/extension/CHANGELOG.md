@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.32.0
+
+### 中文
+
+- **命名路由组、多 API Key 槽位池与隐私脱敏分级治理**：新增命名路由组引擎（`RoutingGroupEngine`），支持 `smart`（EWMA 延迟+权重）/ `order` / `rotate` / `usage` / `pace` 五种路由策略、会话级 Prompt Cache 粘性保护、冷却期自动跳过与决策轨迹，`ModelPicker` 支持直接选用 `group/<id>` 虚拟模型；新增单服务商多 API Key 槽位池（`ProviderKeyPool`）与独立 429/5xx 冷却退避；端侧隐私脱敏升级为按敏感类别（密钥与数据库连接串 / 邮箱 / IP / 自定义词）独立配置 `mask / warn / block / off` 分级动作，新增实时脱敏沙盒预览与脱敏审计记录，并全面升级服务商表单、卡片与用量账本界面。
+- **一键场景方案（Scene Profile）与账号池驾驶舱重构**：新增一键场景方案（`SceneProfileStore`）与 VS Code / JetBrains 快捷切换命令，可将多底层渠道路由、模型、推理强度与隐私脱敏开关打包为场景方案一键原子切换并支持回退；账号设置页重构为按底层聚合的账号池驾驶舱（摘要条、额度对比表、进度条与统一操作菜单），支持隐藏/恢复系统默认账号并自动清理关联引用。
+- **内置浏览器会话级隔离与多标签 MCP 控制**：`halo-browser` MCP 为每个聊天会话自动绑定独立浏览器作用域，支持多会话并行查看与验证页面互不干扰；新增 `browser_new_tab`、`browser_list_tabs`、`browser_close_tab` 多标签管理能力并优化浏览器发现与推流管线。
+- **底层独立托管版本管理、子智能体模型覆盖与对话体验打磨**：支持通过 Halo 独立安装、切换与还原底层 CLI 托管版本（自动滤除平台后缀子版本并兼容 WSL 路径隔离）；`halo-agents` 编排增强 `list_agents` 返回可用模型列表，`start_session` 与 `SubSessionOrchestrator` 支持显式指定或继承 `model` 与 `reasoningEffort`；优化思维链/活动轨迹时间轴（`ThinkingTrace`、`ActivityRows`、`AssistantMessage`）、`Composer`、`TabBar` 与附件菜单交互细节。
+
+### English
+
+- **Named Routing Groups, Multi-Key Pools & Tiered Privacy Governance**: Added `RoutingGroupEngine` with five routing strategies (`smart` EWMA latency + weight, `order`, `rotate`, `usage`, `pace`), session-level prompt-cache stickiness, automatic cooldown skipping, decision traces, and virtual `group/<id>` models in `ModelPicker`; added per-provider multi-API-key slot pools (`ProviderKeyPool`) with independent 429/5xx cooldowns; upgraded privacy masking with per-category `mask / warn / block / off` actions (including database connection secrets), a live masking preview sandbox, audit logs, and redesigned provider/usage ledger views.
+- **One-Click Scene Profiles & Account Pool Cockpit Overhaul**: Added `SceneProfileStore` plus VS Code / JetBrains quick-switch commands to bundle multi-backend channels, models, reasoning efforts, and privacy masking toggles into atomically switchable scene profiles with rollback; rebuilt Account Settings into a grouped account-pool cockpit (summary strip, quota comparison table, quota bars, and unified actions menu) with hide/restore support for system default accounts.
+- **Per-Session Isolated Embedded Browser & Multi-Tab MCP Tools**: `halo-browser` MCP now binds each chat session to an isolated browser scope so concurrent sessions can inspect and verify pages without interfering; added `browser_new_tab`, `browser_list_tabs`, and `browser_close_tab` tools alongside browser discovery and screencast improvements.
+- **Halo-Managed Backend CLI Versions, Sub-Session Model Overrides & Chat UX Polish**: Added isolated install, switch, and restore flows for Halo-managed backend CLI versions (filtering platform-suffixed sub-versions with WSL path isolation); enhanced `halo-agents` `list_agents` with known models and added `model` / `reasoningEffort` overrides (and agent-profile inheritance) to `start_session` and `SubSessionOrchestrator`; refined `ThinkingTrace`, `ActivityRows`, `AssistantMessage`, `Composer`, `TabBar`, and attachment menu styling.
+
 ## 0.31.0
 
 ### 中文

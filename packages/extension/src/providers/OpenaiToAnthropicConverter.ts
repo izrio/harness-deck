@@ -6,7 +6,7 @@
  * 转换为 OpenAI `/v1/chat/completions` 或 `/v1/responses` 请求发往上游，再将非流式 JSON 或流式 SSE 响应
  * 实时转换回 Anthropic Messages 协议格式。
  */
-import type { ProviderConfig } from '@harness-deck/shared';
+import type { ProviderConfig, ProviderModelMappingRule } from '@harness-deck/shared';
 import {
   buildOpenAiChatRequest,
   buildOpenAiResponsesRequest,
@@ -92,6 +92,52 @@ export function shouldConvertOpenaiToAnthropic(
 }
 
 /**
+ * 根据服务商的灵活模型映射规则表匹配请求模型：
+ * 1. 优先精确匹配（忽略大小写）；
+ * 2. 其次匹配含 `*` 通配符的规则，命中多条时优先非通配符字面量最长的规则（更具体优先）。
+ */
+export function matchModelMapping(
+  reqModel: string,
+  rules: readonly ProviderModelMappingRule[] | undefined,
+): string | undefined {
+  const trimmedReq = reqModel.trim();
+  if (!trimmedReq || !rules?.length) return undefined;
+  const lowerReq = trimmedReq.toLowerCase();
+
+  // Pass 1: 精确匹配（忽略大小写）
+  for (const rule of rules) {
+    const pattern = rule.pattern.trim();
+    const target = rule.target.trim();
+    if (!pattern || !target || pattern.includes('*')) continue;
+    if (pattern.toLowerCase() === lowerReq) {
+      return target;
+    }
+  }
+
+  // Pass 2: 通配符匹配（按非通配符字面长度降序选最具体规则）
+  let bestTarget: string | undefined;
+  let bestLiteralLen = -1;
+  for (const rule of rules) {
+    const pattern = rule.pattern.trim();
+    const target = rule.target.trim();
+    if (!pattern || !target || !pattern.includes('*')) continue;
+    const regexBody = pattern
+      .split('*')
+      .map((chunk) => chunk.replace(/[.+?^${}()|[\]\\]/gu, '\\$&'))
+      .join('.*');
+    const regex = new RegExp(`^${regexBody}$`, 'iu');
+    if (!regex.test(trimmedReq)) continue;
+    const literalLen = pattern.replace(/\*/gu, '').length;
+    if (literalLen > bestLiteralLen) {
+      bestLiteralLen = literalLen;
+      bestTarget = target;
+    }
+  }
+
+  return bestTarget;
+}
+
+/**
  * 根据服务商配置与当前选定模型，把代理/智能体发来的模型别名映射为服务商侧真实模型 id。
  * 若无需替换则返回 undefined。
  */
@@ -101,6 +147,12 @@ export function resolveMappedProviderModel(
   selectedModel?: string,
 ): string | undefined {
   if (!reqModel) return undefined;
+
+  const customMapped = matchModelMapping(reqModel, provider.modelMapping);
+  if (customMapped) {
+    return customMapped !== reqModel ? customMapped : undefined;
+  }
+
   const validSelected =
     selectedModel && (provider.models.length === 0 || provider.models.some((m) => m.id === selectedModel))
       ? selectedModel

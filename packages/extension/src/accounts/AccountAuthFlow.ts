@@ -48,6 +48,7 @@ export interface AccountLoginHostDeps {
   readonly workspacePath: () => string;
   readonly processEnv: () => Record<string, string | undefined>;
   readonly settingsGet: <T>(key: string, defaultValue: T) => T;
+  readonly getManagedExecutable?: (backendId: string) => string | undefined;
   readonly secrets: SecretStore;
   readonly openExternal: (url: string) => Promise<boolean>;
   readonly runInTerminal: (options: {
@@ -203,28 +204,29 @@ export class AccountAuthFlowManager {
     | undefined
   > {
     const normalized = backendId.toLowerCase();
+    const managedExec = this.deps.getManagedExecutable?.(backendId) ?? this.deps.getManagedExecutable?.(normalized);
     if (normalized === 'claude') {
-      const configured = this.deps.settingsGet<string>('claude.path', '');
+      const configured = managedExec || this.deps.settingsGet<string>('claude.path', '');
       const loc = await locateClaude({ configuredPath: configured, env, platform: process.platform });
       return loc.kind === 'found' ? { command: loc.command, display: 'claude' } : undefined;
     }
     if (normalized === 'codex') {
-      const configured = this.deps.settingsGet<string>('codex.path', '');
+      const configured = managedExec || this.deps.settingsGet<string>('codex.path', '');
       const loc = await locateCodex({ configuredPath: configured, env, platform: process.platform });
       return loc.kind === 'found' ? { command: loc.command, display: 'codex' } : undefined;
     }
     if (normalized === 'codebuddy') {
-      const configured = this.deps.settingsGet<string>('codebuddy.path', '');
+      const configured = managedExec || this.deps.settingsGet<string>('codebuddy.path', '');
       const loc = await locateCodebuddy({ configuredPath: configured, env, platform: process.platform });
       return loc.kind === 'found' ? { command: loc.command, display: 'codebuddy' } : undefined;
     }
     if (normalized === 'pi') {
-      const configured = this.deps.settingsGet<string>('pi.path', '');
+      const configured = managedExec || this.deps.settingsGet<string>('pi.path', '');
       const loc = await locatePi({ configuredPath: configured, env, platform: process.platform });
       return loc.kind === 'found' ? { command: loc.command, display: 'pi' } : undefined;
     }
     if (normalized === 'zcode') {
-      const configured = this.deps.settingsGet<string>('zcode.path', '');
+      const configured = managedExec || this.deps.settingsGet<string>('zcode.path', '');
       const loc = await locateZcode({
         configuredPath: configured,
         env,
@@ -239,7 +241,8 @@ export class AccountAuthFlowManager {
         ...(Object.keys(loc.extraEnv).length > 0 ? { extraEnv: loc.extraEnv } : {}),
       };
     }
-    const targetCmd = acpCommand?.trim() || (normalized === 'antigravity' ? 'agy' : normalized === 'opencode' ? 'opencode' : '');
+    const targetCmd =
+      managedExec || acpCommand?.trim() || (normalized === 'antigravity' ? 'agy' : normalized === 'opencode' ? 'opencode' : '');
     if (!targetCmd) return undefined;
     const loc = await locateExecutable(targetCmd, {
       env,

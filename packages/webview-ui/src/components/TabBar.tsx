@@ -1,5 +1,5 @@
 /**
- * 统一多实例标签栏（会话页签 + 工作台模块页签同栏展示）。
+ * 统一标签栏（会话页签 + 工作台模块页签同栏展示）。
  * 支持跨类型拖动排序、横向滚轮/触控板滑动、溢出左右滚动按钮与边缘渐变、
  * 键盘切换与右键菜单（关闭当前 / 左侧 / 右侧 / 其他 / 全部）。
  */
@@ -16,7 +16,6 @@ import {
   setSplitLayout,
   useView,
   type WorkbenchTabItem,
-  type WorkbenchTabModule,
 } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
@@ -87,18 +86,6 @@ export function TabBar() {
     }
     return out;
   }, [tabs.items, workbenchTabs, tabOrder]);
-
-  const { moduleCounts, moduleOrdinals } = useMemo(() => {
-    const counts = new Map<WorkbenchTabModule, number>();
-    const ordinals = new Map<string, number>();
-    for (const entry of unifiedTabs) {
-      if (entry.kind !== 'workbench') continue;
-      const next = (counts.get(entry.tab.module) ?? 0) + 1;
-      counts.set(entry.tab.module, next);
-      ordinals.set(entry.tab.id, next);
-    }
-    return { moduleCounts: counts, moduleOrdinals: ordinals };
-  }, [unifiedTabs]);
 
   const activeKey = activeModule === 'sessions' ? tabs.active : (activeWorkbenchTabId ?? '');
 
@@ -291,10 +278,7 @@ export function TabBar() {
 
             if (entry.kind === 'workbench') {
               const wbTab = entry.tab;
-              const baseLabel = t(`wb.nav.${wbTab.module}` as MessageKey);
-              const isMulti = (moduleCounts.get(wbTab.module) ?? 0) > 1;
-              const ordinal = moduleOrdinals.get(wbTab.id) ?? 1;
-              const title = isMulti ? `${baseLabel} ${ordinal}` : baseLabel;
+              const title = t(`wb.nav.${wbTab.module}` as MessageKey);
               return (
                 <ContextMenu key={wbTab.id}>
                   <ContextMenuTrigger asChild>

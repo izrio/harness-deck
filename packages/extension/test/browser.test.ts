@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -12,6 +13,7 @@ import {
   Utf8LineChunkDecoder,
   discoverBrowserExecutable,
   formatChromiumEarlyExitError,
+  isChromiumProfileInUseExit,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
 } from '../src/browser/EmbeddedBrowserManager.ts';
@@ -117,6 +119,33 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
       arg: 'D:\\work\\halo\\browser-profile',
       isWslWinExe: true,
     });
+
+    // 4. 指定 profileSuffix 时为 Linux 与 WSL2 NTFS 回退路径追加独立槽位后缀
+    const nativeFallback = resolveChromiumUserDataDir('/home/u/.halo', '/usr/bin/chromium', {
+      platform: 'linux',
+      profileSuffix: 'slot-2',
+    });
+    expect(nativeFallback).toEqual({
+      linuxDir: '/home/u/.halo/browser-profile-slot-2',
+      arg: '/home/u/.halo/browser-profile-slot-2',
+      isWslWinExe: false,
+    });
+
+    const wslFallback = resolveChromiumUserDataDir(
+      '/home/u/.vscode-server/data/User/globalStorage/izrio.harness-deck',
+      '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+      {
+        platform: 'linux',
+        env: {},
+        profileSuffix: 'slot-2',
+        toWinPath: () => '\\\\wsl.localhost\\Ubuntu\\home\\u\\.vscode-server\\browser-profile-slot-2',
+        probeWinEnv: (name) => (name === 'LOCALAPPDATA' ? 'C:\\Users\\alice\\AppData\\Local' : undefined),
+      },
+    );
+    expect(wslFallback.arg).toMatch(/^C:\\Users\\alice\\AppData\\Local\\Halo\\browser-profile-[0-9a-f]{12}-slot-2$/u);
+    expect(wslFallback.linuxDir).toMatch(
+      /^\/mnt\/c\/Users\/alice\/AppData\/Local\/Halo\/browser-profile-[0-9a-f]{12}-slot-2$/u,
+    );
   });
 
   it('discoverBrowserExecutable 在 WSL2 优先原生 Linux/Playwright 浏览器，仅在 WSL2 回退 Windows .exe，并格式化 MZ/ENOEXEC 报错', () => {
@@ -171,6 +200,21 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     );
     expect(formatted).toContain('WSL2 无法启动 Windows 浏览器');
     expect(formatted).toContain('WSLInterop');
+
+    // 5. 识别 Chromium code=21 / ProcessSingleton 配置目录占用错误并格式化可读提示
+    expect(isChromiumProfileInUseExit(21, null, '')).toBe(true);
+    expect(isChromiumProfileInUseExit(1, null, 'The profile appears to be in use by another Chromium process')).toBe(
+      true,
+    );
+    expect(isChromiumProfileInUseExit(21, 'SIGTERM', '')).toBe(false);
+    expect(isChromiumProfileInUseExit(1, null, 'other error')).toBe(false);
+
+    const profileBusyMsg = formatChromiumEarlyExitError(21, null, '', winChrome);
+    expect(profileBusyMsg).toContain('浏览器配置目录已被其他实例占用');
+    expect(profileBusyMsg).toContain('code=21');
+    expect(formatChromiumEarlyExitError(1, null, '', '/usr/bin/chromium')).toBe(
+      'Browser exited early (code=1, signal=null)',
+    );
   });
 
   it('CdpClient 支持请求响应匹配、事件订阅与断连清理', async () => {
@@ -421,8 +465,7 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
 
     const screencastCall = calls.find((c) => c.method === 'Page.startScreencast');
     expect(screencastCall?.params).toMatchObject({
-      format: 'jpeg',
-      quality: 88,
+      format: 'png',
       maxWidth: 1200,
       maxHeight: 800,
     });
@@ -1357,7 +1400,7 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     expect(manager.getSelectedElement()).toBeUndefined();
   });
 
-  it('ScreencastPipeline 在 WSL 桥接下支持 2x 推流、高画质 JPEG 与静止后无损 PNG 补帧', async () => {
+  it('ScreencastPipeline 在 WSL 桥接下支持 2x 无损 PNG 推流，避免 JPEG↔PNG 交替补帧闪烁并对重复推流帧去重', async () => {
     vi.useFakeTimers();
     try {
       const sent: Array<{ method: string; params?: Record<string, unknown> }> = [];
@@ -1366,7 +1409,7 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
         send: async (method: string, params?: Record<string, unknown>) => {
           sent.push({ method, ...(params ? { params } : {}) });
           if (method === 'Page.captureScreenshot') {
-            return { data: 'crisp-png-base64' };
+            return { data: 'explicit-shot-png-base64' };
           }
           return {};
         },
@@ -1385,11 +1428,11 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
         onFrame: (frame) => frames.push(frame),
       });
 
-      // WSL 桥接下 DPR=2 保留完整 2x 分辨率（不再压到 1x）
+      // WSL 桥接下 DPR=2 保留完整 2x 分辨率无损 PNG 推流
       await pipeline.startScreencast(fakeClient);
       expect(sent[0]).toEqual({
         method: 'Page.startScreencast',
-        params: { format: 'jpeg', quality: 88, maxWidth: 1280, maxHeight: 960, everyNthFrame: 1 },
+        params: { format: 'png', maxWidth: 1280, maxHeight: 960, everyNthFrame: 1 },
       });
 
       // 非 WSL 桥接下 DPR=3 支持完整 3x 推流
@@ -1398,23 +1441,33 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
       await pipeline.startScreencast(fakeClient);
       expect(sent[1]).toEqual({
         method: 'Page.startScreencast',
-        params: { format: 'jpeg', quality: 88, maxWidth: 1920, maxHeight: 1440, everyNthFrame: 1 },
+        params: { format: 'png', maxWidth: 1920, maxHeight: 1440, everyNthFrame: 1 },
       });
 
-      // 收到一帧 JPEG 推流后，静止 220ms 自动补发一帧无损 PNG（optimizeForSpeed: true）
+      // 收到无损 PNG 推流帧后不再自动触发 Page.captureScreenshot 交替重绘
       pipeline.handleScreencastFrame({
-        data: 'live-jpeg-base64',
+        data: 'live-png-base64',
         sessionId: 7,
         metadata: { deviceWidth: 640, deviceHeight: 480 },
       });
       expect(frames).toHaveLength(1);
-      expect(frames[0]).toMatchObject({ format: 'jpeg', data: 'live-jpeg-base64' });
+      expect(frames[0]).toMatchObject({ format: 'png', data: 'live-png-base64', width: 640, height: 480 });
 
-      await vi.advanceTimersByTimeAsync(220);
-      expect(sent.some((c) => c.method === 'Page.captureScreenshot')).toBe(true);
-      const captureCall = sent.find((c) => c.method === 'Page.captureScreenshot');
-      expect(captureCall?.params).toEqual({ format: 'png', optimizeForSpeed: true });
-      expect(frames.at(-1)).toMatchObject({ format: 'png', data: 'crisp-png-base64' });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sent.some((c) => c.method === 'Page.captureScreenshot')).toBe(false);
+
+      // 显式按需抓帧后，即使 Chromium 回弹同一份未变化的 screencast 帧也应被去重丢弃，不反复覆盖画面
+      await pipeline.captureQuickFrame('png');
+      expect(frames).toHaveLength(2);
+      expect(frames[1]).toMatchObject({ format: 'png', data: 'explicit-shot-png-base64' });
+
+      pipeline.handleScreencastFrame({
+        data: 'live-png-base64',
+        sessionId: 8,
+        metadata: { deviceWidth: 640, deviceHeight: 480 },
+      });
+      expect(frames).toHaveLength(2);
+      expect(sent).toContainEqual({ method: 'Page.screencastFrameAck', params: { sessionId: 8 } });
 
       pipeline.reset();
     } finally {
@@ -1544,5 +1597,102 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
     mod.handleMessage({ type: 'browserSelectTab', payload: { tabId: 'browser-2' } });
     expect(mod.browserManager).not.toBe(mgr2);
     expect(mod.browserManager).not.toBe(mgr1);
+  });
+
+  it('EmbeddedBrowserManager 在主配置目录被占用（code=21）时自动回退到备用槽位并正常启动', async () => {
+    if (process.platform === 'win32') return;
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'halo-browser-code21-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    // 模拟 CDP HTTP /json/list 端点
+    const httpServer = createServer((req, res) => {
+      if (req.url === '/json/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([{ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/fake' }]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => httpServer.close(() => resolve())));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    // 模拟浏览器可执行文件：首次使用主配置目录时以 code=21 退出，回退到 slot-2 后输出 DevTools 监听地址并保持存活
+    const fakeBrowser = join(tmpRoot, 'fake-chrome');
+    const seenProfileArgs: string[] = [];
+    const profileLog = join(tmpRoot, 'profiles.log');
+    await writeFile(
+      fakeBrowser,
+      [
+        `#!${process.execPath}`,
+        `const fs = require('node:fs');`,
+        `const arg = process.argv.find((a) => a.startsWith('--user-data-dir=')) || '';`,
+        `fs.appendFileSync(${JSON.stringify(profileLog)}, arg + '\\n');`,
+        `if (!arg.endsWith('-slot-2')) { process.exit(21); }`,
+        `process.stderr.write('DevTools listening on ws://127.0.0.1:${port}/devtools/browser/fake\\n');`,
+        `setInterval(() => {}, 1000);`,
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(fakeBrowser, 0o755);
+
+    const origConnect = CdpClient.connect.bind(CdpClient);
+    const spy = vi.spyOn(CdpClient, 'connect').mockImplementation((wsUrl) => {
+      return origConnect(wsUrl, {
+        socketFactory: () => {
+          const socket = new FakeSocket();
+          socket.send = (raw: string) => {
+            const msg = JSON.parse(raw) as { id: number; method: string };
+            queueMicrotask(() => {
+              if (msg.method === 'Page.getNavigationHistory') {
+                socket.emit(
+                  'message',
+                  JSON.stringify({
+                    id: msg.id,
+                    result: { currentIndex: 0, entries: [{ id: 1, url: 'about:blank', title: '' }] },
+                  }),
+                );
+                return;
+              }
+              if (msg.method === 'Page.captureScreenshot') {
+                socket.emit('message', JSON.stringify({ id: msg.id, result: { data: 'ok' } }));
+                return;
+              }
+              socket.emit('message', JSON.stringify({ id: msg.id, result: {} }));
+            });
+          };
+          queueMicrotask(() => socket.emit('open'));
+          return socket;
+        },
+      });
+    });
+    cleanups.push(() => spy.mockRestore());
+
+    const logs: string[] = [];
+    const manager = new EmbeddedBrowserManager({
+      storageRoot: tmpRoot,
+      onStateChange: () => undefined,
+      onFrame: () => undefined,
+      log: (line) => logs.push(line),
+    });
+    cleanups.push(() => manager.dispose());
+
+    const state = await manager.launch({ executablePath: fakeBrowser });
+    expect(state.status).toBe('running');
+    expect(state.error).toBeUndefined();
+    expect(logs.some((line) => line.includes('code=21') && line.includes('slot-2'))).toBe(true);
+
+    const { readFile } = await import('node:fs/promises');
+    const lines = (await readFile(profileLog, 'utf8')).trim().split('\n');
+    seenProfileArgs.push(...lines);
+    expect(seenProfileArgs).toEqual([
+      `--user-data-dir=${join(tmpRoot, 'browser-profile')}`,
+      `--user-data-dir=${join(tmpRoot, 'browser-profile-slot-2')}`,
+    ]);
+
+    await manager.stop();
+    expect(manager.getState().status).toBe('stopped');
   });
 });

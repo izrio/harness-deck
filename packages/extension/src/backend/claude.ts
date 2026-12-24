@@ -7,6 +7,7 @@
 import { join } from 'node:path';
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import { ClaudeConnection } from '../claude/connection.ts';
 import { ClaudeController, type ClaudePreferredModel } from '../claude/ClaudeController.ts';
 import { locateClaude } from '../claude/locate.ts';
@@ -65,7 +66,7 @@ export function createClaudeBackend(
     }
     if (status.kind === 'connected') return;
     const current = ++generation;
-    const configuredPath = host.settings.get<string>('claude.path', '');
+    const configuredPath = host.managedExecutable?.(profile.id) || host.settings.get<string>('claude.path', '');
     const baseEnv = host.processEnv();
     const cmdSpec = commandSpecForProfile(profile, '', '', configuredPath);
 
@@ -159,7 +160,10 @@ export function createClaudeBackend(
         launchEnv = { ...launchEnv, CLAUDE_CODE_EFFORT_LEVEL: spawnParams.effort };
       }
 
-      const { prepared: launchPrepared } = await prepareBackendExtensions(host, profile, 'Claude Code 的 Skills/MCP 挂载');
+      const browserSessionId = buildBrowserSessionScope(profile.id, sessionId);
+      const { prepared: launchPrepared } = await prepareBackendExtensions(host, profile, 'Claude Code 的 Skills/MCP 挂载', {
+        browserSessionId,
+      });
       const extraArgs = [...(launchPrepared?.extraArgs ?? []), ...providerExtraArgs];
       const cleanupLaunch = createOnceCleanup(launchPrepared?.cleanup);
 

@@ -21,6 +21,32 @@ export const providersAccountsMessages = [
       fallbackProviderIds: z.array(z.string().min(1).max(100)).max(20).optional(),
       cooldownSeconds: z.number().int().min(5).max(3_600).optional(),
       answerTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+      proxyMode: z.enum(['follow', 'direct', 'custom']).optional(),
+      proxyUrl: z.string().max(2_000).optional(),
+      priceRate: z.number().min(0).max(100).optional(),
+      modelMapping: z
+        .array(
+          z.object({
+            pattern: z.string().min(1).max(200),
+            target: z.string().min(1).max(200),
+          }),
+        )
+        .max(100)
+        .optional(),
+      keyRotation: z.enum(['rotate', 'order']).optional(),
+      keyPool: z
+        .array(
+          z.object({
+            id: z.string().max(100).optional(),
+            label: z.string().max(80).optional(),
+            /** undefined 保留原密钥；空串清除；非空写入 SecretStorage。 */
+            apiKey: z.string().max(4_000).optional(),
+            disabled: z.boolean().optional(),
+            remove: z.boolean().optional(),
+          }),
+        )
+        .max(32)
+        .optional(),
       models: z
         .array(
           z.object({
@@ -184,7 +210,7 @@ export const providersAccountsMessages = [
     type: z.literal('setStreamContinuation'),
     payload: z.object({ enabled: z.boolean() }),
   }),
-  /** 端侧可逆隐私脱敏网关配置。 */
+  /** 端侧可逆隐私脱敏网关配置（支持按敏感类别分级动作）。 */
   z.object({
     type: z.literal('setPrivacyMasking'),
     payload: z.object({
@@ -192,9 +218,125 @@ export const providersAccountsMessages = [
       maskSecrets: z.boolean(),
       maskEmails: z.boolean(),
       maskIps: z.boolean(),
+      actions: z
+        .object({
+          secrets: z.enum(['mask', 'warn', 'block', 'off']),
+          emails: z.enum(['mask', 'warn', 'block', 'off']),
+          ips: z.enum(['mask', 'warn', 'block', 'off']),
+          custom: z.enum(['mask', 'warn', 'block', 'off']),
+        })
+        .optional(),
       customTerms: z.array(z.string().max(200)).max(200),
       neverMask: z.array(z.string().max(200)).max(200),
     }),
+  }),
+  /** 端侧隐私脱敏实时沙盒预览（纯内存演算，不落盘、不污染会话映射表）。 */
+  z.object({
+    type: z.literal('previewPrivacyMasking'),
+    payload: z.object({
+      requestId: z.number().int(),
+      text: z.string().max(20_000),
+      config: z
+        .object({
+          enabled: z.boolean(),
+          maskSecrets: z.boolean(),
+          maskEmails: z.boolean(),
+          maskIps: z.boolean(),
+          actions: z
+            .object({
+              secrets: z.enum(['mask', 'warn', 'block', 'off']),
+              emails: z.enum(['mask', 'warn', 'block', 'off']),
+              ips: z.enum(['mask', 'warn', 'block', 'off']),
+              custom: z.enum(['mask', 'warn', 'block', 'off']),
+            })
+            .optional(),
+          customTerms: z.array(z.string().max(200)).max(200),
+          neverMask: z.array(z.string().max(200)).max(200),
+        })
+        .optional(),
+    }),
+  }),
+  /** 清空内存中的近期隐私脱敏审计记录。 */
+  z.object({ type: z.literal('clearPrivacyAudit'), payload: empty }),
+  /** 新增或更新命名路由组（虚拟模型 `group/<id>`）。 */
+  z.object({
+    type: z.literal('upsertRoutingGroup'),
+    payload: z.object({
+      id: z.string().max(100).optional(),
+      name: z.string().min(1).max(120),
+      strategy: z.enum(['smart', 'order', 'rotate', 'usage', 'pace']),
+      cacheSticky: z.boolean().optional(),
+      description: z.string().max(300).optional(),
+      members: z
+        .array(
+          z.object({
+            id: z.string().max(100).optional(),
+            providerId: z.string().min(1).max(100),
+            model: z.string().min(1).max(200),
+            weight: z.number().int().min(1).max(100).optional(),
+            disabled: z.boolean().optional(),
+          }),
+        )
+        .max(32),
+    }),
+  }),
+  /** 删除命名路由组。 */
+  z.object({
+    type: z.literal('deleteRoutingGroup'),
+    payload: z.object({ id: z.string().min(1).max(100) }),
+  }),
+  /** 测试命名路由组当前策略决策（只读模拟或轻量探测）。 */
+  z.object({
+    type: z.literal('testRoutingGroup'),
+    payload: z.object({
+      requestId: z.number().int(),
+      id: z.string().min(1).max(100),
+    }),
+  }),
+  /** 保存或编辑一键场景方案（Profile）。 */
+  z.object({
+    type: z.literal('upsertSceneProfile'),
+    payload: z.object({
+      id: z.string().max(100).optional(),
+      name: z.string().min(1).max(80),
+      description: z.string().max(240).optional(),
+      icon: z.enum(['bolt', 'wallet', 'layers', 'shield', 'sparkles']).optional(),
+      privacyMaskingEnabled: z.boolean().nullable().optional(),
+      entries: z
+        .array(
+          z.object({
+            backendId: z.string().min(1).max(100),
+            channel: z.union([
+              z.object({ mode: z.literal('official'), accountId: z.string().max(120).optional() }),
+              z.object({ mode: z.literal('provider'), providerId: z.string().min(1).max(100) }),
+            ]),
+            model: z.string().max(200).optional(),
+            reasoningEffort: z.string().max(60).optional(),
+          }),
+        )
+        .max(64),
+    }),
+  }),
+  /** 一键捕获当前所有智能体的渠道/模型/推理强度配置为新场景方案。 */
+  z.object({
+    type: z.literal('captureSceneProfile'),
+    payload: z.object({
+      name: z.string().min(1).max(80),
+      description: z.string().max(240).optional(),
+      icon: z.enum(['bolt', 'wallet', 'layers', 'shield', 'sparkles']).optional(),
+      includePrivacyState: z.boolean().optional(),
+      privacyMaskingEnabled: z.boolean().nullable().optional(),
+    }),
+  }),
+  /** 一键原子应用指定场景方案。 */
+  z.object({
+    type: z.literal('applySceneProfile'),
+    payload: z.object({ id: z.string().min(1).max(100) }),
+  }),
+  /** 删除场景方案。 */
+  z.object({
+    type: z.literal('deleteSceneProfile'),
+    payload: z.object({ id: z.string().min(1).max(100) }),
   }),
   /** 手动清除单个或全部服务商的 429/5xx 熔断冷却状态。 */
   z.object({

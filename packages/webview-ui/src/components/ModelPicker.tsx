@@ -2,7 +2,7 @@
  * 模型选择（上方列表选模型 + 下方滑块调思考等级）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
-import { backendCapabilities, isProviderReadyForBackend, type ModelOption } from '@harness-deck/shared';
+import { backendCapabilities, isProviderReadyForBackend, type ModelOption, type RoutingGroupView } from '@harness-deck/shared';
 import { openSettingsPage, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
@@ -12,9 +12,10 @@ import { ModelVendorLogo } from './ModelVendorLogo.tsx';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { useT } from '../i18n.ts';
+import { useT, type MessageKey } from '../i18n.ts';
 
 const keyOf = (o: { provider: string; model: string }) => `${o.provider}/${o.model}`;
+const EMPTY_ROUTING_GROUPS: readonly RoutingGroupView[] = [];
 
 /** 计费倍率统一显示为两位小数，与 CodeBuddy `/model` 面板一致。 */
 const formatMultiplier = (multiplier?: number): string | undefined =>
@@ -62,11 +63,67 @@ export function ModelPicker({
   }, []);
   const t = useT();
   const isControlled = onControlledSelect !== undefined;
-  const options = controlledOptions ?? storeModels.options;
+  const activeBackend = useMemo(
+    () => backends.items.find((b) => b.id === backends.active),
+    [backends.items, backends.active],
+  );
+  const activeBackendSupportsProviders = useMemo(() => {
+    if (!activeBackend) return false;
+    const caps = activeBackend.capabilities ?? backendCapabilities(activeBackend);
+    return caps.protocols.kind === 'supported';
+  }, [activeBackend]);
+  const rawOptions = controlledOptions ?? storeModels.options;
+  const routingGroups = providers.routingGroups ?? EMPTY_ROUTING_GROUPS;
+  const routingGroupByModel = useMemo(() => {
+    const map = new Map<string, RoutingGroupView>();
+    for (const g of routingGroups) {
+      map.set(g.virtualModelId, g);
+    }
+    return map;
+  }, [routingGroups]);
+
+  const activeChannel =
+    session.channel ?? (activeBackend ? (accounts.channels[activeBackend.id] ?? activeBackend.activeChannel) : undefined);
+
+  const effectiveOptions = useMemo(() => {
+    if (isControlled || routingGroups.length === 0) return rawOptions;
+    if (!activeBackendSupportsProviders || activeChannel?.mode !== 'provider') return rawOptions;
+    if (rawOptions.length === 0) return rawOptions;
+    const groupHeading = t('settings.routing.modelPickerGroup');
+    const virtualOptions: ModelOption[] = routingGroups.map((g) => {
+      const strategyLabel = t(`settings.routing.strategy.${g.strategy}` as MessageKey);
+      return {
+        provider: 'group',
+        model: g.virtualModelId,
+        name: g.name,
+        group: groupHeading,
+        description: g.description
+          ? `${g.virtualModelId} · ${strategyLabel} · ${g.description}`
+          : `${g.virtualModelId} · ${strategyLabel}`,
+        efforts: [],
+      };
+    });
+    const seen = new Set<string>(virtualOptions.map(keyOf));
+    const merged: ModelOption[] = [...virtualOptions];
+    for (const o of rawOptions) {
+      const k = keyOf(o);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged.push(o);
+    }
+    return merged;
+  }, [isControlled, routingGroups, rawOptions, activeBackendSupportsProviders, activeChannel?.mode, t]);
+
+  const options = effectiveOptions;
   const current = isControlled ? value : storeModels.current;
   const option = options.find((o) =>
     current
-      ? (current.provider ? o.provider === current.provider : true) && o.model === current.model
+      ? o.model === current.model &&
+        (current.model.startsWith('group/')
+          ? o.provider === 'group'
+          : current.provider
+            ? o.provider === current.provider
+            : true)
       : false,
   );
   const effort = option?.efforts.find((e) => e.id === current?.reasoningEffort);
@@ -79,25 +136,18 @@ export function ModelPicker({
       ? t('model.loading')
       : (current?.model ?? placeholder ?? t('model.default'));
   const rate = formatMultiplier(option?.multiplier);
-
-  const activeBackend = useMemo(
-    () => backends.items.find((b) => b.id === backends.active),
-    [backends.items, backends.active],
-  );
-  const activeChannel =
-    session.channel ?? (activeBackend ? (accounts.channels[activeBackend.id] ?? activeBackend.activeChannel) : undefined);
+  const isCurrentGroup =
+    Boolean(current?.model.startsWith('group/')) || (option?.provider ?? current?.provider) === 'group';
   const backendAccounts = useMemo(
     () => (activeBackend ? accounts.items.filter((a) => a.backendId === activeBackend.id) : []),
     [accounts.items, activeBackend],
   );
   const compatibleProviders = useMemo(() => {
-    if (!activeBackend) return [];
-    const caps = activeBackend.capabilities ?? backendCapabilities(activeBackend);
-    if (caps.protocols.kind !== 'supported') return [];
+    if (!activeBackend || !activeBackendSupportsProviders) return [];
     return providers.items.filter((p) =>
       isProviderReadyForBackend(p, activeBackend, { protocolGatewayEnabled: providers.protocolGatewayEnabled === true }),
     );
-  }, [activeBackend, providers.items, providers.protocolGatewayEnabled]);
+  }, [activeBackend, activeBackendSupportsProviders, providers.items, providers.protocolGatewayEnabled]);
 
   const channelSummary = useMemo(() => {
     if (!activeBackend) return undefined;
@@ -135,7 +185,15 @@ export function ModelPicker({
   );
 
   const isCurrent = (o: ModelOption) =>
-    Boolean(current && (current.provider ? o.provider === current.provider : true) && o.model === current.model);
+    Boolean(
+      current &&
+        o.model === current.model &&
+        (current.model.startsWith('group/')
+          ? o.provider === 'group'
+          : current.provider
+            ? o.provider === current.provider
+            : true),
+    );
   const groups = [...new Set(options.map((o) => o.group))];
   const showEfforts = Boolean(option && option.efforts.length > 1);
 
@@ -152,6 +210,8 @@ export function ModelPicker({
           >
             {loading && !option ? (
               <SpinnerIcon className="size-3.5 shrink-0 text-ink-3" />
+            ) : isCurrentGroup ? (
+              <RouteIcon className="size-3.5 shrink-0 text-brand" data-testid="model-picker-group-icon" />
             ) : (
               <ModelVendorLogo
                 provider={option?.provider ?? current?.provider}
@@ -381,13 +441,27 @@ export function ModelPicker({
                         o.defaultEffort ??
                         o.efforts[0]?.id;
                       const rate = formatMultiplier(o.multiplier);
+                      const routingGroup = o.provider === 'group' ? routingGroupByModel.get(o.model) : undefined;
+                      const groupMeta =
+                        o.provider === 'group'
+                          ? routingGroup
+                            ? `${o.model} · ${t(`settings.routing.strategy.${routingGroup.strategy}` as MessageKey)}`
+                            : o.model
+                          : undefined;
                       return (
                         <ModelItem
                           key={keyOf(o)}
                           active={active}
-                          icon={<ModelVendorLogo provider={o.provider} model={o.model} name={o.name} group={o.group} className="size-3.5 shrink-0" />}
+                          icon={
+                            o.provider === 'group' ? (
+                              <RouteIcon className="size-3.5 shrink-0 text-brand" data-testid={`model-group-icon-${o.model}`} />
+                            ) : (
+                              <ModelVendorLogo provider={o.provider} model={o.model} name={o.name} group={o.group} className="size-3.5 shrink-0" />
+                            )
+                          }
                           {...(o.description ? { title: o.description } : {})}
                           {...(rate ? { rate } : {})}
+                          {...(groupMeta ? { groupMeta } : {})}
                           onSelect={() => select(o, nextEffort, o.efforts.length <= 1)}
                         >
                           {o.name}
@@ -645,6 +719,7 @@ function ModelItem({
   active,
   icon,
   rate,
+  groupMeta,
   title,
   onSelect,
   children,
@@ -652,6 +727,7 @@ function ModelItem({
   active: boolean;
   icon?: ReactNode;
   rate?: string;
+  groupMeta?: string;
   title?: string;
   onSelect: () => void;
   children: string;
@@ -674,6 +750,14 @@ function ModelItem({
     >
       {icon ? <span className="model-item__vendor inline-flex shrink-0 items-center">{icon}</span> : null}
       <span className="menu-item__label min-w-0 flex-1 truncate leading-4">{children}</span>
+      {groupMeta ? (
+        <span
+          className={cn('ml-1 max-w-36 shrink-0 truncate font-mono text-micro leading-4', active ? 'text-ink-2' : 'text-ink-4')}
+          data-testid="model-group-meta"
+        >
+          {groupMeta}
+        </span>
+      ) : null}
       {rate ? (
         <span
           className={cn('menu-item__rate ml-1 shrink-0 font-mono text-micro leading-4 tabular-nums', active ? 'text-ink-2' : 'text-ink-4')}

@@ -6,6 +6,7 @@
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import { CodexConnection, CodexTimeoutError } from '../codex/connection.ts';
 import { CodexController, type CodexPreferredModel } from '../codex/CodexController.ts';
 import { locateCodex } from '../codex/locate.ts';
@@ -62,7 +63,7 @@ export function createCodexBackend(
     }
     if (connection?.running) return;
     const current = ++generation;
-    const configuredPath = host.settings.get<string>('codex.path', '');
+    const configuredPath = host.managedExecutable?.(profile.id) || host.settings.get<string>('codex.path', '');
     const baseEnv = host.processEnv();
     const cmdSpec = commandSpecForProfile(profile, '', '', '', '', configuredPath);
 
@@ -127,6 +128,7 @@ export function createCodexBackend(
     const ext = await prepareBackendExtensions(host, profile, 'Codex 的扩展配置', {
       tracker: cleanups,
       isCurrent: () => current === generation,
+      browserSessionId: buildBrowserSessionScope(profile.id, 'default'),
     });
     if (ext.cancelled) return;
     if (ext.prepared && ext.prepared.extraArgs.length > 0) {

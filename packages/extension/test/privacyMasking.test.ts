@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { PrivacyMaskingConfig } from '@harness-deck/shared';
 import {
+  DEFAULT_PRIVACY_CATEGORY_ACTIONS,
   DEFAULT_PRIVACY_MASKING_CONFIG,
   PRIVACY_MASKING_CONFIG_KEY,
   PRIVACY_MASKING_SECRET_KEY,
@@ -56,8 +57,12 @@ describe('privacyMasking config & key helpers', () => {
   });
 
   it('returns clean defaults for null or primitive inputs', () => {
-    expect(parsePrivacyMaskingConfig(null)).toEqual(DEFAULT_PRIVACY_MASKING_CONFIG);
-    expect(parsePrivacyMaskingConfig('bad')).toEqual(DEFAULT_PRIVACY_MASKING_CONFIG);
+    const expected = {
+      ...DEFAULT_PRIVACY_MASKING_CONFIG,
+      actions: DEFAULT_PRIVACY_CATEGORY_ACTIONS,
+    };
+    expect(parsePrivacyMaskingConfig(null)).toEqual(expected);
+    expect(parsePrivacyMaskingConfig('bad')).toEqual(expected);
   });
 
   it('generates 32-byte (64-char hex) random HMAC keys', () => {

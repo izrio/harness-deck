@@ -376,19 +376,35 @@ html .composer__backdrop:hover::-webkit-scrollbar-thumb {
 
 /* ---------- Thinking trace (beautifului ThinkingTrace) ---------- */
 
+.thinking__body > * {
+  position: relative;
+  padding-block: 2px;
+}
+
+/* 1px 分段竖轨：首项上方、末项下方自动截断，节点处留 2.5px 呼吸断口避免穿透空心圆点。 */
+.thinking__body > *:not(:first-child)::before,
+.thinking__body > *:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  width: 1px;
+  background: var(--timeline-rail);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.thinking__body > *:not(:first-child)::before {
+  top: 0;
+  height: 10px;
+}
+
+.thinking__body > *:not(:last-child)::after {
+  top: 22px;
+  bottom: 0;
+}
+
 .thinking__body .activity {
   margin-block: 0;
-}
-
-.thinking__body .activity__row {
-  margin-inline: 0;
-  width: 100%;
-  padding-inline: 6px;
-  border-radius: 6px;
-}
-
-.thinking__body .activity__row:not(:disabled):hover {
-  background: var(--hover);
 }
 
 .thinking__body .reasoning {

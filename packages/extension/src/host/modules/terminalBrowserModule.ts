@@ -1,7 +1,11 @@
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { HostToWebview, RecentProject, WebviewToHost } from '@harness-deck/shared';
 import { processEnvWithProxy } from '../../backend/host.ts';
-import { BrowserMcpServer, ensureBrowserMcpBridgeScript } from '../../browser/BrowserMcpServer.ts';
+import {
+  BrowserMcpServer,
+  ensureBrowserMcpBridgeScript,
+  type BrowserTabSummary,
+} from '../../browser/BrowserMcpServer.ts';
 import { EmbeddedBrowserManager } from '../../browser/EmbeddedBrowserManager.ts';
 import { t } from '../../i18n.ts';
 import { normalizeProjectPath } from '../../projects/ProjectService.ts';
@@ -31,6 +35,9 @@ export interface TerminalBrowserModule {
   readonly browserMcpServer: BrowserMcpServer;
   readonly getBrowserMcpBridgePath: () => string | undefined;
   readonly ensureBrowserMcpReady: () => Promise<void>;
+  readonly listBrowsers: () => readonly BrowserTabSummary[];
+  readonly resolveBrowserForSession: (scopeId?: string) => { readonly tabId: string; readonly browser: EmbeddedBrowserManager };
+  readonly closeBrowserTab: (tabId: string) => Promise<boolean>;
   readonly handleMessage: (message: WebviewToHost) => boolean;
   readonly dispose: () => Promise<void>;
 }
@@ -54,7 +61,11 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
   let browserMcpBridgePath: string | undefined;
   let browserAiEnabled = platform.globalState.get<boolean>(BROWSER_AI_ENABLED_KEY) ?? true;
   let activeBrowserTabId = DEFAULT_BROWSER_TAB_ID;
+  let isolatedTabSeq = 0;
   const browserManagers = new Map<string, EmbeddedBrowserManager>();
+  const sessionToTabId = new Map<string, string>();
+  const tabOwnerSession = new Map<string, string>();
+  let mcpServerRef: BrowserMcpServer | undefined;
 
   const getOrCreateBrowser = (rawTabId?: string): EmbeddedBrowserManager => {
     const tabId = rawTabId?.trim() || activeBrowserTabId || DEFAULT_BROWSER_TAB_ID;
@@ -65,13 +76,13 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
         ? platform.storageRoot
         : join(platform.storageRoot, 'browser-tabs', sanitizeBrowserTabDir(tabId));
     const created = new EmbeddedBrowserManager({
+      tabId,
       storageRoot: managerStorageRoot,
       initialAiEnabled: browserAiEnabled,
       configuredExecutablePath: () => platform.settings.get<string>('browser.executablePath', '') || undefined,
       onStateChange: (state) => {
-        if (tabId === activeBrowserTabId) {
-          post({ type: 'browserState', tabId, payload: state });
-        }
+        // 所有会话的独立浏览器均上报轻量状态，便于右侧栏自动出现对应标签并实时更新状态点
+        post({ type: 'browserState', tabId, payload: state });
       },
       onFrame: (frame) => {
         if (tabId === activeBrowserTabId) {
@@ -84,6 +95,9 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
       },
       log,
     });
+    if (mcpServerRef?.url) {
+      created.setMcpUrl(mcpServerRef.urlForScope(tabId));
+    }
     browserManagers.set(tabId, created);
     return created;
   };
@@ -92,10 +106,130 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
   // 预创建默认浏览器实例，确保首次快照与历史兼容路径立即可用
   getOrCreateBrowser(DEFAULT_BROWSER_TAB_ID);
 
-  const browserMcpServer = new BrowserMcpServer(activeBrowser, {
-    version: platform.extensionVersion,
-    log,
-  });
+  const releaseTabOwnership = (tabId: string): void => {
+    const owner = tabOwnerSession.get(tabId);
+    if (owner) {
+      tabOwnerSession.delete(tabId);
+      if (sessionToTabId.get(owner) === tabId) {
+        sessionToTabId.delete(owner);
+      }
+    }
+    for (const [sessionKey, mapped] of [...sessionToTabId.entries()]) {
+      if (mapped === tabId) sessionToTabId.delete(sessionKey);
+    }
+  };
+
+  const resolveBrowserForSession = (
+    rawScopeId?: string,
+  ): { readonly tabId: string; readonly browser: EmbeddedBrowserManager } => {
+    const scopeId = rawScopeId?.trim();
+    if (!scopeId) {
+      return { tabId: activeBrowserTabId, browser: activeBrowser() };
+    }
+    const direct = browserManagers.get(scopeId);
+    if (direct) {
+      return { tabId: scopeId, browser: direct };
+    }
+    const mappedTabId = sessionToTabId.get(scopeId);
+    if (mappedTabId) {
+      const mapped = browserManagers.get(mappedTabId);
+      if (mapped) {
+        return { tabId: mappedTabId, browser: mapped };
+      }
+      sessionToTabId.delete(scopeId);
+    }
+    // 若当前活动浏览器标签尚未被其他会话占用，首个发起 AI 控制的会话认领该标签（保留用户已打开的页面与选中元素）；
+    // 后续并行会话因该标签已被占用，自动获得完全独立的 Chromium 进程与隔离用户目录，互不干扰。
+    if (!tabOwnerSession.has(activeBrowserTabId)) {
+      const claimed = getOrCreateBrowser(activeBrowserTabId);
+      sessionToTabId.set(scopeId, activeBrowserTabId);
+      tabOwnerSession.set(activeBrowserTabId, scopeId);
+      claimed.setOwnerSession(scopeId);
+      return { tabId: activeBrowserTabId, browser: claimed };
+    }
+    const dedicated = getOrCreateBrowser(scopeId);
+    sessionToTabId.set(scopeId, scopeId);
+    tabOwnerSession.set(scopeId, scopeId);
+    dedicated.setOwnerSession(scopeId);
+    return { tabId: scopeId, browser: dedicated };
+  };
+
+  const createIsolatedBrowser = (options?: {
+    readonly label?: string;
+    readonly ownerSession?: string;
+  }): { readonly tabId: string; readonly browser: EmbeddedBrowserManager } => {
+    const safeLabel = options?.label
+      ?.trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/gu, '-')
+      .replace(/^-+|-+$/gu, '')
+      .slice(0, 24);
+    let tabId = '';
+    do {
+      isolatedTabSeq += 1;
+      tabId = safeLabel ? `browser-${safeLabel}-${isolatedTabSeq}` : `browser-ai-${isolatedTabSeq}`;
+    } while (browserManagers.has(tabId));
+    const created = getOrCreateBrowser(tabId);
+    const owner = options?.ownerSession?.trim() || tabId;
+    tabOwnerSession.set(tabId, owner);
+    created.setOwnerSession(owner);
+    return { tabId, browser: created };
+  };
+
+  const listBrowsers = (): readonly BrowserTabSummary[] =>
+    [...browserManagers.entries()].map(([tabId, mgr]) => {
+      const st = mgr.getState();
+      const ownerSession = tabOwnerSession.get(tabId) ?? st.ownerSession;
+      return {
+        tabId,
+        ...(ownerSession ? { ownerSession } : {}),
+        active: tabId === activeBrowserTabId,
+        status: st.status,
+        url: st.url,
+        title: st.title,
+      };
+    });
+
+  const closeBrowserTab = async (rawTabId: string): Promise<boolean> => {
+    const targetId = rawTabId.trim();
+    if (!targetId) return false;
+    const target = browserManagers.get(targetId);
+    releaseTabOwnership(targetId);
+    if (target) {
+      browserManagers.delete(targetId);
+      await target.dispose().catch(() => undefined);
+    }
+    if (activeBrowserTabId === targetId) {
+      const remaining = [...browserManagers.keys()];
+      activeBrowserTabId = remaining[remaining.length - 1] ?? DEFAULT_BROWSER_TAB_ID;
+      const fallback = getOrCreateBrowser(activeBrowserTabId);
+      post({ type: 'browserState', tabId: activeBrowserTabId, payload: fallback.getState() });
+      const frame = fallback.getLastFrame();
+      if (frame) {
+        post({ type: 'browserFrame', tabId: activeBrowserTabId, payload: frame });
+      }
+    }
+    return Boolean(target);
+  };
+
+  const browserMcpServer = new BrowserMcpServer(
+    {
+      resolveBrowser: resolveBrowserForSession,
+      createIsolatedBrowser,
+      listBrowsers,
+      closeBrowser: closeBrowserTab,
+      onServerUrlChange: (baseUrl) => {
+        for (const [tabId, mgr] of browserManagers.entries()) {
+          mgr.setMcpUrl(baseUrl ? browserMcpServer.urlForScope(tabId) : undefined);
+        }
+      },
+    },
+    {
+      version: platform.extensionVersion,
+      log,
+    },
+  );
+  mcpServerRef = browserMcpServer;
 
   const ensureBrowserMcpReady = async (): Promise<void> => {
     if (!browserAiEnabled) return;
@@ -200,22 +334,7 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
     }
 
     if (message.type === 'browserCloseTab') {
-      const targetId = message.payload.tabId.trim();
-      const target = browserManagers.get(targetId);
-      if (target) {
-        browserManagers.delete(targetId);
-        void target.dispose().catch(() => undefined);
-      }
-      if (activeBrowserTabId === targetId) {
-        const remaining = [...browserManagers.keys()];
-        activeBrowserTabId = remaining[remaining.length - 1] ?? DEFAULT_BROWSER_TAB_ID;
-        const fallback = getOrCreateBrowser(activeBrowserTabId);
-        post({ type: 'browserState', tabId: activeBrowserTabId, payload: fallback.getState() });
-        const frame = fallback.getLastFrame();
-        if (frame) {
-          post({ type: 'browserFrame', tabId: activeBrowserTabId, payload: frame });
-        }
-      }
+      void closeBrowserTab(message.payload.tabId);
       return true;
     }
 
@@ -567,10 +686,15 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
     browserMcpServer,
     getBrowserMcpBridgePath: () => browserMcpBridgePath,
     ensureBrowserMcpReady,
+    listBrowsers,
+    resolveBrowserForSession,
+    closeBrowserTab,
     handleMessage,
     dispose: async () => {
       terminalManager.dispose();
       await browserMcpServer.stop();
+      sessionToTabId.clear();
+      tabOwnerSession.clear();
       const all = [...browserManagers.values()];
       browserManagers.clear();
       await Promise.all(all.map((mgr) => mgr.dispose().catch(() => undefined)));

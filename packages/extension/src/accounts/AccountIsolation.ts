@@ -1123,6 +1123,14 @@ export interface BuildAccountIsolationSpecParams {
 }
 
 /**
+ * 自带原生 OS 沙箱（Linux 嵌套 user+mount namespace / bwrap，macOS Seatbelt）的底层列表：
+ * 若外层再叠加 Linux Landlock 或 macOS Seatbelt，内核会拒绝内层 `mount(2)`、`/proc/<pid>/uid_map` 或 `sandbox_init`，
+ * 导致 Antigravity 判定终端沙箱不可用并隐藏 `Auto` 权限模式、Codex 内置沙箱无法创建。
+ * 默认将外层写入沙箱设为 `off`，同时仍完整保留 `halo-daemon` 的私有 mount namespace（`bindMounts` + `denyReadPaths`）与进程组监管。
+ */
+const SELF_SANDBOXING_BACKENDS: ReadonlySet<string> = new Set(['antigravity', 'codex']);
+
+/**
  * 构造供 Rust `halo-daemon` 执行的声明式会话账号隔离契约（`SessionIsolationSpec`）：
  * - `denyReadPaths`：自动屏蔽同底层其他独立账号的隔离目录，防止子进程跨账号偷读凭据；
  * - `bindMounts`：Linux/WSL2 下为 Antigravity 独立账号把专属 OAuth token bind-mount 到标准路径，
@@ -1141,13 +1149,15 @@ export function buildAccountIsolationSpec(
     configDir,
     isolateSessions = false,
     baseEnv,
-    level = 'workspace',
+    level,
     gatewayBindings = [],
     stripEnvKeys = [],
     platform = process.platform,
   } = params;
 
   const normalizedBackend = backendId.toLowerCase();
+  const effectiveLevel: IsolationLevel =
+    level ?? (SELF_SANDBOXING_BACKENDS.has(normalizedBackend) ? 'off' : 'workspace');
   const isSystem = isSystemAccountId(accountId);
   const denyReadPaths: string[] = [];
   const bindMounts: BindMountSpec[] = [];
@@ -1234,7 +1244,7 @@ export function buildAccountIsolationSpec(
   }
 
   return {
-    level,
+    level: effectiveLevel,
     backendId,
     accountId,
     workspaceDir,

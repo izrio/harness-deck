@@ -133,6 +133,11 @@ describe('Single-session multi-agent collaboration UI', () => {
     expect(screen.queryByTestId('composer-delegate-btn')).toBeNull();
     fireEvent.click(screen.getByTestId('composer-attach-btn'));
     fireEvent.click(screen.getByTestId('composer-attach-menu-delegate'));
+    // 模拟前置 Popover 关闭退场动画结束后焦点回到 `+` 按钮，委派浮层不得一闪而过被误关闭
+    act(() => {
+      screen.getByTestId('composer-attach-btn').focus();
+    });
+    expect(screen.getByTestId('composer-delegate-popover')).toBeTruthy();
     const searchInput = screen.getByTestId('composer-delegate-search');
     fireEvent.change(searchInput, { target: { value: 'Reviewer' } });
     fireEvent.click(screen.getByTestId('delegate-agent-reviewer'));
@@ -299,5 +304,85 @@ describe('Single-session multi-agent collaboration UI', () => {
         },
       ]),
     );
+  });
+
+  it('allows selecting a model for a delegated runtime in Composer and displays model on SubSessionBoard', () => {
+    render(<Composer />);
+    applyBaseSnapshot({
+      backends: {
+        items: [
+          { id: 'dsh', name: 'DeepSeek', kind: 'dsh', available: true },
+          { id: 'antigravity', name: 'Antigravity', kind: 'acp', available: true },
+        ],
+        active: 'dsh',
+      },
+    });
+
+    fireEvent.click(screen.getByTestId('composer-attach-btn'));
+    fireEvent.click(screen.getByTestId('composer-attach-menu-delegate'));
+    fireEvent.click(screen.getByTestId('delegate-backend-antigravity'));
+
+    const fetchMsg = vscode.posted.find((m) => m.type === 'fetchBackendModels') as
+      | { type: 'fetchBackendModels'; payload: { requestId: number; backendId: string } }
+      | undefined;
+    expect(fetchMsg?.payload.backendId).toBe('antigravity');
+
+    act(() => {
+      applyHostMessage({
+        type: 'backendModelsFetched',
+        payload: {
+          requestId: fetchMsg!.payload.requestId,
+          backendId: 'antigravity',
+          models: {
+            current: { provider: 'antigravity', model: 'gemini-4-neon' },
+            options: [
+              { provider: 'antigravity', model: 'gemini-4-neon', name: 'Gemini 4 Neon', group: 'Gemini', efforts: [] },
+              { provider: 'antigravity', model: 'gemini-helium', name: 'Gemini Helium', group: 'Gemini', efforts: [] },
+            ],
+          },
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByTestId('composer-delegate-model'));
+    fireEvent.click(screen.getByText('Gemini Helium'));
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '分析渲染性能瓶颈' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    const startMsg = vscode.posted.find((m) => m.type === 'startSubSession');
+    expect(startMsg).toEqual({
+      type: 'startSubSession',
+      payload: {
+        backendId: 'antigravity',
+        model: 'gemini-helium',
+        prompt: '分析渲染性能瓶颈',
+        permission: 'workspace-write',
+        autoReport: true,
+        parentSessionId: 'sess-1',
+        parentTabKey: 'tab-1',
+      },
+    });
+  });
+
+  it('displays selected model on SubSessionBoard cards when present', () => {
+    render(<StatusDock />);
+    applyBaseSnapshot({
+      subSessions: {
+        items: [
+          {
+            ...SAMPLE_SUB_SESSIONS[0]!,
+            backendId: 'antigravity',
+            backendName: 'Antigravity',
+            model: 'gemini-helium',
+            reasoningEffort: 'high',
+          },
+        ],
+      },
+    });
+
+    fireEvent.click(screen.getByTestId('subsession-dock-toggle'));
+    expect(screen.getByTestId('subsession-model-sub-1').textContent).toBe('gemini-helium · high');
   });
 });

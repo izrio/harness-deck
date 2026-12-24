@@ -1,4 +1,5 @@
 import type {
+  AccountsState,
   AppearanceState,
   BackendsState,
   BrowserState,
@@ -10,8 +11,16 @@ import type {
   ModelState,
   PermissionState,
   PreferencesState,
+  PrivacyCategoryKey,
+  PrivacyMaskAction,
+  PrivacyPreviewMatch,
+  PrivacyPreviewResult,
   ProjectsState,
+  ProvidersState,
   QuotaView,
+  RoutingDecisionTrace,
+  RoutingGroupView,
+  SceneProfile,
   ScheduleRule,
   SubSessionsState,
   SubSessionView,
@@ -26,6 +35,7 @@ import {
   createInitialSessions,
   createInitialSubSessions,
   createInitialWorkbench,
+  PREVIEW_ACCOUNTS,
   PREVIEW_BACKENDS,
   PREVIEW_COMMANDS,
   PREVIEW_EXTENSIONS,
@@ -109,6 +119,8 @@ function installMockHost(): void {
   let preferences: PreferencesState = PREVIEW_PREFERENCES;
   let appearance: AppearanceState = { theme: 'dark' };
   let locale: Locale = resolveLocale(preferences.language);
+  let providers: ProvidersState = PREVIEW_PROVIDERS;
+  let accounts: AccountsState = PREVIEW_ACCOUNTS;
   let projects: ProjectsState = PREVIEW_PROJECTS;
   let workbench: WorkbenchState = createInitialWorkbench();
   let subSessions: SubSessionsState = createInitialSubSessions();
@@ -209,7 +221,8 @@ function installMockHost(): void {
       appearance,
       preferences,
       backends,
-      providers: PREVIEW_PROVIDERS,
+      providers,
+      accounts,
       projects,
       extensions: PREVIEW_EXTENSIONS,
       workbench,
@@ -1428,6 +1441,12 @@ function installMockHost(): void {
           backendId,
           backendName,
           ...(agent ? { agentId: agent.id, agentName: agent.name } : {}),
+          ...(p.model?.trim() ? { model: p.model.trim() } : agent?.model ? { model: agent.model } : {}),
+          ...(p.reasoningEffort?.trim()
+            ? { reasoningEffort: p.reasoningEffort.trim() }
+            : agent?.reasoningEffort
+              ? { reasoningEffort: agent.reasoningEffort }
+              : {}),
           title: p.title?.trim() || p.prompt.trim().slice(0, 60),
           prompt: p.prompt,
           projectPath: PREVIEW_WORKSPACE_PATH,
@@ -1507,6 +1526,312 @@ function installMockHost(): void {
           items: subSessions.items.filter((item) => item.status === 'running' || item.status === 'queued'),
         };
         postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
+      case 'upsertRoutingGroup': {
+        const payload = message.payload;
+        const slug = (payload.id?.trim() || payload.name.trim().toLowerCase().replace(/[^a-z0-9_-]+/gu, '-')) || nextId('rg');
+        const existingGroups = providers.routingGroups ?? [];
+        const existing = existingGroups.find((g) => g.id === slug);
+        const members = payload.members.map((m, idx) => ({
+          id: m.id?.trim() || `${slug}-m${idx + 1}`,
+          providerId: m.providerId,
+          model: m.model,
+          ...(m.weight !== undefined ? { weight: m.weight } : {}),
+          ...(m.disabled ? { disabled: true } : {}),
+        }));
+        const nextGroup: RoutingGroupView = {
+          id: slug,
+          name: payload.name.trim(),
+          strategy: payload.strategy,
+          cacheSticky: payload.cacheSticky !== false,
+          virtualModelId: `group/${slug}`,
+          ...(payload.description?.trim() ? { description: payload.description.trim() } : {}),
+          members,
+          ...(existing?.lastDecision ? { lastDecision: existing.lastDecision } : {}),
+          memberStats: members.map((m, idx) => ({
+            memberId: m.id,
+            providerId: m.providerId,
+            model: m.model,
+            healthy: !m.disabled,
+            latencyMs: 180 + idx * 90,
+            recentRequests: idx === 0 ? 12 : 4,
+            ...(idx === 0 && !m.disabled ? { active: true } : {}),
+          })),
+        };
+        const nextGroups = existing
+          ? existingGroups.map((g) => (g.id === slug ? nextGroup : g))
+          : [...existingGroups, nextGroup];
+        providers = { ...providers, routingGroups: nextGroups };
+        postToWebview({ type: 'providers', payload: providers });
+        return;
+      }
+
+      case 'deleteRoutingGroup': {
+        const nextGroups = (providers.routingGroups ?? []).filter((g) => g.id !== message.payload.id);
+        providers = { ...providers, routingGroups: nextGroups };
+        postToWebview({ type: 'providers', payload: providers });
+        return;
+      }
+
+      case 'testRoutingGroup': {
+        const { requestId, id } = message.payload;
+        const group = (providers.routingGroups ?? []).find((g) => g.id === id);
+        const chosen = group?.members.find((m) => !m.disabled) ?? group?.members[0];
+        if (!group || !chosen) {
+          postToWebview({
+            type: 'routingGroupTested',
+            payload: { requestId, groupId: id, ok: false, error: 'No enabled member available' },
+          });
+          return;
+        }
+        const chosenProvider = providers.items.find((p) => p.id === chosen.providerId);
+        const decision: RoutingDecisionTrace = {
+          id: nextId('route'),
+          timestamp: Date.now(),
+          groupId: group.id,
+          groupName: group.name,
+          strategy: group.strategy,
+          selectedProviderId: chosen.providerId,
+          selectedProviderName: chosenProvider?.name ?? chosen.providerId,
+          selectedModel: chosen.model,
+          reason: `${group.strategy}: preview dry-run`,
+          latencyMs: 195,
+          status: 200,
+        };
+        postToWebview({
+          type: 'routingGroupTested',
+          payload: { requestId, groupId: group.id, ok: true, decision },
+        });
+        return;
+      }
+
+      case 'deleteAccount': {
+        const target = accounts.items.find((a) => a.id === message.payload.id);
+        if (!target) return;
+        const nextItems = accounts.items.filter((a) => a.id !== target.id);
+        const nextChannels = { ...accounts.channels };
+        const cur = nextChannels[target.backendId];
+        if (cur?.mode === 'official' && cur.accountId === target.id) {
+          const fallback = nextItems.find((a) => a.backendId === target.backendId && !a.disabled);
+          if (fallback) {
+            nextChannels[target.backendId] = { mode: 'official', accountId: fallback.id };
+          }
+        }
+        accounts = { ...accounts, items: nextItems, channels: nextChannels };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'upsertSceneProfile': {
+        const payload = message.payload;
+        const nowTs = Date.now();
+        const prevState = accounts.profiles ?? { items: [] };
+        const existing = payload.id ? prevState.items.find((p) => p.id === payload.id) : undefined;
+        const id = existing?.id ?? nextId('profile');
+        const nextProfile: SceneProfile = {
+          id,
+          name: payload.name.trim(),
+          ...(payload.description?.trim() ? { description: payload.description.trim() } : {}),
+          ...(payload.icon ? { icon: payload.icon } : {}),
+          entries: [...payload.entries],
+          ...(typeof payload.privacyMaskingEnabled === 'boolean'
+            ? { privacyMaskingEnabled: payload.privacyMaskingEnabled }
+            : {}),
+          createdAt: existing?.createdAt ?? nowTs,
+          updatedAt: nowTs,
+        };
+        const items = existing
+          ? prevState.items.map((p) => (p.id === id ? nextProfile : p))
+          : [...prevState.items, nextProfile];
+        accounts = {
+          ...accounts,
+          profiles: { ...prevState, items },
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'captureSceneProfile': {
+        const payload = message.payload;
+        const nowTs = Date.now();
+        const prevState = accounts.profiles ?? { items: [] };
+        const id = nextId('profile');
+        const entries = backends.items.map((b) => ({
+          backendId: b.id,
+          channel: accounts.channels[b.id] ?? { mode: 'official' as const, accountId: `system:${b.id}` },
+          ...(b.id === backends.active && models.current?.model ? { model: models.current.model } : {}),
+          ...(b.id === backends.active && models.current?.reasoningEffort
+            ? { reasoningEffort: models.current.reasoningEffort }
+            : {}),
+        }));
+        const nextProfile: SceneProfile = {
+          id,
+          name: payload.name.trim(),
+          ...(payload.description?.trim() ? { description: payload.description.trim() } : {}),
+          ...(payload.icon ? { icon: payload.icon } : {}),
+          entries,
+          ...(typeof payload.privacyMaskingEnabled === 'boolean'
+            ? { privacyMaskingEnabled: payload.privacyMaskingEnabled }
+            : payload.includePrivacyState
+              ? { privacyMaskingEnabled: providers.privacyMasking?.enabled ?? false }
+              : {}),
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        };
+        accounts = {
+          ...accounts,
+          profiles: {
+            ...prevState,
+            items: [...prevState.items, nextProfile],
+            previousProfileId: prevState.activeProfileId,
+            activeProfileId: id,
+          },
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'applySceneProfile': {
+        const prevState = accounts.profiles ?? { items: [] };
+        const target = prevState.items.find((p) => p.id === message.payload.id);
+        if (!target) return;
+        const nextChannels = { ...accounts.channels };
+        for (const entry of target.entries) {
+          nextChannels[entry.backendId] = entry.channel;
+        }
+        accounts = {
+          ...accounts,
+          channels: nextChannels,
+          profiles: {
+            ...prevState,
+            previousProfileId:
+              prevState.activeProfileId && prevState.activeProfileId !== target.id
+                ? prevState.activeProfileId
+                : prevState.previousProfileId,
+            activeProfileId: target.id,
+          },
+        };
+        if (target.privacyMaskingEnabled !== undefined && providers.privacyMasking) {
+          providers = {
+            ...providers,
+            privacyMasking: {
+              ...providers.privacyMasking,
+              enabled: target.privacyMaskingEnabled,
+            },
+          };
+          postToWebview({ type: 'providers', payload: providers });
+        }
+        postToWebview({ type: 'accounts', payload: accounts });
+        postToWebview({
+          type: 'toast',
+          payload: { level: 'info', text: `已应用方案「${target.name}」` },
+        });
+        return;
+      }
+
+      case 'deleteSceneProfile': {
+        const prevState = accounts.profiles ?? { items: [] };
+        const items = prevState.items.filter((p) => p.id !== message.payload.id);
+        accounts = {
+          ...accounts,
+          profiles: {
+            items,
+            ...(prevState.activeProfileId && prevState.activeProfileId !== message.payload.id
+              ? { activeProfileId: prevState.activeProfileId }
+              : {}),
+            ...(prevState.previousProfileId && prevState.previousProfileId !== message.payload.id
+              ? { previousProfileId: prevState.previousProfileId }
+              : {}),
+          },
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'setPrivacyMasking': {
+        providers = {
+          ...providers,
+          privacyMasking: {
+            enabled: message.payload.enabled,
+            maskSecrets: message.payload.maskSecrets,
+            maskEmails: message.payload.maskEmails,
+            maskIps: message.payload.maskIps,
+            ...(message.payload.actions ? { actions: message.payload.actions } : {}),
+            customTerms: [...message.payload.customTerms],
+            neverMask: [...message.payload.neverMask],
+          },
+        };
+        postToWebview({ type: 'providers', payload: providers });
+        return;
+      }
+
+      case 'previewPrivacyMasking': {
+        const { requestId, text, config } = message.payload;
+        const effective = config ?? providers.privacyMasking;
+        const actions: Record<PrivacyCategoryKey, PrivacyMaskAction> = effective?.actions ?? {
+          secrets: (effective?.maskSecrets ?? true) ? 'mask' : 'off',
+          emails: (effective?.maskEmails ?? false) ? 'mask' : 'off',
+          ips: (effective?.maskIps ?? false) ? 'mask' : 'off',
+          custom: 'mask',
+        };
+        const neverLower = new Set((effective?.neverMask ?? []).map((t) => t.toLowerCase()));
+        let outputText = text;
+        let maskedCount = 0;
+        let warnedCount = 0;
+        const blockedCats = new Set<PrivacyCategoryKey>();
+        const matches: PrivacyPreviewMatch[] = [];
+        let placeholderIdx = 1;
+
+        const applyPattern = (re: RegExp, category: PrivacyCategoryKey, prefix: string) => {
+          const act = actions[category];
+          if (act === 'off') return;
+          outputText = outputText.replace(re, (m) => {
+            if (neverLower.has(m.toLowerCase())) return m;
+            const hint = `${m.slice(0, Math.min(4, m.length))}*** (${m.length} chars)`;
+            if (act === 'block') {
+              blockedCats.add(category);
+              matches.push({ category, action: 'block', hint });
+              return m;
+            }
+            if (act === 'warn') {
+              warnedCount += 1;
+              matches.push({ category, action: 'warn', hint });
+              return m;
+            }
+            maskedCount += 1;
+            const ph = `{{${prefix}_${String(placeholderIdx++).padStart(10, '0')}}}`;
+            matches.push({ category, action: 'mask', placeholder: ph, hint });
+            return ph;
+          });
+        };
+
+        applyPattern(/\bsk-[A-Za-z0-9_-]{12,}\b/gu, 'secrets', 'SECRET');
+        applyPattern(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, 'emails', 'EMAIL');
+        applyPattern(/\b(?:\d{1,3}\.){3}\d{1,3}\b/gu, 'ips', 'IP');
+        for (const term of effective?.customTerms ?? []) {
+          const clean = term.trim();
+          if (!clean) continue;
+          const escaped = clean.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+          applyPattern(new RegExp(escaped, 'gu'), 'custom', 'TERM');
+        }
+
+        const result: PrivacyPreviewResult = {
+          outputText,
+          maskedCount,
+          warnedCount,
+          blocked: blockedCats.size > 0,
+          blockedCategories: Array.from(blockedCats),
+          matches,
+        };
+        postToWebview({ type: 'privacyMaskingPreviewed', payload: { requestId, result } });
+        return;
+      }
+
+      case 'clearPrivacyAudit': {
+        providers = { ...providers, privacyAudit: [] };
+        postToWebview({ type: 'providers', payload: providers });
         return;
       }
 

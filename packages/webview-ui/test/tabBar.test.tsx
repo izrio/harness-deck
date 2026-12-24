@@ -3,7 +3,14 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { act, createEvent, fireEvent, render, screen } from '@testing-library/react';
 import { App } from '../src/App.tsx';
 import { TabBar } from '../src/components/TabBar.tsx';
-import { applyHostMessage, getState, openWorkbenchTab, resetStoreForTests } from '../src/store.ts';
+import {
+  applyHostMessage,
+  getState,
+  openWorkbenchTab,
+  requestCreateSchedule,
+  resetStoreForTests,
+} from '../src/store.ts';
+import { normalizeWorkbenchTabs } from '../src/store/actions/workbench.ts';
 import { makeSnapshot, mockVsCodeApi } from './setup.ts';
 
 const vscode = mockVsCodeApi();
@@ -230,7 +237,7 @@ describe('TabBar 跨智能体标签与图标渲染', () => {
     expect(badges.map((b) => b.textContent)).toEqual(['alpha', 'beta']);
   });
 
-  it('点击左侧菜单在会话同栏中打开多实例模块页签，支持同模块多开、跨类型切换与关闭回退', () => {
+  it('点击左侧菜单在会话同栏中打开模块页签，重复打开时跳转选中已有页签而不新建重复标签', () => {
     render(<App />);
     act(() => {
       applyHostMessage({
@@ -258,29 +265,31 @@ describe('TabBar 跨智能体标签与图标渲染', () => {
     const tabBar = screen.getByTestId('tabs');
     expect(tabBar.querySelectorAll('[role="tab"]')).toHaveLength(1);
 
-    // 连续点击总览、市场、总览、协作圈：均在同一 TabBar 中以多实例页签打开
+    // 依次点击总览、市场、协作圈：同一 TabBar 中各自只打开一个页签
     fireEvent.click(screen.getByTestId('workbench-tab-overview'));
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    fireEvent.click(screen.getByTestId('workbench-tab-overview'));
     fireEvent.click(screen.getByTestId('workbench-tab-circle'));
 
+    // 再次点击已打开的「市场」与「总览」：不重复新建标签，而是跳转选中原有页签
+    fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    expect(getState().activeModule).toBe('marketplace');
+    expect(getState().activeWorkbenchTabId).toBe('wbtab:marketplace:1');
+
+    fireEvent.click(screen.getByTestId('workbench-tab-overview'));
+    expect(getState().activeModule).toBe('overview');
+    expect(getState().activeWorkbenchTabId).toBe('wbtab:overview:1');
+
     const allTabs = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
-    expect(allTabs).toHaveLength(5);
+    expect(allTabs).toHaveLength(4);
     expect(allTabs.map((el) => el.querySelector('.tab__title')?.textContent)).toEqual([
       '架构讨论',
-      '总览 1',
+      '总览',
       '市场',
-      '总览 2',
       '协作圈',
     ]);
-    expect(allTabs[4]!.getAttribute('aria-selected')).toBe('true');
+    expect(allTabs[1]!.getAttribute('aria-selected')).toBe('true');
     expect(allTabs[0]!.getAttribute('aria-selected')).toBe('false');
-
-    // 点击「总览 1」切到第一个总览实例，点击「总览 2」切到第二个总览实例
-    fireEvent.click(allTabs[1]!);
     expect(document.getElementById('workbench-panel-overview')?.getAttribute('data-workbench-tab-id')).toBe('wbtab:overview:1');
-    fireEvent.click(allTabs[3]!);
-    expect(document.getElementById('workbench-panel-overview')?.getAttribute('data-workbench-tab-id')).toBe('wbtab:overview:2');
 
     // 点击同栏中的会话页签立即切回会话视图（无需重复发送已激活的 activateTab）
     fireEvent.click(allTabs[0]!);
@@ -288,18 +297,45 @@ describe('TabBar 跨智能体标签与图标渲染', () => {
     expect(getState().activeWorkbenchTabId).toBeUndefined();
     expect(allTabs[0]!.getAttribute('aria-selected')).toBe('true');
 
-    // 切回「总览 2」并关闭它，自动切到相邻页签，剩余单个总览去掉序号后缀
-    fireEvent.click(allTabs[3]!);
-    const closeOverview2 = allTabs[3]!.querySelector('.tab__close') as HTMLButtonElement;
-    fireEvent.click(closeOverview2);
+    // 从会话页签再次点击左侧「市场」：直接跳转选中已有「市场」页签，总数量仍为 4
+    fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    const afterJump = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(afterJump).toHaveLength(4);
+    expect(afterJump[2]!.getAttribute('aria-selected')).toBe('true');
+
+    // 关闭「市场」页签，自动切到右侧相邻页签「协作圈」
+    const closeMarket = afterJump[2]!.querySelector('.tab__close') as HTMLButtonElement;
+    fireEvent.click(closeMarket);
     const afterClose = Array.from(tabBar.querySelectorAll<HTMLElement>('[role="tab"]'));
     expect(afterClose.map((el) => el.querySelector('.tab__title')?.textContent)).toEqual([
       '架构讨论',
       '总览',
-      '市场',
       '协作圈',
     ]);
     expect(getState().activeModule).toBe('circle');
+  });
+
+  it('requestCreateSchedule 复用已有定时任务页签，normalizeWorkbenchTabs 折叠历史重复持久化页签', () => {
+    const first = openWorkbenchTab('schedules');
+    openWorkbenchTab('marketplace');
+    expect(getState().activeModule).toBe('marketplace');
+
+    requestCreateSchedule();
+    expect(getState().activeModule).toBe('schedules');
+    expect(getState().activeWorkbenchTabId).toBe(first.id);
+    expect(getState().pendingCreateSchedule).toBe(true);
+    expect(getState().workbenchTabs.filter((item) => item.module === 'schedules')).toHaveLength(1);
+
+    // 历史持久化中如果已有同模块重复页签，恢复时自动去重为单个
+    const normalized = normalizeWorkbenchTabs([
+      { id: 'wbtab:marketplace:1', module: 'marketplace' },
+      { id: 'wbtab:marketplace:2', module: 'marketplace' },
+      { id: 'wbtab:overview:1', module: 'overview' },
+    ]);
+    expect(normalized).toEqual([
+      { id: 'wbtab:marketplace:1', module: 'marketplace' },
+      { id: 'wbtab:overview:1', module: 'overview' },
+    ]);
   });
 
   it('统一标签栏支持跨会话与模块页签拖动重排及右键批量关闭', async () => {

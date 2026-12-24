@@ -2,7 +2,7 @@
  * 单会话多智能体委派选择器（shadcn-ui Popover + Input + ScrollArea + Beautiful UI GlideMenu）：
  * 在输入框内直接选择一个已保存智能体或底层运行时作为子会话执行者，不打断当前主对话。
  */
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import type { SubSessionPermissionPreset } from '@harness-deck/shared';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -21,6 +21,8 @@ export interface DelegateTarget {
   readonly label: string;
   readonly subtitle?: string;
   readonly defaultPermission?: SubSessionPermissionPreset;
+  readonly defaultModel?: string;
+  readonly defaultReasoningEffort?: string;
 }
 
 export interface AgentDelegatePickerProps {
@@ -49,6 +51,7 @@ export function AgentDelegatePicker({
   const orchestrationEnabled = useView((s) => s.preferences.orchestration?.enabled !== false);
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
 
   const open = controlledOpen ?? uncontrolledOpen;
   const setOpen = (next: boolean) => {
@@ -89,7 +92,7 @@ export function AgentDelegatePicker({
     <Popover open={!disabled && open} onOpenChange={setOpen}>
       {hideTrigger ? (
         <PopoverAnchor asChild>
-          <span className="inline-flex items-center">{children}</span>
+          <span ref={anchorRef} className="inline-flex items-center">{children}</span>
         </PopoverAnchor>
       ) : (
         <PopoverTrigger asChild>
@@ -125,6 +128,11 @@ export function AgentDelegatePicker({
         sideOffset={6}
         aria-label={t('composer.delegateAction')}
         data-testid="composer-delegate-popover"
+        onFocusOutside={(event) => {
+          if (hideTrigger && anchorRef.current?.contains(event.target as Node | null)) {
+            event.preventDefault();
+          }
+        }}
         className="w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-1.5 shadow-overlay"
       >
         <div className="relative px-1 pt-0.5 pb-1.5">
@@ -184,6 +192,8 @@ export function AgentDelegatePicker({
                               label: agent.name,
                               ...(agent.specialty ? { subtitle: agent.specialty } : {}),
                               defaultPermission: agent.tools.permissionPreset,
+                              ...(agent.model ? { defaultModel: agent.model } : {}),
+                              ...(agent.reasoningEffort ? { defaultReasoningEffort: agent.reasoningEffort } : {}),
                             });
                           }}
                         >

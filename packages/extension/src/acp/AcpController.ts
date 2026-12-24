@@ -9,7 +9,9 @@
  *
  * 没有对应能力的功能（每轮改动汇总、子代理、dsh 的队列和插队）在界面上自然不出现。
  */
+import { randomUUID } from 'node:crypto';
 import { deriveTurns } from '@harness-deck/shared';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import type {
   BackendsState,
   CommandView,
@@ -77,7 +79,7 @@ import { TabsModel } from '../vm/TabsModel.ts';
 import { ViewPublisher, type ControllerView } from '../vm/ViewPublisher.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
 import { AcpError } from './connection.ts';
-import { toAcpMcpServers, type AcpSkillInjectionMode } from '../extensions/mcpService.ts';
+import { toAcpMcpServers, withBrowserSessionScope, type AcpSkillInjectionMode } from '../extensions/mcpService.ts';
 import {
   AcpSessionProjection,
   inputFilePath,
@@ -739,9 +741,14 @@ export class AcpController implements ChatBackendController {
     return JSON.stringify(toAcpMcpServers(rawServers, this.init?.agentCapabilities?.mcpCapabilities));
   }
 
-  /** 构造传给 ACP `session/new` 与 `session/load` 的公共参数（包含 MCP 服务器与技能挂载目录）。 */
-  private sessionLaunchParams(stdioOnly = false): { readonly params: Record<string, unknown>; readonly hasRemoteMcp: boolean } {
-    const rawServers = this.options.mcpServers?.() ?? [];
+  /** 构造传给 ACP `session/new` 与 `session/load` 的公共参数（包含按会话隔离的浏览器 MCP 服务器与技能挂载目录）。 */
+  private sessionLaunchParams(
+    stdioOnly = false,
+    browserSessionId?: string,
+  ): { readonly params: Record<string, unknown>; readonly hasRemoteMcp: boolean } {
+    const rawServers = (this.options.mcpServers?.() ?? []).map((srv) =>
+      withBrowserSessionScope(srv, browserSessionId),
+    );
     const hasRemoteMcp = rawServers.some((s) => s.enabled && s.transport !== 'stdio');
     const mcpServers = toAcpMcpServers(
       stdioOnly ? rawServers.filter((s) => s.transport === 'stdio') : rawServers,
@@ -777,7 +784,8 @@ export class AcpController implements ChatBackendController {
     projection.reset();
     this.scheduleRender();
     try {
-      const { params, hasRemoteMcp } = this.sessionLaunchParams();
+      const browserSessionId = buildBrowserSessionScope(this.options.backendId ?? 'acp', sessionId);
+      const { params, hasRemoteMcp } = this.sessionLaunchParams(false, browserSessionId);
       let result: AcpSessionMeta | null;
       try {
         result = await link.request<AcpSessionMeta | null>('session/load', { sessionId, ...params });
@@ -786,7 +794,7 @@ export class AcpController implements ChatBackendController {
           this.options.log(`${this.agentName()} 拒绝了远程 MCP 参数，回退为仅挂载 stdio MCP 服务器`);
           result = await link.request<AcpSessionMeta | null>('session/load', {
             sessionId,
-            ...this.sessionLaunchParams(true).params,
+            ...this.sessionLaunchParams(true, browserSessionId).params,
           });
         } else {
           throw err;
@@ -875,14 +883,15 @@ export class AcpController implements ChatBackendController {
    * 只有一种方式时直接用（omp：用已有的本地凭据）；有多种时由宿主让用户选（CodeBuddy：浏览器登录，可能要几分钟）。
    */
   private async newSession(link: AcpLink, opts?: { readonly cacheDefaults?: boolean }): Promise<string> {
-    const { params, hasRemoteMcp } = this.sessionLaunchParams();
+    const browserSessionId = buildBrowserSessionScope(this.options.backendId ?? 'acp', `new-${randomUUID().slice(0, 8)}`);
+    const { params, hasRemoteMcp } = this.sessionLaunchParams(false, browserSessionId);
     const requestNew = async (): Promise<{ sessionId: string } & AcpSessionMeta> => {
       try {
         return await link.request('session/new', params);
       } catch (err) {
         if (hasRemoteMcp && err instanceof AcpError && err.code === -32602) {
           this.options.log(`${this.agentName()} 拒绝了远程 MCP 参数，回退为仅挂载 stdio MCP 服务器`);
-          return await link.request('session/new', this.sessionLaunchParams(true).params);
+          return await link.request('session/new', this.sessionLaunchParams(true, browserSessionId).params);
         }
         throw err;
       }

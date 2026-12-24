@@ -37,6 +37,9 @@ export interface SubSessionView {
   /** 若委派自工作台「智能体」预设，记录其 id 与显示名。 */
   readonly agentId?: string;
   readonly agentName?: string;
+  /** 指定给该子会话运行的模型 ID 与推理强度（可选，不填则使用目标运行时默认模型）。 */
+  readonly model?: string;
+  readonly reasoningEffort?: string;
   readonly title: string;
   readonly prompt: string;
   readonly projectPath: string;

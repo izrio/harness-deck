@@ -3,8 +3,10 @@
  * 查找本机 `pi` 命令，准备第三方服务商代理配置（`models.json` + `PI_CODING_AGENT_DIR`）与 `--skill` 挂载参数，
  * 以 `pi --mode rpc` 启动长驻子进程，接管 NDJSON 双向通信并挂载 `PiController`。
  */
+import { randomUUID } from 'node:crypto';
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
+import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import { t } from '../i18n.ts';
 import { PiConnection, PiTimeoutError } from '../pi/connection.ts';
 import { locatePi } from '../pi/locate.ts';
@@ -119,7 +121,10 @@ export function createPiBackend(
       }
     }
 
-    const { prepared } = await prepareBackendExtensions(host, profile, 'Pi 的 Skills/MCP 挂载');
+    const browserSessionId = buildBrowserSessionScope(profile.id, sessionId || `new-${randomUUID().slice(0, 8)}`);
+    const { prepared } = await prepareBackendExtensions(host, profile, 'Pi 的 Skills/MCP 挂载', {
+      browserSessionId,
+    });
     if (prepared?.extraArgs.length) {
       extraArgs = [...extraArgs, ...prepared.extraArgs];
     }
@@ -205,7 +210,7 @@ export function createPiBackend(
     }
     if (activeExecutable && status.kind === 'connected') return;
     const current = ++generation;
-    const configuredPath = host.settings.get<string>('pi.path', '');
+    const configuredPath = host.managedExecutable?.(profile.id) || host.settings.get<string>('pi.path', '');
     const baseEnv = host.processEnv();
     const cmdSpec = commandSpecForProfile(profile, '', '', '', configuredPath);
 

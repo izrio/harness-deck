@@ -1,8 +1,9 @@
 /**
- * 设置 -> Agent -> 账号（参考 cockpit-tools 升级版）：
- * - 保留 Halo 去线留白视觉与各智能体官方/服务商渠道路由
- * - 增强可视化配额进度条、重置倒计时、单账号一键切号与单号刷新
- * - 新增标签/备注/启用禁用管理、搜索与按配额排序、低配额自动切号、以及兼容 cockpit-tools 的导入/导出备份
+ * 设置 -> Agent -> 账号（参考 Magpie 重设计版）：
+ * - 按智能体分组的统一账号池：卡片头部直接集成官方 / 服务商渠道路由与添加入口
+ * - Magpie 式 4px 精细水平配额条 + 周期时间消耗刻度线 + 多号池合并余量条
+ * - 支持分组池 / 紧凑配额表格双视图切换、一键邮箱打码与状态摘要条
+ * - 保留低配额自动切号、后台定时刷新、导入导出备份与订阅网格添加弹层
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { backendCapabilities, type AccountView } from '@harness-deck/shared';
@@ -10,26 +11,61 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '../../lib/utils.ts';
 import { useT } from '../../i18n.ts';
 import { useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
-import { CodeIcon, PlusIcon, RefreshIcon, SearchIcon, SpinnerIcon, ZapIcon } from '../icons.tsx';
+import {
+  CodeIcon,
+  EyeIcon,
+  EyeOffIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  SpinnerIcon,
+  ZapIcon,
+} from '../icons.tsx';
 import { AccountAutomationDialog, AccountPortabilityDialog } from './AccountDialogs.tsx';
 import { AccountEditorDialog } from './accounts/AccountEditorDialog.tsx';
 import { AccountLoginDialog } from './accounts/AccountLoginDialog.tsx';
-import { AccountQuotaCard } from './accounts/AccountQuotaCard.tsx';
-import { BackendRoutingCell } from './accounts/BackendRoutingCell.tsx';
+import { AccountPoolGroup } from './accounts/AccountPoolGroup.tsx';
+import { AccountQuotaTable, type TableBackendGroup } from './accounts/AccountQuotaTable.tsx';
+import { AccountSummaryStrip } from './accounts/AccountSummaryStrip.tsx';
+import { SceneProfileStrip } from './accounts/SceneProfileStrip.tsx';
 import {
+  earliestResetAt,
   editorFromAccount,
   emptyEditor,
+  isAvailableAccount,
+  isIssueAccount,
+  isLowQuotaAccount,
   minVisibleQuotaPercent,
   parseTagsInput,
   statusSortRank,
   type AccountEditorState,
+  type AccountHealthFilter,
   type AccountSortMode,
+  type AccountViewMode,
 } from './accounts/accountUtils.ts';
+
+const VIEW_MODE_STORAGE_KEY = 'halo.accounts.viewMode';
+const MASK_IDENTITY_STORAGE_KEY = 'halo.accounts.maskIdentity';
+
+function readStoredViewMode(): AccountViewMode {
+  try {
+    return globalThis.localStorage?.getItem(VIEW_MODE_STORAGE_KEY) === 'table' ? 'table' : 'grouped';
+  } catch {
+    return 'grouped';
+  }
+}
+
+function readStoredMaskIdentity(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(MASK_IDENTITY_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export function AccountSettings() {
   const t = useT();
@@ -45,13 +81,37 @@ export function AccountSettings() {
   const [pendingLoginAfterCreate, setPendingLoginAfterCreate] = useState<
     { readonly backendId: string; readonly existingIds: ReadonlySet<string> } | undefined
   >();
+  const [viewMode, setViewMode] = useState<AccountViewMode>(readStoredViewMode);
+  const [maskIdentity, setMaskIdentity] = useState<boolean>(readStoredMaskIdentity);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<AccountSortMode>('default');
   const [selectedTag, setSelectedTag] = useState<string>('');
   const [selectedBackendFilter, setSelectedBackendFilter] = useState<string>('all');
+  const [healthFilter, setHealthFilter] = useState<AccountHealthFilter>('all');
   const [automationOpen, setAutomationOpen] = useState(false);
   const [portabilityOpen, setPortabilityOpen] = useState(false);
   const initialRefreshedRef = useRef(false);
+
+  const changeViewMode = (next: AccountViewMode) => {
+    setViewMode(next);
+    try {
+      globalThis.localStorage?.setItem(VIEW_MODE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors in restricted webview contexts
+    }
+  };
+
+  const toggleMaskIdentity = () => {
+    setMaskIdentity((prev) => {
+      const next = !prev;
+      try {
+        globalThis.localStorage?.setItem(MASK_IDENTITY_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (initialRefreshedRef.current) return;
@@ -97,11 +157,53 @@ export function AccountSettings() {
     }
   }, [allTags, selectedTag]);
 
+  const totalAccountsByBackend = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const acc of accountsState.items) {
+      map.set(acc.backendId, (map.get(acc.backendId) ?? 0) + 1);
+    }
+    return map;
+  }, [accountsState.items]);
+
+  const filterableBackends = useMemo(() => {
+    return backends.filter((b) => {
+      const ch = accountsState.channels[b.id] ?? b.activeChannel;
+      return (totalAccountsByBackend.get(b.id) ?? 0) > 0 || ch?.mode === 'provider';
+    });
+  }, [accountsState.channels, backends, totalAccountsByBackend]);
+
+  useEffect(() => {
+    if (selectedBackendFilter !== 'all' && !filterableBackends.some((b) => b.id === selectedBackendFilter)) {
+      setSelectedBackendFilter('all');
+    }
+  }, [filterableBackends, selectedBackendFilter]);
+
+  const healthCounts = useMemo(() => {
+    let available = 0;
+    let low = 0;
+    let issue = 0;
+    for (const acc of accountsState.items) {
+      if (isAvailableAccount(acc)) available += 1;
+      if (isLowQuotaAccount(acc)) low += 1;
+      if (isIssueAccount(acc)) issue += 1;
+    }
+    return { total: accountsState.items.length, available, low, issue };
+  }, [accountsState.items]);
+
+  const hasActiveAccountFilter = Boolean(
+    searchQuery.trim() || selectedTag || (viewMode === 'table' && healthFilter !== 'all'),
+  );
+
   const accountsByBackend = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const map = new Map<string, AccountView[]>();
     for (const acc of accountsState.items) {
       if (selectedTag && !(acc.tags ?? []).includes(selectedTag)) continue;
+      if (viewMode === 'table') {
+        if (healthFilter === 'available' && !isAvailableAccount(acc)) continue;
+        if (healthFilter === 'low' && !isLowQuotaAccount(acc)) continue;
+        if (healthFilter === 'issue' && !isIssueAccount(acc)) continue;
+      }
       if (q) {
         const hay = [acc.label, acc.identity, acc.notes, acc.plan, ...(acc.tags ?? [])]
           .filter(Boolean)
@@ -113,18 +215,57 @@ export function AccountSettings() {
       if (list) list.push(acc);
       else map.set(acc.backendId, [acc]);
     }
+
     if (sortMode !== 'default') {
       for (const list of map.values()) {
         list.sort((a, b) => {
-          if (sortMode === 'quota') {
-            return minVisibleQuotaPercent(b) - minVisibleQuotaPercent(a);
-          }
+          if (sortMode === 'quota') return minVisibleQuotaPercent(b) - minVisibleQuotaPercent(a);
+          if (sortMode === 'expiring') return earliestResetAt(a) - earliestResetAt(b);
           return statusSortRank(a) - statusSortRank(b);
         });
       }
     }
     return map;
-  }, [accountsState.items, searchQuery, selectedTag, sortMode]);
+  }, [accountsState.items, healthFilter, searchQuery, selectedTag, sortMode, viewMode]);
+
+  const orderedGroups = useMemo<readonly TableBackendGroup[]>(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const rows: TableBackendGroup[] = [];
+    for (const backend of backends) {
+      if (viewMode === 'grouped' && selectedBackendFilter !== 'all' && backend.id !== selectedBackendFilter) {
+        continue;
+      }
+      const channel = accountsState.channels[backend.id] ?? backend.activeChannel;
+      const list = accountsByBackend.get(backend.id) ?? [];
+      const totalAccountCount = totalAccountsByBackend.get(backend.id) ?? 0;
+
+      if (hasActiveAccountFilter) {
+        const backendMatchesQuery = Boolean(q && backend.name.toLowerCase().includes(q));
+        if (list.length === 0 && !backendMatchesQuery) continue;
+      }
+
+      rows.push({ backend, accounts: list, totalAccountCount, channel });
+    }
+
+    const tierOf = (group: TableBackendGroup): number => {
+      const mode = group.channel?.mode ?? 'official';
+      if (mode === 'official' && group.accounts.length > 0) return 0;
+      if (mode === 'provider') return 1;
+      if (group.totalAccountCount > 0) return 2;
+      return 3;
+    };
+
+    return rows.sort((a, b) => tierOf(a) - tierOf(b));
+  }, [
+    accountsByBackend,
+    accountsState.channels,
+    backends,
+    hasActiveAccountFilter,
+    searchQuery,
+    selectedBackendFilter,
+    totalAccountsByBackend,
+    viewMode,
+  ]);
 
   const refreshingSet = useMemo(() => new Set(accountsState.refreshingIds ?? []), [accountsState.refreshingIds]);
 
@@ -193,53 +334,87 @@ export function AccountSettings() {
 
   const autoSwitchOn = accountsState.automation?.autoSwitchEnabled === true;
 
-  const backendById = useMemo(() => new Map(backends.map((b) => [b.id, b])), [backends]);
-
-  const backendsWithAccounts = useMemo(() => {
-    const ids = new Set(accountsState.items.map((a) => a.backendId));
-    return backends.filter((b) => ids.has(b.id));
-  }, [accountsState.items, backends]);
-
-  useEffect(() => {
-    if (selectedBackendFilter !== 'all' && !backendsWithAccounts.some((b) => b.id === selectedBackendFilter)) {
-      setSelectedBackendFilter('all');
-    }
-  }, [backendsWithAccounts, selectedBackendFilter]);
-
-  const totalAccountsByBackend = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const acc of accountsState.items) {
-      map.set(acc.backendId, (map.get(acc.backendId) ?? 0) + 1);
-    }
-    return map;
-  }, [accountsState.items]);
-
-  const visibleAccounts = useMemo(() => {
-    const list: AccountView[] = [];
-    for (const backend of backends) {
-      if (selectedBackendFilter !== 'all' && backend.id !== selectedBackendFilter) continue;
-      const group = accountsByBackend.get(backend.id);
-      if (group) list.push(...group);
-    }
-    if (sortMode !== 'default') {
-      list.sort((a, b) => {
-        if (sortMode === 'quota') return minVisibleQuotaPercent(b) - minVisibleQuotaPercent(a);
-        return statusSortRank(a) - statusSortRank(b);
-      });
-    }
-    return list;
-  }, [backends, accountsByBackend, selectedBackendFilter, sortMode]);
-
   return (
     <>
-      <div className="flex flex-col gap-6" data-testid="settings-accounts">
-        {/* 顶部统一页头：标题 + 工具胶囊 + 唯一主操作按钮 */}
+      <div className="flex flex-col gap-5" data-testid="settings-accounts">
+        {/* 顶部统一页头：标题 + 视图切换 + Magpie 风格工具胶囊 + 主操作按钮 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
-          <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
-            {t('settings.accounts.title')}
-          </h2>
+          <div className="flex items-center gap-2">
+            <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
+              {t('settings.accounts.heading')}
+            </h2>
+            {accountsState.items.length > 0 ? (
+              <span className="rounded-full bg-field px-2 py-0.5 font-mono text-caption text-ink-3 tabular-nums dark:bg-surface">
+                {accountsState.items.length}
+              </span>
+            ) : null}
+          </div>
+
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <div className="inline-flex h-8 items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 px-1 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
+            {/* 分组 / 表格双视图切换 */}
+            <div
+              role="group"
+              aria-label={t('settings.accounts.heading')}
+              className="inline-flex h-ctl-sm items-center gap-0.5 rounded-lg border border-line/65 bg-field/65 p-0.5 dark:bg-surface/75"
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-pressed={viewMode === 'grouped'}
+                data-testid="accounts-view-grouped"
+                className={cn(
+                  'px-2.5',
+                  viewMode === 'grouped'
+                    ? 'bg-surface font-medium text-ink shadow-xs hover:bg-surface hover:text-ink dark:bg-hover'
+                    : 'text-ink-3 hover:text-ink',
+                )}
+                onClick={() => changeViewMode('grouped')}
+              >
+                <span>{t('settings.accounts.view.grouped')}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-pressed={viewMode === 'table'}
+                data-testid="accounts-view-table"
+                className={cn(
+                  'px-2.5',
+                  viewMode === 'table'
+                    ? 'bg-surface font-medium text-ink shadow-xs hover:bg-surface hover:text-ink dark:bg-hover'
+                    : 'text-ink-3 hover:text-ink',
+                )}
+                onClick={() => changeViewMode('table')}
+              >
+                <span>{t('settings.accounts.view.table')}</span>
+              </Button>
+            </div>
+
+            {/* 工具胶囊：邮箱打码 / 自动切号 / 导入导出 / 刷新 */}
+            <div className="inline-flex h-ctl-sm items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 px-1 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-pressed={maskIdentity}
+                className={cn(
+                  maskIdentity
+                    ? 'bg-accent-tint/80 text-accent-ink hover:bg-accent-tint hover:text-accent-ink'
+                    : 'text-ink-2 hover:text-ink',
+                )}
+                data-testid="accounts-mask-btn"
+                title={
+                  maskIdentity
+                    ? t('settings.accounts.maskDisableTitle')
+                    : t('settings.accounts.maskEnableTitle')
+                }
+                onClick={toggleMaskIdentity}
+              >
+                {maskIdentity ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                <span>{t('settings.accounts.maskToggle')}</span>
+              </Button>
+              <span className="h-3.5 w-px shrink-0 bg-line/70" aria-hidden="true" />
               <Button
                 type="button"
                 variant="ghost"
@@ -281,6 +456,7 @@ export function AccountSettings() {
                 </span>
               </Button>
             </div>
+
             {multiAccountBackends.length > 0 ? (
               <Button
                 type="button"
@@ -296,148 +472,185 @@ export function AccountSettings() {
           </div>
         </div>
 
-        {/* 上半区：活跃账号与环形配额驾驶舱 */}
-        {accountsState.items.length > 0 ? (
-          <section className="flex flex-col gap-3" data-testid="accounts-quota-cockpit">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="inline-flex items-center gap-2">
-                <h3 className="m-0 text-body font-semibold tracking-tight text-ink">
-                  {t('settings.accounts.activeSection')}
-                </h3>
-                <span className="font-mono text-caption text-ink-3 tabular-nums">{visibleAccounts.length}</span>
+        {/* Magpie 风格 3 列调度与池内状态摘要条 */}
+        <AccountSummaryStrip
+          accounts={accountsState.items}
+          automation={accountsState.automation}
+          onOpenPolicy={() => setAutomationOpen(true)}
+        />
+
+        {/* P0-2 一键场景方案切换条 */}
+        <SceneProfileStrip
+          profiles={accountsState.profiles}
+          backends={backends}
+          accounts={accountsState.items}
+          providers={providers}
+          channels={accountsState.channels}
+          protocolGatewayEnabled={protocolGatewayEnabled}
+        />
+
+        {/* 紧凑单行搜索、快捷筛选与排序条 */}
+        {accountsState.items.length > 1 || filterableBackends.length > 1 ? (
+          <div className="flex flex-col gap-2" data-testid="accounts-toolbar">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-44 flex-1">
+                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+                <Input
+                  size="sm"
+                  data-testid="accounts-search-input"
+                  className="pl-8"
+                  value={searchQuery}
+                  placeholder={t('settings.accounts.searchPlaceholder')}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
               </div>
 
-              {backendsWithAccounts.length > 1 ? (
-                <Tabs value={selectedBackendFilter} onValueChange={setSelectedBackendFilter}>
-                  <TabsList
-                    className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80"
-                    data-testid="accounts-backend-tabs"
+              {viewMode === 'grouped' && filterableBackends.length > 1 ? (
+                <div
+                  className="flex flex-wrap items-center gap-1"
+                  data-testid="accounts-backend-tabs"
+                >
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={selectedBackendFilter === 'all' ? 'secondary' : 'ghost'}
+                    className={cn(
+                      'rounded-full px-2.5',
+                      selectedBackendFilter === 'all'
+                        ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
+                        : 'text-ink-2 hover:text-ink',
+                    )}
+                    data-testid="accounts-backend-tab-all"
+                    onClick={() => setSelectedBackendFilter('all')}
                   >
-                    <TabsTrigger value="all" className="px-2.5 text-caption" data-testid="accounts-backend-tab-all">
-                      {t('settings.accounts.filterAllShort')}
-                    </TabsTrigger>
-                    {backendsWithAccounts.map((b) => (
-                      <TabsTrigger
-                        key={b.id}
-                        value={b.id}
-                        className="px-2.5 text-caption"
-                        data-testid={`accounts-backend-tab-${b.id}`}
-                      >
-                        {b.name}
-                      </TabsTrigger>
-                    ))}
-                  </TabsList>
-                </Tabs>
-              ) : null}
-            </div>
-
-            {/* 轻量搜索、配额排序与标签过滤条 */}
-            {accountsState.items.length > 1 ? (
-              <div className="flex flex-col gap-2" data-testid="accounts-toolbar">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative min-w-44 flex-1">
-                    <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
-                    <Input
-                      size="sm"
-                      data-testid="accounts-search-input"
-                      className="pl-8"
-                      value={searchQuery}
-                      placeholder={t('settings.accounts.searchPlaceholder')}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                    />
-                  </div>
-                  <Select value={sortMode} onValueChange={(v) => setSortMode(v as AccountSortMode)}>
-                    <SelectTrigger size="sm" className="w-44" data-testid="accounts-sort-select">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="default">{t('settings.accounts.sortDefault')}</SelectItem>
-                      <SelectItem value="quota">{t('settings.accounts.sortQuota')}</SelectItem>
-                      <SelectItem value="status">{t('settings.accounts.sortStatus')}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                {allTags.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-1.5" data-testid="accounts-tag-filters">
+                    {t('settings.accounts.filterAllShort')}
+                  </Button>
+                  {filterableBackends.map((b) => (
                     <Button
+                      key={b.id}
                       type="button"
                       size="xs"
-                      variant={selectedTag === '' ? 'secondary' : 'ghost'}
-                      onClick={() => setSelectedTag('')}
+                      variant={selectedBackendFilter === b.id ? 'secondary' : 'ghost'}
+                      className={cn(
+                        'rounded-full px-2.5',
+                        selectedBackendFilter === b.id
+                          ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
+                          : 'text-ink-2 hover:text-ink',
+                      )}
+                      data-testid={`accounts-backend-tab-${b.id}`}
+                      onClick={() => setSelectedBackendFilter(b.id)}
                     >
-                      {t('settings.accounts.tagAll')}
+                      {b.name}
                     </Button>
-                    {allTags.map((tag) => (
-                      <Button
-                        key={tag}
-                        type="button"
-                        size="xs"
-                        variant={selectedTag === tag ? 'default' : 'secondary'}
-                        data-testid={`accounts-tag-filter-${tag}`}
-                        onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
-                      >
-                        #{tag}
-                      </Button>
-                    ))}
-                  </div>
-                ) : null}
+                  ))}
+                </div>
+              ) : null}
+
+              {viewMode === 'table' ? (
+                <div className="flex flex-wrap items-center gap-1" data-testid="accounts-health-filters">
+                  {(
+                    [
+                      ['all', t('settings.accounts.healthFilter.all'), healthCounts.total],
+                      ['available', t('settings.accounts.healthFilter.available'), healthCounts.available],
+                      ['low', t('settings.accounts.healthFilter.low'), healthCounts.low],
+                      ['issue', t('settings.accounts.healthFilter.issue'), healthCounts.issue],
+                    ] as const
+                  ).map(([key, label, count]) => (
+                    <Button
+                      key={key}
+                      type="button"
+                      size="xs"
+                      variant={healthFilter === key ? 'secondary' : 'ghost'}
+                      className={cn(
+                        'rounded-full px-2.5 tabular-nums',
+                        healthFilter === key
+                          ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
+                          : 'text-ink-2 hover:text-ink',
+                      )}
+                      data-testid={`accounts-health-filter-${key}`}
+                      onClick={() => setHealthFilter(key)}
+                    >
+                      <span>{label}</span>
+                      <span className="font-mono text-micro opacity-75">{count}</span>
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+
+              <Select value={sortMode} onValueChange={(v) => setSortMode(v as AccountSortMode)}>
+                <SelectTrigger size="sm" className="w-40" data-testid="accounts-sort-select">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">{t('settings.accounts.sortDefault')}</SelectItem>
+                  <SelectItem value="quota">{t('settings.accounts.sortQuota')}</SelectItem>
+                  <SelectItem value="expiring">{t('settings.accounts.sortExpiring')}</SelectItem>
+                  <SelectItem value="status">{t('settings.accounts.sortStatus')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {allTags.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5" data-testid="accounts-tag-filters">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={selectedTag === '' ? 'secondary' : 'ghost'}
+                  onClick={() => setSelectedTag('')}
+                >
+                  {t('settings.accounts.tagAll')}
+                </Button>
+                {allTags.map((tag) => (
+                  <Button
+                    key={tag}
+                    type="button"
+                    size="xs"
+                    variant={selectedTag === tag ? 'default' : 'secondary'}
+                    data-testid={`accounts-tag-filter-${tag}`}
+                    onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
+                  >
+                    #{tag}
+                  </Button>
+                ))}
               </div>
             ) : null}
-
-            <div
-              className={cn(
-                'grid grid-cols-1 gap-3 sm:grid-cols-2',
-                visibleAccounts.length >= 3 && 'lg:grid-cols-3',
-              )}
-            >
-              {visibleAccounts.map((acc) => {
-                const backend = backendById.get(acc.backendId);
-                if (!backend) return null;
-                const channel = accountsState.channels[backend.id] ?? backend.activeChannel;
-                return (
-                  <AccountQuotaCard
-                    key={acc.id}
-                    backend={backend}
-                    account={acc}
-                    channel={channel}
-                    isRefreshing={refreshingSet.has(acc.id)}
-                    fetchQuotaEnabled={fetchQuotaEnabled}
-                    onEdit={() => openEdit(acc)}
-                    onDelete={() => setPendingDelete(acc)}
-                  />
-                );
-              })}
-            </div>
-          </section>
+          </div>
         ) : null}
 
-        {/* 下半区：全部智能体极简双列渠道路由矩阵 */}
-        <section className="flex flex-col gap-3" data-testid="accounts-routing-matrix">
-          <div className="inline-flex items-center gap-2">
-            <h3 className="m-0 text-body font-semibold tracking-tight text-ink">
-              {t('settings.accounts.routingSection')}
-            </h3>
-            <span className="font-mono text-caption text-ink-3 tabular-nums">{backends.length}</span>
-          </div>
-
-          <div className="overflow-hidden rounded-2xl border border-line/70 bg-field/55 dark:bg-surface/65 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]">
-            <div className="grid grid-cols-1 md:grid-cols-2">
-              {backends.map((backend, index) => (
-                <BackendRoutingCell
-                  key={backend.id}
-                  backend={backend}
-                  index={index}
-                  total={backends.length}
-                  accountCount={totalAccountsByBackend.get(backend.id) ?? 0}
-                  providers={providers}
-                  protocolGatewayEnabled={protocolGatewayEnabled}
-                  channel={accountsState.channels[backend.id] ?? backend.activeChannel}
-                  onAdd={() => openAdd(backend.id)}
-                />
-              ))}
-            </div>
-          </div>
-        </section>
+        {/* 主内容区：分组池视图 / 紧凑配额表格视图 */}
+        {viewMode === 'table' ? (
+          <AccountQuotaTable
+            groups={orderedGroups}
+            providers={providers}
+            refreshingSet={refreshingSet}
+            fetchQuotaEnabled={fetchQuotaEnabled}
+            maskIdentity={maskIdentity}
+            sortMode={sortMode}
+            onToggleQuotaSort={() => setSortMode((cur) => (cur === 'quota' ? 'default' : 'quota'))}
+            onEdit={openEdit}
+            onDelete={setPendingDelete}
+          />
+        ) : (
+          <section className="flex flex-col gap-3.5" data-testid="accounts-pool-list">
+            {orderedGroups.map(({ backend, accounts, totalAccountCount, channel }) => (
+              <AccountPoolGroup
+                key={backend.id}
+                backend={backend}
+                accounts={accounts}
+                totalAccountCount={totalAccountCount}
+                providers={providers}
+                protocolGatewayEnabled={protocolGatewayEnabled}
+                channel={channel}
+                refreshingSet={refreshingSet}
+                fetchQuotaEnabled={fetchQuotaEnabled}
+                maskIdentity={maskIdentity}
+                onAdd={() => openAdd(backend.id)}
+                onEdit={openEdit}
+                onDelete={setPendingDelete}
+              />
+            ))}
+          </section>
+        )}
       </div>
 
       {/* 自动切号与定时刷新弹窗 */}
@@ -454,14 +667,16 @@ export function AccountSettings() {
         backends={backends}
       />
 
-      {/* 添加 / 编辑官方账号弹窗 */}
+      {/* 添加（Magpie 订阅网格选择器） / 编辑官方账号弹窗 */}
       <AccountEditorDialog
         editor={editor}
         backends={backends}
         multiAccountBackends={multiAccountBackends}
+        accountCountsByBackend={totalAccountsByBackend}
         formError={formError}
         onChange={setEditor}
         onClearError={() => setFormError(undefined)}
+        onOpenImport={() => setPortabilityOpen(true)}
         onClose={closeEditor}
         onSubmit={submitEditor}
       />
@@ -472,7 +687,9 @@ export function AccountSettings() {
           <DialogHeader>
             <DialogTitle>{t('settings.accounts.deleteConfirmTitle')}</DialogTitle>
             <DialogDescription>
-              {t('settings.accounts.deleteConfirmDesc', pendingDelete?.label ?? '')}
+              {pendingDelete?.isSystemDefault
+                ? t('settings.accounts.deleteSystemConfirmDesc', pendingDelete.label)
+                : t('settings.accounts.deleteConfirmDesc', pendingDelete?.label ?? '')}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="gap-1.5">

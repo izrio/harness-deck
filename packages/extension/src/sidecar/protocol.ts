@@ -35,6 +35,7 @@ export const hostCommandSchema = z.enum([
   'interrupt',
   'selectBackend',
   'selectModel',
+  'switchSceneProfile',
   'explainSelection',
   'fixSelection',
   'testSelection',

@@ -1,35 +1,51 @@
 /**
- * 设置 -> Agent -> 服务商：
- * 接入第三方编程套餐（火山方舟、智谱 GLM、阿里云百炼、Kimi 编程套餐、MiniMax、CLIProxyAPI）或自定义模型网关，
- * 将 API Key 安全保存在本机 SecretStorage，并支持一键绑定到底层 CLI Agent 与工作台智能体预设。
+ * 设置 -> Agent -> 服务商（参考 Magpie 重设计版）：
+ * - 顶部统一页头 + 四子标签切换（服务商 / 路由组 / 隐私脱敏 / 用量账本）+ 网关日志与添加入口
+ * - 单条紧凑本地协议转换网关与流式续传控制条
+ * - 单列统一服务商列表卡片（搜索、筛选胶囊、冷却警告、备用链）
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../../lib/clipboard.ts';
-import { PROVIDER_PRESETS, isProviderReadyForBackend, parseEffortsInput, type ProviderCooldownStatus, type ProviderGatewayLogEntry, type ProviderModelItem, type ProviderPreset, type ProviderView } from '@harness-deck/shared';
+import {
+  PROVIDER_PRESETS,
+  isProviderReadyForBackend,
+  parseEffortsInput,
+  type ProviderCooldownStatus,
+  type ProviderGatewayLogEntry,
+  type ProviderModelItem,
+  type ProviderModelMappingRule,
+  type ProviderPreset,
+  type ProviderView,
+  type RoutingGroupView,
+} from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { setProtocolGatewayLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { ValuePill } from '../beautifului/index.ts';
-import { AlertTriangleIcon, CheckIcon, CopyIcon, LogIcon, PlusIcon, RotateCcwIcon, RouteIcon, SparklesIcon } from '../icons.tsx';
+import { AlertTriangleIcon, CheckIcon, CopyIcon, LogIcon, PlusIcon, RotateCcwIcon, RouteIcon, SearchIcon } from '../icons.tsx';
 import { editorFromPreset, editorFromProvider, emptyModelRow, nextRowKey, toEditableRow } from './providers/providerEditor.ts';
 import type { EditableModelRow, ProviderEditorState } from './providers/providerEditor.ts';
 import { GatewayLogsDialog } from './providers/GatewayLogsDialog.tsx';
 import { PrivacyMaskingSection } from './providers/PrivacyMaskingSection.tsx';
+import { RoutingGroupsSection } from './providers/RoutingGroupsSection.tsx';
 import { SavedProviderCard, isProviderUsingGateway } from './providers/SavedProviderCard.tsx';
 import { ProviderEditorForm } from './providers/ProviderEditorForm.tsx';
-import { ProviderVendorIcon } from './providers/ProviderVendorIcon.tsx';
 import { UsageLedgerSection } from './providers/UsageLedgerSection.tsx';
 
+type ProviderSubTab = 'list' | 'routing' | 'privacy' | 'usage';
 type ProviderFilter = 'all' | 'bound' | 'converted';
 
 let fetchSeq = 1;
 
 const EMPTY_GATEWAY_LOGS: readonly ProviderGatewayLogEntry[] = [];
 const EMPTY_COOLDOWNS: readonly ProviderCooldownStatus[] = [];
+const EMPTY_ROUTING_GROUPS: readonly RoutingGroupView[] = [];
 
 function parseOptionalBoundedInt(raw: string, min: number, max: number): number | undefined {
   const trimmed = raw.trim();
@@ -48,12 +64,14 @@ export function ProviderSettings() {
   const streamContinuationEnabled = useView((s) => s.providers.streamContinuationEnabled === true);
   const cooldowns = useView((s) => s.providers.cooldowns ?? EMPTY_COOLDOWNS);
   const gatewayLogs = useView((s) => s.providers.gatewayLogs ?? EMPTY_GATEWAY_LOGS);
+  const routingGroups = useView((s) => s.providers.routingGroups ?? EMPTY_ROUTING_GROUPS);
   const backends = useView((s) => s.backends.items);
   const workbenchAgents = useView((s) => s.workbench.agents);
   const fetchResult = useView((s) => s.providerFetchResult);
 
   const customPreset = PROVIDER_PRESETS.find((p) => p.id === 'custom') ?? PROVIDER_PRESETS[0]!;
 
+  const [subTab, setSubTab] = useState<ProviderSubTab>('list');
   const [editor, setEditor] = useState<ProviderEditorState | undefined>(undefined);
   const [detailsOpen, setDetailsOpen] = useState(true);
   const [logsOpen, setLogsOpen] = useState(false);
@@ -63,12 +81,9 @@ export function ProviderSettings() {
   const [pendingFetchId, setPendingFetchId] = useState<number | undefined>();
   const [fetchError, setFetchError] = useState<string | undefined>();
   const [filter, setFilter] = useState<ProviderFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [copiedOrigin, setCopiedOrigin] = useState(false);
   const handledFetchRef = useRef<number>(-1);
-  const quickPresets = useMemo(
-    () => PROVIDER_PRESETS.filter((preset) => preset.id !== 'custom'),
-    [],
-  );
 
   useEffect(() => {
     if (!fetchResult || fetchResult.requestId !== pendingFetchId) return;
@@ -124,9 +139,18 @@ export function ProviderSettings() {
     return map;
   }, [providers]);
 
+  const cooldownByProviderId = useMemo(() => {
+    const map = new Map<string, ProviderCooldownStatus>();
+    for (const cd of cooldowns) {
+      map.set(cd.providerId, cd);
+    }
+    return map;
+  }, [cooldowns]);
+
   const openAdd = (preset: ProviderPreset = customPreset) => {
     setFormError(undefined);
     setFetchError(undefined);
+    setPendingFetchId(undefined);
     setBatchOpen(false);
     setBatchText('');
     setDetailsOpen(true);
@@ -136,6 +160,7 @@ export function ProviderSettings() {
   const openEdit = (provider: ProviderView) => {
     setFormError(undefined);
     setFetchError(undefined);
+    setPendingFetchId(undefined);
     setBatchOpen(false);
     setBatchText('');
     setDetailsOpen(true);
@@ -146,12 +171,14 @@ export function ProviderSettings() {
     setEditor(undefined);
     setFormError(undefined);
     setFetchError(undefined);
+    setPendingFetchId(undefined);
     setBatchOpen(false);
   };
 
   const selectPreset = (preset: ProviderPreset) => {
     setFormError(undefined);
     setFetchError(undefined);
+    setPendingFetchId(undefined);
     setDetailsOpen(true);
     setEditor((curr) => editorFromPreset(preset, locale, curr));
   };
@@ -316,6 +343,73 @@ export function ProviderSettings() {
     const cooldownSeconds = parseOptionalBoundedInt(editor.cooldownSeconds, 5, 3_600);
     const answerTimeoutMs = parseOptionalBoundedInt(editor.answerTimeoutMs, 1_000, 300_000);
 
+    const rawProxyUrl = editor.proxyUrl.trim();
+    if (editor.proxyMode === 'custom') {
+      let proxyUrlValid = false;
+      if (rawProxyUrl) {
+        try {
+          const parsed = new URL(rawProxyUrl);
+          proxyUrlValid =
+            (parsed.protocol === 'http:' ||
+              parsed.protocol === 'https:' ||
+              parsed.protocol === 'socks5:' ||
+              parsed.protocol === 'socks5h:') &&
+            Boolean(parsed.hostname);
+        } catch {
+          proxyUrlValid = false;
+        }
+      }
+      if (!proxyUrlValid) {
+        setFormError(t('settings.providers.gov.validationProxyUrl'));
+        return;
+      }
+    }
+
+    const rawPriceRate = editor.priceRate.trim();
+    let priceRate: number | undefined;
+    if (rawPriceRate.length > 0) {
+      const parsedRate = Number(rawPriceRate);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0 || parsedRate > 100) {
+        setFormError(t('settings.providers.gov.validationPriceRate'));
+        return;
+      }
+      priceRate = Math.round(parsedRate * 10_000) / 10_000;
+    }
+
+    const seenMappingPatterns = new Set<string>();
+    const modelMapping: ProviderModelMappingRule[] = [];
+    for (const row of editor.modelMapping) {
+      const pattern = row.pattern.trim();
+      const target = row.target.trim();
+      if (!pattern || !target || seenMappingPatterns.has(pattern)) continue;
+      seenMappingPatterns.add(pattern);
+      modelMapping.push({ pattern, target });
+    }
+
+    const keyPoolPayload: Array<{
+      readonly id?: string;
+      readonly label?: string;
+      readonly apiKey?: string;
+      readonly disabled?: boolean;
+      readonly remove?: boolean;
+    }> = [];
+    for (const slot of editor.keyPool) {
+      const label = slot.label.trim();
+      const rawKey = slot.apiKey.trim();
+      if (!slot.id && !rawKey) continue;
+      keyPoolPayload.push({
+        ...(slot.id ? { id: slot.id } : {}),
+        ...(label ? { label } : {}),
+        ...(rawKey ? { apiKey: rawKey } : {}),
+        ...(slot.disabled ? { disabled: true } : {}),
+      });
+    }
+    for (const removedId of editor.removedKeyPoolIds) {
+      const cleanId = removedId.trim();
+      if (!cleanId) continue;
+      keyPoolPayload.push({ id: cleanId, remove: true });
+    }
+
     postToHost({
       type: 'upsertProvider',
       payload: {
@@ -331,6 +425,12 @@ export function ProviderSettings() {
         fallbackProviderIds,
         ...(cooldownSeconds !== undefined ? { cooldownSeconds } : {}),
         ...(answerTimeoutMs !== undefined ? { answerTimeoutMs } : {}),
+        proxyMode: editor.proxyMode,
+        proxyUrl: editor.proxyMode === 'custom' ? editor.proxyUrl.trim() : '',
+        ...(priceRate !== undefined ? { priceRate } : {}),
+        modelMapping,
+        keyRotation: editor.keyRotation,
+        ...(keyPoolPayload.length > 0 ? { keyPool: keyPoolPayload } : {}),
         models: cleanModels,
         ...(resolvedDefault ? { defaultModel: resolvedDefault } : {}),
         ...(resolvedSmall ? { smallModel: resolvedSmall } : {}),
@@ -372,8 +472,7 @@ export function ProviderSettings() {
     editor &&
       (editor.anthropicUrl.trim() ||
         editor.openaiChatUrl.trim() ||
-        editor.openaiResponsesUrl.trim() ||
-        editor.geminiUrl.trim()),
+        editor.openaiResponsesUrl.trim()),
   );
 
   const boundCount = useMemo(
@@ -384,32 +483,118 @@ export function ProviderSettings() {
     () => providers.filter((p) => isProviderUsingGateway(p, protocolGatewayEnabled)).length,
     [providers, protocolGatewayEnabled],
   );
-  const filteredProviders = useMemo(
-    () =>
-      providers.filter((p) => {
-        if (filter === 'bound') return p.boundBackendIds.length > 0 || (p.boundAgentIds?.length ?? 0) > 0;
-        if (filter === 'converted') return isProviderUsingGateway(p, protocolGatewayEnabled);
-        return true;
-      }),
-    [providers, filter, protocolGatewayEnabled],
-  );
+  const filteredProviders = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return providers.filter((p) => {
+      if (filter === 'bound' && p.boundBackendIds.length === 0 && (p.boundAgentIds?.length ?? 0) === 0) {
+        return false;
+      }
+      if (filter === 'converted' && !isProviderUsingGateway(p, protocolGatewayEnabled)) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        p.name,
+        p.anthropicUrl,
+        p.openaiChatUrl,
+        p.openaiResponsesUrl,
+        p.geminiUrl,
+        p.defaultModel,
+        p.smallModel,
+        ...p.models.flatMap((m) => [m.id, m.name]),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [providers, filter, protocolGatewayEnabled, searchQuery]);
+
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const copyGatewayOrigin = () => {
     if (!protocolGatewayOrigin) return;
     void copyTextToClipboard(protocolGatewayOrigin).then((ok) => {
       if (!ok) return;
       setCopiedOrigin(true);
-      setTimeout(() => setCopiedOrigin(false), 1_500);
+      if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedOrigin(false);
+        copyTimerRef.current = undefined;
+      }, 1_500);
     });
   };
 
+  const subTabs: ReadonlyArray<{
+    readonly key: ProviderSubTab;
+    readonly label: string;
+    readonly count?: number;
+  }> = [
+    { key: 'list', label: t('settings.providers.subtab.list') },
+    { key: 'routing', label: t('settings.providers.subtab.routing'), count: routingGroups.length },
+    { key: 'privacy', label: t('settings.providers.subtab.privacy') },
+    { key: 'usage', label: t('settings.providers.subtab.usage') },
+  ];
+
+  const filterOptions: ReadonlyArray<{ readonly key: ProviderFilter; readonly label: string; readonly count: number }> = [
+    { key: 'all', label: t('settings.providers.filterAll'), count: providers.length },
+    { key: 'bound', label: t('settings.providers.filterBound'), count: boundCount },
+    { key: 'converted', label: t('settings.providers.filterConverted'), count: convertedCount },
+  ];
+
   return (
     <div className="flex flex-col gap-5" data-testid="settings-providers">
-      {/* 统一顶栏：标题 + 网关日志 + 主添加按钮 */}
+      {/* 顶部统一页头：标题+计数 | 四子页切换 | 网关日志+主添加按钮 */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
-        <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
-          {t('settings.providers.title')}
-        </h2>
+        <div className="flex items-center gap-2">
+          <h2 className="m-0 text-heading font-semibold tracking-tight text-ink">
+            {t('settings.providers.heading')}
+          </h2>
+          <span className="rounded-full bg-field px-2 py-0.5 font-mono text-caption text-ink-3 tabular-nums dark:bg-surface">
+            {providers.length}
+          </span>
+        </div>
+
+        <div
+          role="group"
+          aria-label={t('settings.providers.heading')}
+          className="inline-flex h-ctl-sm max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-line/65 bg-field/65 p-0.5 dark:bg-surface/75"
+        >
+          {subTabs.map((item) => (
+            <Button
+              key={item.key}
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-pressed={subTab === item.key}
+              data-testid={`provider-subtab-${item.key}`}
+              className={cn(
+                'px-2.5',
+                subTab === item.key
+                  ? 'bg-surface font-medium text-ink shadow-xs hover:bg-surface hover:text-ink dark:bg-hover'
+                  : 'text-ink-3 hover:text-ink',
+              )}
+              onClick={() => setSubTab(item.key)}
+            >
+              <span>{item.label}</span>
+              {item.count !== undefined && item.count > 0 ? (
+                <span
+                  data-testid={`provider-subtab-count-${item.key}`}
+                  className="rounded-full bg-field px-1.5 py-0 font-mono text-micro text-ink-3 tabular-nums dark:bg-page/60"
+                >
+                  {item.count}
+                </span>
+              ) : null}
+            </Button>
+          ))}
+        </div>
+
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             type="button"
@@ -443,257 +628,257 @@ export function ProviderSettings() {
         </div>
       </div>
 
-      {/* 本地协议转换网关与流式自动续传卡片 */}
-      <section
-        className={cn(
-          'relative flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl border px-4 transition-colors',
-          protocolGatewayEnabled
-            ? 'border-green/30 bg-field/60 dark:bg-surface/70'
-            : 'border-line/70 bg-field/55 dark:bg-surface/65',
-        )}
-        style={
-          protocolGatewayEnabled
-            ? {
-                backgroundImage:
-                  'radial-gradient(ellipse 46% 140% at 0% 50%, color-mix(in srgb, var(--green) 11%, transparent) 0%, transparent 100%)',
-              }
-            : undefined
-        }
-        data-testid="provider-protocol-gateway-card"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-4 py-3">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            <span
-              aria-hidden="true"
-              className={cn(
-                'flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
-                protocolGatewayEnabled
-                  ? 'bg-green-tint/55 text-green ring-green/25'
-                  : 'bg-canvas/85 text-ink-3 ring-line/60 dark:bg-page/60',
-              )}
-            >
-              <RouteIcon className="size-4" />
-            </span>
+      {subTab === 'list' ? (
+        <>
+          {/* 单条紧凑本地协议转换网关与流式续传控制条 */}
+          <section
+            className={cn(
+              'flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-surface px-4 py-3 transition-colors dark:bg-surface/85',
+              protocolGatewayEnabled ? 'border-green/35' : 'border-line/75',
+            )}
+            style={
+              protocolGatewayEnabled
+                ? {
+                    backgroundImage:
+                      'radial-gradient(ellipse 40% 180% at 0% 50%, color-mix(in srgb, var(--green) 10%, transparent) 0%, transparent 100%)',
+                  }
+                : undefined
+            }
+            data-testid="provider-protocol-gateway-card"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'flex size-9 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
+                  protocolGatewayEnabled
+                    ? 'bg-green-tint/70 text-green ring-green/25'
+                    : 'bg-field text-ink-3 ring-line/60 dark:bg-page/60',
+                )}
+              >
+                <RouteIcon className="size-4" />
+              </span>
 
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <h3 className="m-0 text-body-sm leading-5 font-semibold text-ink">
-                {t('settings.providers.gatewayName')}
-              </h3>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="m-0 text-body-sm leading-5 font-semibold text-ink">
+                    {t('settings.providers.gatewayName')}
+                  </h3>
+                  {protocolGatewayEnabled && protocolGatewayOrigin ? (
+                    <button
+                      type="button"
+                      data-testid="provider-gateway-copy-btn"
+                      title={t('settings.providers.copyOrigin')}
+                      aria-label={t('settings.providers.copyOrigin')}
+                      onClick={copyGatewayOrigin}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-green-tint/70 px-2 py-0.5 font-mono text-micro leading-4 text-green ring-1 ring-inset ring-green/25 transition-colors hover:bg-green-tint tabular-nums"
+                    >
+                      <span className="size-1.5 shrink-0 rounded-full bg-green" />
+                      <span>{protocolGatewayOrigin}</span>
+                      {copiedOrigin ? (
+                        <CheckIcon className="size-2.5 shrink-0" />
+                      ) : (
+                        <CopyIcon className="size-2.5 shrink-0 opacity-75" />
+                      )}
+                    </button>
+                  ) : null}
+                </div>
                 <span className="text-caption leading-4 text-ink-3">
-                  {t('settings.providers.gatewayProtoTag')}
+                  {t('settings.providers.gatewayProtoShort')}
                 </span>
-                {protocolGatewayEnabled && protocolGatewayOrigin ? (
-                  <button
-                    type="button"
-                    data-testid="provider-gateway-copy-btn"
-                    title={t('settings.providers.copyOrigin')}
-                    aria-label={t('settings.providers.copyOrigin')}
-                    onClick={copyGatewayOrigin}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-green-tint/55 px-2 py-0.5 font-mono text-micro leading-4 text-green ring-1 ring-inset ring-green/25 transition-colors hover:bg-green-tint/80 tabular-nums"
-                  >
-                    <span className="size-1.5 shrink-0 rounded-full bg-green" />
-                    <span>{protocolGatewayOrigin}</span>
-                    {copiedOrigin ? (
-                      <CheckIcon className="size-2.5 shrink-0" />
-                    ) : (
-                      <CopyIcon className="size-2.5 shrink-0 opacity-75" />
-                    )}
-                  </button>
-                ) : null}
               </div>
             </div>
-          </div>
 
-          <Switch
-            data-testid="provider-protocol-gateway-switch"
-            aria-label={t('settings.providers.gatewayTitle')}
-            checked={protocolGatewayEnabled}
-            onCheckedChange={toggleProtocolGateway}
-          />
-        </div>
+            <div className="flex shrink-0 items-center gap-3">
+              <TooltipProvider delayDuration={150}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-caption font-medium text-ink-2">
+                      <span>{t('settings.providers.streamContinuationShort')}</span>
+                      <Switch
+                        data-testid="provider-stream-continuation-toggle"
+                        aria-label={t('settings.providers.streamContinuation')}
+                        checked={streamContinuationEnabled}
+                        onCheckedChange={(checked) =>
+                          postToHost({ type: 'setStreamContinuation', payload: { enabled: checked } })
+                        }
+                      />
+                    </label>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" className="max-w-72">
+                    {t('settings.providers.streamContinuationHint')}
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
 
-        <div className="flex items-center justify-between gap-4 py-3">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            <span
-              aria-hidden="true"
-              className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-canvas/85 text-ink-3 ring-1 ring-inset ring-line/60 dark:bg-page/60"
-            >
-              <SparklesIcon className="size-4" />
-            </span>
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-body-sm leading-5 font-medium text-ink">
-                {t('settings.providers.streamContinuation')}
-              </span>
-              <span className="text-caption leading-4 text-ink-3">
-                {t('settings.providers.streamContinuationHint')}
-              </span>
+              <span className="h-4 w-px shrink-0 bg-line/70" aria-hidden="true" />
+
+              <Switch
+                data-testid="provider-protocol-gateway-switch"
+                aria-label={t('settings.providers.gatewayTitle')}
+                checked={protocolGatewayEnabled}
+                onCheckedChange={toggleProtocolGateway}
+              />
             </div>
-          </div>
-          <Switch
-            data-testid="provider-stream-continuation-toggle"
-            aria-label={t('settings.providers.streamContinuation')}
-            checked={streamContinuationEnabled}
-            onCheckedChange={(checked) =>
-              postToHost({ type: 'setStreamContinuation', payload: { enabled: checked } })
-            }
-          />
-        </div>
-      </section>
+          </section>
 
-      {/* 服务商冷却期警告横幅 */}
-      {cooldowns.length > 0 ? (
-        <section
-          data-testid="provider-cooldown-banner"
-          className="flex flex-col gap-2.5 rounded-2xl border border-orange/35 bg-orange-tint/60 px-4 py-3"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-body-sm font-semibold text-orange">
-              <AlertTriangleIcon className="size-4 shrink-0" />
-              <span>{t('settings.providers.cooldownBanner', cooldowns.length)}</span>
+          {/* 紧凑单行搜索、筛选胶囊与冷却态提示 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-44 flex-1 sm:max-w-xs">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+              <Input
+                size="sm"
+                data-testid="provider-search-input"
+                className="pl-8"
+                value={searchQuery}
+                placeholder={t('settings.providers.searchPlaceholder')}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              data-testid="provider-cooldown-reset-all"
-              onClick={() => postToHost({ type: 'resetProviderCooldown', payload: {} })}
-            >
-              <RotateCcwIcon className="size-3" />
-              <span>{t('settings.providers.cooldownResetAll')}</span>
-            </Button>
-          </div>
-          <div className="flex flex-col divide-y divide-orange/15">
-            {cooldowns.map((cd) => {
-              const providerName = providers.find((p) => p.id === cd.providerId)?.name ?? cd.providerId;
-              const untilText = new Date(cd.until).toLocaleTimeString();
-              return (
-                <div
-                  key={cd.providerId}
-                  data-testid={`provider-cooldown-item-${cd.providerId}`}
-                  className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
+
+            <div className="flex flex-wrap items-center gap-1" data-testid="provider-filter-tabs">
+              {filterOptions.map((opt) => (
+                <Button
+                  key={opt.key}
+                  type="button"
+                  size="xs"
+                  variant={filter === opt.key ? 'secondary' : 'ghost'}
+                  aria-pressed={filter === opt.key}
+                  data-testid={`provider-filter-${opt.key}`}
+                  className={cn(
+                    'gap-1.5 rounded-full px-2.5 tabular-nums',
+                    filter === opt.key
+                      ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
+                      : 'text-ink-2 hover:text-ink',
+                  )}
+                  onClick={() => setFilter(opt.key)}
                 >
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption">
-                    <span className="font-medium text-ink">{providerName}</span>
-                    <span className="text-ink-2 tabular-nums">
-                      {t('settings.providers.cooldownUntil', untilText, cd.consecutiveFailures)}
-                    </span>
-                    {cd.reason ? <span className="font-mono text-micro text-ink-3">{cd.reason}</span> : null}
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    data-testid={`provider-cooldown-reset-${cd.providerId}`}
-                    onClick={() =>
-                      postToHost({ type: 'resetProviderCooldown', payload: { providerId: cd.providerId } })
-                    }
-                  >
-                    <RotateCcwIcon className="size-3" />
-                    <span>{t('settings.providers.cooldownReset')}</span>
-                  </Button>
-                </div>
-              );
-            })}
+                  <span>{opt.label}</span>
+                  <span className="font-mono text-micro opacity-75">{opt.count}</span>
+                </Button>
+              ))}
+            </div>
+
+            {cooldowns.length > 0 ? (
+              <div className="ml-auto inline-flex items-center gap-1.5 rounded-full bg-orange-tint/80 py-0.5 pr-1 pl-2.5 text-caption font-medium text-orange ring-1 ring-inset ring-orange/25">
+                <AlertTriangleIcon className="size-3.5 shrink-0" />
+                <span>{t('settings.providers.cooldownChip', cooldowns.length)}</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="rounded-full px-2 text-orange hover:bg-orange-tint hover:text-orange"
+                  onClick={() => postToHost({ type: 'resetProviderCooldown', payload: {} })}
+                >
+                  {t('settings.providers.cooldownReset')}
+                </Button>
+              </div>
+            ) : null}
           </div>
-        </section>
-      ) : null}
 
-      {/* 筛选 Tabs（与「运行时」「账号」保持同源分段栏） */}
-      {providers.length > 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Tabs value={filter} onValueChange={(v) => setFilter(v as ProviderFilter)}>
-            <TabsList
-              className="h-8 rounded-lg bg-field/70 p-0.5 dark:bg-surface/80"
-              data-testid="provider-filter-tabs"
+          {/* 冷却期详情横幅 */}
+          {cooldowns.length > 0 ? (
+            <section
+              data-testid="provider-cooldown-banner"
+              className="flex flex-col gap-2 rounded-2xl border border-orange/35 bg-orange-tint/55 px-4 py-3"
             >
-              <TabsTrigger value="all" className="gap-1.5 px-2.5 text-caption" data-testid="provider-filter-all">
-                <span>{t('settings.providers.filterAll')}</span>
-                <span className="font-mono text-micro opacity-70 tabular-nums">{providers.length}</span>
-              </TabsTrigger>
-              <TabsTrigger value="bound" className="gap-1.5 px-2.5 text-caption" data-testid="provider-filter-bound">
-                <span>{t('settings.providers.filterBound')}</span>
-                <span className="font-mono text-micro opacity-70 tabular-nums">{boundCount}</span>
-              </TabsTrigger>
-              <TabsTrigger
-                value="converted"
-                className="gap-1.5 px-2.5 text-caption"
-                data-testid="provider-filter-converted"
-              >
-                <span>{t('settings.providers.filterConverted')}</span>
-                <span className="font-mono text-micro opacity-70 tabular-nums">{convertedCount}</span>
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-        </div>
-      ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-body-sm font-semibold text-orange">
+                  <AlertTriangleIcon className="size-4 shrink-0" />
+                  <span>{t('settings.providers.cooldownBanner', cooldowns.length)}</span>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  data-testid="provider-cooldown-reset-all"
+                  onClick={() => postToHost({ type: 'resetProviderCooldown', payload: {} })}
+                >
+                  <RotateCcwIcon className="size-3" />
+                  <span>{t('settings.providers.cooldownResetAll')}</span>
+                </Button>
+              </div>
+              <div className="flex flex-col divide-y divide-orange/15">
+                {cooldowns.map((cd) => {
+                  const providerName = providers.find((p) => p.id === cd.providerId)?.name ?? cd.providerId;
+                  const untilText = new Date(cd.until).toLocaleTimeString();
+                  return (
+                    <div
+                      key={cd.providerId}
+                      data-testid={`provider-cooldown-item-${cd.providerId}`}
+                      className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption">
+                        <span className="font-medium text-ink">{providerName}</span>
+                        <span className="text-ink-2 tabular-nums">
+                          {t('settings.providers.cooldownUntil', untilText, cd.consecutiveFailures)}
+                        </span>
+                        {cd.reason ? <span className="font-mono text-micro text-ink-3">{cd.reason}</span> : null}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        data-testid={`provider-cooldown-reset-${cd.providerId}`}
+                        onClick={() =>
+                          postToHost({ type: 'resetProviderCooldown', payload: { providerId: cd.providerId } })
+                        }
+                      >
+                        <RotateCcwIcon className="size-3" />
+                        <span>{t('settings.providers.cooldownReset')}</span>
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
 
-      {/* 双列 Bento 服务商卡片网格 */}
-      {providers.length === 0 ? (
-        <div
-          className="rounded-2xl border border-dashed border-line/75 bg-field/40 px-4 py-8 text-center text-body-sm text-ink-3 dark:bg-surface/45"
-          data-testid="providers-empty"
-        >
-          {t('settings.providers.empty')}
-        </div>
-      ) : filteredProviders.length === 0 ? (
-        <div
-          className="rounded-2xl border border-line/65 bg-field/40 px-4 py-8 text-center text-body-sm text-ink-3 dark:bg-surface/45"
-          data-testid="providers-filter-empty"
-        >
-          {t('settings.providers.filterEmpty')}
-        </div>
+          {/* Magpie 单列统一服务商列表卡片 */}
+          <Card
+            data-testid="providers-list-card"
+            className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85"
+          >
+            {providers.length === 0 ? (
+              <div className="px-4 py-10 text-center text-body-sm text-ink-3" data-testid="providers-empty">
+                {t('settings.providers.empty')}
+              </div>
+            ) : filteredProviders.length === 0 ? (
+              <div className="px-4 py-10 text-center text-body-sm text-ink-3" data-testid="providers-filter-empty">
+                {t('settings.providers.filterEmpty')}
+              </div>
+            ) : (
+              <div className="divide-y divide-line/55">
+                {filteredProviders.map((item) => (
+                  <SavedProviderCard
+                    key={item.id}
+                    provider={item}
+                    backends={backends}
+                    workbenchAgents={workbenchAgents}
+                    allProviders={providers}
+                    protocolGatewayEnabled={protocolGatewayEnabled}
+                    cooldown={cooldownByProviderId.get(item.id)}
+                    editing={editor?.editingId === item.id}
+                    onEdit={() => openEdit(item)}
+                    onDelete={() => deleteProvider(item.id)}
+                    onResetCooldown={() =>
+                      postToHost({ type: 'resetProviderCooldown', payload: { providerId: item.id } })
+                    }
+                  />
+                ))}
+              </div>
+            )}
+          </Card>
+        </>
+      ) : subTab === 'routing' ? (
+        <RoutingGroupsSection />
+      ) : subTab === 'privacy' ? (
+        <PrivacyMaskingSection />
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" data-testid="providers-bento-grid">
-          {filteredProviders.map((item) => (
-            <SavedProviderCard
-              key={item.id}
-              provider={item}
-              backends={backends}
-              workbenchAgents={workbenchAgents}
-              protocolGatewayEnabled={protocolGatewayEnabled}
-              editing={editor?.editingId === item.id}
-              onEdit={() => openEdit(item)}
-              onDelete={() => deleteProvider(item.id)}
-            />
-          ))}
-        </div>
+        <UsageLedgerSection />
       )}
 
-      {/* 底部：带各厂商真实品牌图标的单行常用套餐快捷接入胶囊 */}
-      <section className="flex flex-col gap-2.5 pt-1" data-testid="provider-quick-presets">
-        <span className="text-caption font-medium text-ink-3">
-          {t('settings.providers.quickPresetsTitle')}
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          {quickPresets.map((preset) => {
-            const label = locale === 'en' ? preset.nameEn : preset.nameZh;
-            return (
-              <Button
-                key={preset.id}
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid={`provider-quick-preset-${preset.id}`}
-                className="gap-2 rounded-full border-line/70 bg-field/55 px-3 text-body-sm font-normal text-ink-2 hover:border-line-strong hover:bg-field/85 hover:text-ink dark:bg-surface/65 dark:hover:bg-surface/90"
-                onClick={() => openAdd(preset)}
-              >
-                <ProviderVendorIcon presetId={preset.id} name={label} size="xs" />
-                <span>{label}</span>
-                <PlusIcon className="size-3 text-ink-3" />
-              </Button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* 端侧可逆隐私脱敏网关与本地持久化用量账本 */}
-      <div className="flex flex-col gap-8 pt-2">
-        <PrivacyMaskingSection />
-        <UsageLedgerSection />
-      </div>
-
-      {/* 服务商新增 / 编辑弹窗 */}
+      {/* 服务商新增 / 编辑弹窗（跨子页始终可用） */}
       {editor ? (
         <ProviderEditorForm locale={locale} protocolGatewayEnabled={protocolGatewayEnabled} backends={backends} workbenchAgents={workbenchAgents} allProviders={providers} editor={editor} setEditor={setEditor} detailsOpen={detailsOpen} setDetailsOpen={setDetailsOpen} batchOpen={batchOpen} setBatchOpen={setBatchOpen} batchText={batchText} setBatchText={setBatchText} formError={formError} pendingFetchId={pendingFetchId} fetchError={fetchError} boundOwnerByBackend={boundOwnerByBackend} boundOwnerByWbAgent={boundOwnerByWbAgent} closeEditor={closeEditor} selectPreset={selectPreset} updateModelRow={updateModelRow} addModelRow={addModelRow} removeModelRow={removeModelRow} applyBatchPaste={applyBatchPaste} triggerFetchModels={triggerFetchModels} toggleBackendBind={toggleBackendBind} toggleWbAgentBind={toggleWbAgentBind} saveProvider={saveProvider} validModelOptions={validModelOptions} hasAnyUrl={hasAnyUrl} />
       ) : null}

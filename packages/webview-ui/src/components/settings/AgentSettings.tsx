@@ -125,9 +125,10 @@ export function AgentSettings() {
   }, [nodeEnv?.checked]);
 
   useEffect(() => {
-    if (!nodeEnv?.checked || !nodeEnv.hasNpm) return;
     for (const item of backends.items) {
-      if (!item.npmPackage) continue;
+      const canFetchNpm = Boolean(item.npmPackage && nodeEnv?.checked && nodeEnv.hasNpm);
+      const canFetchNative = Boolean(!item.npmPackage && item.nativeInstaller === 'install-and-update');
+      if (!canFetchNpm && !canFetchNative) continue;
       if (item.versions !== undefined || item.versionsLoading || item.versionsError) continue;
       if (requestedVersionsRef.current.has(item.id)) continue;
       requestedVersionsRef.current.add(item.id);
@@ -138,12 +139,10 @@ export function AgentSettings() {
   const refreshAll = () => {
     requestedVersionsRef.current.clear();
     postToHost({ type: 'checkBackendEnv', payload: {} });
-    if (nodeEnv?.hasNpm) {
-      for (const item of backends.items) {
-        if (item.npmPackage) {
-          requestedVersionsRef.current.add(item.id);
-          postToHost({ type: 'fetchBackendVersions', payload: { id: item.id } });
-        }
+    for (const item of backends.items) {
+      if ((item.npmPackage && nodeEnv?.hasNpm) || (!item.npmPackage && item.nativeInstaller === 'install-and-update')) {
+        requestedVersionsRef.current.add(item.id);
+        postToHost({ type: 'fetchBackendVersions', payload: { id: item.id } });
       }
     }
   };

@@ -1042,6 +1042,13 @@ export class CodexController implements ChatBackendController {
     if (bound) {
       if (
         picked &&
+        picked.model.startsWith('group/') &&
+        (picked.provider === 'group' || picked.provider === bound.id)
+      ) {
+        return { ...picked, provider: 'group' };
+      }
+      if (
+        picked &&
         picked.provider === bound.id &&
         (bound.models.length === 0 || bound.models.some((m) => m.id === picked.model))
       ) {
@@ -1074,7 +1081,7 @@ export class CodexController implements ChatBackendController {
     const options = boundOpts.length > 0 ? boundOpts : this.modelOptions;
     if (options.length === 0) return { options: [] };
     const current = this.resolveCurrentModel(threadId) ?? { provider: options[0]!.provider, model: options[0]!.model };
-    if (bound && current.provider === bound.id) {
+    if (bound && (current.provider === bound.id || (current.provider === 'group' && current.model.startsWith('group/')))) {
       this.options.onProviderModelSelected?.(bound.id, current.model, threadId);
     }
     const exists = options.some((o) => o.provider === current.provider && o.model === current.model);
@@ -1094,10 +1101,15 @@ export class CodexController implements ChatBackendController {
   private async selectModel(provider: string, model: string, effort?: string): Promise<void> {
     const threadId = this.activeId;
     const bound = this.options.boundProvider?.();
-    if (bound && provider === bound.id) {
+    const isRoutingGroup = Boolean(bound && model.startsWith('group/') && (provider === 'group' || provider === bound.id));
+    if (bound && (provider === bound.id || isRoutingGroup)) {
       this.options.onProviderModelSelected?.(bound.id, model, threadId);
     }
-    const nextModel: CodexPreferredModel = { provider, model, ...(effort ? { effort } : {}) };
+    const nextModel: CodexPreferredModel = {
+      provider: isRoutingGroup ? 'group' : provider,
+      model,
+      ...(effort ? { effort } : {}),
+    };
     if (threadId) {
       this.sessionModels.set(threadId, nextModel);
       this.persistSessionModels();

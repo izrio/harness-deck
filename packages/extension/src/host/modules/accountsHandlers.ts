@@ -7,6 +7,8 @@ import {
   type HostSnapshot,
   type HostToWebview,
   type ProviderConfig,
+  type SceneProfileBackendEntry,
+  type SceneProfilesState,
   type WebviewToHost,
 } from '@harness-deck/shared';
 import type { AccountAuthFlowManager } from '../../accounts/AccountAuthFlow.ts';
@@ -32,6 +34,12 @@ import {
   toggleAccountDisabledSetting,
   upsertAccountSetting,
 } from '../../accounts/AccountStore.ts';
+import {
+  deleteSceneProfile,
+  markActiveSceneProfile,
+  pruneDeletedReferencesFromProfiles,
+  upsertSceneProfile,
+} from '../../accounts/SceneProfileStore.ts';
 import type { SessionChannelStore } from '../../accounts/SessionIsolationStore.ts';
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
 import { t } from '../../i18n.ts';
@@ -60,8 +68,14 @@ export interface AccountsHandlersDeps {
   readonly readProviders: () => readonly ProviderConfig[];
   readonly readBackendChannels: () => Readonly<Record<string, BackendChannelBinding>>;
   readonly readProtocolGatewayEnabled: () => boolean;
+  readonly readSceneProfiles: () => SceneProfilesState;
+  readonly saveSceneProfiles: (state: SceneProfilesState) => Promise<void>;
+  readonly getPrivacyMaskingEnabled?: () => boolean;
+  readonly setPrivacyMaskingEnabled?: (enabled: boolean) => Promise<void>;
   readonly readSystemAccountLabels: () => Readonly<Record<string, string>>;
   readonly saveSystemAccountLabel: (id: string, label: string) => Promise<void>;
+  readonly readHiddenSystemAccounts?: () => ReadonlySet<string>;
+  readonly setSystemAccountHidden?: (id: string, hidden: boolean) => Promise<void>;
   readonly nextAutoAccountLabel: (backendId: string, accounts: readonly AccountConfig[]) => string;
   readonly currentSlotOwner: (backendId: string) => string | undefined;
   readonly activeSessionRefFor: (backendId: string) => { readonly sessionId?: string; readonly tabKey?: string };
@@ -122,6 +136,7 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
       void (async () => {
         const payload = message.payload;
         if (payload.id && isSystemAccountId(payload.id)) {
+          await deps.setSystemAccountHidden?.(payload.id, false);
           await deps.saveSystemAccountLabel(payload.id, payload.label);
           if (payload.usageCookie !== undefined) {
             const cleanCookie = payload.usageCookie.trim();
@@ -260,7 +275,53 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
     if (message.type === 'deleteAccount') {
       void (async () => {
         const id = message.payload.id;
-        if (isSystemAccountId(id)) return;
+        if (isSystemAccountId(id)) {
+          const backendId = id.slice('system:'.length).trim();
+          if (!backendId) return;
+          const displayLabel =
+            deps.readSystemAccountLabels()[id] ||
+            deps.accountInspections.get(id)?.identity ||
+            t('account.systemDefault');
+          deps.accountAuthFlow.cancel(id);
+          await Promise.all([
+            platform.secrets.delete(accountApiKeySecretKey(id)),
+            platform.secrets.delete(accountCookieSecretKey(id)),
+            platform.secrets.delete(accountSlotSecretKey(id)),
+          ]);
+          await deps.saveSystemAccountLabel(id, '');
+          await deps.setSystemAccountHidden?.(id, true);
+          deps.accountInspections.delete(id);
+          deps.sessionChannels.pruneAccount(backendId, id);
+          const currentProfiles = deps.readSceneProfiles();
+          const prunedProfiles = pruneDeletedReferencesFromProfiles(currentProfiles, { deletedAccountId: id });
+          if (prunedProfiles !== currentProfiles) {
+            await deps.saveSceneProfiles(prunedProfiles);
+          }
+          const remainingForBackend = deps.readAccounts().filter((a) => a.backendId === backendId);
+          const currentChannels = deps.readBackendChannels();
+          const curBinding = currentChannels[backendId];
+          if (
+            remainingForBackend.length > 0 &&
+            (!curBinding ||
+              (curBinding.mode === 'official' && (!curBinding.accountId || curBinding.accountId === id)))
+          ) {
+            const fallbackAcc = remainingForBackend.find((a) => !a.disabled) ?? remainingForBackend[0]!;
+            const nextChannels = setBackendChannelSetting(currentChannels, backendId, {
+              mode: 'official',
+              accountId: fallbackAcc.id,
+            });
+            await deps.writeSetting(
+              undefined,
+              'backendChannels',
+              Object.keys(nextChannels).length > 0 ? nextChannels : undefined,
+            );
+          }
+          deps.bumpAccountRevision(backendId);
+          deps.pushAccounts();
+          deps.syncManagedBackendsForChannelChange(backendId);
+          post({ type: 'toast', payload: { level: 'info', text: t('account.deleted', displayLabel) } });
+          return;
+        }
         const { accounts: nextAccounts, channels: nextChannels, removed } = deleteAccountSetting(
           deps.readAccounts(),
           deps.readBackendChannels(),
@@ -276,6 +337,11 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
         });
         deps.accountInspections.delete(id);
         deps.sessionChannels.pruneAccount(removed.backendId, removed.id);
+        const currentProfiles = deps.readSceneProfiles();
+        const prunedProfiles = pruneDeletedReferencesFromProfiles(currentProfiles, { deletedAccountId: removed.id });
+        if (prunedProfiles !== currentProfiles) {
+          await deps.saveSceneProfiles(prunedProfiles);
+        }
         await deps.writeSetting(undefined, 'accounts', nextAccounts.length > 0 ? nextAccounts : undefined);
         await deps.writeSetting(
           undefined,
@@ -478,6 +544,9 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
           (isSystemAccountId(id) ? id.slice('system:'.length) : requestedBackend?.trim() ?? '');
         const profile = deps.getProfiles().find((p) => p.id === backendId);
         if (!profile) return;
+        if (isSystemAccountId(id)) {
+          await deps.setSystemAccountHidden?.(id, false);
+        }
         if (profile.kind === 'dsh') {
           if (isSystemAccountId(id)) {
             await deps.executeCommand('configureApiKey');
@@ -638,6 +707,10 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
           nextBinding = { mode: 'provider', providerId: target.id };
         } else {
           const targetAccountId = accountId?.trim() || systemAccountId(backendId);
+          if (isSystemAccountId(targetAccountId) && deps.readHiddenSystemAccounts?.().has(targetAccountId)) {
+            await deps.setSystemAccountHidden?.(targetAccountId, false);
+            await deps.inspectOneAccount(backendId, targetAccountId, undefined, false);
+          }
           nextBinding = { mode: 'official', accountId: targetAccountId };
           // 仅全局切换账号（非单标签会话隔离切换）时清掉该账号缓存额度；
           // 单标签并发多账号切换时保留各账号已有最近额度，避免来回切标签时剩余用量反复闪没。
@@ -809,6 +882,222 @@ export function createAccountsMessageHandler(deps: AccountsHandlersDeps): (messa
                 : t('account.switchedToOfficial', profile.name, channelLabel),
           },
         });
+      })();
+      return true;
+    }
+
+    if (message.type === 'upsertSceneProfile') {
+      void (async () => {
+        try {
+          const { state: nextState, profile: saved } = upsertSceneProfile(
+            deps.readSceneProfiles(),
+            message.payload,
+          );
+          await deps.saveSceneProfiles(nextState);
+          deps.pushAccounts();
+          post({ type: 'toast', payload: { level: 'info', text: t('profile.saved', saved.name) } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'captureSceneProfile') {
+      void (async () => {
+        try {
+          const payload = message.payload;
+          const entries: SceneProfileBackendEntry[] = [];
+          for (const profile of deps.getProfiles()) {
+            const channel: BackendChannelBinding =
+              deps.channelFor?.(profile.id) ??
+              deps.readBackendChannels()[profile.id] ?? {
+                mode: 'official',
+                accountId: systemAccountId(profile.id),
+              };
+            const managed = deps.getManagedBackend(profile.id) ?? deps.getAllManagedForBackend(profile.id)[0];
+            const currentModel = managed?.backend.controller.modelState().current;
+            entries.push({
+              backendId: profile.id,
+              channel,
+              ...(currentModel?.model ? { model: currentModel.model } : {}),
+              ...(currentModel?.reasoningEffort ? { reasoningEffort: currentModel.reasoningEffort } : {}),
+            });
+          }
+
+          let privacyMaskingEnabled: boolean | null | undefined;
+          if (typeof payload.privacyMaskingEnabled === 'boolean') {
+            privacyMaskingEnabled = payload.privacyMaskingEnabled;
+          } else if (payload.privacyMaskingEnabled === null) {
+            privacyMaskingEnabled = null;
+          } else if (payload.includePrivacyState === true) {
+            privacyMaskingEnabled = deps.getPrivacyMaskingEnabled?.() ?? false;
+          }
+
+          const { state: upsertedState, profile: saved } = upsertSceneProfile(deps.readSceneProfiles(), {
+            name: payload.name,
+            ...(payload.description !== undefined ? { description: payload.description } : {}),
+            ...(payload.icon !== undefined ? { icon: payload.icon } : {}),
+            entries,
+            ...(privacyMaskingEnabled !== undefined ? { privacyMaskingEnabled } : {}),
+          });
+          const markedState = markActiveSceneProfile(upsertedState, saved.id);
+          await deps.saveSceneProfiles(markedState);
+          deps.pushAccounts();
+          post({ type: 'toast', payload: { level: 'info', text: t('profile.saved', saved.name) } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'applySceneProfile') {
+      void (async () => {
+        try {
+          const currentState = deps.readSceneProfiles();
+          const target = currentState.items.find((p) => p.id === message.payload.id);
+          if (!target) return;
+
+          let nextChannels = deps.readBackendChannels();
+          let channelsChanged = false;
+          const providers = deps.readProviders();
+          const accounts = deps.readAccounts();
+          const profiles = deps.getProfiles();
+          const protocolGatewayEnabled = deps.readProtocolGatewayEnabled();
+          const appliedChannelByBackend = new Map<string, BackendChannelBinding>();
+
+          for (const entry of target.entries) {
+            const backendProfile = profiles.find((p) => p.id === entry.backendId);
+            if (!backendProfile) continue;
+            const caps = backendCapabilities(backendProfile);
+            let effectiveChannel = entry.channel;
+            if (effectiveChannel.mode === 'provider') {
+              const targetProviderId = effectiveChannel.providerId;
+              const targetProvider = providers.find((p) => p.id === targetProviderId);
+              const compatible =
+                caps.protocols.kind === 'supported' &&
+                Boolean(targetProvider) &&
+                isProviderReadyForBackend(targetProvider!, backendProfile, { protocolGatewayEnabled });
+              if (!compatible) {
+                effectiveChannel = { mode: 'official', accountId: systemAccountId(entry.backendId) };
+              }
+            } else {
+              const accId = effectiveChannel.accountId?.trim();
+              if (
+                accId &&
+                !isSystemAccountId(accId) &&
+                !accounts.some((a) => a.id === accId && a.backendId === entry.backendId)
+              ) {
+                effectiveChannel = { mode: 'official', accountId: systemAccountId(entry.backendId) };
+              }
+            }
+            appliedChannelByBackend.set(entry.backendId, effectiveChannel);
+            nextChannels = setBackendChannelSetting(nextChannels, entry.backendId, effectiveChannel);
+            channelsChanged = true;
+
+            const activeRef = deps.activeSessionRefFor(entry.backendId);
+            const managedList = deps.getAllManagedForBackend(entry.backendId);
+            const sessionRunning = activeRef.sessionId
+              ? (deps.isManagedSessionRunning?.(entry.backendId, activeRef.sessionId) ??
+                managedList.some((m) => deps.isBackendRunningTurn(m)))
+              : managedList.some((m) => deps.isBackendRunningTurn(m));
+            if (!sessionRunning) {
+              if (activeRef.sessionId) {
+                deps.sessionChannels.clearSessionChannel(entry.backendId, activeRef.sessionId);
+              }
+              if (activeRef.tabKey) {
+                deps.sessionChannels.clearDraftTab(activeRef.tabKey);
+              }
+              if (
+                effectiveChannel.mode === 'official' &&
+                entry.backendId.trim().toLowerCase() === 'codebuddy'
+              ) {
+                const targetAccountId = effectiveChannel.accountId ?? systemAccountId(entry.backendId);
+                const prevOwner = deps.currentSlotOwner(entry.backendId);
+                const sw = await switchCodebuddyCredentialSlot({
+                  targetAccountId,
+                  ...(prevOwner ? { previousAccountId: prevOwner } : {}),
+                  secrets: platform.secrets,
+                  env: deps.processEnv(),
+                });
+                if (sw.activated) deps.setLastActiveCodebuddyAccountId(targetAccountId);
+              }
+            }
+          }
+
+          if (channelsChanged) {
+            await deps.writeSetting(
+              undefined,
+              'backendChannels',
+              Object.keys(nextChannels).length > 0 ? nextChannels : undefined,
+            );
+          }
+
+          if (target.privacyMaskingEnabled !== undefined) {
+            await deps.setPrivacyMaskingEnabled?.(target.privacyMaskingEnabled);
+          }
+
+          const markedState = markActiveSceneProfile(currentState, target.id);
+          await deps.saveSceneProfiles(markedState);
+          deps.syncManagedBackendsForChannelChange();
+
+          for (const entry of target.entries) {
+            if (!entry.model) continue;
+            const managed = deps.getManagedBackend(entry.backendId) ?? deps.getAllManagedForBackend(entry.backendId)[0];
+            if (!managed || deps.isBackendRunningTurn(managed)) continue;
+            const appliedChannel = appliedChannelByBackend.get(entry.backendId) ?? entry.channel;
+            const isRoutingGroup = entry.model.startsWith('group/');
+            if (isRoutingGroup && appliedChannel.mode !== 'provider') continue;
+            const modelState = managed.backend.controller.modelState();
+            const matchedOption = modelState.options.find((o) => o.model === entry.model);
+            const providerId = isRoutingGroup
+              ? 'group'
+              : appliedChannel.mode === 'provider'
+                ? appliedChannel.providerId
+                : (matchedOption?.provider ?? modelState.current?.provider);
+            if (!providerId) continue;
+            await managed.backend.controller
+              .handle({
+                type: 'selectModel',
+                payload: {
+                  provider: providerId,
+                  model: entry.model,
+                  ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
+                },
+              })
+              .catch(() => undefined);
+          }
+
+          deps.pushAccounts();
+          deps.pushProviders();
+          deps.pushBackends();
+          post({ type: 'toast', payload: { level: 'info', text: t('profile.applied', target.name) } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'deleteSceneProfile') {
+      void (async () => {
+        try {
+          const currentState = deps.readSceneProfiles();
+          const target = currentState.items.find((p) => p.id === message.payload.id);
+          const nextState = deleteSceneProfile(currentState, message.payload.id);
+          await deps.saveSceneProfiles(nextState);
+          deps.pushAccounts();
+          if (target) {
+            post({ type: 'toast', payload: { level: 'info', text: t('profile.deleted', target.name) } });
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
       })();
       return true;
     }

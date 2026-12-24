@@ -1,13 +1,12 @@
 /**
- * Screencast 画面推流、背压双缓冲、帧去重与静止高清补帧管线。
+ * Screencast 画面推流、背压双缓冲、帧去重与按需补帧管线。
+ * 全程采用无损 PNG 推流，避免 JPEG 4:2:0 与补帧 PNG 交替切换导致页面文字/字体持续闪烁。
  */
 import type { CdpClient } from './CdpClient.ts';
 
 const FRAME_MIN_INTERVAL_MS = 16;
 const FRAME_ACK_TIMEOUT_MS = 180;
 const FRAME_ACK_MAX_CONSECUTIVE_TIMEOUTS = 3;
-const CRISP_FRAME_SETTLE_MS = 220;
-const SCREECAST_JPEG_QUALITY = 88;
 const CRISP_JPEG_QUALITY = 92;
 const WSL_BRIDGE_MAX_STREAM_SCALE = 2;
 
@@ -37,6 +36,7 @@ export interface ScreencastHost {
 export class ScreencastPipeline {
   private lastFrame?: BrowserFramePayload;
   private lastFrameDigest?: string;
+  private lastScreencastDigest?: string;
   private pendingFrame?: BrowserFramePayload;
   private pendingCdpAckSessionId?: number;
   private lastFrameSentAt = 0;
@@ -82,9 +82,9 @@ export class ScreencastPipeline {
     const streamScale = this.host.isUsingWslBridge()
       ? Math.min(deviceScaleFactor, WSL_BRIDGE_MAX_STREAM_SCALE)
       : deviceScaleFactor;
+    // 直接使用无损 PNG 推流：UI 文字锐利无色度抽样发虚，且彻底消除 JPEG↔PNG 交替补帧引起的字体闪烁
     await client.send('Page.startScreencast', {
-      format: 'jpeg',
-      quality: SCREECAST_JPEG_QUALITY,
+      format: 'png',
       maxWidth: Math.round(width * streamScale),
       maxHeight: Math.round(height * streamScale),
       everyNthFrame: 1,
@@ -94,6 +94,7 @@ export class ScreencastPipeline {
   async restartScreencast(client: CdpClient): Promise<void> {
     if (!client.connected) return;
     if (this.host.isDisabled?.()) return;
+    this.lastScreencastDigest = undefined;
     await this.host.applyViewportMetrics(client).catch(() => undefined);
     await client.send('Page.stopScreencast', undefined, 1_500).catch(() => undefined);
     await this.startScreencast(client).catch(() => undefined);
@@ -106,23 +107,25 @@ export class ScreencastPipeline {
       this.ackCdpScreencast(sessionId);
       return;
     }
-    const meta = (params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined) ?? {};
     if (!data) {
       this.ackCdpScreencast(sessionId);
       return;
     }
     const { width, height } = this.host.getViewport();
-    this.enqueueFrame(
-      {
-        data,
-        format: 'jpeg',
-        width: meta.deviceWidth ?? width,
-        height: meta.deviceHeight ?? height,
-        timestamp: Date.now(),
-      },
-      sessionId,
-    );
-    this.scheduleCrispFrame(CRISP_FRAME_SETTLE_MS);
+    const frame: BrowserFramePayload = {
+      data,
+      format: 'png',
+      width,
+      height,
+      timestamp: Date.now(),
+    };
+    const screencastDigest = this.computeFrameDigest(frame);
+    if (screencastDigest === this.lastScreencastDigest) {
+      this.ackCdpScreencast(sessionId);
+      return;
+    }
+    this.lastScreencastDigest = screencastDigest;
+    this.enqueueFrame(frame, sessionId);
   }
 
   scheduleCrispFrame(delayMs: number): void {
@@ -201,6 +204,7 @@ export class ScreencastPipeline {
     this.pendingFrame = undefined;
     this.pendingCdpAckSessionId = undefined;
     this.lastFrameDigest = undefined;
+    this.lastScreencastDigest = undefined;
     this.frameInFlight = false;
     this.frameAckTimeouts = 0;
     this.crispFrameInFlight = false;

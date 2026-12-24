@@ -4,6 +4,7 @@
  * 设置里和内置项 id 相同的一项覆盖内置项（例如改成完整路径），其余追加在后面。
  * 纯函数，便于测试；extension.ts 负责读设置。
  */
+import { basename } from 'node:path';
 import { backendCapabilities, type BackendView } from '@harness-deck/shared';
 import type { BackendProfile } from './types.ts';
 
@@ -180,9 +181,59 @@ export const BACKEND_NPM_PACKAGES: Readonly<Record<string, string>> = {
   zcode: 'zcode-app-cli',
 };
 
+const NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/u;
+
+/** 从安装提示命令中提取 npm 包名（支持 `npm install -g`、`pnpm add -g`、`yarn global add`、`bun add -g`、`npx`）。 */
+export function inferNpmPackageFromHint(installHint?: string): string | undefined {
+  if (!installHint) return undefined;
+  const patterns = [
+    /\bnpm\s+(?:install|i|add)\s+(?:-[^\s]+\s+)*(?:-g|--global)\s+(?:-[^\s]+\s+)*([^\s"'`;|&-][^\s"'`;|&]*)/iu,
+    /\b(?:pnpm|bun)\s+(?:add|install|i)\s+(?:-[^\s]+\s+)*(?:-g|--global)\s+(?:-[^\s]+\s+)*([^\s"'`;|&-][^\s"'`;|&]*)/iu,
+    /\byarn\s+global\s+add\s+(?:-[^\s]+\s+)*([^\s"'`;|&-][^\s"'`;|&]*)/iu,
+    /\bnpx\s+(?:-[^\s]+\s+)*([^\s"'`;|&-][^\s"'`;|&]*)/iu,
+  ];
+  for (const re of patterns) {
+    const match = re.exec(installHint);
+    const raw = match?.[1]?.trim();
+    if (!raw || raw.startsWith('-')) continue;
+    // 去掉包名末尾可能带的版本后缀（保留 scoped 包开头的 `@scope/`）
+    const atIndex = raw.startsWith('@') ? raw.indexOf('@', 1) : raw.indexOf('@');
+    const pkg = (atIndex > 0 ? raw.slice(0, atIndex) : raw).replace(/[.,;:!?。，；：！？]+$/u, '');
+    if (NPM_PACKAGE_NAME_RE.test(pkg)) return pkg;
+  }
+  return undefined;
+}
+
 /** 查找某个底层 id 对应的 npm 包名。 */
 export function npmPackageFor(id: string): string | undefined {
   return BACKEND_NPM_PACKAGES[id];
+}
+
+/** 查找某个底层配置对应的 npm 包名（优先内置映射，其次从自定义 ACP 代理的 installHint 自动提取）。 */
+export function npmPackageForProfile(profile: BackendProfile): string | undefined {
+  return BACKEND_NPM_PACKAGES[profile.id] ?? (profile.kind !== 'dsh' ? inferNpmPackageFromHint(profile.installHint) : undefined);
+}
+
+/** 查找某个底层在 npm 包 `.bin/` 目录中期望的可执行文件名（不含平台扩展名）。 */
+export function preferredBinNamesFor(profile: BackendProfile): readonly string[] {
+  switch (profile.kind) {
+    case 'claude':
+      return ['claude'];
+    case 'codex':
+      return ['codex'];
+    case 'dsh':
+      return ['dsh'];
+    case 'pi':
+      return ['pi'];
+    case 'codebuddy':
+      return ['codebuddy', 'cbc'];
+    case 'zcode':
+      return ['zcode'];
+    case 'acp': {
+      const stem = basename(profile.command.trim()).replace(/\.(?:cmd|exe|bat|ps1)$/iu, '');
+      return stem ? [stem] : [];
+    }
+  }
 }
 
 /** 内置底层对应的原生安装/更新能力（非 npm 包，如 Google Antigravity CLI `agy`）。 */
@@ -218,11 +269,12 @@ function installCommandFor(id: string, platform: NodeJS.Platform = process.platf
 export interface ProfileViewMeta {
   readonly available?: boolean;
   readonly npmOwned?: boolean;
+  readonly managedVersion?: boolean;
   readonly version?: string;
   readonly versions?: readonly string[];
   readonly versionsLoading?: boolean;
   readonly versionsError?: string;
-  readonly busy?: 'installing' | 'uninstalling' | 'switching' | 'updating';
+  readonly busy?: 'installing' | 'uninstalling' | 'switching' | 'updating' | 'restoring';
   readonly builtinIds?: ReadonlySet<string>;
   readonly overriddenIds?: ReadonlySet<string>;
 }
@@ -288,7 +340,7 @@ export function deleteBackendSetting(raw: unknown, id: string): AcpProfileSettin
 export function profileView(profile: BackendProfile, meta?: ProfileViewMeta | boolean): BackendView {
   const info: ProfileViewMeta = typeof meta === 'boolean' ? { available: meta } : (meta ?? {});
   const installCommand = installCommandFor(profile.id);
-  const npmPackage = BACKEND_NPM_PACKAGES[profile.id];
+  const npmPackage = npmPackageForProfile(profile);
   const nativeInstaller = BACKEND_NATIVE_INSTALLERS[profile.id];
   const isBuiltin = info.builtinIds ? info.builtinIds.has(profile.id) : profile.kind !== 'acp';
   const isOverridden = info.overriddenIds?.has(profile.id) ?? false;
@@ -314,6 +366,7 @@ export function profileView(profile: BackendProfile, meta?: ProfileViewMeta | bo
       : {}),
     ...(info.available !== undefined ? { available: info.available } : {}),
     ...(info.npmOwned !== undefined ? { npmOwned: info.npmOwned } : {}),
+    ...(info.managedVersion ? { managedVersion: true } : {}),
     ...(info.version ? { version: info.version } : {}),
     ...(npmPackage ? { npmPackage } : {}),
     ...(nativeInstaller ? { nativeInstaller } : {}),

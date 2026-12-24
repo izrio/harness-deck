@@ -122,7 +122,7 @@ export function rewriteModelDetailsInPayload(
   }
 
   const reqModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-  if (provider.models.length === 0) {
+  if (provider.models.length === 0 && !provider.modelMapping?.length) {
     return {
       body: rawBody,
       ...(reqModel ? { requestModel: reqModel, mappedModel: reqModel } : {}),

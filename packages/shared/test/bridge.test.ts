@@ -13,6 +13,10 @@ describe('parseWebviewMessage', () => {
       type: 'uninstallBackend',
       payload: { id: 'dsh' },
     });
+    expect(parseWebviewMessage({ type: 'resetBackendManagedVersion', payload: { id: 'claude' } })).toEqual({
+      type: 'resetBackendManagedVersion',
+      payload: { id: 'claude' },
+    });
     expect(parseWebviewMessage({ type: 'newWorktreeSession', payload: {} })).toEqual({
       type: 'newWorktreeSession',
       payload: {},

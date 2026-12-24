@@ -81,11 +81,15 @@ export async function prepareBackendExtensions(
   options?: {
     readonly tracker?: CleanupTracker;
     readonly isCurrent?: () => boolean;
+    readonly browserSessionId?: string;
   },
 ): Promise<{ readonly cancelled: boolean; readonly prepared?: PreparedBackendLaunch; readonly cleanup?: () => Promise<void> }> {
   if (!host.prepareBackendLaunch) return { cancelled: false };
   try {
-    const prepared = await host.prepareBackendLaunch(profile);
+    const prepared = await host.prepareBackendLaunch(
+      profile,
+      options?.browserSessionId ? { browserSessionId: options.browserSessionId } : undefined,
+    );
     const cleanup = options?.tracker ? options.tracker.track(prepared.cleanup) : prepared.cleanup;
     if (options?.isCurrent && !options.isCurrent()) {
       if (options.tracker) {
@@ -137,6 +141,7 @@ export interface BackendStateBindings<TModel> {
   readonly saveModelContextWindows?: (windows: Readonly<Record<string, number>>) => void;
   readonly signInHint?: string;
   readonly boundProvider: (sessionId?: string) => ProviderConfig | undefined;
+  readonly providerSignature?: (sessionId?: string) => string;
   readonly onProviderModelSelected?: (providerId: string, model: string, sessionId?: string) => void;
 }
 
@@ -189,6 +194,12 @@ export function createBackendStateBindings<TModel>(
     boundProvider: config.perSessionProvider
       ? (sessionId?: string) => host.boundProvider?.(config.profileId, sessionId)
       : () => host.boundProvider?.(config.profileId),
+    ...(config.perSessionProvider && host.providerSignature
+      ? {
+          providerSignature: (sessionId?: string) =>
+            host.providerSignature!(config.profileId, sessionId),
+        }
+      : {}),
     ...(host.onProviderModelSelected
       ? {
           onProviderModelSelected: (providerId: string, model: string, sessionId?: string) =>

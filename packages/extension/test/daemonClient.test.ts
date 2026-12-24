@@ -247,7 +247,9 @@ describe('HaloDaemonClient & ProcessSpawner (Rust isolation bridge)', () => {
       platform: 'linux',
     });
 
-    expect(spec.level).toBe('workspace');
+    // Antigravity / Codex 自带嵌套 OS 沙箱，默认跳过外层 Landlock/Seatbelt（level='off'），
+    // 避免阻断内层终端沙箱导致隐藏 Auto 模式；但仍完整保留 mount-ns 的 bindMounts 与 denyReadPaths。
+    expect(spec.level).toBe('off');
     expect(spec.workspaceDir).toBe('/repo/demo');
     expect(spec.writablePaths).toEqual(['/data/halo/accounts/antigravity/acct-work', '/home/tester/.gemini']);
     expect(spec.denyReadPaths).toEqual([
@@ -261,6 +263,37 @@ describe('HaloDaemonClient & ProcessSpawner (Rust isolation bridge)', () => {
         readOnly: false,
       },
     ]);
+
+    const codexSpec = buildAccountIsolationSpec({
+      backendId: 'codex',
+      accountId: 'system:codex',
+      storageRoot: '/data/halo',
+      workspaceDir: '/repo/demo',
+      baseEnv: { HOME: '/home/tester' },
+      platform: 'linux',
+    });
+    expect(codexSpec.level).toBe('off');
+
+    const claudeSpec = buildAccountIsolationSpec({
+      backendId: 'claude',
+      accountId: 'system:claude',
+      storageRoot: '/data/halo',
+      workspaceDir: '/repo/demo',
+      baseEnv: { HOME: '/home/tester' },
+      platform: 'linux',
+    });
+    expect(claudeSpec.level).toBe('workspace');
+
+    const explicitStrict = buildAccountIsolationSpec({
+      backendId: 'antigravity',
+      accountId: 'acct-work',
+      storageRoot: '/data/halo',
+      workspaceDir: '/repo/demo',
+      baseEnv: { HOME: '/home/tester' },
+      level: 'strict',
+      platform: 'linux',
+    });
+    expect(explicitStrict.level).toBe('strict');
   });
 
   it.skipIf(!daemonBinary || process.platform === 'win32')(
