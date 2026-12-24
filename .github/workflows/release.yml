@@ -63,6 +63,9 @@ jobs:
         if: matrix.platformTag == 'linux-x64' || matrix.platformTag == 'darwin-arm64'
         run: cargo test --workspace
       - name: Build release halo-daemon
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --target ${{ matrix.target }} -p halo-daemon
       - name: Stage daemon binary
         shell: bash

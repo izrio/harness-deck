@@ -292,7 +292,9 @@ fn read_vfs_mount_flags(path: &CString) -> libc::c_ulong {
     if (st.f_flag & libc::ST_NODIRATIME) != 0 {
         flags |= libc::MS_NODIRATIME;
     }
-    if (st.f_flag & libc::ST_RELATIME) != 0 {
+    // musl `libc` omits `ST_RELATIME` even though Linux `statvfs.f_flag` always uses 4096 (0x1000).
+    const LINUX_ST_RELATIME: libc::c_ulong = 4096;
+    if (st.f_flag & LINUX_ST_RELATIME) != 0 {
         flags |= libc::MS_RELATIME;
     }
     flags
