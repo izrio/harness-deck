@@ -211,14 +211,45 @@ fn prepare_landlock_ruleset(req: &SandboxSpawnRequest) -> Option<i32> {
 }
 
 fn probe_user_mount_ns() -> bool {
-    // SAFETY: Fork followed immediately by async-signal-safe unshare + _exit.
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let uid_map_buf = format!("{uid} {uid} 1\n").into_bytes();
+    let gid_map_buf = format!("{gid} {gid} 1\n").into_bytes();
+    let root_c = CString::new("/").expect("valid cstr");
+
+    // SAFETY: Pre-allocated buffers before fork; child executes only async-signal-safe syscalls
+    // and verifies the full user-ns + uid/gid map + mount sequence (Ubuntu 24.04 AppArmor allows
+    // `unshare(CLONE_NEWUSER | CLONE_NEWNS)` to succeed but denies subsequent `mount()` with EACCES/EPERM).
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return false;
     }
     if pid == 0 {
-        let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) };
-        unsafe { libc::_exit(if rc == 0 { 0 } else { 1 }) };
+        unsafe {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                libc::_exit(1);
+            }
+            if write_proc_file(b"/proc/self/setgroups\0", b"deny").is_err() {
+                libc::_exit(2);
+            }
+            if write_proc_file(b"/proc/self/uid_map\0", &uid_map_buf).is_err() {
+                libc::_exit(3);
+            }
+            if write_proc_file(b"/proc/self/gid_map\0", &gid_map_buf).is_err() {
+                libc::_exit(4);
+            }
+            if libc::mount(
+                std::ptr::null(),
+                root_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) != 0
+            {
+                libc::_exit(5);
+            }
+            libc::_exit(0);
+        }
     }
     let mut status: libc::c_int = 0;
     loop {
