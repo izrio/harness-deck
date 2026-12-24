@@ -963,11 +963,13 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     await flushAsync();
 
     releaseStop?.();
-    await flushAsync();
 
-    const reply = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 99);
-    expect(reply).toBeTruthy();
-    if (reply?.type === 'quotaFetched') {
+    const reply = await vi.waitFor(() => {
+      const found = env.posted.find((m) => m.type === 'quotaFetched' && m.payload.requestId === 99);
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    if (reply.type === 'quotaFetched') {
       expect(reply.payload.quota?.windows[0]?.remainingPercent).toBe(77);
     }
     expect(cliCalls).toBe(1);
@@ -1815,6 +1817,15 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
   });
 
   it('Antigravity 标签 A 用账号 A、标签 B 用账号 B 并发切换并显式按账号查询额度时，双方进程与额度完全隔离不串号', async () => {
+    clearAntigravityQuotaCache();
+    const fakeHome = await emptyTempHome();
+    const fakeBinDir = join(fakeHome, 'bin');
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeAgy = join(fakeBinDir, process.platform === 'win32' ? 'agy.cmd' : 'agy');
+    await writeFile(fakeAgy, '#!/bin/sh\necho "{}"\n', { mode: 0o755 });
+    vi.stubEnv('PATH', `${fakeBinDir}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH ?? ''}`);
+
+    try {
     const env = createFakePlatform({
       initialSettings: {
         defaultBackend: 'antigravity',
@@ -1916,6 +1927,9 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     });
     expect(quotaCalls.some((h) => h.includes('agy-a'))).toBe(true);
     expect(quotaCalls.some((h) => h.includes('agy-b'))).toBe(true);
+    } finally {
+      await rm(fakeHome, { recursive: true, force: true });
+    }
   });
 
   it('同账号下切换多个 Antigravity 会话时直接复用单个常驻底层进程而零重启', async () => {

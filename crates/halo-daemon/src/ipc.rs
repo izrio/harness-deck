@@ -148,6 +148,7 @@ where
     let mut pty_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut lines = BufReader::new(reader).lines();
 
+    let mut shutdown_requested = false;
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -162,12 +163,20 @@ where
             }
         };
 
+        let is_shutdown = req.method == "daemon.shutdown";
         let response =
             dispatch_request(&req, &ctx, &out_tx, &mut session_subs, &mut pty_subs).await;
         if let Ok(encoded) = serde_json::to_string(&response) {
             if out_tx.send(encoded).is_err() {
+                if is_shutdown {
+                    shutdown_requested = true;
+                }
                 break;
             }
+        }
+        if is_shutdown {
+            shutdown_requested = true;
+            break;
         }
     }
 
@@ -179,6 +188,9 @@ where
     }
     drop(out_tx);
     let _ = write_task.await;
+    if shutdown_requested {
+        let _ = ctx.shutdown_tx.send(true);
+    }
 }
 
 async fn dispatch_request(
@@ -217,7 +229,6 @@ async fn dispatch_request(
         "daemon.shutdown" => {
             ctx.supervisor.kill_all();
             ctx.ptys.kill_all();
-            let _ = ctx.shutdown_tx.send(true);
             RpcResponse::ok(req.id.clone(), json!({ "ok": true }))
         }
         "vault.put" => {

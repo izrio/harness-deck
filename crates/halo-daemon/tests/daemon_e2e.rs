@@ -390,7 +390,14 @@ async fn kill_terminates_entire_process_tree() {
     }
 
     // Verify grandchild process no longer exists (kill(gpid, 0) fails with ESRCH).
-    let rc = unsafe { libc::kill(gpid, 0) };
+    // After SIGKILL to the process group, the kernel/init may take a few milliseconds to finish
+    // tearing down and reaping the orphaned grandchild even after the direct child exits.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut rc = unsafe { libc::kill(gpid, 0) };
+    while rc == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        rc = unsafe { libc::kill(gpid, 0) };
+    }
     assert_eq!(rc, -1, "grandchild process {gpid} should have been reaped");
 
     client.call("daemon.shutdown", json!({})).await;

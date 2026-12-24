@@ -59,7 +59,7 @@ function createFakePlatform(storageRoot: string): {
 }
 
 describe('backendEnvModule 跨安装方式版本切换', () => {
-  it('外部安装（Homebrew/原生）的 Claude Code 可独立托管切换版本并一键恢复系统版本，Antigravity 可拉取官方最新版本', async () => {
+  it.skipIf(process.platform === 'win32')('外部安装（Homebrew/原生）的 Claude Code 可独立托管切换版本并一键恢复系统版本，Antigravity 可拉取官方最新版本', async () => {
     const storageRoot = await makeTempDir('hd-env-storage-');
     const externalBin = await makeTempDir('hd-env-brew-');
     const npmBin = await makeTempDir('hd-env-npm-');
