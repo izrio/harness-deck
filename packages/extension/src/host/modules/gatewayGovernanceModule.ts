@@ -102,7 +102,7 @@ export interface GatewayGovernanceModuleDeps {
   readonly getAccountAutomation: () => AccountAutomationConfig;
   readonly readMcpServers: () => readonly McpServerConfig[];
   readonly readProtocolGatewayEnabled: () => boolean;
-  readonly applySyncedPayload: (payload: HaloSyncPayload) => Promise<void>;
+  readonly applySyncedPayload: (payload: HaloSyncPayload, strategy?: 'merge' | 'overwrite') => Promise<void>;
   readonly readRecentProjects: () => readonly RecentProject[];
   readonly readProjectConfigs: () => Readonly<Record<string, WorktreeProjectConfig>>;
   readonly readRegistryProjectPaths: () => readonly string[];
@@ -603,40 +603,49 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     if (message.type === 'runConfigSync') {
       trackTask(async () => {
         const { requestId, direction, strategy, passphrase: explicitPassphrase } = message.payload;
-        const storageId = configSync.storageId?.trim();
-        if (!storageId) {
-          const errMsg = t('sync.missingStorage');
+        if (syncInFlight) {
+          const busyMsg = t('sync.inFlight');
           post({
             type: 'configSyncDone',
-            payload: { requestId, direction, ok: false, message: errMsg, config: getConfigSyncConfig() },
+            payload: { requestId, direction, ok: false, message: busyMsg, config: getConfigSyncConfig() },
           });
-          post({ type: 'toast', payload: { level: 'error', text: errMsg } });
+          post({ type: 'toast', payload: { level: 'error', text: busyMsg } });
           return;
         }
-        const adapter = await deps.resolveRemoteStorageAdapter(storageId);
-        if (!adapter) {
-          const errMsg = t('sync.missingStorage');
-          post({
-            type: 'configSyncDone',
-            payload: { requestId, direction, ok: false, message: errMsg, config: getConfigSyncConfig() },
-          });
-          post({ type: 'toast', payload: { level: 'error', text: errMsg } });
-          return;
-        }
-        const effectivePassphrase =
-          explicitPassphrase?.trim() || (await platform.secrets.get(CONFIG_SYNC_PASSPHRASE_SECRET_KEY))?.trim();
-        if (!effectivePassphrase) {
-          const errMsg = t('sync.missingPassphrase');
-          post({
-            type: 'configSyncDone',
-            payload: { requestId, direction, ok: false, message: errMsg, config: getConfigSyncConfig() },
-          });
-          post({ type: 'toast', payload: { level: 'error', text: errMsg } });
-          return;
-        }
-
         syncInFlight = true;
         try {
+          const storageId = configSync.storageId?.trim();
+          if (!storageId) {
+            const errMsg = t('sync.missingStorage');
+            post({
+              type: 'configSyncDone',
+              payload: { requestId, direction, ok: false, message: errMsg, config: getConfigSyncConfig() },
+            });
+            post({ type: 'toast', payload: { level: 'error', text: errMsg } });
+            return;
+          }
+          const adapter = await deps.resolveRemoteStorageAdapter(storageId);
+          if (!adapter) {
+            const errMsg = t('sync.missingStorage');
+            post({
+              type: 'configSyncDone',
+              payload: { requestId, direction, ok: false, message: errMsg, config: getConfigSyncConfig() },
+            });
+            post({ type: 'toast', payload: { level: 'error', text: errMsg } });
+            return;
+          }
+          const effectivePassphrase =
+            explicitPassphrase?.trim() || (await platform.secrets.get(CONFIG_SYNC_PASSPHRASE_SECRET_KEY))?.trim();
+          if (!effectivePassphrase) {
+            const errMsg = t('sync.missingPassphrase');
+            post({
+              type: 'configSyncDone',
+              payload: { requestId, direction, ok: false, message: errMsg, config: getConfigSyncConfig() },
+            });
+            post({ type: 'toast', payload: { level: 'error', text: errMsg } });
+            return;
+          }
+
           if (direction === 'push') {
             const payload = await buildLocalSyncPayload(configSync.includeSecrets);
             const pushed = await pushEncryptedConfigSync(adapter, payload, effectivePassphrase, {
@@ -669,9 +678,10 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
               ...(configSync.remoteFileName ? { remoteFileName: configSync.remoteFileName } : {}),
             });
             const localPayload = await buildLocalSyncPayload(pulled.payload.includesSecrets);
-            const merged = mergeSyncPayloads(localPayload, pulled.payload, strategy ?? 'merge');
+            const effectiveStrategy = strategy ?? 'merge';
+            const merged = mergeSyncPayloads(localPayload, pulled.payload, effectiveStrategy);
             await applyLocalGovernanceFromSyncedPayload(merged);
-            await deps.applySyncedPayload(merged);
+            await deps.applySyncedPayload(merged, effectiveStrategy);
             const okMsg = t('sync.pullOk');
             configSync = parseConfigSyncConfig({
               ...configSync,

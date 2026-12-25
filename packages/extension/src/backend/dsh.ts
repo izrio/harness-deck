@@ -13,7 +13,7 @@ import { prepareDshProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { webUIUrl } from '../util/webUrl.ts';
 import { t } from '../i18n.ts';
 import { commandSpecForProfile } from './envCache.ts';
-import type { BackendHost } from './host.ts';
+import { isCustomIsolatedAccountTarget, type BackendHost } from './host.ts';
 import type { BackendProfile, RunningBackend } from './types.ts';
 
 export function createDshBackend(profile: Extract<BackendProfile, { kind: 'dsh' }>, host: BackendHost): RunningBackend {
@@ -139,6 +139,9 @@ async function readRuntimeConfig(profile: Extract<BackendProfile, { kind: 'dsh' 
       }
     } catch (error) {
       host.log(`准备 DeepSeek 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+      if (isCustomIsolatedAccountTarget(host, profile.id)) {
+        throw error;
+      }
     }
   }
   const launcherArgs = [

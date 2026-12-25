@@ -12,6 +12,7 @@ import {
 } from '../../acp/projection.ts';
 import type { BackendProfile } from '../../backend/types.ts';
 import { CodexConnection, CodexError, CodexTimeoutError } from '../../codex/connection.ts';
+import type { PreparedBackendLaunch } from '../../extensions/mcpService.ts';
 import { buildCodexUserInput, codexPermissionConfig } from '../../codex/CodexController.ts';
 import { locateCodex } from '../../codex/locate.ts';
 import { CodexSessionProjection } from '../../codex/projection.ts';
@@ -28,6 +29,7 @@ import { locateZcode } from '../../zcode/locate.ts';
 import { ZcodeSessionProjection } from '../../zcode/projection.ts';
 import {
   collectAssistantMarkdown,
+  createProgressReporter,
   createTurnDeferred,
   createUnattendedAbort,
   describeUnattendedError,
@@ -35,10 +37,20 @@ import {
   isPathWithinProject,
   PROTOCOL_VERSION,
   type SchedulePermissionPreset,
+  type UnattendedLaunchContext,
   type UnattendedRunOutcome,
   type UnattendedRunnerHost,
   type UnattendedRunRequest,
 } from './shared.ts';
+
+async function prepareUnattendedIsolationContext(
+  host: UnattendedRunnerHost,
+  profile: BackendProfile,
+  env: Readonly<Record<string, string | undefined>>,
+  projectPath: string,
+): Promise<UnattendedLaunchContext | undefined> {
+  return host.prepareLaunchContext?.(profile, env, { projectPath });
+}
 
 export async function runAcpUnattended(
   host: UnattendedRunnerHost,
@@ -56,14 +68,25 @@ export async function runAcpUnattended(
   }
 
   const projection = new AcpSessionProjection(req.projectPath);
+  const progress = createProgressReporter(req.onProgress);
   let sessionId: string | undefined;
   const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
-  const prepared = await host.prepareBackendLaunch?.(
-    profile,
-    req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
-  );
-  const launchCtx = await host.prepareLaunchContext?.(profile, env);
+  let prepared: PreparedBackendLaunch | undefined;
+  let launchCtx: UnattendedLaunchContext | undefined;
+  try {
+    prepared = await host.prepareBackendLaunch?.(
+      profile,
+      req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
+    );
+    launchCtx = await prepareUnattendedIsolationContext(host, profile, env, req.projectPath);
+  } catch (error) {
+    cleanupAbort();
+    await prepared?.cleanup?.().catch(() => undefined);
+    await launchCtx?.cleanup?.().catch(() => undefined);
+    return { status: 'failed', error: describeUnattendedError(error) };
+  }
+  const launchIsolation = launchCtx?.isolation;
   const launchArgs = [
     ...profile.args,
     ...(prepared?.extraArgs ?? []),
@@ -75,6 +98,7 @@ export async function runAcpUnattended(
     args: launchArgs,
     cwd: req.projectPath,
     env: launchCtx?.env ?? env,
+    ...(launchIsolation ? { isolation: launchIsolation } : {}),
     log: host.log,
     onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
     onNotification: (method, params) => {
@@ -82,6 +106,7 @@ export async function runAcpUnattended(
       const { sessionId: sid, update } = (params ?? {}) as { sessionId?: string; update?: Record<string, unknown> };
       if (sid && (!sessionId || sid === sessionId) && update) {
         projection.apply(update);
+        progress.report(projection.snapshotItems());
       }
     },
     onRequest: async (method, params) => {
@@ -229,6 +254,7 @@ export async function runAcpUnattended(
       error: msg,
     };
   } finally {
+    progress.dispose();
     cleanupAbort();
     runAbort.signal.removeEventListener('abort', abortListener);
     await conn.dispose().catch(() => undefined);
@@ -254,15 +280,26 @@ export async function runZcodeUnattended(
   }
 
   const projection = new ZcodeSessionProjection(req.projectPath);
+  const progress = createProgressReporter(req.onProgress);
   let sessionId: string | undefined;
   const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
   const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
-  const prepared = await host
-    .prepareBackendLaunch?.(profile, req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined)
-    .catch(() => undefined);
   const baseZcodeEnv: Record<string, string | undefined> = { ...zcodeCfg.env, ...located.extraEnv };
-  const launchCtx = await host.prepareLaunchContext?.(profile, baseZcodeEnv).catch(() => undefined);
+  let prepared: PreparedBackendLaunch | undefined;
+  let launchCtx: UnattendedLaunchContext | undefined;
+  try {
+    prepared = await host
+      .prepareBackendLaunch?.(profile, req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined)
+      .catch(() => undefined);
+    launchCtx = await prepareUnattendedIsolationContext(host, profile, baseZcodeEnv, req.projectPath);
+  } catch (error) {
+    cleanupAbort();
+    await prepared?.cleanup?.().catch(() => undefined);
+    await launchCtx?.cleanup?.().catch(() => undefined);
+    return { status: 'failed', error: describeUnattendedError(error) };
+  }
+  const launchIsolation = launchCtx?.isolation;
   const zcodeEnv: Record<string, string | undefined> = { ...(launchCtx?.env ?? baseZcodeEnv) };
   const zcodeSecretFile = await ensureZcodeManagedSecretFile({ env: zcodeEnv }).catch(() => undefined);
   if (zcodeSecretFile) {
@@ -277,6 +314,7 @@ export async function runZcodeUnattended(
     args: [...located.scriptArgs, 'app-server', '--stdio'],
     cwd: req.projectPath,
     env: zcodeEnv,
+    ...(launchIsolation ? { isolation: launchIsolation } : {}),
     log: host.log,
     onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
     onNotification: (method, params) => {
@@ -286,6 +324,7 @@ export async function runZcodeUnattended(
       if (sessionId && sid && sid !== sessionId) return;
       const eventPayload = method === 'session/event' ? obj : { type: method, payload: obj };
       projection.applyEvent(eventPayload);
+      progress.report(projection.snapshotItems());
       const evType = typeof inner?.type === 'string' ? inner.type : typeof obj.type === 'string' ? obj.type : method;
       if (evType === 'turn.completed' || evType === 'turn/end') {
         resolveTurnDone();
@@ -389,6 +428,7 @@ export async function runZcodeUnattended(
       error: msg,
     };
   } finally {
+    progress.dispose();
     cleanupAbort();
     runAbort.signal.removeEventListener('abort', abortListener);
     await conn.dispose().catch(() => undefined);
@@ -412,15 +452,26 @@ export async function runCodexUnattended(
     return { status: 'failed', error: profile.installHint ?? 'codex executable not found in PATH or settings' };
   }
 
-  const prepared = await host
-    .prepareBackendLaunch?.(profile, req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined)
-    .catch(() => undefined);
-  const launchCtx = await host.prepareLaunchContext?.(profile, codexCfg.env).catch(() => undefined);
+  const { runAbort, cleanupAbort } = createUnattendedAbort(req);
+  let prepared: PreparedBackendLaunch | undefined;
+  let launchCtx: UnattendedLaunchContext | undefined;
+  try {
+    prepared = await host
+      .prepareBackendLaunch?.(profile, req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined)
+      .catch(() => undefined);
+    launchCtx = await prepareUnattendedIsolationContext(host, profile, codexCfg.env, req.projectPath);
+  } catch (error) {
+    cleanupAbort();
+    await prepared?.cleanup?.().catch(() => undefined);
+    await launchCtx?.cleanup?.().catch(() => undefined);
+    return { status: 'failed', error: describeUnattendedError(error) };
+  }
+  const launchIsolation = launchCtx?.isolation;
   const projection = new CodexSessionProjection(req.projectPath);
+  const progress = createProgressReporter(req.onProgress);
   let threadId: string | undefined;
   let activeTurnId: string | undefined;
   const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
-  const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
   const permMode =
     req.permission === 'danger-full-access'
@@ -446,6 +497,7 @@ export async function runCodexUnattended(
     ],
     cwd: req.projectPath,
     env: launchCtx?.env ?? codexCfg.env,
+    ...(launchIsolation ? { isolation: launchIsolation } : {}),
     log: host.log,
     onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
     onNotification: (method, params) => {
@@ -454,6 +506,7 @@ export async function runCodexUnattended(
       if (threadId && tid && tid !== threadId) return;
       const outcome = projection.applyNotification(method, obj);
       if (projection.activeTurnId) activeTurnId = projection.activeTurnId;
+      progress.report(projection.snapshotItems());
       if (outcome.turnEnded) {
         const turn = obj.turn as { status?: unknown; error?: { message?: unknown } } | undefined;
         if (turn?.status === 'failed') {
@@ -560,6 +613,7 @@ export async function runCodexUnattended(
       error: msg,
     };
   } finally {
+    progress.dispose();
     cleanupAbort();
     runAbort.signal.removeEventListener('abort', abortListener);
     await conn.dispose().catch(() => undefined);
@@ -583,15 +637,26 @@ export async function runPiUnattended(
     return { status: 'failed', error: profile.installHint ?? 'pi executable not found in PATH or settings' };
   }
 
-  const prepared = await host.prepareBackendLaunch?.(
-    profile,
-    req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
-  );
-  const launchCtx = await host.prepareLaunchContext?.(profile, cfg.env);
+  const { runAbort, cleanupAbort } = createUnattendedAbort(req);
+  let prepared: PreparedBackendLaunch | undefined;
+  let launchCtx: UnattendedLaunchContext | undefined;
+  try {
+    prepared = await host.prepareBackendLaunch?.(
+      profile,
+      req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
+    );
+    launchCtx = await prepareUnattendedIsolationContext(host, profile, cfg.env, req.projectPath);
+  } catch (error) {
+    cleanupAbort();
+    await prepared?.cleanup?.().catch(() => undefined);
+    await launchCtx?.cleanup?.().catch(() => undefined);
+    return { status: 'failed', error: describeUnattendedError(error) };
+  }
+  const launchIsolation = launchCtx?.isolation;
   const projection = new PiSessionProjection(req.projectPath);
+  const progress = createProgressReporter(req.onProgress);
   let sessionId: string | undefined;
   const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
-  const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
   const piModelArgs: string[] = [];
   if (req.model?.trim()) piModelArgs.push('--model', req.model.trim());
@@ -602,10 +667,12 @@ export async function runPiUnattended(
     extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? []), ...piModelArgs],
     cwd: req.projectPath,
     env: launchCtx?.env ?? cfg.env,
+    ...(launchIsolation ? { isolation: launchIsolation } : {}),
     log: host.log,
     onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
     onEvent: (event) => {
       projection.applyEvent(event);
+      progress.report(projection.snapshotItems());
       if (event.type === 'agent_end') {
         const last = projection.snapshotItems().at(-1);
         if (last?.kind === 'notice' && last.level === 'error') {
@@ -669,6 +736,7 @@ export async function runPiUnattended(
       error: msg,
     };
   } finally {
+    progress.dispose();
     cleanupAbort();
     runAbort.signal.removeEventListener('abort', abortListener);
     await conn.dispose().catch(() => undefined);
@@ -750,7 +818,10 @@ export function pickAcpModeValue(
     return options.find((o) => /bypass|full[-_]?access|yolo|unrestricted|auto/iu.test(o.value))?.value;
   }
   if (permission === 'read-only') {
-    return options.find((o) => /read[-_]?only|plan/iu.test(o.value))?.value;
+    return (
+      options.find((o) => /read[-_]?only/iu.test(o.value))?.value ??
+      options.find((o) => /plan/iu.test(o.value))?.value
+    );
   }
   return undefined;
 }

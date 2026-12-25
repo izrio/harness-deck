@@ -69,9 +69,41 @@ async function resolveSideText(
 export async function buildMobileDiffContent(
   request: DiffRequest,
   readDiskFile: (path: string) => Promise<string | undefined>,
+  options?: {
+    readonly diffMode?: 'working' | 'branch';
+    readonly baseRef?: string;
+    readonly mediaDataUrl?: string;
+    readonly mediaMimeType?: string;
+    readonly beforeMediaDataUrl?: string;
+    readonly beforeMediaMimeType?: string;
+    readonly sourceControlPath?: string;
+    readonly staged?: boolean;
+  },
 ): Promise<DiffContentData> {
   const spec = await resolveDiffSpec(request, readDiskFile);
   const language = inferLanguage(spec.path);
+  const extraMeta = {
+    ...(options?.mediaDataUrl ? { mediaDataUrl: options.mediaDataUrl } : {}),
+    ...(options?.mediaMimeType ? { mediaMimeType: options.mediaMimeType } : {}),
+    ...(options?.beforeMediaDataUrl ? { beforeMediaDataUrl: options.beforeMediaDataUrl } : {}),
+    ...(options?.beforeMediaMimeType ? { beforeMediaMimeType: options.beforeMediaMimeType } : {}),
+    ...(options?.diffMode ? { diffMode: options.diffMode } : {}),
+    ...(options?.baseRef ? { baseRef: options.baseRef } : {}),
+    ...(options?.sourceControlPath ? { sourceControlPath: options.sourceControlPath } : {}),
+    ...(options?.staged !== undefined ? { staged: options.staged } : {}),
+  };
+
+  if (options?.mediaDataUrl || options?.beforeMediaDataUrl) {
+    return {
+      path: spec.path,
+      title: spec.kind === 'pair' ? spec.title : basename(spec.path),
+      ...(language ? { language } : {}),
+      kind: 'file',
+      after: '',
+      readonly: true,
+      ...extraMeta,
+    };
+  }
 
   if (spec.kind === 'cannotPreview') {
     return {
@@ -80,6 +112,7 @@ export async function buildMobileDiffContent(
       ...(language ? { language } : {}),
       kind: 'cannotPreview',
       message: spec.message,
+      ...extraMeta,
     };
   }
 
@@ -92,6 +125,7 @@ export async function buildMobileDiffContent(
       kind: 'unified',
       patchText: patch.text,
       ...(patch.truncated ? { truncated: true } : {}),
+      ...extraMeta,
     };
   }
 
@@ -113,6 +147,7 @@ export async function buildMobileDiffContent(
     additions: stats.additions,
     deletions: stats.deletions,
     ...(before.truncated || after.truncated ? { truncated: true } : {}),
+    ...extraMeta,
   };
 }
 
@@ -126,11 +161,17 @@ export function buildMobileFileContent(
     readonly version?: string;
     readonly mediaDataUrl?: string;
     readonly mediaMimeType?: string;
+    readonly beforeMediaDataUrl?: string;
+    readonly beforeMediaMimeType?: string;
+    readonly diffMode?: 'working' | 'branch';
+    readonly baseRef?: string;
+    readonly sourceControlPath?: string;
+    readonly staged?: boolean;
     readonly fileSize?: number;
   },
 ): DiffContentData {
   const language = inferLanguage(path);
-  if (options?.mediaDataUrl) {
+  if (options?.mediaDataUrl || options?.beforeMediaDataUrl) {
     return {
       path,
       title: basename(path),
@@ -138,8 +179,14 @@ export function buildMobileFileContent(
       kind: 'file',
       after: '',
       readonly: true,
-      mediaDataUrl: options.mediaDataUrl,
+      ...(options.mediaDataUrl ? { mediaDataUrl: options.mediaDataUrl } : {}),
       ...(options.mediaMimeType ? { mediaMimeType: options.mediaMimeType } : {}),
+      ...(options.beforeMediaDataUrl ? { beforeMediaDataUrl: options.beforeMediaDataUrl } : {}),
+      ...(options.beforeMediaMimeType ? { beforeMediaMimeType: options.beforeMediaMimeType } : {}),
+      ...(options.diffMode ? { diffMode: options.diffMode } : {}),
+      ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+      ...(options.sourceControlPath ? { sourceControlPath: options.sourceControlPath } : {}),
+      ...(options.staged !== undefined ? { staged: options.staged } : {}),
       ...(options.fileSize !== undefined ? { fileSize: options.fileSize } : {}),
     };
   }

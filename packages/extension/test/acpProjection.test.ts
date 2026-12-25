@@ -83,4 +83,45 @@ describe('ACP 会话投影', () => {
     p.endTurn(500, 'cancelled');
     expect(p.snapshotItems()).toMatchObject([{ kind: 'activity', status: 'error' }, { kind: 'notice', text: '已停止生成' }]);
   });
+
+  it('tool_call_update 携带空 rawInput / 空 locations / 泛化标题时不丢失 Read 文件路径，且兼容 FilePath 与 JSON 字符串参数', () => {
+    const p = new AcpSessionProjection(WS);
+    p.apply({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'r1',
+      name: 'Read',
+      kind: 'read',
+      title: 'Read src/app.ts',
+      status: 'in_progress',
+      rawInput: { FilePath: '/w/src/app.ts' },
+      locations: [{ path: '/w/src/app.ts' }],
+    });
+    p.apply({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'r1',
+      status: 'completed',
+      title: 'Read',
+      rawInput: {},
+      locations: [],
+    });
+    p.apply({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'r2',
+      name: 'Read',
+      kind: 'read',
+      status: 'completed',
+      rawInput: JSON.stringify({ file_path: 'file:///w/src/b.ts' }),
+    });
+    expect(p.snapshotItems()).toMatchObject([
+      {
+        kind: 'explore',
+        summary: '读取 2 个文件',
+        status: 'ok',
+        entries: [
+          { id: 'r1', label: 'Read  src/app.ts', path: 'src/app.ts', status: 'ok' },
+          { id: 'r2', label: 'Read  src/b.ts', path: 'src/b.ts', status: 'ok' },
+        ],
+      },
+    ]);
+  });
 });

@@ -341,7 +341,7 @@ export function SceneProfileDialog({
               <div
                 role="radiogroup"
                 aria-label={t('settings.profiles.iconLabel')}
-                className="inline-flex items-center gap-1 rounded-lg border border-line/70 bg-field/60 p-1 dark:bg-surface/70"
+                className="inline-flex h-ctl-sm items-center gap-0.5 rounded-lg border border-line/70 bg-field/60 p-0.5 dark:bg-surface/70"
               >
                 {SCENE_PROFILE_ICONS.map(({ key, Icon }) => {
                   const selected = icon === key;
@@ -349,7 +349,7 @@ export function SceneProfileDialog({
                     <Button
                       key={key}
                       type="button"
-                      size="icon-sm"
+                      size="icon-xs"
                       variant={selected ? 'secondary' : 'ghost'}
                       role="radio"
                       aria-checked={selected}
@@ -474,12 +474,13 @@ export function SceneProfileDialog({
                   // 保底：若当前值指向已移除的账号或服务商，仍保留可读选项避免 Select 失配
                   if (!seenValues.has(entry.channelValue)) {
                     const decoded = decodeChannel(entry.backendId, entry.channelValue);
+                    const matchedProvider =
+                      decoded.mode === 'provider' ? providerMap.get(decoded.providerId) : undefined;
                     const fallbackLabel =
                       decoded.mode === 'provider'
-                        ? t(
-                            'settings.profiles.channelProvider',
-                            providerMap.get(decoded.providerId)?.name ?? decoded.providerId,
-                          )
+                        ? matchedProvider
+                          ? t('settings.profiles.channelProvider', matchedProvider.name)
+                          : t('settings.profiles.missingProvider')
                         : t(
                             'settings.profiles.channelOfficial',
                             t('settings.accounts.systemBadge'),
@@ -543,7 +544,7 @@ export function SceneProfileDialog({
                           className="min-w-0 font-mono text-caption"
                           data-testid={`scene-profile-entry-effort-${entry.backendId}`}
                           value={entry.reasoningEffort ?? ''}
-                          maxLength={40}
+                          maxLength={60}
                           placeholder={t('settings.profiles.effortOptional')}
                           onChange={(e) =>
                             updateEntry(entry.backendId, { reasoningEffort: e.target.value })

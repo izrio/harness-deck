@@ -18,3 +18,4 @@ packages/jetbrains/build/
 packages/desktop/release/
 harness-deck-jetbrains-*.zip
 .pnpm-store/*
+.codegraph/

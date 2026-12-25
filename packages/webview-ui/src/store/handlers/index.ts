@@ -53,11 +53,14 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'sourceControlLogResult':
     case 'sourceControlCommitDetail':
     case 'sourceControlStashDetail':
+    case 'sourceControlCiLogsResult':
+    case 'sourceControlPrReviewsResult':
       handleFilesMessage(message);
       return;
 
     case 'terminalState':
     case 'terminalOutput':
+    case 'portsState':
     case 'browserState':
     case 'browserFrame':
     case 'browserInspectResult':
@@ -99,6 +102,10 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'remote':
     case 'taskFilesPicked':
     case 'backendModelsFetched':
+    case 'cliStatus':
+    case 'worktreeRemoveBlocked':
+    case 'pluginActionResult':
+    case 'pluginDirPicked':
       handleSettingsWorkbenchMessage(message);
       return;
 

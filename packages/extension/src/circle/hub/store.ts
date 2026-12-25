@@ -9,6 +9,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type {
+  CircleBotRunRecord,
+  CircleBotRunTriggerKind,
   CircleBotView,
   CircleChannelView,
   CircleEvalSample,
@@ -26,6 +28,7 @@ import type {
   CircleServerSettingsView,
   CircleSharedMcpServer,
   CircleSharedSkill,
+  CircleTaskStage,
   CircleTaskStatus,
   CircleTaskView,
   CircleThreadReply,
@@ -44,11 +47,13 @@ import {
   type GitlabReviewNoteInput,
 } from './evolution.ts';
 import {
+  isSensitiveKey,
   redactSharedMcpServer,
   type CircleBotRunEnvelope,
   type StoredSharedMcpServer,
 } from './botExecutor.ts';
 import { analyzeCrossRepoMrImpact, parseGitlabWebhook, resolveRouteOwners } from './gitlab.ts';
+import { computeNextRunAt } from './cron.ts';
 import { createDefaultBots, createDefaultChannels } from './templates.ts';
 
 export interface CircleHubSnapshot {
@@ -111,6 +116,8 @@ export interface PersistedHubData {
   readonly evalSamples: readonly CircleEvalSample[];
   readonly offlineQueue: readonly OfflineTaskRecord[];
   readonly ignoredAlerts: readonly IgnoredAlertRecord[];
+  /** 按成员 handle -> 频道 id -> 已读时间戳（毫秒）持久化的频道已读游标。 */
+  readonly channelReadCursors?: Readonly<Record<string, Readonly<Record<string, number>>>>;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -135,6 +142,7 @@ interface SqliteDbLike {
 
 const MAX_MESSAGES = 400;
 const MAX_EVAL_SAMPLES = 200;
+const MAX_RECENT_BOT_RUNS = 10;
 
 function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
@@ -417,6 +425,7 @@ export class CircleHubStore {
           gitlabWebhookSecret?: string;
           createdAt?: number;
           updatedAt: number;
+          channelReadCursors?: Readonly<Record<string, Readonly<Record<string, number>>>>;
         };
         const parseRows = <T>(sql: string): T[] =>
           this.sqlite!
@@ -452,6 +461,7 @@ export class CircleHubStore {
           evalSamples: parseRows<CircleEvalSample>('SELECT payload FROM eval_samples ORDER BY created_at DESC'),
           offlineQueue: parseRows<OfflineTaskRecord>('SELECT payload FROM offline_queue'),
           ignoredAlerts,
+          ...(meta.channelReadCursors ? { channelReadCursors: meta.channelReadCursors } : {}),
           createdAt: meta.createdAt ?? meta.updatedAt,
           updatedAt: meta.updatedAt,
         };
@@ -494,6 +504,7 @@ export class CircleHubStore {
             ...(this.data.gitlabWebhookSecret ? { gitlabWebhookSecret: this.data.gitlabWebhookSecret } : {}),
             createdAt: this.data.createdAt,
             updatedAt: this.data.updatedAt,
+            ...(this.data.channelReadCursors ? { channelReadCursors: this.data.channelReadCursors } : {}),
           }),
         );
 
@@ -594,19 +605,106 @@ export class CircleHubStore {
     return hit ? { botId: hit.botId, handle: hit.handle } : undefined;
   }
 
-  /** 构建发给某位成员的完整快照（自动标出 `isSelf` 并聚合该成员的待拍板 Inbox）。 */
+  /** 新建自定义频道；名称为空或 slug 重复时抛错。 */
+  createChannel(input: {
+    readonly name: string;
+    readonly slug?: string;
+    readonly description?: string;
+  }): CircleChannelView {
+    const name = input.name.trim();
+    if (!name) throw new Error('频道名称不能为空');
+    const normalizedSlug = (input.slug ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/gu, '-')
+      .replace(/^-+|-+$/gu, '');
+    const derivedSlug = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gu, '-')
+      .replace(/^-+|-+$/gu, '');
+    const slug = normalizedSlug || derivedSlug || `ch-${randomUUID().slice(0, 6)}`;
+    const id = `ch-${slug}`;
+    if (this.data.channels.some((ch) => ch.id === id || ch.slug === slug)) {
+      throw new Error(`频道 slug 已存在：${slug}`);
+    }
+    const channel: CircleChannelView = {
+      id,
+      slug,
+      name,
+      kind: 'custom',
+      ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+      unreadCount: 0,
+    };
+    this.data = { ...this.data, channels: [...this.data.channels, channel] };
+    this.persist();
+    return channel;
+  }
+
+  /** 删除自定义频道及该频道消息、已读游标；默认频道受保护。 */
+  deleteChannel(channelId: string): boolean {
+    if (['ch-lobby', 'ch-alerts', 'ch-evolution'].includes(channelId)) return false;
+    if (!this.data.channels.some((ch) => ch.id === channelId)) return false;
+    const channelReadCursors: Record<string, Record<string, number>> = {};
+    for (const [handle, cursors] of Object.entries(this.data.channelReadCursors ?? {})) {
+      const rest: Record<string, number> = {};
+      for (const [cid, at] of Object.entries(cursors)) {
+        if (cid !== channelId) rest[cid] = at;
+      }
+      channelReadCursors[handle] = rest;
+    }
+    this.data = {
+      ...this.data,
+      channels: this.data.channels.filter((ch) => ch.id !== channelId),
+      messages: this.data.messages.filter((msg) => msg.channelId !== channelId),
+      offlineQueue: this.data.offlineQueue.filter((q) => q.channelId !== channelId),
+      channelReadCursors,
+    };
+    this.persist();
+    return true;
+  }
+
+  /** 推进某成员在指定频道的已读游标（单调递增，避免乱序回退）。 */
+  markChannelRead(handle: string, channelId: string, readAt?: number): void {
+    const at = readAt ?? this.now();
+    const memberCursors = this.data.channelReadCursors?.[handle] ?? {};
+    const prev = memberCursors[channelId] ?? 0;
+    const next = Math.max(prev, at);
+    if (next === prev) return;
+    this.data = {
+      ...this.data,
+      channelReadCursors: {
+        ...(this.data.channelReadCursors ?? {}),
+        [handle]: { ...memberCursors, [channelId]: next },
+      },
+    };
+    this.persist();
+  }
+
+  /** 构建发给某位成员的完整快照（自动标出 `isSelf`、按该成员已读游标计算未读数并聚合待拍板 Inbox）。 */
   getSnapshot(viewerHandle?: string): CircleHubSnapshot {
     const members = this.data.members.map((m) => ({
       ...m,
       ...(viewerHandle && m.handle === viewerHandle ? { isSelf: true } : { isSelf: false }),
     }));
+    const memberCursors = viewerHandle ? this.data.channelReadCursors?.[viewerHandle] : undefined;
+    const channels = viewerHandle
+      ? this.data.channels.map((ch) => ({
+          ...ch,
+          unreadCount: this.data.messages.filter(
+            (msg) =>
+              msg.channelId === ch.id &&
+              msg.createdAt > (memberCursors?.[ch.id] ?? 0) &&
+              msg.senderHandle !== viewerHandle,
+          ).length,
+        }))
+      : this.data.channels;
     const inbox = this.computeInbox(viewerHandle);
     return {
       circleId: this.data.circleId,
       circleName: this.data.circleName,
       inviteCode: this.data.inviteCode,
       serverSettings: this.getServerSettings(),
-      channels: this.data.channels,
+      channels,
       members,
       repoRoutes: this.data.repoRoutes,
       bots: this.data.bots,
@@ -696,18 +794,33 @@ export class CircleHubStore {
 
     let drainedOfflineTasks: CircleTaskView[] = [];
     let offlineQueue = this.data.offlineQueue;
+    let messages = this.data.messages;
     if (saved.onlineStatus === 'online') {
       const queued = offlineQueue.filter((q) => q.targetHandle === saved.handle);
       if (queued.length > 0) {
         const taskIds = new Set(queued.map((q) => q.taskId));
         offlineQueue = offlineQueue.filter((q) => q.targetHandle !== saved.handle);
-        drainedOfflineTasks = this.data.messages
-          .map((m) => m.task)
-          .filter((t): t is CircleTaskView => Boolean(t && taskIds.has(t.id) && t.status === 'queued_offline'));
+        messages = messages.map((msg) => {
+          const task = msg.task;
+          if (!task || !taskIds.has(task.id) || task.status !== 'queued_offline') return msg;
+          const appliedLevel: CircleTrustLevel =
+            saved.trustOverrides?.[task.initiatorHandle] ?? saved.trustLevel;
+          const canAutoRun = appliedLevel !== 'L0';
+          const updated: CircleTaskView = {
+            ...task,
+            status: canAutoRun ? 'running' : 'pending_approval',
+            summary: canAutoRun
+              ? `@${saved.handle} 重新上线，已自动开始执行离线排队任务…`
+              : `@${saved.handle} 重新上线，但当前为 L0，等待机主确认放行`,
+            updatedAt: ts,
+          };
+          drainedOfflineTasks.push(updated);
+          return { ...msg, content: updated.summary ?? msg.content, task: updated };
+        });
       }
     }
 
-    this.data = { ...this.data, members, offlineQueue };
+    this.data = { ...this.data, members, offlineQueue, messages };
     this.persist();
     return { member: saved, drainedOfflineTasks };
   }
@@ -762,11 +875,39 @@ export class CircleHubStore {
       ];
     }
 
+    const nextCronExpression = input.cronExpression?.trim() || undefined;
+    const computedNextRunAt =
+      input.enabled && input.triggers.includes('cron') && nextCronExpression
+        ? computeNextRunAt(nextCronExpression, this.now())
+        : undefined;
+    const nextModel = input.model?.trim() || undefined;
+    const nextReasoningEffort = input.reasoningEffort;
+    const nextCustomRules = input.customRules?.trim() || undefined;
+    const nextAcpCommand = input.acpCommand?.trim() || undefined;
+    const nextAcpArgs = input.acpArgs && input.acpArgs.length > 0 ? input.acpArgs : undefined;
+    const {
+      cronExpression: _inputCron,
+      model: _inputModel,
+      reasoningEffort: _inputEffort,
+      customRules: _inputCustomRules,
+      acpCommand: _inputAcpCommand,
+      acpArgs: _inputAcpArgs,
+      ...inputRequired
+    } = input;
     const bot: CircleBotView = {
-      ...existing,
-      ...input,
+      ...inputRequired,
       id,
       status: input.runtimeMode === 'byo-docker' ? existing?.status ?? 'offline' : input.enabled ? 'online' : 'idle',
+      ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+      ...(existing?.lastSummary !== undefined ? { lastSummary: existing.lastSummary } : {}),
+      ...(existing?.recentRuns !== undefined ? { recentRuns: existing.recentRuns } : {}),
+      ...(nextCronExpression ? { cronExpression: nextCronExpression } : {}),
+      ...(nextModel ? { model: nextModel } : {}),
+      ...(nextReasoningEffort ? { reasoningEffort: nextReasoningEffort } : {}),
+      ...(nextCustomRules ? { customRules: nextCustomRules } : {}),
+      ...(nextAcpCommand ? { acpCommand: nextAcpCommand } : {}),
+      ...(nextAcpArgs ? { acpArgs: nextAcpArgs } : {}),
+      ...(computedNextRunAt !== undefined ? { nextRunAt: computedNextRunAt } : {}),
       ...(tokenPrefix ? { tokenPrefix } : {}),
     };
     const bots = existing ? this.data.bots.map((b) => (b.id === id ? bot : b)) : [...this.data.bots, bot];
@@ -796,6 +937,109 @@ export class CircleHubStore {
           }
         : b,
     );
+    this.data = { ...this.data, bots };
+    this.persist();
+  }
+
+  /** 启停云端 Bot 并同步状态与下一次 Cron 触发时刻。 */
+  toggleBot(botId: string, enabled: boolean): CircleBotView | undefined {
+    const bot = this.data.bots.find((b) => b.id === botId);
+    if (!bot) return undefined;
+    const status: CircleBotView['status'] = enabled
+      ? bot.runtimeMode === 'byo-docker'
+        ? bot.status
+        : 'online'
+      : 'idle';
+    const nextRunAt =
+      enabled && bot.triggers.includes('cron') && bot.cronExpression
+        ? computeNextRunAt(bot.cronExpression, this.now())
+        : undefined;
+    const { nextRunAt: _prevNextRunAt, ...rest } = bot;
+    const updated: CircleBotView = {
+      ...rest,
+      enabled,
+      status,
+      ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+    };
+    this.data = { ...this.data, bots: this.data.bots.map((b) => (b.id === botId ? updated : b)) };
+    this.persist();
+    return updated;
+  }
+
+  /** 记录一次 Bot 运行开始，并写入最近运行历史（最多 10 条，最新在前）。 */
+  recordBotRunStart(botId: string, triggerKind: CircleBotRunTriggerKind): CircleBotRunRecord | undefined {
+    const run: CircleBotRunRecord = {
+      id: `run-${randomUUID().slice(0, 8)}`,
+      startedAt: this.now(),
+      status: 'running',
+      triggerKind,
+    };
+    let recorded = false;
+    const bots = this.data.bots.map((b) => {
+      if (b.id !== botId) return b;
+      recorded = true;
+      return {
+        ...b,
+        status: 'running' as const,
+        recentRuns: [run, ...(b.recentRuns ?? [])].slice(0, MAX_RECENT_BOT_RUNS),
+      };
+    });
+    if (!recorded) return undefined;
+    this.data = { ...this.data, bots };
+    this.persist();
+    return run;
+  }
+
+  /** 结束一次 Bot 运行：更新运行记录、最近运行摘要、状态并重新计算下一次 Cron 触发时刻。 */
+  recordBotRunFinish(
+    botId: string,
+    runId: string,
+    result: {
+      readonly status: 'succeeded' | 'failed';
+      readonly executedBackend?: string;
+      readonly model?: string;
+      readonly appliedRuleSources?: readonly string[];
+      readonly appliedMcpNames?: readonly string[];
+      readonly summary?: string;
+      readonly error?: string;
+    },
+  ): void {
+    const ts = this.now();
+    const bots = this.data.bots.map((b) => {
+      if (b.id !== botId) return b;
+      const recentRuns = (b.recentRuns ?? []).map((r) =>
+        r.id === runId
+          ? {
+              ...r,
+              finishedAt: ts,
+              status: result.status,
+              ...(result.executedBackend !== undefined ? { executedBackend: result.executedBackend } : {}),
+              ...(result.model !== undefined ? { model: result.model } : {}),
+              ...(result.appliedRuleSources !== undefined ? { appliedRuleSources: result.appliedRuleSources } : {}),
+              ...(result.appliedMcpNames !== undefined ? { appliedMcpNames: result.appliedMcpNames } : {}),
+              ...(result.summary !== undefined ? { summary: result.summary } : {}),
+              ...(result.error !== undefined ? { error: result.error } : {}),
+            }
+          : r,
+      );
+      const nextRunAt =
+        b.enabled && b.triggers.includes('cron') && b.cronExpression
+          ? computeNextRunAt(b.cronExpression, ts)
+          : undefined;
+      const { nextRunAt: _prevNextRunAt, ...rest } = b;
+      return {
+        ...rest,
+        status: b.enabled ? ('online' as const) : b.status,
+        lastRunAt: ts,
+        ...(result.summary !== undefined
+          ? { lastSummary: result.summary }
+          : result.error
+            ? { lastSummary: `执行异常：${result.error}` }
+            : {}),
+        ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+        recentRuns: recentRuns.slice(0, MAX_RECENT_BOT_RUNS),
+      };
+    });
     this.data = { ...this.data, bots };
     this.persist();
   }
@@ -866,18 +1110,35 @@ export class CircleHubStore {
     const ts = this.now();
     const current = this.data.sharedMcpServers ?? [];
     const existing = current.find((s) => (input.id && s.id === input.id) || s.name === input.name.trim());
-    const mergedHeaders =
-      input.headers !== undefined
-        ? Object.keys(input.headers).length > 0
-          ? input.headers
-          : undefined
-        : existing?.headers;
-    const mergedEnv =
-      input.env !== undefined
-        ? Object.keys(input.env).length > 0
-          ? input.env
-          : undefined
-        : existing?.env;
+    // 编辑已有共享 MCP 时，前端拿不到脱敏后的敏感 Header/Env 值；若未显式覆盖必须原样保留，
+    // 避免一次普通编辑把团队共享凭证悄悄清空。
+    const mergeSecrets = (
+      prev: Readonly<Record<string, string>> | undefined,
+      next: Readonly<Record<string, string>> | undefined,
+    ): Readonly<Record<string, string>> | undefined => {
+      if (!existing) {
+        return next && Object.keys(next).length > 0 ? next : undefined;
+      }
+      if (next === undefined) {
+        return prev;
+      }
+      const merged: Record<string, string> = {};
+      let hasAny = false;
+      for (const [k, v] of Object.entries(prev ?? {})) {
+        if (isSensitiveKey(k)) {
+          merged[k] = v;
+          hasAny = true;
+        }
+      }
+      for (const [k, v] of Object.entries(next ?? {})) {
+        if (typeof v === 'string' && v.trim() === '') continue;
+        merged[k] = v;
+        hasAny = true;
+      }
+      return hasAny ? merged : undefined;
+    };
+    const mergedHeaders = mergeSecrets(existing?.headers, input.headers);
+    const mergedEnv = mergeSecrets(existing?.env, input.env);
 
     const saved: StoredSharedMcpServer = {
       id: existing?.id ?? input.id ?? `cmcp-${randomUUID().slice(0, 8)}`,
@@ -982,47 +1243,25 @@ export class CircleHubStore {
     return msg;
   }
 
-  /**
-   * 频道发言并自动解析 `@handle`：
-   * - 命中队友 AI 时创建任务卡片并校验跳数上限（防 AI 互 @ 死循环）；
-   * - 若目标成员离线则入离线队列并标 `queued_offline`；若处于 L0/免打扰则标 `pending_approval`；
-   * - 返回新消息、需要实时派发给在线成员的任务列表、以及命中的云端 Bot 列表。
-   */
-  postMessage(params: {
+  /** 解析 @ 提及并创建任务卡片（统一跳数熔断、离线队列与 L0/DND 规则）。 */
+  private createMentionTasks(params: {
     readonly channelId: string;
     readonly senderHandle: string;
-    readonly senderName: string;
-    readonly senderAvatar?: string;
-    readonly senderKind: 'human' | 'local_ai' | 'cloud_bot';
     readonly content: string;
+    readonly traceId: string;
+    readonly hopCount: number;
     readonly repoKey?: string;
-    readonly traceId?: string;
-    readonly hopCount?: number;
+    readonly mentionHandles?: readonly string[];
+    readonly parentMessageId?: string;
   }): {
-    readonly message: CircleMessageView;
     readonly dispatchedTasks: readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[];
+    readonly createdTasks: readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[];
     readonly triggeredBots: readonly CircleBotView[];
   } {
     const ts = this.now();
-    const mentions = extractMentions(params.content);
-    const traceId = params.traceId ?? `tr-${randomUUID().slice(0, 8)}`;
-    const hopCount = params.hopCount ?? 0;
-
-    const baseMsg = this.appendMessage({
-      id: `msg-${randomUUID().slice(0, 8)}`,
-      channelId: params.channelId,
-      kind: 'chat',
-      senderHandle: params.senderHandle,
-      senderName: params.senderName,
-      ...(params.senderAvatar ? { senderAvatar: params.senderAvatar } : {}),
-      senderKind: params.senderKind,
-      content: params.content,
-      mentions,
-      createdAt: ts,
-      replies: [],
-    });
-
+    const mentions = params.mentionHandles ?? extractMentions(params.content);
     const dispatchedTasks: { readonly message: CircleMessageView; readonly task: CircleTaskView }[] = [];
+    const createdTasks: { readonly message: CircleMessageView; readonly task: CircleTaskView }[] = [];
     const triggeredBots: CircleBotView[] = [];
 
     for (const handle of mentions) {
@@ -1037,8 +1276,9 @@ export class CircleHubStore {
 
       const appliedLevel: CircleTrustLevel =
         targetMember.trustOverrides?.[params.senderHandle] ?? targetMember.trustLevel;
-      const nextHop = hopCount + 1;
+      const nextHop = params.hopCount + 1;
       const exceededHops = nextHop > this.data.maxHops;
+      const resolvedRepoKey = params.repoKey ?? targetMember.boundRepos[0]?.repoKey;
 
       let status: CircleTaskStatus;
       let summary: string | undefined;
@@ -1058,14 +1298,13 @@ export class CircleHubStore {
 
       const task: CircleTaskView = {
         id: `task-${randomUUID().slice(0, 8)}`,
-        traceId,
+        traceId: params.traceId,
         hopCount: nextHop,
         maxHops: this.data.maxHops,
         initiatorHandle: params.senderHandle,
         targetHandle: targetMember.handle,
-        ...(params.repoKey ?? targetMember.boundRepos[0]?.repoKey
-          ? { repoKey: params.repoKey ?? targetMember.boundRepos[0]?.repoKey }
-          : {}),
+        ...(resolvedRepoKey ? { repoKey: resolvedRepoKey } : {}),
+        ...(params.parentMessageId ? { parentMessageId: params.parentMessageId } : {}),
         prompt: params.content,
         appliedLevel,
         status,
@@ -1089,6 +1328,7 @@ export class CircleHubStore {
         replies: [],
       });
 
+      createdTasks.push({ message: taskMsg, task });
       if (status === 'queued_offline') {
         this.data = {
           ...this.data,
@@ -1110,10 +1350,69 @@ export class CircleHubStore {
       }
     }
 
-    return { message: baseMsg, dispatchedTasks, triggeredBots };
+    return { dispatchedTasks, createdTasks, triggeredBots };
   }
 
-  /** 在某条消息的 Thread 中追加回复。 */
+  /**
+   * 频道发言并自动解析 `@handle`：
+   * - 命中队友 AI 时创建任务卡片并校验跳数上限（防 AI 互 @ 死循环）；
+   * - 若目标成员离线则入离线队列并标 `queued_offline`；若处于 L0/免打扰则标 `pending_approval`；
+   * - 返回新消息、需要实时派发给在线成员的任务列表、全部已创建任务、命中的 Bot 与 traceId。
+   */
+  postMessage(params: {
+    readonly channelId: string;
+    readonly senderHandle: string;
+    readonly senderName: string;
+    readonly senderAvatar?: string;
+    readonly senderKind: 'human' | 'local_ai' | 'cloud_bot';
+    readonly content: string;
+    readonly repoKey?: string;
+    readonly traceId?: string;
+    readonly hopCount?: number;
+  }): {
+    readonly message: CircleMessageView;
+    readonly dispatchedTasks: readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[];
+    readonly createdTasks: readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[];
+    readonly triggeredBots: readonly CircleBotView[];
+    readonly traceId: string;
+  } {
+    const ts = this.now();
+    const mentions = extractMentions(params.content);
+    const traceId = params.traceId ?? `tr-${randomUUID().slice(0, 8)}`;
+    const hopCount = params.hopCount ?? 0;
+
+    const baseMsg = this.appendMessage({
+      id: `msg-${randomUUID().slice(0, 8)}`,
+      channelId: params.channelId,
+      kind: 'chat',
+      senderHandle: params.senderHandle,
+      senderName: params.senderName,
+      ...(params.senderAvatar ? { senderAvatar: params.senderAvatar } : {}),
+      senderKind: params.senderKind,
+      content: params.content,
+      mentions,
+      createdAt: ts,
+      replies: [],
+    });
+    this.markChannelRead(params.senderHandle, params.channelId, baseMsg.createdAt);
+
+    const { dispatchedTasks, createdTasks, triggeredBots } = this.createMentionTasks({
+      channelId: params.channelId,
+      senderHandle: params.senderHandle,
+      content: params.content,
+      traceId,
+      hopCount,
+      ...(params.repoKey ? { repoKey: params.repoKey } : {}),
+    });
+
+    return { message: baseMsg, dispatchedTasks, createdTasks, triggeredBots, traceId };
+  }
+
+  /**
+   * 在某条消息的 Thread 中追加回复，并把新回复中的 `@handle` 解析为同频道后续跟进任务（双向 ChatOps）：
+   * - 命中云端 Bot 则触发执行；命中成员则携带原议题摘要 + 最近 3 条回复 + 新指令创建 follow-up `task_card`；
+   * - 沿用父任务 traceId / repoKey，并统一应用跳数熔断、离线队列与 L0/DND 规则。
+   */
   replyThread(params: {
     readonly messageId: string;
     readonly senderHandle: string;
@@ -1121,7 +1420,23 @@ export class CircleHubStore {
     readonly senderAvatar?: string;
     readonly senderKind: 'human' | 'local_ai' | 'cloud_bot';
     readonly content: string;
-  }): CircleMessageView | undefined {
+    readonly repoKey?: string;
+    readonly traceId?: string;
+    readonly hopCount?: number;
+  }): {
+    readonly message?: CircleMessageView;
+    readonly reply?: CircleThreadReply;
+    readonly dispatchedTasks: readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[];
+    readonly createdTasks: readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[];
+    readonly triggeredBots: readonly CircleBotView[];
+    readonly traceId: string;
+  } {
+    const parentMsg = this.data.messages.find((m) => m.id === params.messageId);
+    const traceId = params.traceId ?? parentMsg?.task?.traceId ?? `tr-${randomUUID().slice(0, 8)}`;
+    if (!parentMsg) {
+      return { dispatchedTasks: [], createdTasks: [], triggeredBots: [], traceId };
+    }
+
     const reply: CircleThreadReply = {
       id: `rep-${randomUUID().slice(0, 8)}`,
       senderHandle: params.senderHandle,
@@ -1131,16 +1446,60 @@ export class CircleHubStore {
       content: params.content,
       createdAt: this.now(),
     };
-    let updated: CircleMessageView | undefined;
-    const messages = this.data.messages.map((msg) => {
-      if (msg.id !== params.messageId) return msg;
-      updated = { ...msg, replies: [...msg.replies, reply] };
-      return updated;
-    });
-    if (!updated) return undefined;
-    this.data = { ...this.data, messages };
+    const updatedParent: CircleMessageView = {
+      ...parentMsg,
+      replies: [...parentMsg.replies, reply],
+    };
+    this.data = {
+      ...this.data,
+      messages: this.data.messages.map((msg) => (msg.id === parentMsg.id ? updatedParent : msg)),
+    };
     this.persist();
-    return updated;
+
+    const mentions = extractMentions(params.content);
+    if (mentions.length === 0) {
+      return { message: updatedParent, reply, dispatchedTasks: [], createdTasks: [], triggeredBots: [], traceId };
+    }
+
+    const parentSummary = parentMsg.task?.summary || parentMsg.content;
+    const recentReplies = parentMsg.replies
+      .slice(-3)
+      .map((r) => `@${r.senderHandle}: ${r.content.slice(0, 200)}`);
+    const prompt = [
+      `[Thread 跟进 · ${parentMsg.id}]`,
+      `原议题：${parentSummary.slice(0, 240)}`,
+      ...(recentReplies.length > 0 ? [`最近 Thread 回复：\n${recentReplies.join('\n')}`] : []),
+      `新指令：${params.content}`,
+    ].join('\n');
+
+    const effectiveHopCount =
+      params.hopCount !== undefined
+        ? params.hopCount
+        : params.senderKind === 'human'
+          ? 0
+          : (parentMsg.task?.hopCount ?? 0);
+
+    const { dispatchedTasks, createdTasks, triggeredBots } = this.createMentionTasks({
+      channelId: parentMsg.channelId,
+      senderHandle: params.senderHandle,
+      content: prompt,
+      mentionHandles: mentions,
+      traceId,
+      hopCount: effectiveHopCount,
+      parentMessageId: parentMsg.id,
+      ...(params.repoKey ?? parentMsg.task?.repoKey ?? parentMsg.radarAlert?.affectedRepos[0]
+        ? { repoKey: params.repoKey ?? parentMsg.task?.repoKey ?? parentMsg.radarAlert?.affectedRepos[0] }
+        : {}),
+    });
+
+    return {
+      message: updatedParent,
+      reply,
+      dispatchedTasks,
+      createdTasks,
+      triggeredBots,
+      traceId,
+    };
   }
 
   /** 更新任务执行进展、交付证明包、Worktree Diff 与联动 MR。 */
@@ -1158,15 +1517,21 @@ export class CircleHubStore {
       readonly proof?: CircleVerificationProof;
       readonly linkedMrs?: readonly CircleLinkedMr[];
       readonly rejectionReason?: string;
+      readonly stage?: CircleTaskStage;
+      readonly stageUpdatedAt?: number;
+      readonly cancelledBy?: string;
     },
   ): CircleTaskView | undefined {
     const ts = this.now();
     let updatedTask: CircleTaskView | undefined;
+    let parentMessageId: string | undefined;
     const messages = this.data.messages.map((msg) => {
       if (msg.task?.id !== taskId) return msg;
+      parentMessageId = msg.task.parentMessageId;
       updatedTask = {
         ...msg.task,
         ...patch,
+        ...(patch.stage !== undefined && patch.stageUpdatedAt === undefined ? { stageUpdatedAt: ts } : {}),
         updatedAt: ts,
       };
       return {
@@ -1176,9 +1541,119 @@ export class CircleHubStore {
       };
     });
     if (!updatedTask) return undefined;
+    const finalTask = updatedTask;
+    const parentId = parentMessageId;
+    const summary = patch.summary?.trim();
+    if (
+      parentId &&
+      patch.status &&
+      ['approved', 'awaiting_decision', 'failed'].includes(patch.status) &&
+      summary
+    ) {
+      const parentIndex = messages.findIndex((m) => m.id === parentId);
+      const parent = parentIndex >= 0 ? messages[parentIndex] : undefined;
+      const replyContent = `[${finalTask.id}] ${summary.slice(0, 180)}`;
+      if (parent && !parent.replies.some((r) => r.content === replyContent)) {
+        const targetMember = this.data.members.find((m) => m.handle === finalTask.targetHandle);
+        const reply: CircleThreadReply = {
+          id: `rep-${randomUUID().slice(0, 8)}`,
+          senderHandle: finalTask.targetHandle,
+          senderName: targetMember ? `${targetMember.displayName} 的 AI` : `${finalTask.targetHandle} 的 AI`,
+          ...(targetMember?.avatar ? { senderAvatar: targetMember.avatar } : {}),
+          senderKind: 'local_ai',
+          content: replyContent,
+          createdAt: ts,
+        };
+        messages[parentIndex] = { ...parent, replies: [...parent.replies, reply] };
+      }
+    }
     this.data = { ...this.data, messages };
     this.persist();
-    return updatedTask;
+    return finalTask;
+  }
+
+  /** 机主取消正在执行 / 待审批 / 离线排队的任务，并清理离线队列与阶段状态。 */
+  cancelTask(taskId: string, actorHandle: string): CircleTaskView | undefined {
+    const found = this.findTask(taskId);
+    if (!found) return undefined;
+    if (!['running', 'pending_approval', 'queued_offline'].includes(found.task.status)) return undefined;
+    const cancelled = this.updateTask(taskId, {
+      status: 'cancelled',
+      cancelledBy: actorHandle,
+      stage: undefined,
+      stageUpdatedAt: undefined,
+      summary: `已由 @${actorHandle} 取消任务`,
+    });
+    if (cancelled) {
+      this.data = {
+        ...this.data,
+        offlineQueue: this.data.offlineQueue.filter((q) => q.taskId !== taskId),
+      };
+      this.persist();
+    }
+    return cancelled;
+  }
+
+  /** 重试失败 / 取消 / 熔断 / 打回的任务，按目标成员在线与信任状态决定直派、离线排队或等待放行。 */
+  retryTask(
+    taskId: string,
+    actorHandle: string,
+  ): { readonly message: CircleMessageView; readonly task: CircleTaskView; readonly shouldDispatch: boolean } | undefined {
+    const found = this.findTask(taskId);
+    if (!found) return undefined;
+    if (!['failed', 'cancelled', 'circuit_broken', 'rejected'].includes(found.task.status)) return undefined;
+    const task = found.task;
+    const targetMember = this.data.members.find((m) => m.handle === task.targetHandle);
+    const appliedLevel: CircleTrustLevel =
+      targetMember?.trustOverrides?.[task.initiatorHandle] ?? targetMember?.trustLevel ?? task.appliedLevel;
+    const ts = this.now();
+
+    let status: CircleTaskStatus;
+    let summary: string;
+    if (!targetMember || targetMember.onlineStatus === 'offline') {
+      status = 'queued_offline';
+      summary = `@${task.targetHandle} 当前离线，已由 @${actorHandle} 重试并进入离线待办队列`;
+    } else if (targetMember.onlineStatus === 'dnd' || appliedLevel === 'L0') {
+      status = 'pending_approval';
+      summary = `@${task.targetHandle} 当前处于 L0 / 免打扰模式，已由 @${actorHandle} 重试并等待机主确认放行`;
+    } else {
+      status = 'running';
+      summary = `@${task.targetHandle} 已由 @${actorHandle} 重试，后台执行中…`;
+    }
+
+    const updated = this.updateTask(taskId, {
+      status,
+      summary,
+      rejectionReason: undefined,
+      cancelledBy: undefined,
+      proof: undefined,
+      stage: undefined,
+      stageUpdatedAt: undefined,
+    });
+    if (!updated) return undefined;
+
+    if (status === 'queued_offline') {
+      this.data = {
+        ...this.data,
+        offlineQueue: [
+          ...this.data.offlineQueue.filter((q) => q.taskId !== taskId),
+          {
+            id: `oq-${randomUUID().slice(0, 8)}`,
+            targetHandle: task.targetHandle,
+            taskId: task.id,
+            messageId: found.message.id,
+            channelId: found.message.channelId,
+            createdAt: ts,
+          },
+        ],
+      };
+      this.persist();
+    }
+
+    const after = this.findTask(taskId);
+    return after
+      ? { message: after.message, task: updated, shouldDispatch: status === 'running' }
+      : undefined;
   }
 
   findTask(taskId: string): { readonly message: CircleMessageView; readonly task: CircleTaskView } | undefined {
@@ -1342,13 +1817,19 @@ export class CircleHubStore {
     readonly hardeningKind?: CircleHardeningKind;
     readonly promotedMrUrl?: string;
     readonly actorHandle: string;
+    readonly dispatchGuardTask?: boolean;
   }): CircleLessonView | undefined {
     const target = this.data.lessons.find((l) => l.id === params.lessonId);
     if (!target) return undefined;
+    // 幂等：已晋升或已归档的错题不再复活/重复改写。
+    if (target.status === 'promoted' || target.status === 'archived') return target;
     const repoRoute = this.data.repoRoutes.find((r) => r.repoKey === target.targetRepoKey);
+    const gitlabBase = this.data.gitlabBaseUrl?.replace(/\/+$/u, '');
     const mrUrl =
       params.promotedMrUrl ??
-      (repoRoute ? `https://gitlab.internal/${repoRoute.gitlabProjectPath}/-/merge_requests/new?merge_request[source_branch]=halo-guard/${target.id.toLowerCase()}` : undefined);
+      (gitlabBase && repoRoute
+        ? `${gitlabBase}/${repoRoute.gitlabProjectPath}/-/merge_requests/new?merge_request[source_branch]=halo-guard/${target.id.toLowerCase()}`
+        : undefined);
 
     const updated: CircleLessonView = {
       ...target,
@@ -1374,6 +1855,46 @@ export class CircleHubStore {
     this.data = { ...this.data, lessons, messages };
     this.persist();
     return updated;
+  }
+
+  /** 晋升批准后向负责人 AI 派发真实门禁落地任务：创建守卫文件并回放验证。 */
+  dispatchPromotionGuardTask(
+    lessonId: string,
+    actorHandle: string,
+  ): readonly { readonly message: CircleMessageView; readonly task: CircleTaskView }[] {
+    const lesson = this.data.lessons.find((l) => l.id === lessonId);
+    if (!lesson) return [];
+    const route = this.data.repoRoutes.find((r) => r.repoKey === lesson.targetRepoKey);
+    const isKnownMember = (handle: string | undefined): handle is string =>
+      Boolean(handle && this.data.members.some((m) => m.handle === handle));
+    const ownerHandle = isKnownMember(lesson.ownerHandle)
+      ? lesson.ownerHandle
+      : route?.ownerHandles.find((h) => isKnownMember(h)) ?? route?.ownerHandles[0] ?? this.data.members[0]?.handle;
+    if (!ownerHandle || !this.data.members.some((m) => m.handle === ownerHandle)) return [];
+
+    const guardFile =
+      lesson.replayVerification?.guardFilePath ??
+      (lesson.recommendedHardening === 'lint_ast'
+        ? `oxlint-plugins/${lesson.id.toLowerCase()}.mjs`
+        : lesson.recommendedHardening === 'regression_test'
+          ? `test/regressions/${lesson.id.toLowerCase()}.test.ts`
+          : 'docs/code-standards.md');
+    const content = [
+      `@${ownerHandle} [三振晋升门禁落地 · ${lesson.id}]`,
+      `请在业务仓创建并启用守卫文件 \`${guardFile}\`（硬化层：${lesson.recommendedHardening}），落实规则「${lesson.pattern}」；`,
+      '回放历史事故提交确认旧故障被拦截，并运行完整验证确保当前构建通过，完成后回传验证结果与 MR 链接。',
+    ].join(' ');
+
+    const posted = this.postMessage({
+      channelId: 'ch-evolution',
+      senderHandle: actorHandle,
+      senderName: actorHandle,
+      senderKind: 'human',
+      content,
+      traceId: `tr-${randomUUID().slice(0, 8)}`,
+      ...(lesson.targetRepoKey ? { repoKey: lesson.targetRepoKey } : {}),
+    });
+    return posted.dispatchedTasks;
   }
 
   archiveLesson(lessonId: string): CircleLessonView | undefined {

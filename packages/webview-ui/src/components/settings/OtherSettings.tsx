@@ -3,7 +3,7 @@
  * - GeneralSettings（会话 -> 会话）：去线留白，无分割线开关列表
  * - AdvancedSettings（其他 -> 运行时与诊断）：按语义拆分为「默认行为 / 可执行路径双列网格 / 快捷操作」，消除 10 行堆叠横线
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_SESSION_EXPIRATION_DAYS,
   SESSION_EXPIRATION_PRESETS,
@@ -12,9 +12,11 @@ import {
   type PreferencesState,
 } from '@harness-deck/shared';
 import { useT } from '../../i18n.ts';
+import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import { setPreferencesLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
-import { LogIcon, RefreshIcon } from '../icons.tsx';
+import { AlertTriangleIcon, CheckIcon, CopyIcon, LogIcon, RefreshIcon, TerminalIcon } from '../icons.tsx';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -136,6 +138,9 @@ export function GeneralSettings() {
   );
 }
 
+const HEADLESS_SERVE_CMD = 'halo serve --host 0.0.0.0 --port 4127';
+const HEADLESS_SYSTEMD_CMD = 'halo serve install-systemd';
+
 export function AdvancedSettings() {
   const t = useT();
   const hostKind = useView((s) => s.hostKind);
@@ -144,6 +149,7 @@ export function AdvancedSettings() {
   const isMobileRemote = clientSurface === 'mobile-web';
   const remoteReadOnly = isMobileRemote && clientScope === 'read-only';
   const preferences = useView((s) => s.preferences);
+  const cliStatus = useView((s) => s.cliStatus);
   const advanced = preferences.advanced ?? DEFAULT_ADVANCED;
   const [dshPath, setDshPath] = useState(advanced.dshPath);
   const [dshProfile, setDshProfile] = useState(advanced.dshProfile);
@@ -152,6 +158,27 @@ export function AdvancedSettings() {
   const [piPath, setPiPath] = useState(advanced.piPath ?? '');
   const [codexPath, setCodexPath] = useState(advanced.codexPath ?? '');
   const [codebuddyPath, setCodebuddyPath] = useState(advanced.codebuddyPath ?? '');
+  const [copiedCmd, setCopiedCmd] = useState<'serve' | 'systemd' | undefined>(undefined);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cliRequestedRef = useRef(false);
+
+  useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
+
+  useEffect(() => {
+    if (!cliStatus && !cliRequestedRef.current) {
+      cliRequestedRef.current = true;
+      postToHost({ type: 'getCliStatus', payload: {} });
+    }
+  }, [cliStatus]);
+
+  const handleCopyCommand = (key: 'serve' | 'systemd', cmd: string) => {
+    void copyTextToClipboard(cmd).then((ok) => {
+      if (!ok) return;
+      setCopiedCmd(key);
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedCmd(undefined), 1800);
+    });
+  };
 
   useEffect(() => {
     setDshPath(advanced.dshPath);
@@ -327,10 +354,197 @@ export function AdvancedSettings() {
         </label>
       </section>
 
-      {/* 3. 跨设备零知识加密配置同步 */}
+      {/* 3. Halo CLI 与无头远程服务 */}
+      <SettingsSection
+        title={t('settings.cli.title')}
+        testId="settings-cli-server"
+        actions={
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            data-testid="cli-refresh-btn"
+            aria-label={t('settings.cli.refresh')}
+            title={t('settings.cli.refresh')}
+            onClick={() => postToHost({ type: 'getCliStatus', payload: {} })}
+          >
+            <RefreshIcon className="size-3.5 text-ink-2" />
+          </Button>
+        }
+      >
+        <div className="flex flex-col divide-y divide-line/55 px-4">
+          <div className="flex flex-col gap-3 py-3.5" data-testid="cli-status-row">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-body leading-5 text-ink">
+                    <TerminalIcon className="size-3.5 text-ink-3" />
+                    <span>{t('settings.cli.label')}</span>
+                  </span>
+                  {cliStatus?.installed ? (
+                    <Badge variant="secondary" data-testid="cli-status-badge">
+                      <CheckIcon className="size-3 text-ok" />
+                      <span>{t('settings.cli.statusInstalled')}</span>
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" data-testid="cli-status-badge">
+                      <span>{t('settings.cli.statusNotInstalled')}</span>
+                    </Badge>
+                  )}
+                  {cliStatus?.version ? (
+                    <Badge variant="outline" className="font-mono tabular-nums" data-testid="cli-version-badge">
+                      {t('settings.cli.version', cliStatus.version)}
+                    </Badge>
+                  ) : null}
+                  {cliStatus?.installed ? (
+                    cliStatus.onPath ? (
+                      <Badge variant="secondary" data-testid="cli-path-badge">
+                        {t('settings.cli.statusOnPath')}
+                      </Badge>
+                    ) : (
+                      <Badge
+                        variant="outline"
+                        className="border-warn/40 bg-warn/10 text-warn"
+                        data-testid="cli-path-badge"
+                      >
+                        <AlertTriangleIcon className="size-3" />
+                        <span>{t('settings.cli.statusNotOnPath')}</span>
+                      </Badge>
+                    )
+                  ) : null}
+                </div>
+                {cliStatus?.installed && cliStatus.installPath ? (
+                  <div
+                    className="mt-1 truncate font-mono text-caption leading-4 text-ink-3"
+                    data-testid="cli-install-path"
+                  >
+                    {cliStatus.installPath}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-body-sm leading-relaxed text-ink-3">
+                    {t('settings.cli.notInstalledHint')}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {cliStatus?.installed ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={remoteReadOnly}
+                    data-testid="cli-uninstall-btn"
+                    onClick={() => postToHost({ type: 'uninstallHaloCli', payload: {} })}
+                  >
+                    <span>{t('settings.cli.uninstall')}</span>
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={remoteReadOnly}
+                    data-testid="cli-install-btn"
+                    onClick={() => postToHost({ type: 'installHaloCli', payload: {} })}
+                  >
+                    <span>{t('settings.cli.install')}</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {cliStatus?.installed && !cliStatus.onPath && cliStatus.hint ? (
+              <div
+                role="status"
+                data-testid="cli-path-hint"
+                className="flex items-start gap-2 rounded-xl bg-warn/10 px-3 py-2 text-body-sm text-warn"
+              >
+                <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">{cliStatus.hint}</span>
+              </div>
+            ) : null}
+
+            {cliStatus?.error ? (
+              <div
+                role="alert"
+                data-testid="cli-error"
+                className="flex items-start gap-2 rounded-xl bg-err/10 px-3 py-2 text-body-sm text-err"
+              >
+                <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">{cliStatus.error}</span>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="flex flex-col gap-2.5 py-3.5" data-testid="cli-headless-row">
+            <div>
+              <div className="text-body leading-5 text-ink">{t('settings.cli.headlessTitle')}</div>
+              <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{t('settings.cli.headlessHint')}</div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-3 rounded-xl bg-canvas/70 px-3 py-2 dark:bg-page/45">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="text-caption text-ink-3">{t('settings.cli.serveCmdLabel')}</span>
+                  <code className="truncate font-mono text-body-sm text-ink">{HEADLESS_SERVE_CMD}</code>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="cli-copy-serve-cmd"
+                  aria-label={t('settings.cli.copyServeCmd')}
+                  onClick={() => handleCopyCommand('serve', HEADLESS_SERVE_CMD)}
+                >
+                  {copiedCmd === 'serve' ? (
+                    <>
+                      <CheckIcon className="size-3 text-ok" />
+                      <span>{t('settings.cli.copied')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3" />
+                      <span>{t('settings.cli.copyServeCmd')}</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-xl bg-canvas/70 px-3 py-2 dark:bg-page/45">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="text-caption text-ink-3">{t('settings.cli.systemdCmdLabel')}</span>
+                  <code className="truncate font-mono text-body-sm text-ink">{HEADLESS_SYSTEMD_CMD}</code>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="cli-copy-systemd-cmd"
+                  aria-label={t('settings.cli.copySystemdCmd')}
+                  onClick={() => handleCopyCommand('systemd', HEADLESS_SYSTEMD_CMD)}
+                >
+                  {copiedCmd === 'systemd' ? (
+                    <>
+                      <CheckIcon className="size-3 text-ok" />
+                      <span>{t('settings.cli.copied')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3" />
+                      <span>{t('settings.cli.copySystemdCmd')}</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </SettingsSection>
+
+      {/* 4. 跨设备零知识加密配置同步 */}
       <ConfigSyncSection />
 
-      {/* 4. 快捷操作（直接落在画布上，无外框） */}
+      {/* 5. 快捷操作（直接落在画布上，无外框） */}
       {!remoteReadOnly ? (
         <div className="flex flex-wrap items-center gap-2 px-1">
           <Button type="button" variant="secondary" size="sm" onClick={() => postToHost({ type: 'restartRuntime', payload: {} })}>

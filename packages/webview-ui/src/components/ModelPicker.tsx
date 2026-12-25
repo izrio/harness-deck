@@ -249,12 +249,13 @@ export function ModelPicker({
           side="top"
           align="start"
           sideOffset={6}
+          collisionPadding={8}
           aria-label={t('model.select')}
           onOpenAutoFocus={focusActiveMenuRow}
-          className="model-menu flex max-h-[min(24rem,65dvh)] w-auto min-w-[260px] max-w-[min(360px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl p-0 shadow-overlay"
+          className="model-menu flex max-h-[min(34rem,var(--radix-popover-content-available-height,80dvh),80dvh)] w-auto min-w-[260px] max-w-[min(360px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl p-0 shadow-overlay"
         >
           {showChannelSwitcher && activeBackend ? (
-            <div className="border-b border-line px-2 py-1.5" data-testid="model-channel-switcher">
+            <div className="shrink-0 border-b border-line px-2 py-1.5" data-testid="model-channel-switcher">
               <button
                 type="button"
                 data-testid="model-channel-toggle"
@@ -277,25 +278,34 @@ export function ModelPicker({
               </button>
 
               {channelExpanded ? (
-                <div className="mt-1 flex flex-col gap-0.5 border-t border-line/70 pt-1" data-testid="model-channel-options">
+                <ScrollArea className="mt-1 max-h-[min(9rem,24dvh)] border-t border-line/70 pt-1" data-testid="model-channel-scroll">
+                  <div className="flex flex-col gap-0.5 pr-1" data-testid="model-channel-options">
                   {backendAccounts.length > 0 ? (
                     <>
                       <div className="px-1.5 pt-0.5 text-micro font-medium text-ink-3">
                         {t('model.channel.officialGroup')}
                       </div>
                       {backendAccounts.map((acc) => {
+                        const isDisabled = acc.disabled === true;
+                        const isExpired = !isDisabled && acc.status === 'expired';
+                        const isUnauth = !isDisabled && acc.status === 'unauthenticated';
                         const isCur =
                           (activeChannel?.mode ?? 'official') === 'official' &&
                           (activeChannel?.mode === 'official' ? (activeChannel.accountId ?? `system:${activeBackend.id}`) : `system:${activeBackend.id}`) === acc.id;
                         return (
                           <div
                             key={acc.id}
-                            className="group/channel flex w-full items-center gap-0.5 rounded-chip transition-colors hover:bg-hover"
+                            className={cn(
+                              'group/channel flex w-full items-center gap-0.5 rounded-chip transition-colors',
+                              isDisabled ? 'opacity-60' : 'hover:bg-hover',
+                            )}
                           >
                             <button
                               type="button"
+                              disabled={isDisabled}
                               data-testid={`quick-channel-official-${acc.id}`}
                               onClick={() => {
+                                if (isDisabled) return;
                                 postToHost({
                                   type: 'setBackendChannel',
                                   payload: {
@@ -310,7 +320,7 @@ export function ModelPicker({
                                 close();
                               }}
                               className={cn(
-                                'flex min-w-0 flex-1 items-center gap-1.5 rounded-chip px-1.5 py-1 text-left text-body-sm',
+                                'flex min-w-0 flex-1 items-center gap-1.5 rounded-chip px-1.5 py-1 text-left text-body-sm disabled:cursor-not-allowed',
                                 isCur ? 'font-medium text-ink' : 'text-ink-2',
                               )}
                             >
@@ -318,10 +328,32 @@ export function ModelPicker({
                                 data-testid={`quick-channel-official-dot-${acc.id}`}
                                 className={cn(
                                   'size-1.5 shrink-0 rounded-full',
-                                  isCur ? 'bg-green' : 'bg-ink-3/45',
+                                  isCur ? 'bg-green' : isExpired ? 'bg-orange' : 'bg-ink-3/45',
                                 )}
                               />
                               <span className="min-w-0 flex-1 truncate">{acc.label}</span>
+                              {isDisabled ? (
+                                <span
+                                  data-testid={`quick-channel-official-status-${acc.id}`}
+                                  className="shrink-0 rounded-md bg-orange-tint px-1.5 py-0.5 text-micro font-medium text-orange"
+                                >
+                                  {t('settings.accounts.disabledBadge')}
+                                </span>
+                              ) : isExpired ? (
+                                <span
+                                  data-testid={`quick-channel-official-status-${acc.id}`}
+                                  className="shrink-0 rounded-md bg-orange-tint px-1.5 py-0.5 text-micro font-medium text-orange"
+                                >
+                                  {t('settings.accounts.status.expired')}
+                                </span>
+                              ) : isUnauth ? (
+                                <span
+                                  data-testid={`quick-channel-official-status-${acc.id}`}
+                                  className="shrink-0 rounded-md bg-field px-1.5 py-0.5 text-micro text-ink-3"
+                                >
+                                  {t('settings.accounts.status.unauthenticated')}
+                                </span>
+                              ) : null}
                             </button>
                             <div className="flex shrink-0 items-center pr-0.5 opacity-0 transition-opacity duration-100 group-focus-within/channel:opacity-100 group-hover/channel:opacity-100">
                               <Button
@@ -411,11 +443,12 @@ export function ModelPicker({
                       })}
                     </>
                   ) : null}
-                </div>
+                  </div>
+                </ScrollArea>
               ) : null}
             </div>
           ) : null}
-          <ScrollArea className="max-h-60">
+          <ScrollArea className="min-h-0 flex-1 max-h-[min(22rem,52dvh)]" data-testid="model-list-scroll">
             <div role="menu" className="model-menu__level p-1.5" data-testid="model-list">
               <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
                 {groups.map((group, groupIdx) => (
@@ -608,7 +641,7 @@ function EffortSlider({
       role="group"
       aria-label={t('model.effort')}
       className={cn(
-        'model-menu__efforts effort-slider border-t border-line px-3 pt-2.5 pb-2.5',
+        'model-menu__efforts effort-slider shrink-0 border-t border-line px-3 pt-2.5 pb-2.5',
         `effort-tier--${activeTier}`,
       )}
       data-testid="effort-menu"
@@ -740,7 +773,7 @@ function ModelItem({
       role="menuitemradio"
       aria-checked={active}
       className={cn(
-        'menu-item model-item relative z-10 flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
+        'menu-item model-item relative z-10 flex h-ctl-sm w-full items-center gap-2 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
         active
           ? 'menu-item--active bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
           : 'text-ink-2 hover:text-ink',

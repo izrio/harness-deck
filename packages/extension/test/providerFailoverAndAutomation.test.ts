@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AccountView, ProviderConfig } from '@harness-deck/shared';
 import {
   accountEarliestUpcomingResetMs,
+  accountMinRemainingPercent,
   DEFAULT_ACCOUNT_AUTOMATION,
   parseAccountAutomationConfig,
   pickBestAutoSwitchTarget,
@@ -444,5 +445,30 @@ describe('AccountAutomation (expiring-soon strategy & cacheStickySession)', () =
       { now },
     );
     expect(d3).toEqual({ target: pastResetOnly, reason: 'quota-low' });
+  });
+
+  it('returns undefined from accountMinRemainingPercent when all quota windows are non-finite', () => {
+    const nonFinite = makeAccount('acc-nan', {
+      quota: {
+        queriedAt: 1_000,
+        windows: [
+          { kind: 'session', label: '5h', usedPercent: Number.NaN, remainingPercent: Number.NaN },
+          { kind: 'weekly', label: '7d', usedPercent: 0, remainingPercent: Number.POSITIVE_INFINITY },
+          { kind: 'session', label: 'alt', usedPercent: 0, remainingPercent: Number.NEGATIVE_INFINITY },
+        ],
+      },
+    });
+    expect(accountMinRemainingPercent(nonFinite)).toBeUndefined();
+
+    const mixed = makeAccount('acc-mixed', {
+      quota: {
+        queriedAt: 1_000,
+        windows: [
+          { kind: 'session', label: '5h', usedPercent: Number.NaN, remainingPercent: Number.NaN },
+          { kind: 'weekly', label: '7d', usedPercent: 60, remainingPercent: 40 },
+        ],
+      },
+    });
+    expect(accountMinRemainingPercent(mixed)).toBe(40);
   });
 });

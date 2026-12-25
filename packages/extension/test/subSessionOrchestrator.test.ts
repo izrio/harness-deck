@@ -1,5 +1,5 @@
 import { request as httpRequest } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,10 +13,13 @@ import {
   buildBuiltinAgentsMcpConfig,
 } from '../src/orchestration/AgentOrchestrationMcpServer.ts';
 import { resolveAcpModelValue } from '../src/hub/unattended/rpcUnattended.ts';
+import { resolveStreamJsonUnattendedPermission } from '../src/hub/unattended/streamJsonUnattended.ts';
 import {
+  buildWorkflowStepPrompt,
   classifyParentPermission,
   resolveSubSessionPermission,
   SubSessionOrchestrator,
+  topologicalSortWorkflowSteps,
 } from '../src/orchestration/SubSessionOrchestrator.ts';
 
 function postLoopbackJson(
@@ -304,6 +307,193 @@ describe('SubSessionOrchestrator', () => {
 
     const cleared = orch.clearCompleted('dsh:sess-bound');
     expect(cleared).toBeGreaterThanOrEqual(2);
+  });
+
+  it('streams live output and currentActivity progress into SubSessionView while running and clears activity on finish', async () => {
+    let finishRun: ((outcome: UnattendedRunOutcome) => void) | undefined;
+    let triggerProgress: ((progress: { readonly output?: string; readonly currentActivity?: string }) => void) | undefined;
+    const runner: Pick<UnattendedRunner, 'run'> = {
+      run: (req) => {
+        triggerProgress = req.onProgress;
+        return new Promise((resolve) => {
+          finishRun = resolve;
+        });
+      },
+    };
+    const updates: Array<{ status: string; output?: string; currentActivity?: string }> = [];
+    const orch = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => TEST_PROFILES,
+      getAgentProfiles: () => TEST_AGENTS,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      onChange: (state) => {
+        const item = state.items[0];
+        if (item) {
+          updates.push({
+            status: item.status,
+            ...(item.output !== undefined ? { output: item.output } : {}),
+            ...(item.currentActivity !== undefined ? { currentActivity: item.currentActivity } : {}),
+          });
+        }
+      },
+      log: () => undefined,
+    });
+    disposers.push(() => orch.dispose());
+
+    const sub = await orch.start({
+      parentKey: 'dsh:sess-live',
+      parentBackendId: 'dsh',
+      parentSessionId: 'sess-live',
+      projectPath: '/repo/demo',
+      prompt: 'Inspect browser',
+      origin: 'agent-mcp',
+    });
+
+    expect(triggerProgress).toBeDefined();
+    triggerProgress?.({ output: '## Step 1\nReading files...', currentActivity: 'Read BrowserView.tsx' });
+    expect(orch.get(sub.id)?.output).toBe('## Step 1\nReading files...');
+    expect(orch.get(sub.id)?.currentActivity).toBe('Read BrowserView.tsx');
+
+    finishRun?.({ status: 'succeeded', output: '## Step 1\nFinal answer.' });
+    await vi.waitFor(() => {
+      expect(orch.get(sub.id)?.status).toBe('succeeded');
+    });
+    expect(orch.get(sub.id)?.output).toBe('## Step 1\nFinal answer.');
+    expect(orch.get(sub.id)?.currentActivity).toBeUndefined();
+    expect(updates.some((u) => u.currentActivity === 'Read BrowserView.tsx')).toBe(true);
+  });
+
+  it('topologically sorts workflow steps, maps local IDs to real sub-session IDs, and marks only leaf steps autoReport', async () => {
+    const sorted = topologicalSortWorkflowSteps([
+      { id: 'synth', label: 'Synthesize', backendId: 'claude', after: ['a', 'b'] },
+      { id: 'b', label: 'Branch B', backendId: 'dsh', after: ['plan'] },
+      { id: 'a', label: 'Branch A', backendId: 'dsh', after: ['plan'] },
+      { id: 'plan', label: 'Plan', backendId: 'dsh' },
+    ]);
+    expect(sorted.map((s) => s.id)).toEqual(['plan', 'b', 'a', 'synth']);
+
+    expect(() =>
+      topologicalSortWorkflowSteps([
+        { id: 'a', label: 'A', backendId: 'dsh', after: ['b'] },
+        { id: 'b', label: 'B', backendId: 'dsh', after: ['a'] },
+      ]),
+    ).toThrow(/cycle|cyclic/iu);
+
+    expect(() =>
+      topologicalSortWorkflowSteps([{ id: 'self', label: 'Self', backendId: 'dsh', after: ['self'] }]),
+    ).toThrow(/itself/iu);
+
+    expect(() =>
+      topologicalSortWorkflowSteps([{ id: 'a', label: 'A', backendId: 'dsh', after: ['missing'] }]),
+    ).toThrow(/unknown dependency/iu);
+
+    expect(() =>
+      topologicalSortWorkflowSteps([
+        { id: 'dup', label: 'One', backendId: 'dsh' },
+        { id: 'dup', label: 'Two', backendId: 'claude' },
+      ]),
+    ).toThrow(/duplicate/iu);
+
+    expect(buildWorkflowStepPrompt({ id: 's1', label: 'Audit', backendId: 'dsh', rolePrompt: 'Check security.' }, 'Ship v2')).toBe(
+      '[Step Role: Audit]\nCheck security.\n\n[Overall Task]\nShip v2',
+    );
+    expect(buildWorkflowStepPrompt({ id: 's2', label: 'Build', backendId: 'claude' }, 'Ship v2')).toBe(
+      '[Step: Build]\n\nShip v2',
+    );
+
+    const runRequests: UnattendedRunRequest[] = [];
+    const resolvers = new Map<string, (res: UnattendedRunOutcome) => void>();
+    const runner: Pick<UnattendedRunner, 'run'> = {
+      run: (req) => {
+        runRequests.push(req);
+        return new Promise((resolve) => {
+          resolvers.set(req.prompt, resolve);
+        });
+      },
+    };
+    const orch = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => TEST_PROFILES,
+      getAgentProfiles: () => TEST_AGENTS,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      onChange: () => undefined,
+      log: () => undefined,
+    });
+    disposers.push(() => orch.dispose());
+
+    const created = await orch.startWorkflow({
+      parentKey: 'dsh:wf-parent',
+      parentBackendId: 'dsh',
+      parentSessionId: 'wf-parent',
+      projectPath: '/repo/demo',
+      goal: 'Ship v2 cleanly',
+      steps: [
+        { id: 'review', label: 'Final Review', backendId: 'claude', after: ['impl'] },
+        { id: 'impl', label: 'Implement', backendId: 'claude', after: ['plan'], rolePrompt: 'Write clean code.' },
+        { id: 'plan', label: 'Plan', backendId: 'dsh', permission: 'read-only' },
+      ],
+      origin: 'user-composer',
+    });
+
+    expect(created).toHaveLength(3);
+    const [planView, implView, reviewView] = created as [
+      NonNullable<(typeof created)[0]>,
+      NonNullable<(typeof created)[1]>,
+      NonNullable<(typeof created)[2]>,
+    ];
+    expect(planView.title).toBe('Plan');
+    expect(planView.after).toBeUndefined();
+    expect(planView.autoReport).toBe(false);
+    expect(planView.permission).toBe('read-only');
+
+    expect(implView.title).toBe('Implement');
+    expect(implView.after).toEqual([planView.id]);
+    expect(implView.autoReport).toBe(false);
+    expect(implView.prompt).toContain('[Step Role: Implement]\nWrite clean code.');
+
+    expect(reviewView.title).toBe('Final Review');
+    expect(reviewView.after).toEqual([implView.id]);
+    expect(reviewView.autoReport).toBe(true);
+    expect(reviewView.prompt).toBe('[Step: Final Review]\n\nShip v2 cleanly');
+
+    // Only plan starts initially
+    expect(runRequests).toHaveLength(1);
+    resolvers.get(runRequests[0]!.prompt)!({ status: 'succeeded', output: 'Plan artifact' });
+    await vi.waitFor(() => {
+      expect(runRequests).toHaveLength(2);
+    });
+    expect(runRequests[1]!.prompt).toContain('<upstream_sub_sessions>');
+    expect(runRequests[1]!.prompt).toContain('Plan artifact');
+
+    resolvers.get(runRequests[1]!.prompt)!({ status: 'succeeded', output: 'Patch applied' });
+    await vi.waitFor(() => {
+      expect(runRequests).toHaveLength(3);
+    });
+    expect(runRequests[2]!.prompt).toContain('Patch applied');
+
+    resolvers.get(runRequests[2]!.prompt)!({ status: 'succeeded', output: 'LGTM' });
+    await vi.waitFor(() => {
+      expect(orch.get(reviewView.id)?.status).toBe('succeeded');
+    });
+
+    // Reject cyclic workflow before creating any sub-sessions
+    const countBefore = orch.getState().items.length;
+    await expect(
+      orch.startWorkflow({
+        parentKey: 'dsh:wf-parent',
+        parentBackendId: 'dsh',
+        projectPath: '/repo/demo',
+        goal: 'Should fail',
+        steps: [
+          { id: 'x', label: 'X', backendId: 'dsh', after: ['y'] },
+          { id: 'y', label: 'Y', backendId: 'dsh', after: ['x'] },
+        ],
+        origin: 'user-composer',
+      }),
+    ).rejects.toThrow(/cycle|cyclic/iu);
+    expect(orch.getState().items).toHaveLength(countBefore);
   });
 });
 
@@ -651,6 +841,121 @@ describe('AgentOrchestrationMcpServer & MCP config filtering', () => {
     expect(crossBackend.model).toBeUndefined();
     expect(runCalls[3]?.model).toBeUndefined();
   });
+
+  it('persists sub-sessions to disk on dispose and restores them with hidden child session re-registration across host reload', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'halo-subsession-persist-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const storagePath = join(dir, 'sub-sessions.json');
+
+    const profiles: readonly BackendProfile[] = [
+      { id: 'claude', name: 'Claude Code', kind: 'claude' },
+      { id: 'dsh', name: 'DeepSeek', kind: 'dsh' },
+    ];
+    const runner: Pick<UnattendedRunner, 'run'> = {
+      run: async (req) => {
+        req.onSessionCreated?.('child-sess-99');
+        return { status: 'succeeded', sessionId: 'child-sess-99', output: 'Persisted result output' };
+      },
+    };
+
+    const orch1 = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => profiles,
+      getAgentProfiles: () => [],
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      storagePath,
+      onChange: () => {},
+      log: () => {},
+    });
+
+    const created = await orch1.start({
+      parentKey: 'dsh:sess-main',
+      parentBackendId: 'dsh',
+      parentSessionId: 'sess-main',
+      projectPath: '/repo/demo',
+      backendId: 'claude',
+      title: 'Iter 1A',
+      prompt: 'Check persistence',
+      origin: 'agent-mcp',
+      wait: true,
+    });
+    expect(created.status).toBe('succeeded');
+    orch1.dispose();
+
+    // 模拟宿主重启后重新加载
+    const restoredHidden: Array<{ backendId: string; sessionId: string }> = [];
+    const orch2 = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => profiles,
+      getAgentProfiles: () => [],
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      storagePath,
+      onChange: () => {},
+      onChildSessionCreated: (backendId, sessionId) => {
+        restoredHidden.push({ backendId, sessionId });
+      },
+      log: () => {},
+    });
+
+    const restored = orch2.getState().items;
+    expect(restored).toHaveLength(1);
+    expect(restored[0]?.id).toBe(created.id);
+    expect(restored[0]?.title).toBe('Iter 1A');
+    expect(restored[0]?.output).toBe('Persisted result output');
+    expect(restored[0]?.parentKey).toBe('dsh:sess-main');
+    expect(restoredHidden).toEqual([{ backendId: 'claude', sessionId: 'child-sess-99' }]);
+    orch2.dispose();
+
+    // 模拟进程异常崩溃导致磁盘残留 running 状态：重启后自动归一为 cancelled，且不卡在 running
+    await writeFile(
+      storagePath,
+      JSON.stringify({
+        version: 1,
+        items: [
+          {
+            rawPrompt: 'Crashed task',
+            view: {
+              id: 'sub-crashed',
+              parentKey: 'dsh:sess-main',
+              parentBackendId: 'dsh',
+              parentSessionId: 'sess-main',
+              backendId: 'claude',
+              backendName: 'Claude Code',
+              title: 'Crashed task',
+              prompt: 'Crashed task',
+              projectPath: '/repo/demo',
+              permission: 'workspace-write',
+              origin: 'agent-mcp',
+              status: 'running',
+              currentActivity: 'Editing files',
+              createdAt: 1000,
+              startedAt: 1100,
+            },
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const orch3 = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => profiles,
+      getAgentProfiles: () => [],
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      storagePath,
+      onChange: () => {},
+      log: () => {},
+      now: () => 5000,
+    });
+    const crashed = orch3.get('sub-crashed');
+    expect(crashed?.status).toBe('cancelled');
+    expect(crashed?.endedAt).toBe(5000);
+    expect(crashed?.currentActivity).toBeUndefined();
+    orch3.dispose();
+  });
 });
 
 describe('resolveAcpModelValue', () => {
@@ -664,5 +969,23 @@ describe('resolveAcpModelValue', () => {
     expect(resolveAcpModelValue(options, 'gemini-helium')).toBe('antigravity/gemini-helium');
     expect(resolveAcpModelValue(options, 'custom-model-v1')).toBe('custom-model-v1');
     expect(resolveAcpModelValue(undefined, '  gemini-helium  ')).toBe('gemini-helium');
+  });
+
+  it('denies EnterPlanMode/ExitPlanMode and write tools while allowing explore tools in read-only stream-json runs', () => {
+    expect(
+      resolveStreamJsonUnattendedPermission({ tool_name: 'Read', input: { file_path: '/repo/a.ts' } }, 'read-only', '/repo', 'codebuddy'),
+    ).toEqual({ allowed: true, updatedInput: { file_path: '/repo/a.ts' } });
+
+    expect(
+      resolveStreamJsonUnattendedPermission({ tool_name: 'Write', input: { file_path: '/repo/a.ts' } }, 'read-only', '/repo', 'codebuddy'),
+    ).toMatchObject({ allowed: false });
+
+    expect(
+      resolveStreamJsonUnattendedPermission({ tool_name: 'ExitPlanMode', input: {} }, 'read-only', '/repo', 'codebuddy'),
+    ).toMatchObject({ allowed: false });
+
+    expect(
+      resolveStreamJsonUnattendedPermission({ tool_name: 'EnterPlanMode', input: {} }, 'read-only', '/repo', 'claude'),
+    ).toMatchObject({ behavior: 'deny' });
   });
 });

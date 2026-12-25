@@ -9,6 +9,7 @@ import {
   scheduleFrequencySchema,
   scheduleScopeSchema,
 } from './primitives.ts';
+import { workflowStepSpecSchema } from './settings.ts';
 
 export const workbenchMessages = [
   /** 在编辑器标签页中打开全宽工作台面板。 */
@@ -49,7 +50,7 @@ export const workbenchMessages = [
     type: z.literal('readArtifactPreview'),
     payload: z.object({ id: z.string().min(1).max(100), requestId: z.number().int().nonnegative() }),
   }),
-  /** 定时模块：新增或编辑定时任务规则。 */
+  /** 定时 / 事件驱动自动化模块：新增或编辑规则（F6）。 */
   z.object({
     type: z.literal('upsertSchedule'),
     payload: z.object({
@@ -60,9 +61,33 @@ export const workbenchMessages = [
       backendId: z.string().min(1).max(100),
       projectPath: z.string().min(1).max(4_096).optional(),
       enabled: z.boolean().optional(),
+      trigger: z
+        .discriminatedUnion('kind', [
+          z.object({ kind: z.literal('schedule') }),
+          z.object({
+            kind: z.literal('event'),
+            source: z.enum(['github-pr-comment', 'ci-failure', 'git-hook', 'webhook']),
+            repoFilter: z.string().max(300).optional(),
+            branchFilter: z.string().max(200).optional(),
+            hookEvent: z.enum(['post-commit', 'post-checkout', 'pre-push', 'post-merge']).optional(),
+            pollIntervalMinutes: z.number().int().min(1).max(1_440).optional(),
+            webhookPath: z.string().max(200).optional(),
+          }),
+        ])
+        .optional(),
+      notifyPolicy: z.enum(['always', 'on-findings', 'silent']).optional(),
+      webhookSecret: z.string().max(512).optional(),
       scope: scheduleScopeSchema.optional(),
       permissionPreset: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
       timeLimitMinutes: z.number().int().min(5).max(720).optional(),
+    }),
+  }),
+  /** 手动模拟触发一条事件自动化规则（F6）。 */
+  z.object({
+    type: z.literal('testAutomationEvent'),
+    payload: z.object({
+      id: z.string().min(1).max(100),
+      summary: z.string().max(1_000).optional(),
     }),
   }),
   z.object({ type: z.literal('toggleSchedule'), payload: z.object({ id: z.string().min(1).max(100), enabled: z.boolean() }) }),
@@ -157,6 +182,15 @@ export const workbenchMessages = [
       after: z.array(z.string().min(1).max(100)).max(20).optional(),
       retryOf: z.string().min(1).max(100).optional(),
       autoReport: z.boolean().optional(),
+      parentSessionId: z.string().min(1).max(500).optional(),
+      parentTabKey: z.string().min(1).max(100).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('startSubSessionWorkflow'),
+    payload: z.object({
+      goal: z.string().min(1).max(100_000),
+      steps: z.array(workflowStepSpecSchema).min(1).max(12),
       parentSessionId: z.string().min(1).max(500).optional(),
       parentTabKey: z.string().min(1).max(100).optional(),
     }),

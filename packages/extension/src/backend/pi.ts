@@ -14,7 +14,7 @@ import { PiController, type PiPreferredModel, type PiRpcState, type PiSessionSpa
 import { resolvePiAgentDir } from '../pi/sessions.ts';
 import { preparePiProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { commandSpecForProfile } from './envCache.ts';
-import type { BackendHost } from './host.ts';
+import { isCustomIsolatedAccountTarget, type BackendHost } from './host.ts';
 import {
   createBackendStateBindings,
   createBackendTraceLogger,
@@ -118,6 +118,9 @@ export function createPiBackend(
         }
       } catch (error) {
         host.log(`准备 Pi 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+        if (isCustomIsolatedAccountTarget(host, profile.id, sessionId)) {
+          throw error;
+        }
       }
     }
 
@@ -232,7 +235,17 @@ export function createPiBackend(
     activeExecutable = executablePath;
 
     // 启动时做一次轻量模型/命令目录探测后立刻释放探测子进程，后续所有会话按需独占各自 pi --mode rpc 子进程
-    const probeCfg = await buildLaunchConfig(undefined, baseEnv);
+    let probeCfg: Awaited<ReturnType<typeof buildLaunchConfig>>;
+    try {
+      probeCfg = await buildLaunchConfig(undefined, baseEnv);
+    } catch (error) {
+      if (current !== generation) return;
+      const message = error instanceof Error ? error.message : String(error);
+      host.log(`启动 Pi 失败：${message}`);
+      activeExecutable = undefined;
+      setStatus({ kind: 'failed', message });
+      return;
+    }
     if (current !== generation) {
       await probeCfg.cleanup();
       return;

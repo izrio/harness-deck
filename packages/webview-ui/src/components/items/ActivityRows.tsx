@@ -398,7 +398,7 @@ export function ExploreRow({ item, timeline = false }: { item: Of<'explore'>; ti
                         title={t('file.open', path)}
                         onClick={() => postToHost({ type: 'openFile', payload: { path } })}
                       >
-                        {detail}
+                        {detail || path}
                       </button>
                       {isMarkdownPath(path) ? (
                         <button

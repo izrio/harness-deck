@@ -8,8 +8,17 @@ import { execFile, spawn } from 'node:child_process';
 import { cp, lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import type { ProjectsState, RecentProject, WorktreeProjectConfig } from '@harness-deck/shared';
+import type {
+  ProjectsState,
+  RecentProject,
+  WorktreeDefaultTabSpec,
+  WorktreeProjectConfig,
+  WorktreeStartupPolicy,
+} from '@harness-deck/shared';
+import { processEnvWithProxy } from '../backend/host.ts';
+import type { KeyValueStore } from '../host/HostPlatform.ts';
 import { LineSplitter, stopRuntime, trackChild } from '../runtime/launch.ts';
+import { normalizeDefaultTabs } from './worktreeConfigParser.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -148,11 +157,22 @@ export function disambiguateProjectNames(
   return result;
 }
 
+export const WORKTREE_PORT_OFFSETS_KEY = 'harnessDeck.worktreePortOffsets';
+export const DEFAULT_PORT_OFFSET_STEP = 100;
+
 export const EMPTY_WORKTREE_CONFIG: WorktreeProjectConfig = {
   copyFiles: [],
   setupCommands: [],
   verifyCommands: [],
 };
+
+function parseStartupPolicy(raw: unknown): WorktreeStartupPolicy | undefined {
+  return raw === 'wait-for-setup' || raw === 'parallel' ? raw : undefined;
+}
+
+function parsePortOffsetStep(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) && Number.isInteger(raw) && raw >= 1 ? raw : undefined;
+}
 
 /** 归一化字符串列表：去空白、去重、保序。 */
 export function cleanStringList(raw: unknown): string[] {
@@ -178,10 +198,23 @@ export function parseProjectConfigs(raw: unknown): Record<string, WorktreeProjec
     if (!projectPath || !value || typeof value !== 'object' || Array.isArray(value)) continue;
     const obj = value as Record<string, unknown>;
     const existing = result[projectPath];
+    const archiveCommands = cleanStringList([
+      ...(existing?.archiveCommands ?? []),
+      ...(Array.isArray(obj.archiveCommands) ? obj.archiveCommands : []),
+    ]);
+    const setupAgentStartupPolicy =
+      parseStartupPolicy(obj.setupAgentStartupPolicy) ?? existing?.setupAgentStartupPolicy;
+    const portOffsetStep = parsePortOffsetStep(obj.portOffsetStep) ?? existing?.portOffsetStep;
+    const defaultTabs: WorktreeDefaultTabSpec[] | undefined =
+      normalizeDefaultTabs(obj.defaultTabs) ?? (existing?.defaultTabs ? [...existing.defaultTabs] : undefined);
     result[projectPath] = {
       copyFiles: cleanStringList([...(existing?.copyFiles ?? []), ...(Array.isArray(obj.copyFiles) ? obj.copyFiles : [])]),
       setupCommands: cleanStringList([...(existing?.setupCommands ?? []), ...(Array.isArray(obj.setupCommands) ? obj.setupCommands : [])]),
       verifyCommands: cleanStringList([...(existing?.verifyCommands ?? []), ...(Array.isArray(obj.verifyCommands) ? obj.verifyCommands : [])]),
+      ...(archiveCommands.length > 0 ? { archiveCommands } : {}),
+      ...(setupAgentStartupPolicy ? { setupAgentStartupPolicy } : {}),
+      ...(defaultTabs && defaultTabs.length > 0 ? { defaultTabs } : {}),
+      ...(portOffsetStep !== undefined ? { portOffsetStep } : {}),
     };
   }
   return result;
@@ -251,7 +284,7 @@ export function buildProjectsState(params: {
   };
 }
 
-/** 更新单个项目的 Worktree 配置（三项全空时删除该条目以保持配置整洁）。 */
+/** 更新单个项目的 Worktree 配置（所有字段均为空时删除该条目以保持配置整洁）。 */
 export function updateProjectConfigsMap(
   current: Readonly<Record<string, WorktreeProjectConfig>>,
   projectPath: string,
@@ -266,17 +299,225 @@ export function updateProjectConfigsMap(
       next[normKey] = v;
     }
   }
-  const cleaned: WorktreeProjectConfig = {
-    copyFiles: cleanStringList(config.copyFiles),
-    setupCommands: cleanStringList(config.setupCommands),
-    verifyCommands: cleanStringList(config.verifyCommands),
-  };
-  if (cleaned.copyFiles.length === 0 && cleaned.setupCommands.length === 0 && cleaned.verifyCommands.length === 0) {
+  const copyFiles = cleanStringList(config.copyFiles);
+  const setupCommands = cleanStringList(config.setupCommands);
+  const verifyCommands = cleanStringList(config.verifyCommands);
+  const archiveCommands = cleanStringList(config.archiveCommands);
+  const setupAgentStartupPolicy = parseStartupPolicy(config.setupAgentStartupPolicy);
+  const portOffsetStep = parsePortOffsetStep(config.portOffsetStep);
+  const defaultTabs = normalizeDefaultTabs(config.defaultTabs);
+
+  const isEmpty =
+    copyFiles.length === 0 &&
+    setupCommands.length === 0 &&
+    verifyCommands.length === 0 &&
+    archiveCommands.length === 0 &&
+    !setupAgentStartupPolicy &&
+    !defaultTabs &&
+    portOffsetStep === undefined;
+
+  if (isEmpty) {
     delete next[normalizedPath];
   } else {
-    next[normalizedPath] = cleaned;
+    next[normalizedPath] = {
+      copyFiles,
+      setupCommands,
+      verifyCommands,
+      ...(archiveCommands.length > 0 ? { archiveCommands } : {}),
+      ...(setupAgentStartupPolicy ? { setupAgentStartupPolicy } : {}),
+      ...(defaultTabs && defaultTabs.length > 0 ? { defaultTabs } : {}),
+      ...(portOffsetStep !== undefined ? { portOffsetStep } : {}),
+    };
   }
   return next;
+}
+
+/** 读取已持久化的 Worktree 端口偏移映射（路径 -> 正整数偏移）。 */
+export function listWorktreePortOffsets(store: KeyValueStore): Record<string, number> {
+  const raw = store.get<unknown>(WORKTREE_PORT_OFFSETS_KEY);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const norm = normalizeProjectPath(key);
+    if (!norm) continue;
+    if (typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0) {
+      result[norm] = value;
+    }
+  }
+  return result;
+}
+
+/** 查询指定 Worktree 已分配的端口偏移值。 */
+export function getWorktreePortOffset(store: KeyValueStore, worktreePath: string): number | undefined {
+  const norm = normalizeProjectPath(worktreePath);
+  if (!norm) return undefined;
+  return listWorktreePortOffsets(store)[norm];
+}
+
+/**
+ * 为指定 Worktree 确定性地分配端口偏移槽位（默认步长 100，即 100、200、300…；移除后自动复用空闲槽位）。
+ * 若该路径已分配则直接返回既有偏移值。
+ */
+export async function allocateWorktreePortOffset(
+  store: KeyValueStore,
+  worktreePath: string,
+  step = DEFAULT_PORT_OFFSET_STEP,
+): Promise<number> {
+  const norm = normalizeProjectPath(worktreePath);
+  if (!norm) throw new Error('Invalid worktree path for port offset allocation');
+  const effectiveStep = Number.isFinite(step) && Number.isInteger(step) && step >= 1 ? step : DEFAULT_PORT_OFFSET_STEP;
+  const current = listWorktreePortOffsets(store);
+  const existing = current[norm];
+  if (existing !== undefined) return existing;
+
+  const used = new Set(Object.values(current));
+  let slot = 1;
+  while (used.has(slot * effectiveStep)) {
+    slot++;
+  }
+  const offset = slot * effectiveStep;
+  current[norm] = offset;
+  await store.update(WORKTREE_PORT_OFFSETS_KEY, current);
+  return offset;
+}
+
+/** 释放指定 Worktree 占用的端口偏移槽位。 */
+export async function releaseWorktreePortOffset(store: KeyValueStore, worktreePath: string): Promise<boolean> {
+  const norm = normalizeProjectPath(worktreePath);
+  if (!norm) return false;
+  const current = listWorktreePortOffsets(store);
+  if (!(norm in current)) return false;
+  delete current[norm];
+  await store.update(WORKTREE_PORT_OFFSETS_KEY, current);
+  return true;
+}
+
+export interface WorktreeEnvParams {
+  readonly mainRepoPath: string;
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly portOffset?: number;
+  readonly httpProxy?: string;
+}
+
+/** 构建 Worktree 生命周期钩子与终端共用的环境变量（含 Orca 兼容别名与代理设置）。 */
+export function buildWorktreeEnv(params: WorktreeEnvParams): Record<string, string | undefined> {
+  const extra: Record<string, string | undefined> = {
+    HALO_ROOT_PATH: params.mainRepoPath,
+    HALO_WORKTREE_PATH: params.worktreePath,
+    HALO_WORKTREE_BRANCH: params.branch,
+    ORCA_ROOT_PATH: params.mainRepoPath,
+    ORCA_WORKTREE_PATH: params.worktreePath,
+  };
+  if (params.portOffset !== undefined && Number.isFinite(params.portOffset)) {
+    extra.HALO_PORT_OFFSET = String(params.portOffset);
+  }
+  return processEnvWithProxy(extra, params.httpProxy);
+}
+
+export interface GitWorktreeEntry {
+  readonly path: string;
+  readonly head?: string;
+  readonly branch?: string;
+  readonly bare: boolean;
+  readonly detached?: boolean;
+  readonly main: boolean;
+}
+
+/** 解析 `git worktree list --porcelain` 输出。 */
+export function parseGitWorktreeListPorcelain(stdout: string): GitWorktreeEntry[] {
+  const entries: GitWorktreeEntry[] = [];
+  let current: {
+    path?: string;
+    head?: string;
+    branch?: string;
+    bare: boolean;
+    detached: boolean;
+  } | undefined;
+
+  const flush = () => {
+    if (!current?.path) return;
+    entries.push({
+      path: current.path,
+      ...(current.head ? { head: current.head } : {}),
+      ...(current.branch ? { branch: current.branch } : {}),
+      bare: current.bare,
+      ...(current.detached ? { detached: true } : {}),
+      main: entries.length === 0,
+    });
+    current = undefined;
+  };
+
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const line = rawLine.trimEnd();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      flush();
+      current = {
+        path: resolve(line.slice(9).trim()),
+        bare: false,
+        detached: false,
+      };
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith('HEAD ')) {
+      current.head = line.slice(5).trim();
+    } else if (line.startsWith('branch ')) {
+      const ref = line.slice(7).trim();
+      current.branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+    } else if (line === 'bare') {
+      current.bare = true;
+    } else if (line === 'detached') {
+      current.detached = true;
+    }
+  }
+  flush();
+  return entries;
+}
+
+/** 列出仓库关联的所有 git worktree。 */
+export async function listGitWorktrees(repoPath: string): Promise<GitWorktreeEntry[]> {
+  const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: resolve(repoPath) });
+  return parseGitWorktreeListPorcelain(stdout);
+}
+
+/** 安全移除 Worktree 时检测到未提交改动或未合并提交。 */
+export class WorktreeDirtyError extends Error {
+  readonly code = 'WORKTREE_DIRTY' as const;
+  readonly worktreePath: string;
+  readonly dirtyFilesCount: number;
+  readonly unmergedCommitsCount: number;
+  readonly reason: 'dirty' | 'unmerged' | 'both';
+
+  constructor(params: {
+    readonly worktreePath: string;
+    readonly dirtyFilesCount: number;
+    readonly unmergedCommitsCount: number;
+    readonly message?: string;
+  }) {
+    const reason =
+      params.dirtyFilesCount > 0 && params.unmergedCommitsCount > 0
+        ? 'both'
+        : params.dirtyFilesCount > 0
+          ? 'dirty'
+          : 'unmerged';
+    const defaultMessage =
+      reason === 'both'
+        ? `Worktree has ${params.dirtyFilesCount} uncommitted change(s) and ${params.unmergedCommitsCount} unmerged commit(s): ${params.worktreePath}`
+        : reason === 'dirty'
+          ? `Worktree has ${params.dirtyFilesCount} uncommitted change(s): ${params.worktreePath}`
+          : `Worktree has ${params.unmergedCommitsCount} unmerged commit(s): ${params.worktreePath}`;
+    super(params.message ?? defaultMessage);
+    this.name = 'WorktreeDirtyError';
+    this.worktreePath = params.worktreePath;
+    this.dirtyFilesCount = params.dirtyFilesCount;
+    this.unmergedCommitsCount = params.unmergedCommitsCount;
+    this.reason = reason;
+  }
 }
 
 export interface CreateWorktreeResult {
@@ -284,18 +525,25 @@ export interface CreateWorktreeResult {
   readonly branch: string;
   readonly copiedFiles: readonly string[];
   readonly skippedFiles: readonly string[];
+  /** 当以 `parallel` / `runSetupInBackground` 模式创建时返回后台 setup 任务 Promise。 */
+  readonly setupPromise?: Promise<void>;
 }
 
 const SETUP_COMMAND_TIMEOUT_MS = 300_000;
+const ARCHIVE_COMMAND_TIMEOUT_MS = 120_000;
 
 /**
- * 在主仓库旁创建 git worktree，复制配置的文件并执行准备命令。
+ * 在主仓库旁创建 git worktree，复制配置的文件并执行准备命令（支持并行后台运行与环境变量注入）。
  */
 export async function createProjectWorktree(params: {
   readonly repoPath: string;
   readonly branch?: string;
   readonly config: WorktreeProjectConfig;
   readonly log?: (line: string) => void;
+  readonly httpProxy?: string;
+  readonly portOffset?: number;
+  readonly startupPolicy?: WorktreeStartupPolicy;
+  readonly runSetupInBackground?: boolean;
 }): Promise<CreateWorktreeResult> {
   const repoPath = resolve(params.repoPath);
   const realRepo = await realpath(repoPath).catch(() => repoPath);
@@ -349,35 +597,124 @@ export async function createProjectWorktree(params: {
     }
   }
 
-  for (const cmd of params.config.setupCommands) {
-    params.log?.(`执行准备命令 (${worktreePath})：${cmd}`);
-    await runShellCommand(cmd, worktreePath, params.log);
+  const setupEnv = buildWorktreeEnv({
+    mainRepoPath: repoPath,
+    worktreePath,
+    branch,
+    ...(params.portOffset !== undefined ? { portOffset: params.portOffset } : {}),
+    ...(params.httpProxy !== undefined ? { httpProxy: params.httpProxy } : {}),
+  });
+
+  const runSetup = async (): Promise<void> => {
+    for (const cmd of params.config.setupCommands) {
+      params.log?.(`执行准备命令 (${worktreePath})：${cmd}`);
+      await runShellCommand(cmd, worktreePath, {
+        log: params.log,
+        env: setupEnv,
+        timeoutMs: SETUP_COMMAND_TIMEOUT_MS,
+        label: 'setup',
+      });
+    }
+  };
+
+  const effectivePolicy = params.startupPolicy ?? params.config.setupAgentStartupPolicy ?? 'wait-for-setup';
+  const background = params.runSetupInBackground ?? effectivePolicy === 'parallel';
+
+  if (background) {
+    const setupPromise = runSetup();
+    return { worktreePath, branch, copiedFiles, skippedFiles, setupPromise };
   }
 
+  await runSetup();
   return { worktreePath, branch, copiedFiles, skippedFiles };
 }
 
 /**
- * 安全移除一个非主仓库的 git worktree（不使用 --force，有未提交改动时会拒绝）。
- * 返回主仓库路径，便于调用方把工作区切回主仓库。
+ * 安全移除一个非主仓库的 git worktree：
+ * - 非 `force` 模式下检查未提交改动与未合并提交，存在时抛出 `WorktreeDirtyError`
+ * - 移除前在 worktree 目录内执行 `archiveCommands`（注入 `buildWorktreeEnv`，超时 120s）
+ * - 返回主仓库路径，便于调用方把工作区切回主仓库
  */
 export async function removeProjectWorktree(params: {
   readonly worktreePath: string;
   readonly log?: (line: string) => void;
+  readonly archiveCommands?: readonly string[];
+  readonly force?: boolean;
+  readonly httpProxy?: string;
+  readonly portOffset?: number;
+  /** 脏工作区校验通过后、执行归档与删除前回调（用于安全停止绑定在该 worktree 的后端，避免取消强删时误杀）。 */
+  readonly onBeforeRemove?: () => Promise<void> | void;
 }): Promise<{ readonly mainRepoPath: string }> {
   const target = resolve(params.worktreePath);
-  const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: target });
-  const worktrees: string[] = [];
-  for (const line of stdout.split('\n')) {
-    if (line.startsWith('worktree ')) worktrees.push(resolve(line.slice(9).trim()));
-  }
-  const mainRepoPath = worktrees[0];
-  if (!mainRepoPath) throw new Error('not a git worktree');
+  const worktrees = await listGitWorktrees(target);
+  const mainEntry = worktrees[0];
+  if (!mainEntry) throw new Error('not a git worktree');
+  const mainRepoPath = mainEntry.path;
   const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
   if (norm(mainRepoPath) === norm(target)) {
     throw new Error('cannot remove the main repository worktree');
   }
-  await execFileAsync('git', ['worktree', 'remove', '--', target], { cwd: mainRepoPath });
+  const targetEntry = worktrees.find((entry) => norm(entry.path) === norm(target));
+
+  if (!params.force) {
+    let dirtyFilesCount = 0;
+    try {
+      const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], { cwd: target });
+      dirtyFilesCount = statusOut.split(/\r?\n/u).filter((line) => line.trim().length > 0).length;
+    } catch {
+      dirtyFilesCount = 0;
+    }
+
+    let unmergedCommitsCount = 0;
+    if (mainEntry.head && targetEntry?.head && mainEntry.head !== targetEntry.head) {
+      try {
+        const { stdout: countOut } = await execFileAsync(
+          'git',
+          ['rev-list', '--count', `${mainEntry.head}..${targetEntry.head}`],
+          { cwd: mainRepoPath },
+        );
+        const parsed = Number.parseInt(countOut.trim(), 10);
+        if (Number.isFinite(parsed) && parsed > 0) unmergedCommitsCount = parsed;
+      } catch {
+        unmergedCommitsCount = 0;
+      }
+    }
+
+    if (dirtyFilesCount > 0 || unmergedCommitsCount > 0) {
+      throw new WorktreeDirtyError({
+        worktreePath: target,
+        dirtyFilesCount,
+        unmergedCommitsCount,
+      });
+    }
+  }
+
+  await params.onBeforeRemove?.();
+
+  const archiveCommands = params.archiveCommands ?? [];
+  if (archiveCommands.length > 0) {
+    const archiveEnv = buildWorktreeEnv({
+      mainRepoPath,
+      worktreePath: target,
+      branch: targetEntry?.branch ?? '',
+      ...(params.portOffset !== undefined ? { portOffset: params.portOffset } : {}),
+      ...(params.httpProxy !== undefined ? { httpProxy: params.httpProxy } : {}),
+    });
+    for (const cmd of archiveCommands) {
+      params.log?.(`执行归档命令 (${target})：${cmd}`);
+      await runShellCommand(cmd, target, {
+        log: params.log,
+        env: archiveEnv,
+        timeoutMs: ARCHIVE_COMMAND_TIMEOUT_MS,
+        label: 'archive',
+      });
+    }
+  }
+
+  const removeArgs = params.force
+    ? ['worktree', 'remove', '--force', '--', target]
+    : ['worktree', 'remove', '--', target];
+  await execFileAsync('git', removeArgs, { cwd: mainRepoPath });
   params.log?.(`已移除 git worktree：${target}`);
   return { mainRepoPath };
 }
@@ -389,12 +726,24 @@ function isInsideDir(root: string, target: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
-function runShellCommand(command: string, cwd: string, log?: (line: string) => void): Promise<void> {
+interface RunShellCommandOptions {
+  readonly log?: (line: string) => void;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly timeoutMs?: number;
+  readonly label?: string;
+}
+
+function runShellCommand(command: string, cwd: string, options: RunShellCommandOptions = {}): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? SETUP_COMMAND_TIMEOUT_MS;
+  const label = options.label ?? 'setup';
+  const log = options.log;
+
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     const child = spawn(command, {
       cwd,
       shell: true,
+      ...(options.env ? { env: options.env } : {}),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,
@@ -403,22 +752,23 @@ function runShellCommand(command: string, cwd: string, log?: (line: string) => v
 
     const errTail: string[] = [];
     const stdout = new LineSplitter((line) => {
-      if (line.trim()) log?.(`[setup] ${line}`);
+      if (line.trim()) log?.(`[${label}] ${line}`);
     });
     const stderr = new LineSplitter((line) => {
       const trimmed = line.trimEnd();
       if (!trimmed) return;
       errTail.push(trimmed);
       if (errTail.length > 25) errTail.shift();
-      log?.(`[setup:err] ${trimmed}`);
+      log?.(`[${label}:err] ${trimmed}`);
     });
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       void stopRuntime(child, 2_000);
-      rejectPromise(new Error(`Setup command timed out: ${command}`));
-    }, SETUP_COMMAND_TIMEOUT_MS);
+      rejectPromise(new Error(`${label === 'archive' ? 'Archive' : 'Setup'} command timed out: ${command}`));
+    }, timeoutMs);
+    timer.unref?.();
 
     child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk));

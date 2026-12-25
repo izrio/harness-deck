@@ -138,3 +138,32 @@ pub fn kill_process_tree(pid: u32, force: bool) -> std::io::Result<()> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_child_env_strips_inherited_keys_and_preserves_explicit_overrides() {
+        let strip_key = "HALO_TEST_STRIP_KEY_991";
+        let override_key = "HALO_TEST_OVERRIDE_KEY_992";
+        std::env::set_var(strip_key, "host-secret");
+        std::env::set_var(override_key, "host-old");
+
+        let mut requested = BTreeMap::new();
+        requested.insert(override_key.to_string(), "ephemeral-token".to_string());
+        requested.insert("HALO_TEST_NEW_KEY_993".to_string(), "value".to_string());
+
+        let env = build_child_env(
+            &requested,
+            &[strip_key.to_string(), override_key.to_string()],
+        );
+
+        std::env::remove_var(strip_key);
+        std::env::remove_var(override_key);
+
+        assert!(!env.contains_key(strip_key));
+        assert_eq!(env.get(override_key).map(String::as_str), Some("ephemeral-token"));
+        assert_eq!(env.get("HALO_TEST_NEW_KEY_993").map(String::as_str), Some("value"));
+    }
+}

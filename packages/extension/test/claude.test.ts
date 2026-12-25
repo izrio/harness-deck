@@ -357,6 +357,71 @@ describe('Claude Code 原生接入（claude -p）', () => {
     expect(p.usage).toBeUndefined();
   });
 
+  it('流式 Read 通过 input_json_delta 实时展示具体文件，且缺少参数时可从 tool_use_result 兜底恢复路径', () => {
+    const p = new ClaudeSessionProjection('/repo');
+    p.startTurn(1_000);
+    // 场景 1：content_block_start 初始 input 为空，随后通过 input_json_delta 补全
+    p.applyEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'tool_use', id: 'tu_stream_read', name: 'Read', input: {} },
+      },
+    });
+    p.applyEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 1,
+        delta: { type: 'input_json_delta', partial_json: '{"file_path":"/repo/src/' },
+      },
+    });
+    p.applyEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 1,
+        delta: { type: 'input_json_delta', partial_json: 'index.ts","limit":50}' },
+      },
+    });
+    p.applyEvent({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } });
+
+    expect(p.snapshotItems()).toMatchObject([
+      {
+        kind: 'explore',
+        status: 'running',
+        entries: [{ id: 'tu_stream_read', label: 'Read  src/index.ts', path: 'src/index.ts', status: 'running' }],
+      },
+    ]);
+
+    // 场景 2：未收到参数增量也未收到 assistant 重复参数，完成时由 tool_use_result.file.filePath 兜底
+    p.applyEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 2,
+        content_block: { type: 'tool_use', id: 'tu_fallback_read', name: 'Read', input: {} },
+      },
+    });
+    p.applyEvent({
+      type: 'user',
+      tool_use_result: { type: 'text', file: { filePath: '/repo/packages/app.ts' } },
+      message: {
+        content: [{ type: 'tool_result', tool_use_id: 'tu_fallback_read', content: '1->hello' }],
+      },
+    });
+    expect(p.snapshotItems()).toMatchObject([
+      {
+        kind: 'explore',
+        entries: [
+          { id: 'tu_stream_read', label: 'Read  src/index.ts', path: 'src/index.ts' },
+          { id: 'tu_fallback_read', label: 'Read  packages/app.ts', path: 'packages/app.ts', status: 'ok' },
+        ],
+      },
+    ]);
+  });
+
   it('扫描并回放 ~/.claude/projects/<encoded-cwd>/*.jsonl 历史会话', async () => {
     const claudeDir = await mkdtemp(join(tmpdir(), 'hd-claude-hist-'));
     tempDirs.push(claudeDir);

@@ -5,6 +5,7 @@
  *   以及点击任意 Diff 行直接写批注并回填到对话输入框让智能体修复。
  */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SplitSlotDescriptor } from '@harness-deck/shared';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { Button } from '@/components/ui/button';
 import {
@@ -42,11 +43,13 @@ import {
   useView,
   type FileReviewNote,
 } from '../store.ts';
+import * as chatActions from '../store/actions/chat.ts';
 import { postToHost } from '../vscode.ts';
 import { ValuePill } from './beautifului/index.ts';
 import { CodeBlock } from './CodeBlock.tsx';
 import type { CodeMirrorSelection } from './CodeMirrorEditor.tsx';
 import { highlight, type Token } from './highlighter.ts';
+import { ImageDiffViewer } from './ImageDiffViewer.tsx';
 import {
   AlertTriangleIcon,
   ArrowLeftIcon,
@@ -70,6 +73,7 @@ import {
   SaveIcon,
   SearchIcon,
   SendIcon,
+  SplitHorizontalIcon,
   TrashIcon,
   UndoIcon,
   ZoomInIcon,
@@ -469,18 +473,17 @@ function formatFileReviewBatch(notes: readonly FileReviewNote[]): string {
   return sections.join('\n\n');
 }
 
-function formatByteSize(bytes: number | undefined): string {
-  if (bytes === undefined || !Number.isFinite(bytes)) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function isSvgPath(path: string): boolean {
   return /\.svg$/iu.test(path);
 }
 
-export function DiffViewerModal() {
+type DockToSplitPaneFn = (slot: SplitSlotDescriptor) => void;
+
+export interface DiffViewerModalProps {
+  readonly embedded?: boolean;
+}
+
+export function DiffViewerModal({ embedded = false }: DiffViewerModalProps = {}) {
   const diff = useView((s) => s.diffContent);
   const openFileTabs = useView((s) => s.openFileTabs);
   const activeFileTabKey = useView((s) => s.activeFileTabKey);
@@ -575,7 +578,7 @@ export function DiffViewerModal() {
   }, [sourceControlUpdatedAt, diff?.sourceControlPath, diff?.staged]);
 
   useEffect(() => {
-    if (!diff) return;
+    if (!diff || embedded) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         const target = event.target as HTMLElement | null;
@@ -585,7 +588,7 @@ export function DiffViewerModal() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [diff]);
+  }, [diff, embedded]);
 
   const diffLines = useMemo<readonly DiffDisplayLine[]>(() => {
     if (!diff) return [];
@@ -630,14 +633,19 @@ export function DiffViewerModal() {
   if (!diff) return null;
 
   const isFile = diff.kind === 'file';
-  const isMediaPreview = isFile && Boolean(diff.mediaDataUrl);
+  const isMediaPreview = Boolean(diff.mediaDataUrl || diff.beforeMediaDataUrl);
   const isSvgFile = isFile && isSvgPath(diff.path);
-  const isDiff = diff.kind === 'pair' || diff.kind === 'unified';
+  const isDiff = (diff.kind === 'pair' || diff.kind === 'unified') && !isMediaPreview;
   const isMarkdownFile = isFile && !isMediaPreview && isMarkdownPath(diff.path);
   const showMarkdownPreview = isMarkdownFile && markdownMode === 'preview';
   const canEdit = isFile && !isMediaPreview && Boolean(diff.editable) && !remoteReadOnly && !diff.truncated;
   const dirty = canEdit && draftContent !== savedContent;
-  const canHunkAction = Boolean(isDiff && diff.sourceControlPath && !remoteReadOnly);
+  const canHunkAction = Boolean(isDiff && diff.sourceControlPath && !remoteReadOnly && diff.diffMode !== 'branch');
+
+  const dockToSplit = () => {
+    const dockFn = (chatActions as { readonly dockToSplitPane?: DockToSplitPaneFn }).dockToSplitPane;
+    dockFn?.({ kind: 'diff', path: diff.path });
+  };
 
   const handleDraftChange = (next: string) => {
     setDraftContent(next);
@@ -731,13 +739,14 @@ export function DiffViewerModal() {
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col bg-canvas"
-      role="dialog"
+      className={cn('flex min-h-0 flex-1 flex-col bg-canvas', embedded && 'h-full')}
+      role={embedded ? 'region' : 'dialog'}
       aria-label={isFile ? t('diff.modal.fileTitle') : t('diff.modal.title')}
       data-testid="diff-viewer-modal"
+      data-embedded={embedded ? 'true' : undefined}
     >
       {/* 多文件标签栏（打开多个文件/Diff 时支持快速切换、固定与关闭） */}
-      {openFileTabs.length > 1 ? (
+      {!embedded && openFileTabs.length > 1 ? (
         <div
           className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line bg-sidebar px-2 py-1"
           data-testid="file-viewer-tabbar"
@@ -837,10 +846,12 @@ export function DiffViewerModal() {
       ) : null}
 
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface px-3 py-1.5">
-        <Button type="button" variant="ghost" size="xs" data-testid="diff-viewer-close" onClick={closeDiffContent}>
-          <ArrowLeftIcon className="size-3.5" />
-          <span>{t('common.close')}</span>
-        </Button>
+        {!embedded ? (
+          <Button type="button" variant="ghost" size="xs" data-testid="diff-viewer-close" onClick={closeDiffContent}>
+            <ArrowLeftIcon className="size-3.5" />
+            <span>{t('common.close')}</span>
+          </Button>
+        ) : null}
 
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {isFile ? (
@@ -849,11 +860,29 @@ export function DiffViewerModal() {
             <DiffIcon className="size-3.5 shrink-0 text-accent-ink" />
           )}
           <span className="truncate text-body font-semibold text-ink">{diff.title}</span>
+          {diff.diffMode === 'branch' && diff.baseRef ? (
+            <ValuePill tone="accent" data-testid="diff-merge-base-badge">
+              {t('diff.modal.mergeBaseBadge', diff.baseRef)}
+            </ValuePill>
+          ) : null}
           {dirty ? <ValuePill tone="orange">{t('diff.modal.unsaved')}</ValuePill> : null}
           <ValuePill className="hidden truncate font-mono text-micro sm:inline-flex">{diff.path}</ValuePill>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {!embedded ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="diff-dock-to-split"
+              aria-label={t('diff.modal.dockToSplit')}
+              title={t('diff.modal.dockToSplit')}
+              onClick={dockToSplit}
+            >
+              <SplitHorizontalIcon className="size-3.5" />
+            </Button>
+          ) : null}
           {isMarkdownFile ? (
             <Tabs value={markdownMode} onValueChange={(v) => setMarkdownMode(v as 'preview' | 'source')}>
               <TabsList className="h-6 p-0.5">
@@ -1132,21 +1161,21 @@ export function DiffViewerModal() {
           </div>
         ) : isMediaPreview ? (
           <div
-            className="flex min-h-full flex-col items-center justify-center gap-3 p-6"
+            className="flex min-h-full flex-col items-center justify-center p-6"
             data-testid="diff-media-preview"
           >
-            <div className="overflow-auto rounded-xl border border-line/70 bg-field/40 p-4 shadow-hairline">
-              <img
-                src={diff.mediaDataUrl}
-                alt={diff.title}
-                style={{ width: `${imageZoom}%`, maxWidth: 'none' }}
-                className="mx-auto block max-h-[68vh] object-contain"
-              />
-            </div>
-            <div className="flex items-center gap-2 font-mono text-caption text-ink-3 tabular-nums">
-              <span>{diff.mediaMimeType}</span>
-              {diff.fileSize !== undefined ? <span>· {formatByteSize(diff.fileSize)}</span> : null}
-            </div>
+            <ImageDiffViewer
+              title={diff.title}
+              {...(diff.beforeMediaDataUrl ? { beforeDataUrl: diff.beforeMediaDataUrl } : {})}
+              {...(diff.mediaDataUrl ? { afterDataUrl: diff.mediaDataUrl } : {})}
+              {...(diff.baseRef ? { baseLabel: diff.baseRef } : {})}
+              afterLabel={diff.diffMode === 'branch' ? t('wb.git.diffModeWorking') : t('diff.image.after')}
+              zoom={imageZoom}
+              {...(diff.mediaMimeType ?? diff.beforeMediaMimeType
+                ? { mimeType: diff.mediaMimeType ?? diff.beforeMediaMimeType }
+                : {})}
+              {...(diff.fileSize !== undefined ? { fileSize: diff.fileSize } : {})}
+            />
           </div>
         ) : showMarkdownPreview ? (
           <div className="mx-auto w-full max-w-[var(--content-width)] px-5 py-4" data-testid="diff-markdown-preview">

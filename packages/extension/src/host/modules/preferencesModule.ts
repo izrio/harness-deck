@@ -4,11 +4,16 @@ import {
   type AdvancedPreferences,
   type AppearanceState,
   type ChatCommand,
+  type MotionMode,
   type NotificationPreferences,
+  type OrchestrationExecutionMode,
   type OrchestrationPreferences,
   type PreferencesState,
+  type SubSessionPermissionPreset,
   type ThemePreset,
   type WebviewToHost,
+  type WorkflowRecipe,
+  type WorkflowStepSpec,
 } from '@harness-deck/shared';
 import type { SchedulePermissionPreset } from '../../hub/UnattendedRunner.ts';
 import { safeProfile } from '../../runtime/launch.ts';
@@ -38,6 +43,105 @@ export interface PreferencesModule {
   ) => Promise<void>;
 }
 
+const MAX_WORKFLOW_RECIPES = 60;
+const MAX_WORKFLOW_STEPS = 12;
+
+function isSubSessionPermissionPreset(value: unknown): value is SubSessionPermissionPreset {
+  return value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access';
+}
+
+function trimOptionalString(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLen);
+}
+
+function sanitizeWorkflowRecipes(raw: unknown): WorkflowRecipe[] {
+  if (!Array.isArray(raw)) return [];
+  const recipes: WorkflowRecipe[] = [];
+  const seenNames = new Set<string>();
+  for (const item of raw) {
+    if (recipes.length >= MAX_WORKFLOW_RECIPES) break;
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = trimOptionalString(obj.id, 100);
+    const rawName = typeof obj.name === 'string' ? obj.name.trim().replace(/^\/+/u, '') : '';
+    const title = trimOptionalString(obj.title, 120);
+    if (!id || !rawName || rawName.length > 64 || /\s/u.test(rawName) || !title) continue;
+    const nameKey = rawName.toLowerCase();
+    if (seenNames.has(nameKey)) continue;
+    if (!Array.isArray(obj.steps)) continue;
+
+    const rawSteps: WorkflowStepSpec[] = [];
+    const seenStepIds = new Set<string>();
+    for (const stepItem of obj.steps) {
+      if (rawSteps.length >= MAX_WORKFLOW_STEPS) break;
+      if (!stepItem || typeof stepItem !== 'object') continue;
+      const s = stepItem as Record<string, unknown>;
+      const stepId = trimOptionalString(s.id, 64);
+      const label = trimOptionalString(s.label, 120);
+      const backendId = trimOptionalString(s.backendId, 100);
+      if (!stepId || !label || !backendId || seenStepIds.has(stepId)) continue;
+      seenStepIds.add(stepId);
+      const agentId = trimOptionalString(s.agentId, 100);
+      const model = trimOptionalString(s.model, 200);
+      const reasoningEffort = trimOptionalString(s.reasoningEffort, 100);
+      const permission = isSubSessionPermissionPreset(s.permission) ? s.permission : undefined;
+      const rolePrompt = trimOptionalString(s.rolePrompt, 8_000);
+      const rawAfter = Array.isArray(s.after)
+        ? s.after
+            .map((dep) => trimOptionalString(dep, 64))
+            .filter((dep): dep is string => Boolean(dep) && dep !== stepId)
+        : [];
+      rawSteps.push({
+        id: stepId,
+        label,
+        backendId,
+        ...(agentId ? { agentId } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(permission ? { permission } : {}),
+        ...(rolePrompt ? { rolePrompt } : {}),
+        ...(rawAfter.length > 0 ? { after: rawAfter } : {}),
+      });
+    }
+
+    if (rawSteps.length === 0) continue;
+
+    const steps: WorkflowStepSpec[] = rawSteps.map((step) => {
+      if (!step.after || step.after.length === 0) return step;
+      const seenDeps = new Set<string>();
+      const validAfter: string[] = [];
+      for (const dep of step.after) {
+        if (validAfter.length >= MAX_WORKFLOW_STEPS) break;
+        if (dep === step.id || !seenStepIds.has(dep) || seenDeps.has(dep)) continue;
+        seenDeps.add(dep);
+        validAfter.push(dep);
+      }
+      if (validAfter.length > 0) {
+        return { ...step, after: validAfter };
+      }
+      const { after: _ignored, ...rest } = step;
+      return rest;
+    });
+
+    const description = trimOptionalString(obj.description, 400);
+    const mode: OrchestrationExecutionMode = obj.mode === 'direct' ? 'direct' : 'guided';
+    seenNames.add(nameKey);
+    recipes.push({
+      id,
+      name: rawName,
+      title,
+      ...(description ? { description } : {}),
+      mode,
+      steps,
+      ...(obj.builtin === true ? { builtin: true } : {}),
+    });
+  }
+  return recipes;
+}
+
 export function createPreferencesModule(deps: PreferencesModuleDeps): PreferencesModule {
   const { platform } = deps;
 
@@ -62,7 +166,13 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
     const maxConcurrency = Number.isFinite(rawConcurrency)
       ? Math.max(1, Math.min(8, Math.round(rawConcurrency)))
       : 4;
-    return { enabled, permissionPolicy, maxConcurrency };
+    const recipes = sanitizeWorkflowRecipes(platform.settings.get<unknown>('orchestration.recipes', []));
+    return {
+      enabled,
+      permissionPolicy,
+      maxConcurrency,
+      ...(recipes.length > 0 ? { recipes } : {}),
+    };
   };
 
   const readNotificationPreferences = (): NotificationPreferences => ({
@@ -142,6 +252,8 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
         ? rawPreset
         : undefined;
     const highContrast = platform.settings.get<boolean>('ui.highContrast', false);
+    const rawMotion = platform.settings.get<string>('ui.motion', 'system');
+    const motion: MotionMode | undefined = rawMotion === 'on' || rawMotion === 'reduced' ? rawMotion : undefined;
     const size = platform.settings.get<number>('ui.fontSize', 0);
     const family = platform.settings.get<string>('ui.fontFamily', '').trim();
     const lineHeight = platform.settings.get<number>('ui.lineHeight', 0);
@@ -154,6 +266,7 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
       ...(theme ? { theme } : {}),
       ...(preset ? { preset } : {}),
       ...(highContrast ? { highContrast: true } : {}),
+      ...(motion ? { motion } : {}),
       ...(Number.isFinite(size) && size > 0 ? { fontSize: Math.min(32, Math.max(8, Math.round(size))) } : {}),
       ...(family ? { fontFamily: family } : {}),
       ...(Number.isFinite(lineHeight) && lineHeight > 0
@@ -186,6 +299,7 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
         (key === 'theme' && value === 'dark') ||
         (key === 'preset' && value === 'default') ||
         (key === 'highContrast' && value === false) ||
+        (key === 'motion' && value === 'system') ||
         (key === 'paragraphSpacing' && typeof value === 'number' && value < 0) ||
         (key !== 'paragraphSpacing' && typeof value === 'number' && value <= 0);
       await writeSetting('ui', key, cleared ? undefined : value);
@@ -239,6 +353,10 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
       if (patch.orchestration.maxConcurrency !== undefined) {
         const clamped = Math.max(1, Math.min(8, Math.round(patch.orchestration.maxConcurrency)));
         await writeSetting('orchestration', 'maxConcurrency', clamped === 4 ? undefined : clamped);
+      }
+      if (patch.orchestration.recipes !== undefined) {
+        const sanitized = sanitizeWorkflowRecipes(patch.orchestration.recipes);
+        await writeSetting('orchestration', 'recipes', sanitized.length > 0 ? sanitized : undefined);
       }
     }
     if (patch.notifications) {

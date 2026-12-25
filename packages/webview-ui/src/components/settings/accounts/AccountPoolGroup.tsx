@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   backendCapabilities,
   isProviderReadyForBackend,
+  type AccountCheckinStatus,
   type AccountView,
   type BackendView,
   type ProviderView,
@@ -9,14 +10,17 @@ import {
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
 import { setSettingsTab } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
 import { BackendLogo } from '../../BackendLogo.tsx';
 import {
+  CalendarCheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ErrorIcon,
   EyeIcon,
   EyeOffIcon,
   LogInIcon,
@@ -32,25 +36,93 @@ import {
   visibleQuotaWindows,
 } from './accountUtils.ts';
 
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+export function AccountCheckinBadge({
+  accountId,
+  checkin,
+}: {
+  readonly accountId: string;
+  readonly checkin: AccountCheckinStatus;
+}) {
+  const t = useT();
+  const isSuccess = checkin.outcome === 'claimed' || checkin.outcome === 'done';
+  const isFailed = checkin.outcome === 'failed';
+  const label = isSuccess
+    ? checkin.credit !== undefined
+      ? t('settings.accounts.checkin.badgeDoneCredits', checkin.credit)
+      : t('settings.accounts.checkin.badgeDone')
+    : isFailed
+      ? t('settings.accounts.checkin.badgeFailed')
+      : checkin.outcome === 'inactive'
+        ? t('settings.accounts.checkin.badgeInactive')
+        : t('settings.accounts.checkin.badgeIneligible');
+
+  const tooltipParts: string[] = [];
+  if (checkin.streak !== undefined) {
+    tooltipParts.push(t('settings.accounts.checkin.streak', checkin.streak));
+  }
+  if (checkin.message) {
+    tooltipParts.push(checkin.message);
+  }
+  const tooltipText = tooltipParts.join(' · ');
+
+  const pill = (
+    <span
+      tabIndex={tooltipText ? 0 : undefined}
+      data-testid={`account-checkin-badge-${accountId}`}
+      data-outcome={checkin.outcome}
+      className={cn(
+        'inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-micro font-medium',
+        tooltipText && 'cursor-help',
+        isSuccess
+          ? 'bg-green-tint text-green dark:bg-green/15'
+          : isFailed
+            ? 'bg-red-tint text-red'
+            : 'bg-field text-ink-3 dark:bg-hover/80',
+      )}
+    >
+      {isFailed ? (
+        <ErrorIcon className="size-2.5 shrink-0" />
+      ) : (
+        <CalendarCheckIcon className="size-2.5 shrink-0" />
+      )}
+      <span>{label}</span>
+    </span>
+  );
+
+  if (!tooltipText) return pill;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{pill}</TooltipTrigger>
+      <TooltipContent className="max-w-72 break-words">{tooltipText}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 function AccountPoolRow({
   backend,
   account,
   isCurrent,
   isRefreshing,
+  isCheckingIn,
   fetchQuotaEnabled,
   maskIdentity,
   onUse,
   onEdit,
+  onLogout,
   onDelete,
 }: {
   readonly backend: BackendView;
   readonly account: AccountView;
   readonly isCurrent: boolean;
   readonly isRefreshing: boolean;
+  readonly isCheckingIn: boolean;
   readonly fetchQuotaEnabled: boolean;
   readonly maskIdentity: boolean;
   readonly onUse: () => void;
   readonly onEdit: () => void;
+  readonly onLogout: () => void;
   readonly onDelete: () => void;
 }) {
   const t = useT();
@@ -93,9 +165,11 @@ function AccountPoolRow({
               'size-2 shrink-0 rounded-full',
               isCurrent
                 ? 'bg-green'
-                : account.status === 'expired'
-                  ? 'bg-orange'
-                  : 'bg-ink-4',
+                : account.error?.trim()
+                  ? 'bg-red'
+                  : account.status === 'expired'
+                    ? 'bg-orange'
+                    : 'bg-ink-4',
             )}
             data-testid={isCurrent ? `account-active-${account.id}` : `account-dot-${account.id}`}
             aria-label={isCurrent ? t('settings.accounts.activeBadge') : undefined}
@@ -112,10 +186,7 @@ function AccountPoolRow({
             {account.label}
           </span>
 
-          {account.isSystemDefault &&
-          account.label !== t('settings.accounts.systemBadge') &&
-          account.label !== '本机默认账号' &&
-          account.label !== 'System Default' ? (
+          {account.isSystemDefault && account.label !== t('settings.accounts.systemBadge') ? (
             <span className="shrink-0 rounded-md bg-field px-1.5 py-0.5 text-micro text-ink-3 dark:bg-hover/80">
               {t('settings.accounts.systemBadge')}
             </span>
@@ -125,6 +196,23 @@ function AccountPoolRow({
             <span className="shrink-0 rounded-md bg-field px-1.5 py-0.5 text-micro font-medium text-ink-2 dark:bg-hover/85">
               {account.plan}
             </span>
+          ) : null}
+
+          {account.error?.trim() ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  tabIndex={0}
+                  data-testid={`account-error-${account.id}`}
+                  aria-label={`${t('settings.accounts.errorBadge')}: ${account.error.trim()}`}
+                  className="inline-flex shrink-0 cursor-help items-center gap-1 rounded-md bg-red-tint px-1.5 py-0.5 text-micro font-medium text-red"
+                >
+                  <ErrorIcon className="size-2.5 shrink-0" />
+                  <span>{t('settings.accounts.errorBadge')}</span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-72 break-words">{account.error.trim()}</TooltipContent>
+            </Tooltip>
           ) : null}
 
           {account.disabled ? (
@@ -144,6 +232,10 @@ function AccountPoolRow({
             <span className="shrink-0 rounded-md bg-field px-1.5 py-0.5 text-micro text-ink-3 dark:bg-hover/80">
               {t(statusKey)}
             </span>
+          ) : null}
+
+          {accountCap?.supportsCheckin && account.checkin ? (
+            <AccountCheckinBadge accountId={account.id} checkin={account.checkin} />
           ) : null}
 
           {displayedIdentity ? (
@@ -246,6 +338,35 @@ function AccountPoolRow({
           </Button>
         ) : null}
 
+        {accountCap?.supportsCheckin && !account.disabled && account.status !== 'unauthenticated' ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className={cn(
+              'text-ink-3 hover:text-ink',
+              (account.checkin?.outcome === 'claimed' || account.checkin?.outcome === 'done') &&
+                'text-green hover:text-green',
+            )}
+            disabled={isCheckingIn}
+            data-testid={`account-checkin-${account.id}`}
+            aria-label={t('settings.accounts.checkin.one')}
+            title={t('settings.accounts.checkin.one')}
+            onClick={() =>
+              postToHost({
+                type: 'checkinAccount',
+                payload: { id: account.id, backendId: account.backendId },
+              })
+            }
+          >
+            {isCheckingIn ? (
+              <SpinnerIcon className="size-3.5" />
+            ) : (
+              <CalendarCheckIcon className="size-3.5" />
+            )}
+          </Button>
+        ) : null}
+
         <Button
           type="button"
           variant="ghost"
@@ -271,6 +392,7 @@ function AccountPoolRow({
           isCurrent={isCurrent}
           onUse={onUse}
           onEdit={onEdit}
+          onLogout={onLogout}
           onDelete={onDelete}
         />
       </div>
@@ -287,27 +409,33 @@ export function AccountPoolGroup({
   backend,
   accounts,
   totalAccountCount,
+  hasSystemDefault,
   providers,
   protocolGatewayEnabled,
   channel,
   refreshingSet,
+  checkinInFlightSet = EMPTY_STRING_SET,
   fetchQuotaEnabled,
   maskIdentity,
   onAdd,
   onEdit,
+  onLogout,
   onDelete,
 }: {
   readonly backend: BackendView;
   readonly accounts: readonly AccountView[];
   readonly totalAccountCount: number;
+  readonly hasSystemDefault: boolean;
   readonly providers: readonly ProviderView[];
   readonly protocolGatewayEnabled: boolean;
   readonly channel: BackendView['activeChannel'];
   readonly refreshingSet: ReadonlySet<string>;
+  readonly checkinInFlightSet?: ReadonlySet<string>;
   readonly fetchQuotaEnabled: boolean;
   readonly maskIdentity: boolean;
   readonly onAdd: () => void;
   readonly onEdit: (account: AccountView) => void;
+  readonly onLogout: (account: AccountView) => void;
   readonly onDelete: (account: AccountView) => void;
 }) {
   const t = useT();
@@ -397,7 +525,7 @@ export function AccountPoolGroup({
         <div className="flex flex-wrap items-center gap-2">
           {/* 官方 / 服务商 渠道分段切换 */}
           <div
-            className="inline-flex items-center gap-0.5 rounded-lg bg-field/85 p-0.5 ring-1 ring-inset ring-line/65 dark:bg-page/65"
+            className="inline-flex h-ctl-sm items-center gap-0.5 rounded-lg bg-field/85 p-0.5 ring-1 ring-inset ring-line/65 dark:bg-page/65"
             role="group"
             aria-label={t('model.channel.label')}
           >
@@ -424,7 +552,13 @@ export function AccountPoolGroup({
               aria-pressed={activeMode === 'provider'}
               disabled={!supportsProvider || compatibleProviders.length === 0}
               data-testid={`channel-provider-${backend.id}`}
-              title={!supportsProvider ? t('settings.accounts.accountOnlyHint') : undefined}
+              title={
+                !supportsProvider
+                  ? t('settings.accounts.accountOnlyHint')
+                  : compatibleProviders.length === 0
+                    ? t('settings.accounts.noCompatibleProvider')
+                    : undefined
+              }
               className={cn(
                 'px-2.5',
                 activeMode === 'provider'
@@ -469,7 +603,7 @@ export function AccountPoolGroup({
               <Button
                 type="button"
                 variant="ghost"
-                size="xs"
+                size="sm"
                 className="text-accent-ink hover:bg-accent-tint/70 hover:text-accent-ink"
                 onClick={() => setSettingsTab('providers')}
               >
@@ -479,11 +613,54 @@ export function AccountPoolGroup({
             </div>
           ) : null}
 
+          {accountCap?.supportsCheckin && totalAccountCount > 0 ? (
+            (() => {
+              const groupCheckingIn = accounts.some((acc) => checkinInFlightSet.has(acc.id));
+              return (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={groupCheckingIn}
+                  data-testid={`checkin-backend-${backend.id}`}
+                  title={t('settings.accounts.checkin.allTitle')}
+                  onClick={() =>
+                    postToHost({ type: 'checkinAccount', payload: { backendId: backend.id } })
+                  }
+                >
+                  {groupCheckingIn ? (
+                    <SpinnerIcon className="size-3.5" />
+                  ) : (
+                    <CalendarCheckIcon className="size-3.5" />
+                  )}
+                  <span>
+                    {groupCheckingIn
+                      ? t('settings.accounts.checkin.checking')
+                      : t('settings.accounts.checkin.btn')}
+                  </span>
+                </Button>
+              );
+            })()
+          ) : null}
+
+          {!hasSystemDefault ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-ink-2 hover:text-ink"
+              data-testid={`restore-system-account-${backend.id}`}
+              onClick={() => switchToOfficial(`system:${backend.id}`)}
+            >
+              <span>{t('settings.accounts.restoreSystemDefault')}</span>
+            </Button>
+          ) : null}
+
           {accountCap?.multiAccount ? (
             <Button
               type="button"
               variant="ghost"
-              size="icon-xs"
+              size="icon-sm"
               className="text-ink-3 hover:text-ink"
               data-testid={`add-account-${backend.id}`}
               aria-label={t('settings.accounts.add')}
@@ -523,10 +700,12 @@ export function AccountPoolGroup({
                 account={acc}
                 isCurrent={isCurrent}
                 isRefreshing={refreshingSet.has(acc.id)}
+                isCheckingIn={checkinInFlightSet.has(acc.id)}
                 fetchQuotaEnabled={fetchQuotaEnabled}
                 maskIdentity={maskIdentity}
                 onUse={() => switchToOfficial(acc.id)}
                 onEdit={() => onEdit(acc)}
+                onLogout={() => onLogout(acc)}
                 onDelete={() => onDelete(acc)}
               />
             );
@@ -536,15 +715,6 @@ export function AccountPoolGroup({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/55 px-4 py-3 text-caption text-ink-3">
           <span>{t('settings.accounts.pool.emptyBackend')}</span>
           <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              data-testid={`restore-system-account-${backend.id}`}
-              onClick={() => switchToOfficial(`system:${backend.id}`)}
-            >
-              <span>{t('settings.accounts.restoreSystemDefault')}</span>
-            </Button>
             {accountCap?.multiAccount ? (
               <Button type="button" variant="ghost" size="xs" onClick={onAdd}>
                 <PlusIcon className="size-3" />

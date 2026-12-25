@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../../../lib/clipboard.ts';
-import type { SourceControlFileView, SourceControlState } from '@harness-deck/shared';
+import type { SourceControlDiffMode, SourceControlFileView, SourceControlState } from '@harness-deck/shared';
 import type { MessageKey } from '../../../i18n.ts';
 import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
@@ -44,6 +44,8 @@ import {
   ContextMenuTrigger,
 } from '../../ui/context-menu.tsx';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import {
   buildChangeDirTree,
@@ -93,6 +95,9 @@ export interface GitCommitPaneProps {
   readonly onContinueOp: () => void;
   readonly onAbortOp: () => void;
   readonly onResolveConflict: (path: string, strategy: 'ours' | 'theirs' | 'mark') => void;
+  readonly diffMode?: SourceControlDiffMode;
+  readonly onDiffModeChange?: (mode: SourceControlDiffMode) => void;
+  readonly onDiffBaseRefChange?: (baseRef: string) => void;
 }
 
 export function GitCommitPane({
@@ -120,6 +125,9 @@ export function GitCommitPane({
   onContinueOp,
   onAbortOp,
   onResolveConflict,
+  diffMode,
+  onDiffModeChange,
+  onDiffBaseRefChange,
 }: GitCommitPaneProps) {
   const t = useT();
   const [sessionOnly, setSessionOnly] = useState(false);
@@ -164,13 +172,22 @@ export function GitCommitPane({
     window.addEventListener('mouseup', onUp);
   };
 
+  const activeDiffMode: SourceControlDiffMode = diffMode ?? state.diffMode ?? 'working';
+  const branchDiff = state.branchDiff;
+  const isBranchMode = activeDiffMode === 'branch';
+  const baseFiles = isBranchMode ? (branchDiff?.files ?? []) : state.files;
+
   const visibleFiles = useMemo(() => {
-    const files = state.files;
-    if (!sessionOnly || sessionPaths.size === 0) return files;
-    return files.filter((f) => sessionPaths.has(f.path.replace(/\\/gu, '/')));
-  }, [state.files, sessionOnly, sessionPaths]);
+    if (!sessionOnly || sessionPaths.size === 0) return baseFiles;
+    return baseFiles.filter((f) => sessionPaths.has(f.path.replace(/\\/gu, '/')));
+  }, [baseFiles, sessionOnly, sessionPaths]);
 
   const groups = useMemo<readonly ChangeGroup[]>(() => {
+    if (isBranchMode) {
+      return visibleFiles.length > 0
+        ? [{ id: 'changes', labelKey: 'wb.changes.groupChanges', files: visibleFiles }]
+        : [];
+    }
     const conflicted: SourceControlFileView[] = [];
     const staged: SourceControlFileView[] = [];
     const changes: SourceControlFileView[] = [];
@@ -187,7 +204,7 @@ export function GitCommitPane({
     if (changes.length > 0) list.push({ id: 'changes', labelKey: 'wb.changes.groupChanges', files: changes });
     if (untracked.length > 0) list.push({ id: 'untracked', labelKey: 'wb.changes.groupUntracked', files: untracked });
     return list;
-  }, [visibleFiles]);
+  }, [isBranchMode, visibleFiles]);
 
   const selectableFiles = useMemo(
     () => visibleFiles.filter((f) => f.status !== 'conflicted'),
@@ -281,8 +298,8 @@ export function GitCommitPane({
     const active = activeDiffPath === file.path;
     const isConflict = file.status === 'conflicted';
     const checked = !isConflict && isFileChecked(file.path);
-    const padLeft = inDirTree ? gitTreeLeafPadLeft(depth) : 8;
-    const guideLefts = inDirTree ? gitTreeGuideLefts(depth) : [];
+    const padLeft = gitTreeLeafPadLeft(depth);
+    const guideLefts = gitTreeGuideLefts(depth);
 
     return (
       <ContextMenu key={`${file.staged ? 's' : 'u'}:${file.path}`}>
@@ -306,7 +323,7 @@ export function GitCommitPane({
                 style={{ left: `${left}px` }}
               />
             ))}
-            {!remoteReadOnly && !isConflict ? (
+            {!isBranchMode && !remoteReadOnly && !isConflict ? (
               <span className="inline-flex shrink-0 items-center" onClick={(e) => e.stopPropagation()}>
                 <Checkbox
                   checked={checked}
@@ -375,7 +392,7 @@ export function GitCommitPane({
                     {style.letter}
                   </span>
                 </span>
-                {!remoteReadOnly ? (
+                {!isBranchMode && !remoteReadOnly ? (
                   <div
                     className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
                     onClick={(e) => e.stopPropagation()}
@@ -559,10 +576,80 @@ export function GitCommitPane({
         </div>
       ) : null}
 
+      {/* Diff 模式切换：工作区改动 vs 分支 merge-base 汇总改动（F5） */}
+      {onDiffModeChange ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-sidebar-border/60 bg-inset/20 px-2.5 py-1.5"
+          data-testid="git-diff-mode-bar"
+        >
+          <Tabs
+            value={activeDiffMode}
+            onValueChange={(v) => onDiffModeChange(v as SourceControlDiffMode)}
+          >
+            <TabsList className="h-6 p-0.5">
+              <TabsTrigger
+                value="working"
+                className="px-2 py-0 text-xs"
+                data-testid="git-diff-mode-working"
+              >
+                {t('wb.git.diffModeWorking')}
+              </TabsTrigger>
+              <TabsTrigger
+                value="branch"
+                className="px-2 py-0 text-xs"
+                data-testid="git-diff-mode-branch"
+              >
+                {t('wb.git.diffModeBranch')}
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+
+          {isBranchMode && branchDiff && branchDiff.availableBaseRefs.length > 0 ? (
+            <Select
+              value={branchDiff.baseRef}
+              onValueChange={(val) => onDiffBaseRefChange?.(val)}
+            >
+              <SelectTrigger
+                size="xs"
+                data-testid="git-diff-base-ref-select"
+                aria-label={t('wb.git.diffBaseRef')}
+                className="max-w-44 font-mono text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {branchDiff.availableBaseRefs.map((ref) => (
+                  <SelectItem key={ref} value={ref} className="font-mono text-xs">
+                    {ref}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
+        </div>
+      ) : null}
+
+      {isBranchMode && branchDiff ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-sidebar-border/50 bg-field/30 px-2.5 py-1 font-mono text-micro text-ink-3"
+          data-testid="git-branch-diff-summary"
+        >
+          <span className="truncate">
+            {t('wb.git.branchDiffMergeBase', branchDiff.baseRef, branchDiff.mergeBase.slice(0, 7))}
+          </span>
+          {branchDiff.additions > 0 || branchDiff.deletions > 0 ? (
+            <span className="flex shrink-0 items-center gap-1 tabular-nums">
+              {branchDiff.additions > 0 ? <span className="text-green">+{branchDiff.additions}</span> : null}
+              {branchDiff.deletions > 0 ? <span className="text-red">−{branchDiff.deletions}</span> : null}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 变更列表二级工具栏：全选 + 视图/展开切换 + 批量暂存/贮藏/撤销 */}
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-sidebar-border/60 bg-inset/25 px-2.5 py-1">
         <div className="flex min-w-0 items-center gap-1.5">
-          {selectableFiles.length > 0 && !remoteReadOnly ? (
+          {!isBranchMode && selectableFiles.length > 0 && !remoteReadOnly ? (
             <label className="flex min-w-0 cursor-pointer items-center gap-1.5 text-caption text-ink-2 select-none hover:text-ink">
               <Checkbox
                 checked={allSelected ? true : someSelected ? 'indeterminate' : false}
@@ -636,7 +723,7 @@ export function GitCommitPane({
               </Button>
             </>
           ) : null}
-          {!remoteReadOnly && unstagedCount > 0 ? (
+          {!isBranchMode && !remoteReadOnly && unstagedCount > 0 ? (
             <Button
               type="button"
               variant="ghost"
@@ -651,7 +738,7 @@ export function GitCommitPane({
               <PlusIcon className="size-3.5" />
             </Button>
           ) : null}
-          {!remoteReadOnly && stagedCount > 0 ? (
+          {!isBranchMode && !remoteReadOnly && stagedCount > 0 ? (
             <Button
               type="button"
               variant="ghost"
@@ -666,7 +753,7 @@ export function GitCommitPane({
               <MinusIcon className="size-3.5" />
             </Button>
           ) : null}
-          {!remoteReadOnly && state.files.length > 0 ? (
+          {!isBranchMode && !remoteReadOnly && state.files.length > 0 ? (
             <>
               <Button
                 type="button"
@@ -703,7 +790,9 @@ export function GitCommitPane({
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col gap-1 py-1.5">
           {visibleFiles.length === 0 ? (
-            <div className="px-3 py-10 text-center text-body-sm text-ink-3">{t('wb.changes.empty')}</div>
+            <div className="px-3 py-10 text-center text-body-sm text-ink-3">
+              {isBranchMode ? t('wb.git.branchDiffEmpty', branchDiff?.baseRef ?? 'base') : t('wb.changes.empty')}
+            </div>
           ) : (
             groups.map((group) => {
               const collapsed = Boolean(collapsedGroups[group.id]);
@@ -722,7 +811,7 @@ export function GitCommitPane({
                     <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-ink-3">
                       {collapsed ? <ChevronRightIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
                     </span>
-                    {!remoteReadOnly && !isConflictGroup ? (
+                    {!isBranchMode && !remoteReadOnly && !isConflictGroup ? (
                       <span className="inline-flex shrink-0 items-center" onClick={(e) => e.stopPropagation()}>
                         <Checkbox
                           checked={groupCheckedState}
@@ -736,7 +825,7 @@ export function GitCommitPane({
                     <span className={cn('truncate', isConflictGroup && 'text-red')}>{t(group.labelKey)}</span>
                     <span className="font-mono text-micro text-ink-3 tabular-nums">{group.files.length}</span>
                     <span className="flex-1" />
-                    {!remoteReadOnly && (group.id === 'staged' || group.id === 'changes') ? (
+                    {!isBranchMode && !remoteReadOnly && (group.id === 'staged' || group.id === 'changes') ? (
                       <span
                         className="opacity-0 transition-opacity group-hover:opacity-100"
                         onClick={(e) => e.stopPropagation()}

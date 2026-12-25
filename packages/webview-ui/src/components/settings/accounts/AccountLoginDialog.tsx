@@ -20,24 +20,58 @@ import {
 
 export function AccountLoginDialog({
   loginProgress,
-  fetchQuotaEnabled,
 }: {
   readonly loginProgress: AccountLoginProgress | undefined;
-  readonly fetchQuotaEnabled: boolean;
 }) {
   const t = useT();
-  const [dismissedProgress, setDismissedProgress] = useState<AccountLoginProgress | undefined>();
+  const progressSignature = loginProgress
+    ? `${loginProgress.accountId}:${loginProgress.phase}:${loginProgress.authUrl ?? ''}:${loginProgress.deviceCode ?? ''}:${loginProgress.notDetectedCount ?? 0}`
+    : undefined;
+  const [dismissedSignature, setDismissedSignature] = useState<string | undefined>();
   const [authCode, setAuthCode] = useState('');
+  const [submittingCode, setSubmittingCode] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | undefined>();
+  const [checkingLogin, setCheckingLogin] = useState(false);
 
-  const loginOpen = Boolean(loginProgress) && loginProgress !== dismissedProgress;
+  const loginOpen = Boolean(loginProgress) && progressSignature !== dismissedSignature;
   const loginFinished =
     loginProgress?.phase === 'succeeded' || loginProgress?.phase === 'failed' || loginProgress?.phase === 'cancelled';
   const needsAuthCode = loginProgress?.phase === 'waiting-browser' && loginProgress.needsAuthCode === true;
 
   useEffect(() => {
-    if (!needsAuthCode) setAuthCode('');
-  }, [needsAuthCode, loginProgress?.accountId]);
+    if (!loginProgress) {
+      setDismissedSignature(undefined);
+    }
+  }, [loginProgress]);
+
+  useEffect(() => {
+    setAuthCode('');
+    setSubmittingCode(false);
+    setCopiedKey(undefined);
+  }, [loginProgress?.accountId]);
+
+  useEffect(() => {
+    if (loginProgress?.phase === 'verifying' || loginProgress?.phase === 'succeeded') {
+      setAuthCode('');
+    }
+    setSubmittingCode(false);
+  }, [loginProgress?.phase, loginProgress?.notDetectedCount, loginProgress?.codeRejectedCount, loginProgress?.message]);
+
+  useEffect(() => {
+    if (!submittingCode) return;
+    const timer = setTimeout(() => setSubmittingCode(false), 8_000);
+    return () => clearTimeout(timer);
+  }, [submittingCode]);
+
+  useEffect(() => {
+    setCheckingLogin(false);
+  }, [loginProgress?.accountId, loginProgress?.phase, loginProgress?.notDetectedCount]);
+
+  useEffect(() => {
+    if (!checkingLogin) return;
+    const timer = setTimeout(() => setCheckingLogin(false), 8_000);
+    return () => clearTimeout(timer);
+  }, [checkingLogin]);
 
   const copyText = (key: string, text: string) => {
     void copyTextToClipboard(text).then((ok) => {
@@ -48,7 +82,7 @@ export function AccountLoginDialog({
   };
 
   const dismissLogin = () => {
-    setDismissedProgress(loginProgress);
+    setDismissedSignature(progressSignature);
     postToHost({
       type: 'cancelAccountLogin',
       payload: { ...(loginProgress ? { id: loginProgress.accountId } : {}), dismiss: true },
@@ -60,9 +94,9 @@ export function AccountLoginDialog({
 
   const submitAuthCode = () => {
     const code = authCode.trim();
-    if (!code || !loginProgress) return;
+    if (!code || !loginProgress || submittingCode) return;
+    setSubmittingCode(true);
     postToHost({ type: 'submitAccountLoginCode', payload: { id: loginProgress.accountId, code } });
-    setAuthCode('');
   };
 
   return (
@@ -98,7 +132,9 @@ export function AccountLoginDialog({
                     : loginProgress?.phase === 'succeeded'
                       ? t('settings.accounts.loginModal.succeeded')
                       : loginProgress?.phase === 'failed'
-                        ? t('settings.accounts.loginModal.failed', loginProgress.message ?? '')
+                        ? loginProgress.message?.trim()
+                          ? t('settings.accounts.loginModal.failed', loginProgress.message.trim())
+                          : t('settings.accounts.loginModal.failedGeneric')
                         : t('settings.accounts.loginModal.cancelled')}
           </DialogDescription>
         </DialogHeader>
@@ -117,10 +153,15 @@ export function AccountLoginDialog({
                   type="button"
                   variant="secondary"
                   size="xs"
+                  data-testid="account-login-copy-code"
                   onClick={() => copyText('code', loginProgress.deviceCode!)}
                 >
                   {copiedKey === 'code' ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
-                  <span>{t('settings.accounts.loginModal.copyLink')}</span>
+                  <span>
+                    {copiedKey === 'code'
+                      ? t('settings.accounts.loginModal.copied')
+                      : t('settings.accounts.loginModal.copyCode')}
+                  </span>
                 </Button>
               </div>
             ) : null}
@@ -144,10 +185,15 @@ export function AccountLoginDialog({
                     type="button"
                     variant="secondary"
                     size="xs"
+                    data-testid="account-login-copy-url"
                     onClick={() => copyText('url', loginProgress.authUrl!)}
                   >
                     {copiedKey === 'url' ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
-                    <span>{t('settings.accounts.loginModal.copyLink')}</span>
+                    <span>
+                      {copiedKey === 'url'
+                        ? t('settings.accounts.loginModal.copied')
+                        : t('settings.accounts.loginModal.copyLink')}
+                    </span>
                   </Button>
                 </div>
               </div>
@@ -182,10 +228,10 @@ export function AccountLoginDialog({
                     type="submit"
                     variant="default"
                     size="sm"
-                    disabled={!authCode.trim()}
+                    disabled={!authCode.trim() || submittingCode}
                     data-testid="account-login-code-submit"
                   >
-                    <LogInIcon className="size-3.5" />
+                    {submittingCode ? <SpinnerIcon className="size-3.5" /> : <LogInIcon className="size-3.5" />}
                     <span>{t('settings.accounts.loginModal.submitCode')}</span>
                   </Button>
                 </div>
@@ -213,6 +259,15 @@ export function AccountLoginDialog({
                 </div>
               </div>
             ) : null}
+
+            {loginProgress.phase === 'waiting-terminal' && (loginProgress.notDetectedCount ?? 0) > 0 ? (
+              <div
+                className="rounded-xl bg-field/60 px-3 py-2 text-caption text-ink-2"
+                data-testid="account-login-not-detected"
+              >
+                {t('settings.accounts.loginModal.notDetected')}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -222,15 +277,22 @@ export function AccountLoginDialog({
               type="button"
               variant="default"
               size="sm"
+              disabled={checkingLogin}
+              data-testid="account-login-check-now"
               onClick={() => {
+                setCheckingLogin(true);
                 postToHost({
-                  type: 'refreshAccounts',
-                  payload: { backendId: loginProgress.backendId, includeQuota: fetchQuotaEnabled },
+                  type: 'checkAccountLogin',
+                  payload: { id: loginProgress.accountId },
                 });
               }}
             >
-              <RefreshIcon className="size-3.5" />
-              <span>{t('settings.accounts.loginModal.checkNow')}</span>
+              {checkingLogin ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
+              <span>
+                {checkingLogin
+                  ? t('settings.accounts.loginModal.checking')
+                  : t('settings.accounts.loginModal.checkNow')}
+              </span>
             </Button>
           ) : null}
           <Button

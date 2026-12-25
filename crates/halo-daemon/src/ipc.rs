@@ -72,7 +72,7 @@ pub async fn serve_unix(
                 let ctx = Arc::clone(&ctx);
                 tokio::spawn(async move {
                     let (read_half, write_half) = stream.into_split();
-                    handle_connection(read_half, write_half, ctx).await;
+                    handle_connection(read_half, write_half, ctx, None).await;
                 });
             }
         }
@@ -91,6 +91,7 @@ pub async fn serve_tcp_loopback(
     use tokio::net::TcpListener;
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
+    let auth_token = halo_vault::generate_auth_token();
 
     println!(
         "{}",
@@ -98,6 +99,7 @@ pub async fn serve_tcp_loopback(
             "ready": true,
             "pid": std::process::id(),
             "tcp": format!("127.0.0.1:{}", addr.port()),
+            "authToken": auth_token,
             "gatewayOrigin": ctx.gateway_origin,
             "capabilities": ctx.capabilities,
         })
@@ -113,9 +115,10 @@ pub async fn serve_tcp_loopback(
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { break };
                 let ctx = Arc::clone(&ctx);
+                let expected_token = auth_token.clone();
                 tokio::spawn(async move {
                     let (read_half, write_half) = stream.into_split();
-                    handle_connection(read_half, write_half, ctx).await;
+                    handle_connection(read_half, write_half, ctx, Some(expected_token)).await;
                 });
             }
         }
@@ -123,7 +126,12 @@ pub async fn serve_tcp_loopback(
     Ok(())
 }
 
-async fn handle_connection<R, W>(reader: R, mut writer: W, ctx: Arc<DaemonContext>)
+async fn handle_connection<R, W>(
+    reader: R,
+    mut writer: W,
+    ctx: Arc<DaemonContext>,
+    required_auth_token: Option<String>,
+)
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -147,6 +155,7 @@ where
     let mut session_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut pty_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut lines = BufReader::new(reader).lines();
+    let mut authenticated = required_auth_token.is_none();
 
     let mut shutdown_requested = false;
     while let Ok(Some(line)) = lines.next_line().await {
@@ -162,6 +171,37 @@ where
                 continue;
             }
         };
+
+        if !authenticated {
+            let supplied = req.params.get("token").and_then(Value::as_str).unwrap_or("");
+            let valid = req.method == "daemon.auth"
+                && required_auth_token
+                    .as_deref()
+                    .is_some_and(|expected| halo_vault::constant_time_eq(expected.as_bytes(), supplied.as_bytes()));
+            if !valid {
+                let resp = RpcResponse::err(req.id.clone(), -32000, "unauthorized: invalid or missing IPC token");
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    let _ = out_tx.send(encoded);
+                }
+                break;
+            }
+            authenticated = true;
+            let resp = RpcResponse::ok(req.id.clone(), json!({ "ok": true }));
+            if let Ok(encoded) = serde_json::to_string(&resp) {
+                if out_tx.send(encoded).is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if req.method == "daemon.auth" {
+            let resp = RpcResponse::ok(req.id.clone(), json!({ "ok": true }));
+            if let Ok(encoded) = serde_json::to_string(&resp) {
+                let _ = out_tx.send(encoded);
+            }
+            continue;
+        }
 
         let is_shutdown = req.method == "daemon.shutdown";
         let response =
@@ -470,5 +510,73 @@ async fn dispatch_request(
             RpcResponse::ok(req.id.clone(), json!({ "ptys": list }))
         }
         other => RpcResponse::err(req.id.clone(), -32601, format!("unknown method: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx() -> Arc<DaemonContext> {
+        let vault = Arc::new(SecretVault::new());
+        let supervisor = Arc::new(SessionSupervisor::new(Arc::clone(&vault), "http://127.0.0.1:0".into()));
+        let (shutdown_tx, _) = watch::channel(false);
+        Arc::new(DaemonContext {
+            version: "0.0.0-test".into(),
+            gateway_origin: "http://127.0.0.1:0".into(),
+            gateway_client: Arc::new(RwLock::new(build_http_client(None).unwrap())),
+            capabilities: PlatformCapabilities::default(),
+            vault,
+            supervisor,
+            ptys: Arc::new(PtyManager::new()),
+            shutdown_tx,
+        })
+    }
+
+    #[tokio::test]
+    async fn tcp_ipc_auth_token_rejects_unauthenticated_and_allows_valid_token() {
+        let ctx = test_ctx();
+
+        // 1. Missing auth -> -32000 and connection closes.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (sr, sw) = tokio::io::split(server_io);
+        let srv = tokio::spawn(handle_connection(sr, sw, Arc::clone(&ctx), Some("secret-tok".into())));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut cr_lines = BufReader::new(cr).lines();
+        cw.write_all(b"{\"id\":1,\"method\":\"daemon.ping\",\"params\":{}}\n").await.unwrap();
+        let line = cr_lines.next_line().await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
+        assert!(cr_lines.next_line().await.unwrap().is_none());
+        srv.await.unwrap();
+
+        // 2. Wrong token -> -32000 and connection closes.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (sr, sw) = tokio::io::split(server_io);
+        let srv = tokio::spawn(handle_connection(sr, sw, Arc::clone(&ctx), Some("secret-tok".into())));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut cr_lines = BufReader::new(cr).lines();
+        cw.write_all(b"{\"id\":1,\"method\":\"daemon.auth\",\"params\":{\"token\":\"wrong\"}}\n").await.unwrap();
+        let line = cr_lines.next_line().await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
+        assert!(cr_lines.next_line().await.unwrap().is_none());
+        srv.await.unwrap();
+
+        // 3. Valid token -> ok, followed by daemon.ping -> ok.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (sr, sw) = tokio::io::split(server_io);
+        let srv = tokio::spawn(handle_connection(sr, sw, Arc::clone(&ctx), Some("secret-tok".into())));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut cr_lines = BufReader::new(cr).lines();
+        cw.write_all(b"{\"id\":1,\"method\":\"daemon.auth\",\"params\":{\"token\":\"secret-tok\"}}\n").await.unwrap();
+        let auth_resp: Value = serde_json::from_str(&cr_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(auth_resp["result"]["ok"], true);
+        cw.write_all(b"{\"id\":2,\"method\":\"daemon.ping\",\"params\":{}}\n").await.unwrap();
+        let ping_resp: Value = serde_json::from_str(&cr_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ping_resp["result"]["protocolVersion"], PROTOCOL_VERSION);
+        drop(cr_lines);
+        drop(cw);
+        srv.await.unwrap();
     }
 }

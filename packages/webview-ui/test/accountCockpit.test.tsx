@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { backendCapabilities, type HostSnapshot } from '@harness-deck/shared';
 import { AccountSettings } from '../src/components/settings/AccountSettings.tsx';
 import {
   estimateWindowElapsedPercent,
   maskAccountIdentity,
 } from '../src/components/settings/accounts/accountUtils.ts';
-import { applyHostMessage, resetStoreForTests } from '../src/store.ts';
+import { translator } from '../src/i18n.ts';
+import { applyHostMessage, getState, resetStoreForTests } from '../src/store.ts';
 import { mockVsCodeApi } from './setup.ts';
 
 const vscodeMock = mockVsCodeApi();
@@ -219,5 +220,239 @@ describe('AccountSettings Magpie-inspired redesign', () => {
         now,
       ),
     ).toBeUndefined();
+  });
+
+  it('clears exported secrets on close, guards stale export responses, and preserves invalid JSON on import error', () => {
+    render(<AccountSettings />);
+    vscodeMock.reset();
+
+    // 打开导入/导出弹窗并提交非法 JSON：应保留输入、报错且不关闭弹窗
+    fireEvent.click(screen.getByTestId('accounts-portability-btn'));
+    const badJson = '{broken json';
+    fireEvent.change(screen.getByTestId('account-import-textarea'), { target: { value: badJson } });
+    fireEvent.click(screen.getByTestId('account-import-submit'));
+    expect(screen.getByTestId('account-import-error')).toBeTruthy();
+    expect((screen.getByTestId('account-import-textarea') as HTMLTextAreaElement).value).toBe(badJson);
+    expect(screen.getByTestId('account-portability-dialog')).toBeTruthy();
+    expect(vscodeMock.posted.some((m) => m.type === 'importAccounts')).toBe(false);
+
+    // 切换到导出标签，生成导出 JSON
+    fireEvent.keyDown(screen.getByTestId('account-portability-tab-export'), { key: 'Enter' });
+    const generateAndReceive = (json: string, includesSecrets: boolean): number => {
+      vscodeMock.reset();
+      fireEvent.click(screen.getByTestId('account-export-generate'));
+      const exportMsg = vscodeMock.posted.find((m) => m.type === 'exportAccounts');
+      expect(exportMsg).toBeTruthy();
+      const nextReqId = exportMsg && exportMsg.type === 'exportAccounts' ? exportMsg.payload.requestId : 0;
+      act(() => {
+        applyHostMessage({
+          type: 'accountsExported',
+          payload: {
+            requestId: nextReqId,
+            json,
+            count: 1,
+            includesSecrets,
+          },
+        });
+      });
+      expect(screen.getByTestId('account-export-output')).toBeTruthy();
+      return nextReqId;
+    };
+
+    // 切换 includeSecrets（开 -> 关）立即清空旧导出结果
+    generateAndReceive('{"secret":"none"}', false);
+    fireEvent.click(screen.getByTestId('account-export-secrets'));
+    expect(screen.queryByTestId('account-export-output')).toBeNull();
+    expect(getState().accountsExportResult).toBeUndefined();
+
+    const secretsReqId = generateAndReceive('{"secret":"sk-plaintext"}', true);
+    fireEvent.click(screen.getByTestId('account-export-secrets'));
+    expect(screen.queryByTestId('account-export-output')).toBeNull();
+    expect(getState().accountsExportResult).toBeUndefined();
+    act(() => {
+      applyHostMessage({
+        type: 'accountsExported',
+        payload: {
+          requestId: secretsReqId,
+          json: '{"secret":"sk-stale-toggle"}',
+          count: 1,
+          includesSecrets: true,
+        },
+      });
+    });
+    expect(getState().accountsExportResult).toBeUndefined();
+
+    // 切换导出范围 exportBackendId 立即清空旧导出结果并忽略迟到回包
+    const scopeReqId = generateAndReceive('{"secret":"all"}', false);
+    fireEvent.keyDown(screen.getByTestId('account-export-scope'), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: 'Antigravity' }));
+    expect(screen.queryByTestId('account-export-output')).toBeNull();
+    expect(getState().accountsExportResult).toBeUndefined();
+    act(() => {
+      applyHostMessage({
+        type: 'accountsExported',
+        payload: {
+          requestId: scopeReqId,
+          json: '{"secret":"stale-scope"}',
+          count: 1,
+          includesSecrets: false,
+        },
+      });
+    });
+    expect(getState().accountsExportResult).toBeUndefined();
+
+    const reqId = generateAndReceive('{"secret":"sk-live"}', true);
+
+    // 关闭弹窗后必须清空 store 中的明文导出结果，并忽略该请求的迟到回包
+    fireEvent.keyDown(screen.getByTestId('account-portability-dialog'), { key: 'Escape' });
+    expect(getState().accountsExportResult).toBeUndefined();
+    act(() => {
+      applyHostMessage({
+        type: 'accountsExported',
+        payload: {
+          requestId: reqId,
+          json: '{"secret":"sk-stale"}',
+          count: 1,
+          includesSecrets: true,
+        },
+      });
+    });
+    expect(getState().accountsExportResult).toBeUndefined();
+  });
+
+  it('keeps restore system default reachable with custom accounts, renders account.error, and keeps toolbar visible when filtered', () => {
+    const snap = makeSnapshot();
+    applyHostMessage({
+      type: 'snapshot',
+      payload: {
+        ...snap,
+        accounts: {
+          items: [
+            {
+              id: 'agy-custom-1',
+              backendId: 'antigravity',
+              label: '自定义号',
+              status: 'authenticated',
+              error: 'Quota endpoint HTTP 429',
+              quota: {
+                queriedAt: Date.now(),
+                windows: [{ kind: 'weekly', label: 'gemini', usedPercent: 20, remainingPercent: 80 }],
+              },
+            },
+            {
+              id: 'agy-custom-2',
+              backendId: 'antigravity',
+              label: '自定义号2',
+              status: 'logging-in',
+              quota: {
+                queriedAt: Date.now(),
+                windows: [{ kind: 'weekly', label: 'gemini', usedPercent: 40, remainingPercent: 60 }],
+              },
+            },
+          ],
+          channels: {
+            antigravity: { mode: 'official', accountId: 'agy-custom-1' },
+          },
+        },
+      },
+    });
+    render(<AccountSettings />);
+
+    // 已有自定义号但缺少 system:antigravity 时，分组头部依然显示恢复按钮
+    expect(screen.getByTestId('restore-system-account-antigravity')).toBeTruthy();
+    // 渲染 account.error 徽标
+    expect(screen.getByTestId('account-error-agy-custom-1')).toBeTruthy();
+
+    // 切换到表格视图：依然可达恢复按钮、渲染错误与 logging-in 状态徽标、且汇总行不将周窗口放进 5h 列
+    fireEvent.click(screen.getByTestId('accounts-view-table'));
+    expect(screen.getByTestId('account-table-restore-system-antigravity')).toBeTruthy();
+    expect(screen.getByTestId('account-error-agy-custom-1')).toBeTruthy();
+    expect(screen.getByTestId('account-row-agy-custom-2').textContent).toContain('登录中');
+
+    fireEvent.click(screen.getByTestId('account-table-fold-antigravity'));
+    const groupRow = screen.getByTestId('account-table-group-antigravity');
+    const cells = groupRow.querySelectorAll('td');
+    expect(cells[2]?.textContent).toBe('—');
+    expect(cells[3]?.textContent).toContain('70%');
+
+    // 当搜索词存在且账号被删到只剩 1 个时，工具栏仍须显示以便清空搜索
+    fireEvent.click(screen.getByTestId('accounts-view-grouped'));
+    fireEvent.change(screen.getByTestId('accounts-search-input'), { target: { value: '自定义号' } });
+    act(() => {
+      applyHostMessage({
+        type: 'accounts',
+        payload: {
+          items: [
+            {
+              id: 'agy-custom-1',
+              backendId: 'antigravity',
+              label: '自定义号',
+              status: 'authenticated',
+            },
+          ],
+          channels: { antigravity: { mode: 'official', accountId: 'agy-custom-1' } },
+        },
+      });
+    });
+    expect(screen.getByTestId('accounts-toolbar')).toBeTruthy();
+    expect((screen.getByTestId('accounts-search-input') as HTMLInputElement).value).toBe('自定义号');
+  });
+
+  it('requires confirmation before deleting scene profiles, marks removed providers, and pluralizes English account counts', () => {
+    const tEn = translator('en');
+    expect(tEn('settings.accounts.accountCount', 1)).toBe('1 account');
+    expect(tEn('settings.accounts.accountCount', 2)).toBe('2 accounts');
+
+    const snap = makeSnapshot();
+    applyHostMessage({
+      type: 'snapshot',
+      payload: {
+        ...snap,
+        accounts: {
+          ...snap.accounts!,
+          profiles: {
+            activeProfileId: 'p-missing',
+            items: [
+              {
+                id: 'p-missing',
+                name: '旧服务商方案',
+                icon: 'bolt',
+                entries: [
+                  {
+                    backendId: 'antigravity',
+                    channel: { mode: 'provider', providerId: 'deleted-provider-id' },
+                  },
+                ],
+                createdAt: 1,
+                updatedAt: 2,
+              },
+            ],
+          },
+        },
+      },
+    });
+    render(<AccountSettings />);
+    vscodeMock.reset();
+
+    // 展开抽屉并校验缺失服务商提示而非裸 ID
+    fireEvent.click(screen.getByTestId('scene-profile-pill-p-missing'));
+    const missingPill = screen.getByTestId('scene-profile-drawer-missing-provider-antigravity');
+    expect(missingPill.textContent).toContain('服务商已删除');
+    expect(missingPill.textContent).not.toContain('deleted-provider-id');
+
+    // 删除场景方案必须先弹出二次确认弹窗；取消不发消息，确认才发 deleteSceneProfile
+    fireEvent.click(screen.getByTestId('scene-profile-delete-p-missing'));
+    expect(screen.getByTestId('scene-profile-delete-dialog')).toBeTruthy();
+    expect(vscodeMock.posted.some((m) => m.type === 'deleteSceneProfile')).toBe(false);
+    fireEvent.click(screen.getByTestId('scene-profile-delete-cancel'));
+    expect(screen.queryByTestId('scene-profile-delete-dialog')).toBeNull();
+    expect(vscodeMock.posted.some((m) => m.type === 'deleteSceneProfile')).toBe(false);
+
+    fireEvent.click(screen.getByTestId('scene-profile-delete-p-missing'));
+    fireEvent.click(screen.getByTestId('scene-profile-delete-confirm'));
+    expect(vscodeMock.posted).toContainEqual({
+      type: 'deleteSceneProfile',
+      payload: { id: 'p-missing' },
+    });
   });
 });

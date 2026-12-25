@@ -13,6 +13,7 @@ const MAX_CHUNKS_BEFORE_COMPACT = 512;
 const SKIP_PARTIAL_LINE_LIMIT = 4_096;
 const MAX_CARRY_CHARS = 512;
 const MAX_TITLE_CHARS = 40;
+const MAX_DETECTED_URLS = 16;
 
 /** 从 UTF-8 Buffer 截取末尾最多 `maxBytes` 字节，并跳过截断位置处的 UTF-8 续字节（10xxxxxx）。 */
 export function trimUtf8Tail(buf: Buffer, maxBytes: number): Buffer {
@@ -85,19 +86,67 @@ export class TerminalReplayBuffer {
 
 // 剥离 ANSI 转义序列以便检测 URL 或清洗标题
 const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/gu;
-const LOCAL_URL_RE = /\b(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{2,5})(?:\/[^\s"'<>)\]}.,;:]*)?)/iu;
+const LOCAL_URL_GLOBAL_RE = /\b(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{2,5})(?:\/[^\s"'<>)\]}.,;:]*)?)/giu;
+
+/** 解析本地 URL 的主机、端口与规范化 URL；非本地 HTTP/HTTPS 地址返回 `undefined`。 */
+export function parseLocalUrlPort(rawUrl: string): { host: string; port: number; url: string } | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  const rawHost = parsed.hostname.toLowerCase();
+  const isLocal =
+    rawHost === 'localhost' ||
+    rawHost === '127.0.0.1' ||
+    rawHost === '0.0.0.0' ||
+    rawHost === '::1' ||
+    rawHost === '::' ||
+    rawHost === '[::1]' ||
+    rawHost === '[::]';
+  if (!isLocal) return undefined;
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
+
+  let host = rawHost;
+  let url = trimmed;
+  if (host === '0.0.0.0' || host === '::' || host === '[::]') {
+    host = 'localhost';
+    url = trimmed.replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\])(?=[:/]|$)/iu, '$1localhost');
+  } else if (host === '::1') {
+    host = '[::1]';
+  }
+  return { host, port, url };
+}
+
+/** 从终端输出文本中提取全部唯一的本地开发服务器 URL（自动将 `0.0.0.0` / `[::]` 规范化为 `localhost`）。 */
+export function findAllLocalDevUrls(rawText: string): string[] {
+  if (!rawText) return [];
+  const clean = rawText.replace(ANSI_ESCAPE_RE, '');
+  const results: string[] = [];
+  const seen = new Set<string>();
+  LOCAL_URL_GLOBAL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LOCAL_URL_GLOBAL_RE.exec(clean)) !== null) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) continue;
+    let url = match[1]!.replace(/[),.;:'"]+$/u, '');
+    url = url.replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\])(?=:)/iu, '$1localhost');
+    if (!seen.has(url)) {
+      seen.add(url);
+      results.push(url);
+    }
+  }
+  return results;
+}
 
 /** 从终端输出文本中提取本地开发服务器 URL（自动将 `0.0.0.0` / `[::]` 规范化为 `localhost`）。 */
 export function findLocalDevUrl(rawText: string): string | undefined {
-  if (!rawText) return undefined;
-  const clean = rawText.replace(ANSI_ESCAPE_RE, '');
-  const match = LOCAL_URL_RE.exec(clean);
-  if (!match) return undefined;
-  const port = Number(match[2]);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
-  let url = match[1]!.replace(/[),.;:'"]+$/u, '');
-  url = url.replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\])(?=:)/iu, '$1localhost');
-  return url;
+  return findAllLocalDevUrls(rawText)[0];
 }
 
 const INTERPRETER_SHIMS = new Set([
@@ -197,14 +246,22 @@ export interface TerminalScanChanges {
  */
 export class TerminalOutputScanner {
   private carry = '';
+  private detectedUrls: string[] = [];
   oscTitle: string | undefined;
   detectedUrl: string | undefined;
   altScreen = false;
   bracketedPaste = false;
 
+  /** 返回当前会话已探测到的全部唯一本地开发服务器 URL（最多 16 条，按最近发现顺序排列）。 */
+  getDetectedUrls(): readonly string[] {
+    return [...this.detectedUrls];
+  }
+
   scan(chunk: string): TerminalScanChanges {
     const prevTitle = this.oscTitle;
     const prevUrl = this.detectedUrl;
+    const prevUrlSet = new Set(this.detectedUrls);
+    let addedNewUrl = false;
     const prevAlt = this.altScreen;
     const prevPaste = this.bracketedPaste;
 
@@ -242,11 +299,18 @@ export class TerminalOutputScanner {
       }
     }
 
-    // 3. 扫描本地开发服务器 URL（按行检查并保留尾行片段用于跨 chunk 拼接）
+    // 3. 扫描本地开发服务器 URL（保留全部唯一地址并维护最新地址）
     const cleanText = scanText.replace(ANSI_ESCAPE_RE, '');
-    const foundUrl = findLocalDevUrl(cleanText);
-    if (foundUrl) {
-      this.detectedUrl = foundUrl;
+    const foundUrls = findAllLocalDevUrls(cleanText);
+    for (const url of foundUrls) {
+      if (!prevUrlSet.has(url)) {
+        addedNewUrl = true;
+        prevUrlSet.add(url);
+      }
+      this.recordDetectedUrl(url);
+    }
+    if (foundUrls.length > 0) {
+      this.detectedUrl = foundUrls[foundUrls.length - 1];
     }
 
     if (!nextCarry) {
@@ -260,7 +324,7 @@ export class TerminalOutputScanner {
 
     return {
       oscTitleChanged: this.oscTitle !== prevTitle,
-      detectedUrlChanged: this.detectedUrl !== prevUrl,
+      detectedUrlChanged: this.detectedUrl !== prevUrl || addedNewUrl,
       altScreenChanged: this.altScreen !== prevAlt,
       bracketedPasteChanged: this.bracketedPaste !== prevPaste,
     };
@@ -268,9 +332,21 @@ export class TerminalOutputScanner {
 
   reset(): void {
     this.carry = '';
+    this.detectedUrls = [];
     this.oscTitle = undefined;
     this.detectedUrl = undefined;
     this.altScreen = false;
     this.bracketedPaste = false;
+  }
+
+  private recordDetectedUrl(url: string): void {
+    const existingIdx = this.detectedUrls.indexOf(url);
+    if (existingIdx >= 0) {
+      this.detectedUrls.splice(existingIdx, 1);
+    }
+    this.detectedUrls.push(url);
+    if (this.detectedUrls.length > MAX_DETECTED_URLS) {
+      this.detectedUrls.splice(0, this.detectedUrls.length - MAX_DETECTED_URLS);
+    }
   }
 }

@@ -2,6 +2,7 @@
  * 工具调用怎么显示成一行（两种底层共用）：按工具名归类（命令、修改、浏览、子代理、其他），从参数里取最能说明这次调用的一项做摘要。
  * 纯函数，只看工具名和参数，不涉及任何底层的协议。
  */
+import { fileURLToPath } from 'node:url';
 import { joinLabel, splitLabel, type Item } from '@harness-deck/shared';
 import { t } from '../i18n.ts';
 import { displayPath } from './paths.ts';
@@ -25,16 +26,71 @@ export function toolVariant(tool: string): 'command' | 'edit' | 'explore' | 'sub
 export function parseArguments(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
   if (typeof raw !== 'string') return {};
+  return tryParseJsonObject(raw) ?? {};
+}
+
+/** 快速尝试把完整 JSON 对象文本解析为键值表；流式半截片段直接跳过不抛异常。 */
+export function tryParseJsonObject(raw: string): Record<string, unknown> | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   } catch {
-    return {};
+    return undefined;
+  }
+}
+
+/** 把 `file://` URI 归一为本地路径；非 file URI 原样返回。 */
+export function normalizeFilePathValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('file://')) return trimmed;
+  try {
+    return fileURLToPath(trimmed);
+  } catch {
+    return trimmed;
   }
 }
 
 /** 表示目标文件的参数名（各家工具叫法不同）。 */
-export const FILE_KEYS = ['file_path', 'filePath', 'notebook_path', 'file', 'filename', 'target_file', 'filepath', 'Path', 'AbsolutePath', 'TargetFile'] as const;
+export const FILE_KEYS = [
+  'file_path',
+  'filePath',
+  'FilePath',
+  'notebook_path',
+  'NotebookPath',
+  'file',
+  'filename',
+  'fileName',
+  'FileName',
+  'target_file',
+  'targetFile',
+  'TargetFile',
+  'target_path',
+  'targetPath',
+  'TargetPath',
+  'filepath',
+  'Path',
+  'AbsolutePath',
+  'absolute_path',
+  'absolutePath',
+] as const;
+
+/** 从工具执行结果元数据中兜底提取文件路径（如 Claude Read 的 `tool_use_result.file.filePath`）。 */
+export function extractFilePathFromResult(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const direct = stringArg(obj, ...FILE_KEYS, 'path');
+  if (direct) return normalizeFilePathValue(direct);
+  const fileObj = obj.file && typeof obj.file === 'object' && !Array.isArray(obj.file)
+    ? (obj.file as Record<string, unknown>)
+    : undefined;
+  if (fileObj) {
+    const nested = stringArg(fileObj, ...FILE_KEYS, 'path');
+    if (nested) return normalizeFilePathValue(nested);
+  }
+  return undefined;
+}
 
 /** 字符串数组参数；元素也可以是带 path 的对象。 */
 export function stringList(args: Readonly<Record<string, unknown>>, ...keys: string[]): string[] {
@@ -75,14 +131,16 @@ export function activityLabel(tool: string, rawArguments: unknown, workspacePath
   const command = pick('command', 'CommandLine', 'command_line', 'cmd', 'script');
   if (command) return joinLabel(tool, firstLine(command));
   const file = pick(...FILE_KEYS);
-  if (file) return joinLabel(tool, displayPath(file, workspacePath));
+  if (file) return joinLabel(tool, displayPath(normalizeFilePathValue(file), workspacePath));
+  const fileUri = pick('file_uri', 'fileUri', 'uri', 'Uri');
+  if (fileUri?.startsWith('file://')) return joinLabel(tool, displayPath(normalizeFilePathValue(fileUri), workspacePath));
   // 一次读多个文件的工具（read_files）：第一个文件 + 其余数量
-  const files = stringList(args, 'paths', 'files', 'file_paths');
-  if (files.length) return joinLabel(tool, `${displayPath(files[0]!, workspacePath)}${files.length > 1 ? ` +${files.length - 1}` : ''}`);
+  const files = stringList(args, 'paths', 'files', 'file_paths', 'filePaths');
+  if (files.length) return joinLabel(tool, `${displayPath(normalizeFilePathValue(files[0]!), workspacePath)}${files.length > 1 ? ` +${files.length - 1}` : ''}`);
   const target = pick('pattern', 'query', 'url');
   if (target) return joinLabel(tool, firstLine(target));
   const path = pick('path');
-  if (path) return joinLabel(tool, displayPath(path, workspacePath));
+  if (path) return joinLabel(tool, displayPath(normalizeFilePathValue(path), workspacePath));
   const other = pick('description', 'prompt', 'name');
   if (other) return joinLabel(tool, firstLine(other));
   return tool;

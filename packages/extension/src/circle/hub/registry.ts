@@ -243,6 +243,11 @@ export class CircleHubRegistry {
     return this.stores.values().next().value;
   }
 
+  /** 返回当前所有圈子 Store（供服务端定时 Cron 调度器遍历）。 */
+  listStores(): readonly CircleHubStore[] {
+    return [...this.stores.values()];
+  }
+
   /** 返回公开脱敏的圈子目录列表（不含邀请码与任何密钥）。 */
   listDirectory(): readonly CircleDirectoryItem[] {
     const items: CircleDirectoryItem[] = [];

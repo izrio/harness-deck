@@ -3,6 +3,7 @@ import type {
   AppearanceState,
   BackendsState,
   BrowserState,
+  CliInstallStatus,
   ContextState,
   HostSnapshot,
   HostToWebview,
@@ -10,6 +11,7 @@ import type {
   Locale,
   ModelState,
   PermissionState,
+  PortsState,
   PreferencesState,
   PrivacyCategoryKey,
   PrivacyMaskAction,
@@ -144,6 +146,29 @@ function installMockHost(): void {
     active: { kind: 'file', path: 'packages/webview-ui/src/App.tsx', key: 'preview-active' },
     pinned: [],
   };
+  let previewPorts: PortsState = {
+    items: [
+      {
+        port: 5173,
+        url: 'http://localhost:5173',
+        protocol: 'http',
+        host: 'localhost',
+        worktreePath: '/workspace/harness-deck',
+        worktreeName: 'harness-deck',
+        branch: 'main',
+        terminalTitle: 'vite dev',
+        source: 'terminal-scan',
+        detectedAt: Date.now(),
+      },
+    ],
+    updatedAt: Date.now(),
+  };
+  let previewCliStatus: CliInstallStatus = {
+    installed: false,
+    onPath: false,
+    platform: 'linux',
+    isWsl: false,
+  };
 
   let activeStreamTimer: number | undefined;
   let activeStreamSessionId: string | undefined;
@@ -228,6 +253,8 @@ function installMockHost(): void {
       workbench,
       subSessions,
       browser: browserState,
+      ports: previewPorts,
+      cliStatus: previewCliStatus,
     };
   };
 
@@ -602,6 +629,7 @@ function installMockHost(): void {
           ...(p.theme !== undefined ? { theme: p.theme ?? undefined } : {}),
           ...(p.preset !== undefined ? { preset: p.preset ?? undefined } : {}),
           ...(p.highContrast !== undefined ? { highContrast: p.highContrast ?? undefined } : {}),
+          ...(p.motion !== undefined ? { motion: p.motion === 'system' ? undefined : (p.motion ?? undefined) } : {}),
           ...(p.fontSize !== undefined ? { fontSize: p.fontSize ?? undefined } : {}),
           ...(p.fontFamily !== undefined ? { fontFamily: p.fontFamily ?? undefined } : {}),
           ...(p.lineHeight !== undefined ? { lineHeight: p.lineHeight ?? undefined } : {}),
@@ -1462,6 +1490,54 @@ function installMockHost(): void {
         return;
       }
 
+      case 'startSubSessionWorkflow': {
+        const p = message.payload;
+        const parentSessionId = p.parentSessionId ?? currentSessionId();
+        const parentTabKey = p.parentTabKey ?? currentTab()?.key;
+        const parentKey = parentSessionId ? `${backends.active}:${parentSessionId}` : `tab:${parentTabKey ?? 'preview'}`;
+        const idMap = new Map<string, string>();
+        for (const step of p.steps) {
+          idMap.set(step.id, nextId('sub'));
+        }
+        const now = Date.now();
+        const created: SubSessionView[] = p.steps.map((step) => {
+          const backendName = backends.items.find((b) => b.id === step.backendId)?.name ?? step.backendId;
+          const agent = step.agentId ? workbench.agents.find((a) => a.id === step.agentId) : undefined;
+          const mappedAfter = (step.after ?? [])
+            .map((depId) => idMap.get(depId))
+            .filter((v): v is string => Boolean(v));
+          return {
+            id: idMap.get(step.id)!,
+            parentKey,
+            parentBackendId: backends.active,
+            ...(parentSessionId ? { parentSessionId } : {}),
+            ...(parentTabKey ? { parentTabKey } : {}),
+            backendId: step.backendId,
+            backendName,
+            ...(agent ? { agentId: agent.id, agentName: agent.name } : {}),
+            ...(step.model?.trim() ? { model: step.model.trim() } : agent?.model ? { model: agent.model } : {}),
+            ...(step.reasoningEffort?.trim()
+              ? { reasoningEffort: step.reasoningEffort.trim() }
+              : agent?.reasoningEffort
+                ? { reasoningEffort: agent.reasoningEffort }
+                : {}),
+            title: step.label.trim() || p.goal.trim().slice(0, 60),
+            prompt: step.rolePrompt?.trim() ? `${step.rolePrompt.trim()}\n\n${p.goal}` : p.goal,
+            projectPath: PREVIEW_WORKSPACE_PATH,
+            permission: step.permission ?? 'workspace-write',
+            origin: 'user-composer',
+            status: mappedAfter.length > 0 ? 'queued' : 'running',
+            ...(mappedAfter.length > 0 ? { after: mappedAfter } : {}),
+            autoReport: true,
+            createdAt: now,
+            ...(mappedAfter.length === 0 ? { startedAt: now } : {}),
+          };
+        });
+        subSessions = { items: [...subSessions.items, ...created] };
+        postToWebview({ type: 'subSessions', payload: subSessions });
+        return;
+      }
+
       case 'stopSubSession': {
         const now = Date.now();
         subSessions = {
@@ -1607,6 +1683,46 @@ function installMockHost(): void {
         return;
       }
 
+      case 'upsertAccount': {
+        const p = message.payload;
+        const existing = p.id ? accounts.items.find((a) => a.id === p.id) : undefined;
+        const id = existing?.id ?? nextId(`acct-${p.backendId}`);
+        const nextItem: AccountsState['items'][number] = {
+          ...(existing ?? {
+            id,
+            backendId: p.backendId,
+            label: p.label || p.backendId,
+            status: p.apiKey ? ('authenticated' as const) : ('unauthenticated' as const),
+            createdAt: Date.now(),
+          }),
+          id,
+          backendId: p.backendId,
+          label: p.label || existing?.label || p.backendId,
+          ...(p.isolateSessions !== undefined ? { isolateSessions: p.isolateSessions } : {}),
+          ...(p.region !== undefined ? { region: p.region || undefined } : {}),
+          ...(p.tags !== undefined ? { tags: [...p.tags] } : {}),
+          ...(p.notes !== undefined ? { notes: p.notes } : {}),
+          ...(p.disabled !== undefined ? { disabled: p.disabled } : {}),
+          ...(p.apiKey !== undefined
+            ? {
+                hasSecret: p.apiKey.length > 0,
+                ...(p.apiKey.length > 0 ? { status: 'authenticated' as const } : {}),
+              }
+            : {}),
+          ...(p.usageCookie !== undefined ? { hasUsageCookie: p.usageCookie.length > 0 } : {}),
+        };
+        const nextItems = existing
+          ? accounts.items.map((a) => (a.id === id ? nextItem : a))
+          : [...accounts.items, nextItem];
+        const nextChannels = { ...accounts.channels };
+        if (p.setActive) {
+          nextChannels[p.backendId] = { mode: 'official', accountId: id };
+        }
+        accounts = { ...accounts, items: nextItems, channels: nextChannels };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
       case 'deleteAccount': {
         const target = accounts.items.find((a) => a.id === message.payload.id);
         if (!target) return;
@@ -1617,10 +1733,297 @@ function installMockHost(): void {
           const fallback = nextItems.find((a) => a.backendId === target.backendId && !a.disabled);
           if (fallback) {
             nextChannels[target.backendId] = { mode: 'official', accountId: fallback.id };
+          } else {
+            delete nextChannels[target.backendId];
           }
         }
-        accounts = { ...accounts, items: nextItems, channels: nextChannels };
+        const nextLoginProgress =
+          accounts.loginProgress?.accountId === target.id ? undefined : accounts.loginProgress;
+        accounts = {
+          ...accounts,
+          items: nextItems,
+          channels: nextChannels,
+          ...(nextLoginProgress ? { loginProgress: nextLoginProgress } : { loginProgress: undefined }),
+        };
         postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'toggleAccountDisabled': {
+        accounts = {
+          ...accounts,
+          items: accounts.items.map((a) =>
+            a.id === message.payload.id ? { ...a, disabled: message.payload.disabled } : a,
+          ),
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'refreshAccount': {
+        const nowTs = Date.now();
+        accounts = {
+          ...accounts,
+          items: accounts.items.map((a) =>
+            a.id === message.payload.id ? { ...a, checkedAt: nowTs } : a,
+          ),
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'refreshAccounts': {
+        const nowTs = Date.now();
+        accounts = {
+          ...accounts,
+          items: accounts.items.map((a) =>
+            !message.payload.backendId || a.backendId === message.payload.backendId
+              ? { ...a, checkedAt: nowTs }
+              : a,
+          ),
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'setBackendChannel': {
+        const p = message.payload;
+        let nextItems = accounts.items;
+        if (
+          p.mode === 'official' &&
+          p.accountId === `system:${p.backendId}` &&
+          !nextItems.some((a) => a.id === p.accountId)
+        ) {
+          nextItems = [
+            ...nextItems,
+            {
+              id: `system:${p.backendId}`,
+              backendId: p.backendId,
+              label: locale === 'zh' ? '本机默认' : 'System Default',
+              isSystemDefault: true,
+              status: 'authenticated',
+            },
+          ];
+        }
+        accounts = {
+          ...accounts,
+          items: nextItems,
+          channels: {
+            ...accounts.channels,
+            [p.backendId]:
+              p.mode === 'provider' && p.providerId
+                ? { mode: 'provider', providerId: p.providerId }
+                : { mode: 'official', accountId: p.accountId ?? `system:${p.backendId}` },
+          },
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'setAccountAutomation': {
+        const prev = accounts.automation ?? {
+          autoSwitchEnabled: false,
+          autoSwitchThresholdPercent: 5,
+          autoSwitchStrategy: 'highest-quota' as const,
+          autoRefreshIntervalMin: 0,
+          codebuddyAutoCheckin: false,
+        };
+        accounts = {
+          ...accounts,
+          automation: {
+            ...prev,
+            ...message.payload,
+          },
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'checkinAccount': {
+        const now = Date.now();
+        const day = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10);
+        const targetId = message.payload.id;
+        const targetBackend = message.payload.backendId;
+        accounts = {
+          ...accounts,
+          items: accounts.items.map((a) => {
+            if (targetId && a.id !== targetId) return a;
+            if (!targetId && targetBackend && a.backendId !== targetBackend) return a;
+            if (!targetId && !targetBackend && a.backendId !== 'codebuddy') return a;
+            return {
+              ...a,
+              checkin: { day, at: now, outcome: 'claimed' as const, credit: 100, streak: 3 },
+            };
+          }),
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'loginAccount': {
+        const target = accounts.items.find((a) => a.id === message.payload.id);
+        const backendId = message.payload.backendId ?? target?.backendId ?? 'claude';
+        accounts = {
+          ...accounts,
+          items: accounts.items.map((a) =>
+            a.id === message.payload.id ? { ...a, status: 'logging-in' as const } : a,
+          ),
+          loginProgress: {
+            accountId: message.payload.id,
+            backendId,
+            phase: 'waiting-browser',
+            authUrl: 'https://example.com/oauth/preview',
+            deviceCode: 'HALO-DEMO',
+          },
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        postToWebview({ type: 'accountLoginProgress', payload: accounts.loginProgress });
+        return;
+      }
+
+      case 'cancelAccountLogin': {
+        const prev = accounts.loginProgress;
+        if (message.payload.dismiss) {
+          accounts = {
+            ...accounts,
+            loginProgress: undefined,
+            items: accounts.items.map((a) =>
+              a.status === 'logging-in' && (!message.payload.id || a.id === message.payload.id)
+                ? { ...a, status: 'unauthenticated' as const }
+                : a,
+            ),
+          };
+          postToWebview({ type: 'accounts', payload: accounts });
+          postToWebview({ type: 'accountLoginProgress', payload: undefined });
+        } else if (prev) {
+          const cancelled = { ...prev, phase: 'cancelled' as const };
+          accounts = {
+            ...accounts,
+            loginProgress: cancelled,
+            items: accounts.items.map((a) =>
+              a.id === prev.accountId ? { ...a, status: 'unauthenticated' as const } : a,
+            ),
+          };
+          postToWebview({ type: 'accounts', payload: accounts });
+          postToWebview({ type: 'accountLoginProgress', payload: cancelled });
+        }
+        return;
+      }
+
+      case 'submitAccountLoginCode': {
+        const prev = accounts.loginProgress;
+        const targetId = message.payload.id ?? prev?.accountId;
+        if (!targetId) return;
+        const target = accounts.items.find((a) => a.id === targetId);
+        const succeeded = {
+          accountId: targetId,
+          backendId: prev?.backendId ?? target?.backendId ?? 'claude',
+          phase: 'succeeded' as const,
+        };
+        accounts = {
+          ...accounts,
+          loginProgress: succeeded,
+          items: accounts.items.map((a) =>
+            a.id === targetId ? { ...a, status: 'authenticated' as const } : a,
+          ),
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        postToWebview({ type: 'accountLoginProgress', payload: succeeded });
+        return;
+      }
+
+      case 'checkAccountLogin': {
+        const prev = accounts.loginProgress;
+        if (!prev) return;
+        const nextCount = (prev.notDetectedCount ?? 0) + 1;
+        const updated = { ...prev, notDetectedCount: nextCount };
+        accounts = { ...accounts, loginProgress: updated };
+        postToWebview({ type: 'accountLoginProgress', payload: updated });
+        return;
+      }
+
+      case 'logoutAccount': {
+        accounts = {
+          ...accounts,
+          items: accounts.items.map((a) =>
+            a.id === message.payload.id
+              ? {
+                  ...a,
+                  status: 'unauthenticated' as const,
+                  identity: undefined,
+                  quota: undefined,
+                  expiresAt: undefined,
+                  error: undefined,
+                  hasSecret: false,
+                  hasUsageCookie: false,
+                }
+              : a,
+          ),
+        };
+        postToWebview({ type: 'accounts', payload: accounts });
+        return;
+      }
+
+      case 'importAccounts': {
+        try {
+          const parsed = JSON.parse(message.payload.rawJson) as unknown;
+          const rawList = Array.isArray(parsed)
+            ? parsed
+            : parsed && typeof parsed === 'object' && Array.isArray((parsed as { accounts?: unknown }).accounts)
+              ? (parsed as { accounts: unknown[] }).accounts
+              : [parsed];
+          const fallbackBackend = message.payload.defaultBackendId ?? backends.active ?? 'claude';
+          const imported: AccountsState['items'][number][] = rawList
+            .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+            .map((entry, idx) => ({
+              id: nextId('acct-import'),
+              backendId: typeof entry.backendId === 'string' && entry.backendId ? entry.backendId : fallbackBackend,
+              label:
+                typeof entry.label === 'string' && entry.label
+                  ? entry.label
+                  : typeof entry.email === 'string' && entry.email
+                    ? entry.email
+                    : `Imported ${idx + 1}`,
+              status: 'authenticated' as const,
+              ...(typeof entry.email === 'string' ? { identity: entry.email } : {}),
+            }));
+          accounts = { ...accounts, items: [...accounts.items, ...imported] };
+          postToWebview({ type: 'accounts', payload: accounts });
+          postToWebview({
+            type: 'toast',
+            payload: { level: 'info', text: `预览模式：已导入 ${imported.length} 个账号` },
+          });
+        } catch {
+          postToWebview({
+            type: 'toast',
+            payload: { level: 'error', text: '预览模式：导入 JSON 解析失败' },
+          });
+        }
+        return;
+      }
+
+      case 'exportAccounts': {
+        const filtered = accounts.items.filter(
+          (a) => !message.payload.backendId || a.backendId === message.payload.backendId,
+        );
+        const includeSecrets = message.payload.includeSecrets === true;
+        const payloadItems = filtered.map((a) => ({
+          id: a.id,
+          backendId: a.backendId,
+          label: a.label,
+          ...(a.identity ? { identity: a.identity } : {}),
+          ...(a.plan ? { plan: a.plan } : {}),
+          ...(includeSecrets && a.hasSecret ? { apiKey: '<preview-secret>' } : {}),
+        }));
+        postToWebview({
+          type: 'accountsExported',
+          payload: {
+            requestId: message.payload.requestId,
+            json: JSON.stringify({ version: 1, accounts: payloadItems }, null, 2),
+            count: payloadItems.length,
+            includesSecrets: includeSecrets,
+          },
+        });
         return;
       }
 
@@ -1832,6 +2235,123 @@ function installMockHost(): void {
       case 'clearPrivacyAudit': {
         providers = { ...providers, privacyAudit: [] };
         postToWebview({ type: 'providers', payload: providers });
+        return;
+      }
+
+      case 'refreshPorts': {
+        previewPorts = { ...previewPorts, updatedAt: Date.now() };
+        postToWebview({ type: 'portsState', payload: previewPorts });
+        return;
+      }
+
+      case 'getCliStatus': {
+        postToWebview({ type: 'cliStatus', payload: previewCliStatus });
+        return;
+      }
+
+      case 'installHaloCli': {
+        previewCliStatus = {
+          ...previewCliStatus,
+          installed: true,
+          onPath: true,
+          installPath: '~/.local/bin/halo',
+          hint: undefined,
+          error: undefined,
+        };
+        postToWebview({ type: 'cliStatus', payload: previewCliStatus });
+        return;
+      }
+
+      case 'uninstallHaloCli': {
+        previewCliStatus = {
+          ...previewCliStatus,
+          installed: false,
+          onPath: false,
+          installPath: undefined,
+          error: undefined,
+        };
+        postToWebview({ type: 'cliStatus', payload: previewCliStatus });
+        return;
+      }
+
+      case 'sourceControlSetDiffMode': {
+        if (workbench.sourceControl) {
+          workbench = {
+            ...workbench,
+            sourceControl: {
+              ...workbench.sourceControl,
+              diffMode: message.payload.mode,
+            },
+          };
+          postToWebview({ type: 'workbench', payload: workbench });
+        }
+        return;
+      }
+
+      case 'sourceControlSetDiffBaseRef': {
+        const currentSc = workbench.sourceControl;
+        const currentBranchDiff = currentSc?.branchDiff;
+        if (currentSc && currentBranchDiff) {
+          workbench = {
+            ...workbench,
+            sourceControl: {
+              ...currentSc,
+              branchDiff: { ...currentBranchDiff, baseRef: message.payload.baseRef },
+            },
+          };
+          postToWebview({ type: 'workbench', payload: workbench });
+        }
+        return;
+      }
+
+      case 'sourceControlFetchCiLogs': {
+        postToWebview({
+          type: 'sourceControlCiLogsResult',
+          payload: {
+            requestId: message.payload.requestId,
+            ok: true,
+            items: [],
+            formattedPrompt: '',
+          },
+        });
+        return;
+      }
+
+      case 'sourceControlFetchPrReviews': {
+        postToWebview({
+          type: 'sourceControlPrReviewsResult',
+          payload: {
+            requestId: message.payload.requestId,
+            ok: true,
+            comments: [],
+            formattedPrompt: '',
+          },
+        });
+        return;
+      }
+
+      case 'testAutomationEvent': {
+        postToWebview({
+          type: 'toast',
+          payload: { level: 'info', text: `预览模式：已模拟触发事件规则 ${message.payload.id}` },
+        });
+        return;
+      }
+
+      case 'installLocalPlugin':
+      case 'uninstallPlugin':
+      case 'savePluginSecret':
+      case 'deletePluginSecret':
+      case 'invokePluginAction':
+      case 'refreshPlugins': {
+        postToWebview({
+          type: 'pluginActionResult',
+          payload: {
+            action: 'refresh',
+            ok: true,
+            message: `预览模式已处理 ${message.type}`,
+          },
+        });
         return;
       }
 

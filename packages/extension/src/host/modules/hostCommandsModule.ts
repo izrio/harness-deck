@@ -177,6 +177,13 @@ export function createHostCommandExecutor(deps: HostCommandsDeps): (cmd: HostCom
         });
         return;
       }
+      case 'checkinAccounts': {
+        deps.dispatchWebviewMessage({
+          type: 'checkinAccount',
+          payload: {},
+        });
+        return;
+      }
       case 'selectModel': {
         const chat = deps.getCurrentBackend()?.controller;
         if (!chat) return;

@@ -5,7 +5,7 @@
  * - 支持直接在会话窗口中展示 Markdown 图片（`![alt](src)`）与指向本地图片的链接（`[name.jpg](file:///...)`），点击可放大预览
  * - 行内 Markdown 文件路径支持一键在面板内打开「Markdown 文件预览」；图片文件路径支持一键灯箱预览
  */
-import { memo, useEffect, useState, type ComponentProps, type MouseEvent } from 'react';
+import { memo, useEffect, useMemo, useState, type ComponentProps, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -25,15 +25,23 @@ import {
   basenameOfPath,
   isImageFilePath,
   isSafeDataImageUrl,
+  normalizeLocalImagePath,
   openExternalUrl,
   parseMarkdownLink,
   transformMarkdownUrl,
 } from '../lib/markdownLinks.ts';
-import { requestMarkdownImage, requestMarkdownPreview, useView } from '../store.ts';
+import {
+  getState,
+  requestMarkdownImage,
+  requestMarkdownPreview,
+  revalidateMarkdownImage,
+  useView,
+  type MarkdownImageEntry,
+} from '../store.ts';
 import { isIdeWebviewEnvironment } from '../transport.ts';
 import { postToHost } from '../vscode.ts';
 import { CodeBlock } from './CodeBlock.tsx';
-import { ImageLightbox } from './Images.tsx';
+import { ImageLightbox, type ImageLightboxItem } from './Images.tsx';
 import { MermaidBlock } from './MermaidBlock.tsx';
 import { ExternalLinkIcon, EyeIcon, ImageIcon } from './icons.tsx';
 import { useT } from '../i18n.ts';
@@ -44,13 +52,19 @@ interface HastNodeLike {
   readonly value?: string;
   readonly properties?: Readonly<Record<string, unknown>>;
   readonly children?: readonly HastNodeLike[];
+  data?: Record<string, unknown>;
 }
 
 interface LinkedLocalImage {
   readonly src: string;
   readonly path: string;
   readonly label: string;
+  /** 同一消息中已出现过的显式本地图片与更早的链接图片 src，用于按 resolvedPath 二次去重。 */
+  readonly dedupeAgainstSrcs: readonly string[];
 }
+
+const LINKED_LOCAL_IMAGES_DATA_KEY = 'haloLinkedLocalImages';
+const EMPTY_LINKED_IMAGES: readonly LinkedLocalImage[] = [];
 
 function hastText(node: HastNodeLike): string {
   if (node.type === 'text' && typeof node.value === 'string') return node.value;
@@ -67,33 +81,45 @@ function hasDescendantTag(node: HastNodeLike | undefined, tagName: string): bool
   return false;
 }
 
-function collectExplicitImageKeys(node: HastNodeLike | undefined, out: Set<string>, skipBlockContainers: boolean): void {
+function collectExplicitImages(
+  node: HastNodeLike | undefined,
+  keys: Set<string>,
+  fileSrcs: string[],
+  seenFileSrcs: Set<string>,
+): void {
   if (!node?.children) return;
   for (const child of node.children) {
     if (child.type !== 'element') continue;
-    if (skipBlockContainers && (child.tagName === 'p' || child.tagName === 'ul' || child.tagName === 'ol' || child.tagName === 'blockquote')) {
-      continue;
-    }
     if (child.tagName === 'img') {
       const rawSrc = typeof child.properties?.src === 'string' ? child.properties.src : '';
       const safeSrc = transformMarkdownUrl(rawSrc, 'src');
       if (safeSrc) {
-        out.add(safeSrc);
+        keys.add(safeSrc);
         const target = parseMarkdownLink(safeSrc);
-        if (target?.kind === 'file') out.add(target.path);
+        if (target?.kind === 'file') {
+          keys.add(normalizeLocalImagePath(target.path));
+          if (!seenFileSrcs.has(safeSrc)) {
+            seenFileSrcs.add(safeSrc);
+            fileSrcs.push(safeSrc);
+          }
+        }
       }
       continue;
     }
-    collectExplicitImageKeys(child, out, skipBlockContainers);
+    collectExplicitImages(child, keys, fileSrcs, seenFileSrcs);
   }
 }
 
-/** 提取段落或紧凑列表项中指向本地图片文件的 `<a href>`，自动在下方渲染会话内图片预览（与显式 `<img>` 去重）。 */
-function extractLinkedLocalImages(node: HastNodeLike | undefined, skipBlockContainers: boolean): readonly LinkedLocalImage[] {
-  if (!node?.children) return [];
-  const explicitKeys = new Set<string>();
-  collectExplicitImageKeys(node, explicitKeys, skipBlockContainers);
-  const seenPaths = new Set<string>();
+/** 提取段落或紧凑列表项中指向本地图片文件的 `<a href>`，跨整条消息与显式 `<img>` 及更早出现的链接去重。 */
+function extractLinkedLocalImages(
+  node: HastNodeLike,
+  skipBlockContainers: boolean,
+  explicitKeys: ReadonlySet<string>,
+  explicitFileSrcs: readonly string[],
+  seenLinkedKeys: Set<string>,
+  emittedLinkedSrcs: string[],
+): readonly LinkedLocalImage[] {
+  if (!node.children) return EMPTY_LINKED_IMAGES;
   const result: LinkedLocalImage[] = [];
 
   const visit = (current: HastNodeLike): void => {
@@ -108,10 +134,22 @@ function extractLinkedLocalImages(node: HastNodeLike | undefined, skipBlockConta
         const safeHref = transformMarkdownUrl(rawHref, 'href');
         const target = parseMarkdownLink(safeHref);
         if (target?.kind === 'file' && isImageFilePath(target.path)) {
-          if (!explicitKeys.has(safeHref) && !explicitKeys.has(target.path) && !seenPaths.has(target.path)) {
-            seenPaths.add(target.path);
+          const normalizedPath = normalizeLocalImagePath(target.path);
+          if (
+            !explicitKeys.has(safeHref) &&
+            !explicitKeys.has(normalizedPath) &&
+            !seenLinkedKeys.has(safeHref) &&
+            !seenLinkedKeys.has(normalizedPath)
+          ) {
+            const dedupeAgainstSrcs =
+              explicitFileSrcs.length > 0 || emittedLinkedSrcs.length > 0
+                ? [...explicitFileSrcs, ...emittedLinkedSrcs]
+                : [];
+            seenLinkedKeys.add(safeHref);
+            seenLinkedKeys.add(normalizedPath);
+            emittedLinkedSrcs.push(safeHref);
             const label = hastText(child).trim() || basenameOfPath(target.path);
-            result.push({ src: safeHref, path: target.path, label });
+            result.push({ src: safeHref, path: target.path, label, dedupeAgainstSrcs });
           }
         }
         continue;
@@ -124,11 +162,90 @@ function extractLinkedLocalImages(node: HastNodeLike | undefined, skipBlockConta
   return result;
 }
 
+/**
+ * Rehype 插件：扫描整条 Markdown 消息，预先标注每个 `<p>` / `<li>` 需要自动展开的本地图片链接；
+ * 任一位置已通过显式 `![alt](src)` 展示的图片，或更早段落已自动展开过的同一图片，均不再重复展示。
+ */
+function rehypeAnnotateLinkedLocalImages() {
+  return (tree: HastNodeLike): void => {
+    const explicitKeys = new Set<string>();
+    const explicitFileSrcs: string[] = [];
+    const seenExplicitFileSrcs = new Set<string>();
+    collectExplicitImages(tree, explicitKeys, explicitFileSrcs, seenExplicitFileSrcs);
+
+    const seenLinkedKeys = new Set<string>();
+    const emittedLinkedSrcs: string[] = [];
+
+    const visitBlocks = (node: HastNodeLike): void => {
+      if (node.type === 'element' && (node.tagName === 'p' || node.tagName === 'li')) {
+        const linked = extractLinkedLocalImages(
+          node,
+          node.tagName === 'li',
+          explicitKeys,
+          explicitFileSrcs,
+          seenLinkedKeys,
+          emittedLinkedSrcs,
+        );
+        if (linked.length > 0) {
+          node.data = { ...node.data, [LINKED_LOCAL_IMAGES_DATA_KEY]: linked };
+        }
+      }
+      if (!node.children) return;
+      for (const child of node.children) {
+        visitBlocks(child);
+      }
+    };
+
+    visitBlocks(tree);
+  };
+}
+
+function getLinkedLocalImages(node: HastNodeLike | undefined): readonly LinkedLocalImage[] {
+  const value = node?.data?.[LINKED_LOCAL_IMAGES_DATA_KEY];
+  return Array.isArray(value) ? (value as readonly LinkedLocalImage[]) : EMPTY_LINKED_IMAGES;
+}
+
+function isDuplicateByResolvedPath(
+  img: LinkedLocalImage,
+  markdownImages: Readonly<Record<string, MarkdownImageEntry>>,
+): boolean {
+  const ownKeys = new Set<string>([normalizeLocalImagePath(img.path)]);
+  const ownResolved = markdownImages[img.src]?.resolvedPath;
+  if (ownResolved) ownKeys.add(normalizeLocalImagePath(ownResolved));
+
+  for (const otherSrc of img.dedupeAgainstSrcs) {
+    const otherEntry = markdownImages[otherSrc];
+    if (otherEntry?.resolvedPath && ownKeys.has(normalizeLocalImagePath(otherEntry.resolvedPath))) {
+      return true;
+    }
+    const otherParsed = parseMarkdownLink(otherSrc);
+    if (otherParsed?.kind === 'file' && ownKeys.has(normalizeLocalImagePath(otherParsed.path))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const REMARK_PLUGINS = [remarkGfm];
+const REHYPE_PLUGINS = [rehypeAnnotateLinkedLocalImages];
+
 function useMarkdownImageEntry(src: string | undefined) {
   const key = src?.trim() ?? '';
   const inlineDataUrl = isSafeDataImageUrl(key) ? key : undefined;
   const entry = useView((s) => (key && !inlineDataUrl ? s.markdownImages[key] : undefined));
 
+  // 新消息挂载或切换到新路径时：未缓存则加载，已缓存的本地图片做静默条件重验，避免覆盖写后仍展示旧图
+  useEffect(() => {
+    if (!key || inlineDataUrl) return;
+    const current = getState().markdownImages[key];
+    if (current === undefined) {
+      requestMarkdownImage(key);
+    } else {
+      revalidateMarkdownImage(key);
+    }
+  }, [key, inlineDataUrl]);
+
+  // 缓存被驱逐或切换工作区清空后自动补拉
   useEffect(() => {
     if (!key || inlineDataUrl || entry !== undefined) return;
     requestMarkdownImage(key);
@@ -160,6 +277,7 @@ function MarkdownLink({ href, children }: ComponentProps<'a'>) {
     if (target.kind === 'file') {
       if (isLocalImage && !isIde && href) {
         if (!imageEntry) requestMarkdownImage(href);
+        else revalidateMarkdownImage(href);
         setLightboxOpen(true);
         return;
       }
@@ -205,11 +323,15 @@ function MarkdownImage({
   alt,
   mode = 'explicit',
   filePath,
+  galleryItems,
+  galleryIndex,
 }: {
   src: string | undefined;
   alt?: string | undefined;
   mode?: 'explicit' | 'linked';
   filePath?: string | undefined;
+  galleryItems?: readonly ImageLightboxItem[];
+  galleryIndex?: number;
 }) {
   const t = useT();
   const [lightboxOpen, setLightboxOpen] = useState(false);
@@ -236,7 +358,10 @@ function MarkdownImage({
         <button
           type="button"
           className="group/mdimg relative flex max-w-full cursor-zoom-in items-center justify-center bg-field/40 p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-          onClick={() => setLightboxOpen(true)}
+          onClick={() => {
+            if (src) revalidateMarkdownImage(src);
+            setLightboxOpen(true);
+          }}
           aria-label={t('image.view', label)}
           title={t('image.view', label)}
         >
@@ -286,6 +411,9 @@ function MarkdownImage({
                 label={label}
                 onClose={() => setLightboxOpen(false)}
                 {...(canOpenInIde ? { onOpenFile: handleOpenFile } : {})}
+                {...(galleryItems && galleryItems.length > 1
+                  ? { items: galleryItems, initialIndex: galleryIndex ?? 0 }
+                  : {})}
               />,
               document.body,
             )
@@ -310,11 +438,51 @@ function MarkdownImage({
 }
 
 function LinkedImageGallery({ images }: { images: readonly LinkedLocalImage[] }) {
+  const markdownImages = useView((s) => s.markdownImages);
+  const canOpenInIde = isIdeWebviewEnvironment();
+  const visibleImages = useMemo(() => {
+    const needsRuntimeCheck = images.some((img) => img.dedupeAgainstSrcs.length > 0);
+    if (!needsRuntimeCheck) return images;
+    return images.filter((img) => !isDuplicateByResolvedPath(img, markdownImages));
+  }, [images, markdownImages]);
+
+  const { galleryItems, indexByPath } = useMemo(() => {
+    const items: ImageLightboxItem[] = [];
+    const map = new Map<string, number>();
+    for (const img of visibleImages) {
+      const entry = markdownImages[img.src.trim()];
+      if (entry?.status === 'loaded' && entry.dataUrl) {
+        map.set(img.path, items.length);
+        items.push({
+          src: entry.dataUrl,
+          label: img.label || basenameOfPath(img.path),
+          ...(canOpenInIde
+            ? { onOpenFile: () => postToHost({ type: 'openFile', payload: { path: img.path } }) }
+            : {}),
+        });
+      }
+    }
+    return { galleryItems: items, indexByPath: map };
+  }, [visibleImages, markdownImages, canOpenInIde]);
+
+  if (visibleImages.length === 0) return null;
   return (
     <div className="md-linked-images my-2 flex flex-wrap items-start gap-2.5">
-      {images.map((img) => (
-        <MarkdownImage key={img.path} src={img.src} alt={img.label} filePath={img.path} mode="linked" />
-      ))}
+      {visibleImages.map((img) => {
+        const gIdx = indexByPath.get(img.path);
+        return (
+          <MarkdownImage
+            key={img.path}
+            src={img.src}
+            alt={img.label}
+            filePath={img.path}
+            mode="linked"
+            {...(gIdx !== undefined && galleryItems.length > 1
+              ? { galleryItems, galleryIndex: gIdx }
+              : {})}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -323,7 +491,7 @@ const components: Components = {
   a: (props: ComponentProps<'a'>) => <MarkdownLink {...props} />,
   p: ({ node, children }: ComponentProps<'p'> & ExtraProps) => {
     const hastNode = node as HastNodeLike | undefined;
-    const linkedImages = extractLinkedLocalImages(hastNode, false);
+    const linkedImages = getLinkedLocalImages(hastNode);
     const hasImg = hasDescendantTag(hastNode, 'img');
     return (
       <>
@@ -334,7 +502,7 @@ const components: Components = {
   },
   li: ({ node, children }: ComponentProps<'li'> & ExtraProps) => {
     const hastNode = node as HastNodeLike | undefined;
-    const linkedImages = extractLinkedLocalImages(hastNode, true);
+    const linkedImages = getLinkedLocalImages(hastNode);
     return (
       <li>
         {children}
@@ -412,6 +580,7 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
 
   const openImagePreview = (): void => {
     if (!imageEntry) requestMarkdownImage(file.path);
+    else revalidateMarkdownImage(file.path);
     setImagePreviewOpen(true);
   };
 
@@ -493,7 +662,12 @@ function ImagePlaceholder({ alt, openablePath }: { alt: string | undefined; open
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={transformMarkdownUrl} components={components}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        urlTransform={transformMarkdownUrl}
+        components={components}
+      >
         {text}
       </ReactMarkdown>
     </div>

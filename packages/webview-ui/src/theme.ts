@@ -3,10 +3,11 @@
  * 支持浅色（light）、深色（dark）与跟随系统（system），叠加 OKLCH 精选主题预设与高对比度模式，
  * 切换瞬间施加 `.no-transitions` 避免过渡闪烁，且绝不改变阅读与聊天排版参数。
  */
-import type { ThemePreset } from '@harness-deck/shared';
+import type { MotionMode, ThemePreset } from '@harness-deck/shared';
+import { syncDesktopWindowThemeOverlay } from './lib/desktopShell.ts';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
-export type { ThemePreset };
+export type { MotionMode, ThemePreset };
 
 let currentThemeMode: ThemeMode = 'dark';
 
@@ -57,6 +58,7 @@ export function applyThemeMode(mode: ThemeMode = 'dark'): void {
     } else {
       document.documentElement.classList.toggle('dark', nextDark);
     }
+    syncDesktopWindowThemeOverlay(nextDark);
   }
 }
 
@@ -70,6 +72,7 @@ export function applyThemePreset(preset: ThemePreset = 'default'): void {
     if (preset === 'default') root.removeAttribute('data-theme-preset');
     else root.setAttribute('data-theme-preset', preset);
   });
+  syncDesktopWindowThemeOverlay(root.classList.contains('dark'));
 }
 
 /** 应用高对比度增强模式。 */
@@ -84,11 +87,40 @@ export function applyHighContrast(enabled = false): void {
   });
 }
 
+/**
+ * 应用界面动效模式：
+ * - `system`（默认）：移除 `data-motion`，遵循系统 `prefers-reduced-motion`；
+ * - `on`：设置 `data-motion="on"`，强制开启动效（适配云桌面 / RDP 默认关闭系统动画的环境）；
+ * - `reduced`：设置 `data-motion="reduced"`，强制减弱动效。
+ */
+export function applyMotionMode(mode: MotionMode = 'system'): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (mode === 'system') root.removeAttribute('data-motion');
+  else root.setAttribute('data-motion', mode);
+}
+
+/** 当前界面是否处于减弱动效状态（综合插件动效配置与系统 `prefers-reduced-motion`）。 */
+export function isReducedMotionActive(): boolean {
+  if (typeof document !== 'undefined') {
+    const mode = document.documentElement.getAttribute('data-motion');
+    if (mode === 'on') return false;
+    if (mode === 'reduced') return true;
+  }
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 /** 监听 VS Code `body` 类名及系统主题变化，实时同步 `html.dark`。 */
 export function watchAccent(): () => void {
   const apply = () => {
     if (typeof document !== 'undefined') {
-      document.documentElement.classList.toggle('dark', resolveIsDark(currentThemeMode));
+      const dark = resolveIsDark(currentThemeMode);
+      document.documentElement.classList.toggle('dark', dark);
+      syncDesktopWindowThemeOverlay(dark);
     }
   };
   apply();

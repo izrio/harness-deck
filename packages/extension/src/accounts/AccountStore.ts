@@ -39,12 +39,18 @@ export function accountSlotSecretKey(accountId: string): string {
   return `${ACCOUNT_SLOT_SECRET_PREFIX}${accountId}`;
 }
 
+export const MAX_ACCOUNT_ID_LENGTH = 120;
+
 export function normalizeAccountId(rawId: string): string {
-  return rawId
+  const cleaned = rawId
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/gu, '-')
-    .replace(/^-+|-+$/gu, '');
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, MAX_ACCOUNT_ID_LENGTH)
+    .replace(/-+$/gu, '');
+  if (!cleaned || /^\.+$/u.test(cleaned)) return '';
+  return cleaned;
 }
 
 function cleanRegion(raw: unknown): AccountRegion | undefined {
@@ -151,7 +157,7 @@ export interface UpsertAccountInput {
   readonly disabled?: boolean;
 }
 
-/** 新增或更新一条官方账号配置（不能覆写 system: 默认账号）。 */
+/** 新增或更新一条官方账号配置（不能覆写 system: 默认账号，也不能跨底层复用已有 id）。 */
 export function upsertAccountSetting(
   existing: readonly AccountConfig[],
   input: UpsertAccountInput,
@@ -161,14 +167,23 @@ export function upsertAccountSetting(
   const label = input.label.trim();
   const requestedId = input.id?.trim() && !isSystemAccountId(input.id) ? normalizeAccountId(input.id) : '';
   const prev = requestedId ? existing.find((a) => a.id === requestedId) : undefined;
+  if (prev && backendId && prev.backendId !== backendId) {
+    throw new Error(`Account id "${prev.id}" already belongs to backend "${prev.backendId}", not "${backendId}".`);
+  }
 
-  let id = prev?.id ?? (requestedId || normalizeAccountId(`${backendId}-${label}`) || `${backendId}-${randomUUID().slice(0, 8)}`);
+  const fallbackBackend = normalizeAccountId(backendId) || 'account';
+  let id =
+    prev?.id ??
+    (requestedId || normalizeAccountId(`${backendId}-${label}`) || `${fallbackBackend}-${randomUUID().slice(0, 8)}`);
   if (!prev && existing.some((a) => a.id === id)) {
     let suffix = 2;
     while (existing.some((a) => a.id === `${id}-${suffix}`)) suffix++;
     id = `${id}-${suffix}`;
   }
 
+  const nextIsolateSessions =
+    input.isolateSessions !== undefined ? (input.isolateSessions ? true : undefined) : prev?.isolateSessions;
+  const nextRegion = input.region !== undefined ? cleanRegion(input.region) : prev?.region;
   const nextTags = input.tags !== undefined ? cleanTags(input.tags) : prev?.tags;
   const nextNotes = input.notes !== undefined ? cleanNotes(input.notes) : prev?.notes;
   const nextDisabled = input.disabled !== undefined ? (input.disabled ? true : undefined) : prev?.disabled;
@@ -177,8 +192,8 @@ export function upsertAccountSetting(
     id,
     backendId: prev?.backendId ?? backendId,
     label,
-    ...(input.isolateSessions === true ? { isolateSessions: true } : {}),
-    ...(cleanRegion(input.region) ? { region: cleanRegion(input.region) } : {}),
+    ...(nextIsolateSessions ? { isolateSessions: true } : {}),
+    ...(nextRegion ? { region: nextRegion } : {}),
     ...(nextTags ? { tags: nextTags } : {}),
     ...(nextNotes ? { notes: nextNotes } : {}),
     ...(nextDisabled ? { disabled: true } : {}),
@@ -217,11 +232,15 @@ export function toggleAccountDisabledSetting(
   };
 }
 
-/** 删除一条自定义官方账号，并把引用该账号的渠道路由安全回退到本机默认官方账号。 */
+/**
+ * 删除一条自定义官方账号，并把引用该账号的渠道路由安全回退：
+ * 若本机默认账号未隐藏则回退至 `system:<backendId>`；否则回退至同底层首个未禁用自定义账号（无则移除该渠道键）。
+ */
 export function deleteAccountSetting(
   existing: readonly AccountConfig[],
   channels: Readonly<Record<string, BackendChannelBinding>>,
   id: string,
+  hiddenSystemAccounts?: ReadonlySet<string>,
 ): {
   readonly accounts: AccountConfig[];
   readonly channels: Record<string, BackendChannelBinding>;
@@ -233,7 +252,17 @@ export function deleteAccountSetting(
   if (removed) {
     const binding = nextChannels[removed.backendId];
     if (binding?.mode === 'official' && binding.accountId === removed.id) {
-      nextChannels[removed.backendId] = { mode: 'official', accountId: systemAccountId(removed.backendId) };
+      const sysId = systemAccountId(removed.backendId);
+      if (hiddenSystemAccounts?.has(sysId)) {
+        const fallback = accounts.find((a) => a.backendId === removed.backendId && !a.disabled);
+        if (fallback) {
+          nextChannels[removed.backendId] = { mode: 'official', accountId: fallback.id };
+        } else {
+          delete nextChannels[removed.backendId];
+        }
+      } else {
+        nextChannels[removed.backendId] = { mode: 'official', accountId: sysId };
+      }
     }
   }
   return { accounts, channels: nextChannels, ...(removed ? { removed } : {}) };

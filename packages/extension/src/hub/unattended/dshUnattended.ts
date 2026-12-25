@@ -10,6 +10,7 @@ import { launchRuntime, probeVersion, stopRuntime, type LaunchedRuntime } from '
 import { locateDsh } from '../../runtime/locate.ts';
 import { checkVersionSupport, MINIMUM_DSH_VERSION } from '../../runtime/version.ts';
 import {
+  createProgressReporter,
   createUnattendedAbort,
   describeUnattendedError,
   MAX_OUTPUT_CHARS,
@@ -29,6 +30,7 @@ export async function runDshUnattended(
   const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
   const waterfallDisposers: (() => void)[] = [];
+  const progress = createProgressReporter(req.onProgress);
   let sessionId: string | undefined;
   let prepared: PreparedBackendLaunch | undefined;
   let launchCtx: UnattendedLaunchContext | undefined;
@@ -50,7 +52,8 @@ export async function runDshUnattended(
         req.profile,
         req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
       );
-      launchCtx = await host.prepareLaunchContext?.(req.profile, cfg.env);
+      launchCtx = await host.prepareLaunchContext?.(req.profile, cfg.env, { projectPath: req.projectPath });
+      const launchIsolation = launchCtx?.isolation;
       const launcherArgs = [
         ...(prepared?.launcherArgs ?? []),
         ...(launchCtx?.launcherArgs ?? []),
@@ -61,6 +64,7 @@ export async function runDshUnattended(
         ...(launcherArgs.length > 0 ? { launcherArgs } : {}),
         cwd: req.projectPath,
         env: launchCtx?.env ?? cfg.env,
+        ...(launchIsolation ? { isolation: launchIsolation } : {}),
         onOutput: host.runtimeLog,
         signal: runAbort.signal,
       });
@@ -117,6 +121,8 @@ export async function runDshUnattended(
       if (event.type === 'turn/end' && sawTurnStart) {
         turnEnded = true;
         followAbort.abort();
+      } else if (req.onProgress && sawTurnStart) {
+        progress.report(projectEvents({ events, workspacePath: req.projectPath }).items);
       }
     };
 
@@ -177,6 +183,7 @@ export async function runDshUnattended(
       error: describeUnattendedError(error),
     };
   } finally {
+    progress.dispose();
     cleanupAbort();
     for (const dispose of waterfallDisposers) dispose();
     tempClient?.close();

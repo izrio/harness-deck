@@ -22,6 +22,7 @@ import emptyTerminalIllustration from '../../assets/illustrations/empty-terminal
 import { useT } from '../../i18n.ts';
 import { formatTerminalSelectionQuote } from '../../lib/terminalSearch.ts';
 import { cn } from '../../lib/utils.ts';
+import { dockToSplitPane } from '../../store/actions/chat.ts';
 import {
   clearTerminalUnread,
   ensureTerminalStartedForTab,
@@ -34,6 +35,7 @@ import {
 import { postToHost } from '../../vscode.ts';
 import {
   ChevronDownIcon,
+  ColumnsIcon,
   FolderIcon,
   SpinnerIcon,
   TerminalIcon,
@@ -49,7 +51,17 @@ type PendingCloseConfirm =
   | { readonly kind: 'single'; readonly session: TerminalSessionView }
   | { readonly kind: 'all'; readonly busyCount: number };
 
-export default function TerminalView({ panelTabId }: { readonly panelTabId?: string } = {}) {
+export interface TerminalViewProps {
+  readonly panelTabId?: string;
+  readonly embedded?: boolean;
+  readonly embeddedTerminalId?: string;
+}
+
+export default function TerminalView({
+  panelTabId,
+  embedded = false,
+  embeddedTerminalId,
+}: TerminalViewProps = {}) {
   const t = useT();
   const terminal = useView((s) => s.terminal);
   const terminalUnreadIds = useView((s) => s.terminalUnreadIds);
@@ -84,7 +96,11 @@ export default function TerminalView({ panelTabId }: { readonly panelTabId?: str
   }, [terminal.sessions.length, remoteReadOnly, userClosedAll, panelTabId]);
 
   const activeSession =
-    terminal.sessions.find((s) => s.id === terminal.activeId) ?? terminal.sessions[0];
+    (embeddedTerminalId
+      ? terminal.sessions.find((s) => s.id === embeddedTerminalId)
+      : undefined) ??
+    terminal.sessions.find((s) => s.id === terminal.activeId) ??
+    terminal.sessions[0];
   const activeId = activeSession?.id;
   const splitSession =
     terminalSplitId && terminalSplitId !== activeId
@@ -295,34 +311,61 @@ export default function TerminalView({ panelTabId }: { readonly panelTabId?: str
     );
   }
 
+  const tabBar = (
+    <TerminalTabBar
+      sessions={terminal.sessions}
+      activeId={activeId}
+      splitSessionId={splitSession?.id}
+      focusedId={focusedId}
+      unreadIds={terminalUnreadIds}
+      remoteReadOnly={remoteReadOnly}
+      searchOpen={searchOpen}
+      renamingId={renamingId}
+      renameDraft={renameDraft}
+      renameComposingRef={renameComposingRef}
+      folderOptions={folderOptions}
+      folderMenuOpen={folderMenuOpen}
+      onFolderMenuOpenChange={setFolderMenuOpen}
+      onRenameDraftChange={setRenameDraft}
+      onCommitRename={commitRename}
+      onCancelRename={() => setRenamingId(null)}
+      onStartRename={startRename}
+      onSelectTerminal={selectTerminal}
+      onCreateNew={createNew}
+      onToggleSearch={() => setSearchOpen((v) => !v)}
+      onToggleSplit={toggleSplit}
+      onRequestCloseSession={requestCloseSession}
+      onRequestCloseOthers={requestCloseOthers}
+      onRequestCloseAll={requestCloseAll}
+    />
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas" data-testid="terminal-view">
-      <TerminalTabBar
-        sessions={terminal.sessions}
-        activeId={activeId}
-        splitSessionId={splitSession?.id}
-        focusedId={focusedId}
-        unreadIds={terminalUnreadIds}
-        remoteReadOnly={remoteReadOnly}
-        searchOpen={searchOpen}
-        renamingId={renamingId}
-        renameDraft={renameDraft}
-        renameComposingRef={renameComposingRef}
-        folderOptions={folderOptions}
-        folderMenuOpen={folderMenuOpen}
-        onFolderMenuOpenChange={setFolderMenuOpen}
-        onRenameDraftChange={setRenameDraft}
-        onCommitRename={commitRename}
-        onCancelRename={() => setRenamingId(null)}
-        onStartRename={startRename}
-        onSelectTerminal={selectTerminal}
-        onCreateNew={createNew}
-        onToggleSearch={() => setSearchOpen((v) => !v)}
-        onToggleSplit={toggleSplit}
-        onRequestCloseSession={requestCloseSession}
-        onRequestCloseOthers={requestCloseOthers}
-        onRequestCloseAll={requestCloseAll}
-      />
+      {!embedded ? (
+        <div className="flex shrink-0 items-center border-b border-sidebar-border bg-sidebar pr-1.5 [&>*:first-child]:min-w-0 [&>*:first-child]:flex-1 [&>*:first-child]:border-b-0">
+          {tabBar}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            data-testid="terminal-dock-split-btn"
+            aria-label={t('split.dockToSplit')}
+            title={t('split.dockToSplit')}
+            className="shrink-0 text-ink-3 hover:text-ink"
+            onClick={() =>
+              dockToSplitPane({
+                kind: 'terminal',
+                ...(activeId ? { terminalId: activeId } : {}),
+              })
+            }
+          >
+            <ColumnsIcon className="size-3.5" />
+          </Button>
+        </div>
+      ) : (
+        tabBar
+      )}
 
       {remoteReadOnly ? (
         <div className="shrink-0 border-b border-line bg-field px-2.5 py-1 text-caption text-ink-3">

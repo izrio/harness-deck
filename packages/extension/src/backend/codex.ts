@@ -13,7 +13,7 @@ import { locateCodex } from '../codex/locate.ts';
 import { t } from '../i18n.ts';
 import { prepareCodexProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { commandSpecForProfile } from './envCache.ts';
-import type { BackendHost } from './host.ts';
+import { isCustomIsolatedAccountTarget, type BackendHost } from './host.ts';
 import {
   createBackendStateBindings,
   createBackendTraceLogger,
@@ -121,7 +121,12 @@ export function createCodexBackend(
           launchIsolation = accountPatch.isolation;
         }
       } catch (error) {
-        host.log(`准备 Codex 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+        const message = `准备 Codex 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`;
+        host.log(message);
+        if (isCustomIsolatedAccountTarget(host, profile.id)) {
+          if (current === generation) setStatus({ kind: 'failed', message });
+          return;
+        }
       }
     }
 

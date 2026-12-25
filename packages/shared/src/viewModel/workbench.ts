@@ -69,6 +69,25 @@ export interface ScheduleScope {
   readonly web: boolean;
 }
 
+/** 事件驱动自动化的事件源类型（F6）。 */
+export type AutomationEventSource = 'github-pr-comment' | 'ci-failure' | 'git-hook' | 'webhook';
+
+/** 自动化通知策略（F6）：始终通知 / 仅在有发现时通知 / 静默后台运行。 */
+export type ScheduleNotifyPolicy = 'always' | 'on-findings' | 'silent';
+
+/** 自动化规则触发器（F6）：缺省为时间定时，向后兼容旧规则。 */
+export type ScheduleTrigger =
+  | { readonly kind: 'schedule' }
+  | {
+      readonly kind: 'event';
+      readonly source: AutomationEventSource;
+      readonly repoFilter?: string;
+      readonly branchFilter?: string;
+      readonly hookEvent?: 'post-commit' | 'post-checkout' | 'pre-push' | 'post-merge';
+      readonly pollIntervalMinutes?: number;
+      readonly webhookPath?: string;
+    };
+
 /** 单条定时规则的一次执行记录（保存在规则自身历史里，不进入左侧会话列表）。 */
 export interface ScheduleRunRecord {
   readonly id: string;
@@ -76,7 +95,9 @@ export interface ScheduleRunRecord {
   readonly startedAt: number;
   readonly endedAt?: number;
   readonly status: 'running' | 'succeeded' | 'failed' | 'cancelled';
-  readonly trigger?: 'schedule' | 'manual';
+  readonly trigger?: 'schedule' | 'manual' | 'event';
+  readonly eventSummary?: string;
+  readonly hasFindings?: boolean;
   readonly backendId: string;
   readonly projectPath: string;
   readonly sessionId?: string;
@@ -85,7 +106,7 @@ export interface ScheduleRunRecord {
   readonly unread?: boolean;
 }
 
-/** 定时任务规则。 */
+/** 定时任务 / 事件驱动自动化规则。 */
 export interface ScheduleRule {
   readonly id: string;
   readonly name: string;
@@ -94,6 +115,14 @@ export interface ScheduleRule {
   readonly backendId: string;
   readonly projectPath: string;
   readonly enabled: boolean;
+  /** 触发方式（缺省 `{ kind: 'schedule' }`）。 */
+  readonly trigger?: ScheduleTrigger;
+  /** 通知策略（缺省 `'always'`）。 */
+  readonly notifyPolicy?: ScheduleNotifyPolicy;
+  /** webhook 触发地址（由宿主生成，供 UI 复制）。 */
+  readonly webhookUrl?: string;
+  /** 是否已在宿主 SecretStore 配置 Webhook 签名密钥（绝不回传明文）。 */
+  readonly hasWebhookSecret?: boolean;
   /** 可选权限范围（用于展示与默认权限推导；缺省走全局 schedulePermission）。 */
   readonly scope?: ScheduleScope;
   /** 可选显式权限档位覆盖。 */

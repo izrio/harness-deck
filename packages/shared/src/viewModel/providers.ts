@@ -399,7 +399,26 @@ export type BackendChannelBinding =
 
 export type AccountAutoSwitchStrategy = 'highest-quota' | 'round-robin' | 'expiring-soon';
 
-/** 参考 cockpit-tools 与 Magpie 的账号自动化策略（低配额自动切号 + 窗口紧迫度 + 缓存粘性 + 后台定时刷新）。 */
+export type AccountCheckinOutcome = 'claimed' | 'done' | 'inactive' | 'ineligible' | 'failed';
+
+/** 单账号最近一次每日签到状态（由宿主持久化并脱敏下发给 Webview）。 */
+export interface AccountCheckinStatus {
+  /** 所属签到自然日（北京时间 YYYY-MM-DD，用于跨天自动重置）。 */
+  readonly day: string;
+  /** 执行时间戳（epoch ms）。 */
+  readonly at: number;
+  readonly outcome: AccountCheckinOutcome;
+  /** 本次或今日获得的积分（若接口返回）。 */
+  readonly credit?: number;
+  /** 连续签到天数（若接口返回）。 */
+  readonly streak?: number;
+  /** 服务端返回或宿主整理的脱敏提示文案（绝不含任何凭据原文）。 */
+  readonly message?: string;
+  /** 冷却/下次自动重试时间戳（epoch ms；手动立即签到可绕过）。 */
+  readonly retryAfter?: number;
+}
+
+/** 参考 cockpit-tools 与 Magpie 的账号自动化策略（低配额自动切号 + 窗口紧迫度 + 缓存粘性 + 后台定时刷新 + 每日自动签到）。 */
 export interface AccountAutomationConfig {
   readonly autoSwitchEnabled: boolean;
   /** 当活动账号最小剩余额度百分比 <= 该阈值时触发自动切号（0–50，默认 5）。 */
@@ -409,6 +428,8 @@ export interface AccountAutomationConfig {
   readonly cacheStickySession?: boolean;
   /** 后台定时刷新所有官方账号额度的间隔分钟数；0 表示关闭。 */
   readonly autoRefreshIntervalMin: number;
+  /** 开启 CodeBuddy 每日自动签到（北京时间每日每个可用账号自动领取一次）。 */
+  readonly codebuddyAutoCheckin?: boolean;
   /** 最近一次自动切号记录。 */
   readonly lastAutoSwitch?: {
     readonly backendId: string;
@@ -445,6 +466,8 @@ export interface AccountView {
   readonly hasUsageCookie?: boolean;
   /** 最近一次查到的官方订阅额度。 */
   readonly quota?: QuotaView;
+  /** 今日每日签到结果（仅支持签到的底层账号存在，按北京时间自然日重置）。 */
+  readonly checkin?: AccountCheckinStatus;
   readonly checkedAt?: number;
   readonly createdAt?: number;
   readonly error?: string;
@@ -461,6 +484,10 @@ export interface AccountLoginProgress {
   readonly message?: string;
   /** 官方 CLI 正在等待用户粘贴浏览器授权后得到的授权码（或回调页完整网址），例如 `agy acp --login`。 */
   readonly needsAuthCode?: boolean;
+  /** 用户点击「立即检测」后仍未检测到新凭据的次数，用于在弹窗内即时提示。 */
+  readonly notDetectedCount?: number;
+  /** 提交授权码失败（进程已退出、未处于等待状态或输入无效）的次数，用于前端立即解锁输入框。 */
+  readonly codeRejectedCount?: number;
 }
 
 /** 一键场景方案中单个底层智能体的快照配置。 */
@@ -504,4 +531,6 @@ export interface AccountsState {
   readonly checking?: boolean;
   /** 正在单独刷新的账号 id 列表。 */
   readonly refreshingIds?: readonly string[];
+  /** 正在执行每日签到的账号 id 列表。 */
+  readonly checkinInFlightIds?: readonly string[];
 }

@@ -13,7 +13,7 @@ import { ZcodeConnection, ZcodeTimeoutError } from '../zcode/connection.ts';
 import { locateZcode, verifyZcodeTarget } from '../zcode/locate.ts';
 import { ZcodeController, type ZcodePreferredModel } from '../zcode/ZcodeController.ts';
 import { commandSpecForProfile } from './envCache.ts';
-import type { BackendHost } from './host.ts';
+import { isCustomIsolatedAccountTarget, type BackendHost } from './host.ts';
 import {
   createBackendStateBindings,
   createBackendTraceLogger,
@@ -135,7 +135,12 @@ export function createZcodeBackend(
           launchIsolation = accountPatch.isolation;
         }
       } catch (error) {
-        host.log(`准备 ZCode 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+        const message = `准备 ZCode 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`;
+        host.log(message);
+        if (isCustomIsolatedAccountTarget(host, profile.id)) {
+          if (current === generation) setStatus({ kind: 'failed', message });
+          return;
+        }
       }
     }
 

@@ -9,7 +9,16 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useT } from '../../../i18n.ts';
 import { postToHost } from '../../../vscode.ts';
-import { BanIcon, CheckIcon, LogInIcon, LogOutIcon, MoreIcon, PencilIcon, TrashIcon } from '../../icons.tsx';
+import {
+  BanIcon,
+  CalendarCheckIcon,
+  CheckIcon,
+  LogInIcon,
+  LogOutIcon,
+  MoreIcon,
+  PencilIcon,
+  TrashIcon,
+} from '../../icons.tsx';
 
 export function AccountActionsMenu({
   backend,
@@ -17,6 +26,7 @@ export function AccountActionsMenu({
   isCurrent,
   onUse,
   onEdit,
+  onLogout,
   onDelete,
 }: {
   readonly backend: BackendView;
@@ -24,6 +34,7 @@ export function AccountActionsMenu({
   readonly isCurrent: boolean;
   readonly onUse: () => void;
   readonly onEdit: () => void;
+  readonly onLogout: () => void;
   readonly onDelete: () => void;
 }) {
   const t = useT();
@@ -31,6 +42,10 @@ export function AccountActionsMenu({
   const accountCap = caps.account;
 
   const showUse = !isCurrent && !account.disabled;
+  const showCheckin =
+    accountCap?.supportsCheckin === true &&
+    !account.disabled &&
+    account.status !== 'unauthenticated';
   const showLogin = accountCap?.loginKind !== 'api-key' || account.isSystemDefault;
   const showLogout = account.status === 'authenticated' || account.status === 'expired';
   const showDelete = true;
@@ -61,6 +76,21 @@ export function AccountActionsMenu({
           >
             <CheckIcon className="size-3.5 text-ink-2" />
             <span>{t('settings.accounts.use')}</span>
+          </DropdownMenuItem>
+        ) : null}
+        {showCheckin ? (
+          <DropdownMenuItem
+            className="gap-2 text-body-sm"
+            data-testid={`account-menu-checkin-${account.id}`}
+            onSelect={() =>
+              postToHost({
+                type: 'checkinAccount',
+                payload: { id: account.id, backendId: account.backendId },
+              })
+            }
+          >
+            <CalendarCheckIcon className="size-3.5 text-ink-2" />
+            <span>{t('settings.accounts.checkin.one')}</span>
           </DropdownMenuItem>
         ) : null}
         {showLogin ? (
@@ -109,7 +139,7 @@ export function AccountActionsMenu({
           <DropdownMenuItem
             className="gap-2 text-body-sm"
             data-testid={`account-logout-${account.id}`}
-            onSelect={() => postToHost({ type: 'logoutAccount', payload: { id: account.id } })}
+            onSelect={onLogout}
           >
             <LogOutIcon className="size-3.5 text-ink-2" />
             <span>{t('settings.accounts.logout')}</span>

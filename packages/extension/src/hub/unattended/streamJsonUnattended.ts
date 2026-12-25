@@ -13,8 +13,10 @@ import { CodebuddySessionProjection } from '../../codebuddy/projection.ts';
 import { materializeTempMcpJson, type StoredSharedMcpServer } from '../../circle/hub/botExecutor.ts';
 import { canonicalTool } from '../../vm/toolNames.ts';
 import { parseArguments, toolVariant } from '../../vm/toolRows.ts';
+import type { SessionIsolationSpec } from '../../daemon/types.ts';
 import {
   collectAssistantMarkdown,
+  createProgressReporter,
   createTurnDeferred,
   createUnattendedAbort,
   describeUnattendedError,
@@ -60,6 +62,7 @@ interface StreamJsonRunnerSpec<TProfile extends BackendProfile> {
     readonly extraArgs: string[];
     readonly cwd: string;
     readonly env: Readonly<Record<string, string | undefined>>;
+    readonly isolation?: SessionIsolationSpec;
     readonly log: (line: string) => void;
     readonly onStderr: (line: string) => void;
     readonly onEvent: (event: Record<string, unknown>) => void;
@@ -86,8 +89,11 @@ export function resolveStreamJsonUnattendedPermission(
         ? request.toolName
         : 'tool';
   const canon = canonicalTool(toolName);
-  if (canon === 'ask_user_question' || canon === 'exit_plan_mode') {
-    return denyReply('Unattended scheduled run cannot answer interactive questions.');
+  if (canon === 'ask_user_question') {
+    return denyReply('Unattended run cannot answer interactive questions. Proceed directly and output your final answer.');
+  }
+  if (canon === 'exit_plan_mode' || /^enter[-_ ]?plan[-_ ]?mode$/iu.test(toolName)) {
+    return denyReply('Plan mode is disabled in unattended runs. Do not call ExitPlanMode/EnterPlanMode; output your final answer directly.');
   }
   const input = parseArguments(request.input);
   if (permission === 'danger-full-access') {
@@ -122,23 +128,32 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
     return { status: 'failed', error: spec.notFoundError(profile) };
   }
 
-  const preparePromise = host.prepareBackendLaunch?.(
-    profile,
-    req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
-  );
-  const prepared: PreparedBackendLaunch | undefined = spec.swallowPrepareError
-    ? await preparePromise?.catch(() => undefined)
-    : await preparePromise;
-  const launchPromise = host.prepareLaunchContext?.(profile, cfg.env);
-  const launchCtx: UnattendedLaunchContext | undefined = spec.swallowPrepareError
-    ? await launchPromise?.catch(() => undefined)
-    : await launchPromise;
+  const { runAbort, cleanupAbort } = createUnattendedAbort(req);
+  let prepared: PreparedBackendLaunch | undefined;
+  let launchCtx: UnattendedLaunchContext | undefined;
+  try {
+    const preparePromise = host.prepareBackendLaunch?.(
+      profile,
+      req.excludeOrchestrationMcp ? { excludeOrchestrationMcp: true } : undefined,
+    );
+    prepared = spec.swallowPrepareError
+      ? await preparePromise?.catch(() => undefined)
+      : await preparePromise;
+    // 账号/渠道隔离环境准备必须 fail-closed：严禁静默吞错后回落宿主默认账号
+    launchCtx = await host.prepareLaunchContext?.(profile, cfg.env, { projectPath: req.projectPath });
+  } catch (error) {
+    cleanupAbort();
+    await prepared?.cleanup?.().catch(() => undefined);
+    await launchCtx?.cleanup?.().catch(() => undefined);
+    return { status: 'failed', error: describeUnattendedError(error) };
+  }
+  const launchIsolation = launchCtx?.isolation;
 
   const projection = spec.createProjection(req.projectPath);
+  const progress = createProgressReporter(req.onProgress);
   let sessionId: string | undefined;
   let notifiedHidden = false;
   const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
-  const { runAbort, cleanupAbort } = createUnattendedAbort(req);
 
   const extraMcpFile =
     req.extraMcpServers && req.extraMcpServers.length > 0
@@ -165,10 +180,13 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
 
   const conn = spec.createConnection({
     command: located.command,
-    permissionMode: req.permission === 'read-only' ? 'plan' : 'default',
+    // 严禁把无人值守只读任务切到交互式 `plan` 模式（会诱发 Claude/CodeBuddy 写计划文件并死循环调用 `ExitPlanMode`）；
+    // 只读约束由下方 `can_use_tool` 回调严格拦截所有非 explore 工具调用来兜底。
+    permissionMode: 'default',
     extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? []), ...modelArgs, ...mcpArgs],
     cwd: req.projectPath,
     env: launchCtx?.env ?? cfg.env,
+    ...(launchIsolation ? { isolation: launchIsolation } : {}),
     log: host.log,
     onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
     onEvent: (event) => {
@@ -184,6 +202,7 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
         req.onSessionCreated(sid);
       }
       projection.applyEvent(event);
+      progress.report(projection.snapshotItems());
       if (event.type === 'result') {
         if (event.is_error === true || (typeof event.subtype === 'string' && event.subtype.startsWith('error'))) {
           const errText =
@@ -200,6 +219,10 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
     },
     onExit: (code, signal, stderr) => {
       host.log(`定时 ${spec.label} 进程退出（${signal ?? code}）${stderr ? `：${stderr}` : ''}`);
+      if (code === 0 && !signal && collectAssistantMarkdown(projection.snapshotItems()).length > 0) {
+        resolveTurnDone();
+        return;
+      }
       rejectTurnDone(new Error(stderr || `${spec.label} exited (${signal ?? code})`));
     },
   });
@@ -216,7 +239,11 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
   try {
     await conn.start();
     projection.startTurn(Date.now());
-    conn.sendUserMessage(req.prompt);
+    const promptBody =
+      req.permission === 'read-only'
+        ? `[Read-only Unattended Run: Do not modify files, enter plan mode, or execute destructive commands. Answer directly.]\n\n${req.prompt}`
+        : req.prompt;
+    conn.sendUserMessage(promptBody);
     await turnDone;
 
     return {
@@ -233,6 +260,7 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
         : describeUnattendedError(error),
     };
   } finally {
+    progress.dispose();
     cleanupAbort();
     runAbort.signal.removeEventListener('abort', abortListener);
     await conn.dispose().catch(() => undefined);
@@ -269,7 +297,7 @@ export async function runCodebuddyUnattended(
     label: 'CodeBuddy',
     notFoundError: (p) => p.installHint ?? 'codebuddy executable not found in PATH or settings',
     turnFailedFallback: 'CodeBuddy turn failed',
-    swallowPrepareError: true,
+    swallowPrepareError: false,
     replyFormat: 'codebuddy',
     getConfig: () => host.getCodebuddyConfig?.() ?? { configuredPath: '', env: host.getEnvForProfile() },
     locate: locateCodebuddy,

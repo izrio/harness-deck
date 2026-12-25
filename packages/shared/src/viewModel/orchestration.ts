@@ -11,6 +11,30 @@ export type SubSessionPermissionPolicy =
   | 'read-only'
   | 'workspace-write';
 
+export type OrchestrationExecutionMode = 'guided' | 'direct';
+
+export interface WorkflowStepSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly backendId: string;
+  readonly agentId?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly permission?: SubSessionPermissionPreset;
+  readonly rolePrompt?: string;
+  readonly after?: readonly string[];
+}
+
+export interface WorkflowRecipe {
+  readonly id: string;
+  readonly name: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly mode: OrchestrationExecutionMode;
+  readonly steps: readonly WorkflowStepSpec[];
+  readonly builtin?: boolean;
+}
+
 export interface OrchestrationPreferences {
   /** 是否自动注入内置 `halo-agents` MCP，让主会话智能体可调度子会话协作（默认 true）。 */
   readonly enabled: boolean;
@@ -18,6 +42,8 @@ export interface OrchestrationPreferences {
   readonly permissionPolicy: SubSessionPermissionPolicy;
   /** 单宿主允许的最大并行子会话数（1–8，默认 4）。 */
   readonly maxConcurrency: number;
+  /** 用户保存的可复用多智能体编排配方列表（支持 /配方名 唤起与画布一键保存）。 */
+  readonly recipes?: readonly WorkflowRecipe[];
 }
 
 export type SubSessionStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -56,6 +82,8 @@ export interface SubSessionView {
   readonly startedAt?: number;
   readonly endedAt?: number;
   readonly output?: string;
+  /** 运行中当前正在执行的工具/步骤摘要（供编排画布实时展示）。 */
+  readonly currentActivity?: string;
   readonly error?: string;
   /** 是否已把结果摘要回传给父会话。 */
   readonly reportedToParent?: boolean;

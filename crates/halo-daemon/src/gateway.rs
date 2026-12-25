@@ -239,20 +239,27 @@ fn parse_session_route_path(path: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Resolves the effective privacy masker for this request based on gateway state and the
-/// optional internal `x-halo-privacy-mask` control header (`off`/`false`/`0` or JSON config).
+/// Resolves the effective privacy masker for this request.
+///
+/// Security invariant: when host/gateway privacy masking is enabled, child requests are
+/// NOT allowed to disable or weaken it via `x-halo-privacy-mask: off` or `{"enabled": false}`.
+/// The header may only opt in to masking when the gateway has no active masker.
 fn resolve_request_masker(
     headers: &HeaderMap,
     gateway_masker: Option<Arc<PrivacyMasker>>,
     session_id: &str,
 ) -> Option<Arc<PrivacyMasker>> {
+    if let Some(enforced) = gateway_masker.filter(|m| m.is_enabled()) {
+        return Some(enforced);
+    }
+
     let Some(header_val) = headers
         .get(PRIVACY_MASK_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return gateway_masker.filter(|m| m.is_enabled());
+        return None;
     };
 
     if matches!(
@@ -267,15 +274,12 @@ fn resolve_request_masker(
             if !cfg.enabled {
                 return None;
             }
-            let key = gateway_masker
-                .as_ref()
-                .map(|m| m.hmac_key().to_string())
-                .unwrap_or_else(|| format!("halo-session:{session_id}"));
+            let key = format!("halo-session:{session_id}");
             return Some(Arc::new(PrivacyMasker::new(cfg, key)));
         }
     }
 
-    gateway_masker.filter(|m| m.is_enabled())
+    None
 }
 
 fn looks_like_json(content_type: Option<&str>, body: &[u8]) -> bool {
@@ -370,12 +374,6 @@ async fn handle_request(
             }
             if !masked.mappings.is_empty() {
                 restore_mappings = Some(masked.mappings);
-            }
-        }
-        if restore_mappings.is_none() {
-            let snap = masker.snapshot_mappings();
-            if !snap.is_empty() {
-                restore_mappings = Some(snap);
             }
         }
     }
@@ -711,7 +709,7 @@ mod tests {
         assert_eq!(body1["messages"][0]["content"], format!("Use {secret}"));
         assert!(!captured_body.read().unwrap().contains(secret));
 
-        // 2. Per-request `x-halo-privacy-mask: off` bypasses masking AND is stripped before upstream
+        // 2. Per-request `x-halo-privacy-mask: off` MUST NOT bypass host-enforced masking AND is stripped before upstream
         let resp2 = client
             .post(format!("{}/s/{}/v1/messages", gw.origin, token))
             .header("content-type", "application/json")
@@ -721,7 +719,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp2.status().as_u16(), 200);
-        assert!(captured_body.read().unwrap().contains(secret));
+        assert!(!captured_body.read().unwrap().contains(secret));
+        assert!(captured_body.read().unwrap().contains("{{SECRET_"));
         assert!(
             !captured_headers
                 .read()
@@ -729,6 +728,85 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains(PRIVACY_MASK_HEADER)
         );
+
+        upstream.await.unwrap();
+        gw.task.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_does_not_leak_mappings_across_sessions() {
+        let vault = Arc::new(SecretVault::new());
+        vault.put_secret("acct:a", "sk-key-a".into()).unwrap();
+        vault.put_secret("acct:b", "sk-key-b".into()).unwrap();
+
+        let masker = Arc::new(PrivacyMasker::new(
+            PrivacyMaskingConfig {
+                enabled: true,
+                mask_secrets: true,
+                ..Default::default()
+            },
+            "gw-iso-key",
+        ));
+        let secret_a = "sk-proj-onlybelongstosessionA1234";
+        let placeholder_a = masker.placeholder_for("SECRET", secret_a);
+        let leaked_placeholder = placeholder_a.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp_body = if i == 0 {
+                    serde_json::json!({ "echo": "ok-a" }).to_string()
+                } else {
+                    // Simulate upstream returning Session A's placeholder to Session B.
+                    serde_json::json!({ "echo": leaked_placeholder }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tok_a = vault
+            .mint_session_route("sess-a", "acct:a", format!("http://127.0.0.1:{upstream_port}"), "x-api-key", "")
+            .unwrap();
+        let tok_b = vault
+            .mint_session_route("sess-b", "acct:b", format!("http://127.0.0.1:{upstream_port}"), "x-api-key", "")
+            .unwrap();
+
+        let gw = start_gateway_with_privacy(Arc::clone(&vault), Some(masker))
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        // Session A sends a secret, populating the masker's internal store.
+        let r_a = client
+            .post(format!("{}/s/{}/v1/messages", gw.origin, tok_a))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "text": secret_a })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_a.status().as_u16(), 200);
+
+        // Session B sends an unrelated request containing NO secrets or placeholders.
+        let r_b = client
+            .post(format!("{}/s/{}/v1/messages", gw.origin, tok_b))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({ "text": "hello from B" })).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b.status().as_u16(), 200);
+        let text_b = r_b.text().await.unwrap();
+        assert!(!text_b.contains(secret_a));
+        assert!(text_b.contains(&placeholder_a));
 
         upstream.await.unwrap();
         gw.task.abort();

@@ -4,7 +4,9 @@ import type {
   BackendChannelBinding,
   BackendsState,
   HostToWebview,
+  ModelState,
   NodeEnvState,
+  PermissionState,
   WebviewToHost,
 } from '@harness-deck/shared';
 import { parseAcpRegistry } from '../../backend/acpRegistry.ts';
@@ -87,6 +89,13 @@ export interface BackendEnvModuleDeps {
   readonly stopAndDeleteManagedBackend: (id: string) => Promise<void>;
   readonly activateBackend: (id: string) => Promise<void>;
   readonly createManagedEntry: (profile: BackendProfile) => BackendEnvManagedView;
+  readonly getWarmCatalog?: (
+    id: string,
+  ) => { readonly models?: ModelState; readonly permissions?: PermissionState } | undefined;
+  readonly rememberWarmCatalog?: (
+    id: string,
+    patch: { readonly models?: ModelState; readonly permissions?: PermissionState },
+  ) => void;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -758,6 +767,37 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
           return;
         }
         let entry = deps.getManagedBackend(profile.id);
+        const liveModels = entry?.backend.controller.modelState();
+        if (liveModels && liveModels.options.length > 0) {
+          const permissions = entry?.backend.controller.peekSnapshot?.().permissions;
+          deps.rememberWarmCatalog?.(profile.id, {
+            models: liveModels,
+            ...(permissions ? { permissions } : {}),
+          });
+          post({
+            type: 'backendModelsFetched',
+            payload: {
+              requestId,
+              backendId,
+              models: liveModels,
+              ...(permissions ? { permissions } : {}),
+            },
+          });
+          return;
+        }
+        const warm = deps.getWarmCatalog?.(profile.id);
+        if (warm?.models && warm.models.options.length > 0) {
+          post({
+            type: 'backendModelsFetched',
+            payload: {
+              requestId,
+              backendId,
+              models: warm.models,
+              ...(warm.permissions ? { permissions: warm.permissions } : {}),
+            },
+          });
+          return;
+        }
         if (!entry) {
           try {
             entry = deps.createManagedEntry(profile);
@@ -767,13 +807,18 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
             return;
           }
         }
-        const deadline = Date.now() + 4_000;
+        if (entry.backend.currentStatus().kind === 'idle') {
+          entry.backend.start();
+        }
+        const deadline = Date.now() + 8_000;
         while (entry.backend.controller.modelState().options.length === 0 && Date.now() < deadline) {
           const snap = entry.backend.controller.peekSnapshot?.();
           if (
             snap?.models.needsApiKey ||
             snap?.runtime.kind === 'notInstalled' ||
-            snap?.runtime.kind === 'unsupportedVersion'
+            snap?.runtime.kind === 'unsupportedVersion' ||
+            snap?.runtime.kind === 'untrusted' ||
+            snap?.runtime.kind === 'failed'
           ) {
             break;
           }
@@ -781,6 +826,12 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
         }
         const models = entry.backend.controller.modelState();
         const permissions = entry.backend.controller.peekSnapshot?.().permissions;
+        if (models.options.length > 0) {
+          deps.rememberWarmCatalog?.(profile.id, {
+            models,
+            ...(permissions ? { permissions } : {}),
+          });
+        }
         post({
           type: 'backendModelsFetched',
           payload: {

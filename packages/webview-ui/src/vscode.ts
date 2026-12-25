@@ -18,6 +18,7 @@ import {
   type WebviewToHost,
   type WorkbenchModule,
 } from '@harness-deck/shared';
+import { getDesktopHostBridge } from './lib/desktopShell.ts';
 import {
   ConnectionSupervisor,
   extractE2eePubKeyFromHash,
@@ -78,9 +79,9 @@ export interface PersistedState {
   /** 右侧文件/Git 面板是否展开。 */
   readonly rightPanelOpen?: boolean;
   /** 右侧面板已打开的标签页列表（支持同类型多开；首次打开默认为空）。 */
-  readonly rightPanelTabs?: readonly ('files' | 'git' | 'terminal' | 'browser')[];
+  readonly rightPanelTabs?: readonly ('files' | 'git' | 'terminal' | 'browser' | 'canvas')[];
   /** 右侧面板当前激活的标签页类型。 */
-  readonly rightPanelTab?: 'files' | 'git' | 'terminal' | 'browser';
+  readonly rightPanelTab?: 'files' | 'git' | 'terminal' | 'browser' | 'canvas';
   /** 右侧面板当前激活的标签页实例 ID。 */
   readonly rightPanelActiveTabId?: string;
   /** 右侧面板桌面端拖动设定的宽度（px）。 */
@@ -97,8 +98,8 @@ const MOBILE_STATE_KEY = 'harness-deck:mobile-persisted-state';
 let cachedVsCodeApi: ReturnType<typeof acquireVsCodeApi<PersistedState>> | undefined;
 let cachedVsCodeApiFactory: unknown;
 function getVsCodeApi(): ReturnType<typeof acquireVsCodeApi<PersistedState>> | undefined {
-  if (!isIdeWebviewEnvironment()) return undefined;
   const factory = (globalThis as { acquireVsCodeApi?: unknown }).acquireVsCodeApi;
+  if (typeof factory !== 'function') return undefined;
   if (cachedVsCodeApi && cachedVsCodeApiFactory === factory) {
     return cachedVsCodeApi;
   }
@@ -553,9 +554,25 @@ export async function unregisterMobilePush(): Promise<void> {
   postToHost({ type: 'unregisterWebPushSubscription', payload: {} });
 }
 
-/** 启动宿主通信通道（IDE 模式走 postMessage，浏览器模式走 WS + ConnectionSupervisor）。 */
+/** 启动宿主通信通道（IDE 模式走 postMessage，独立桌面端走 Electron IPC，浏览器模式走 WS + ConnectionSupervisor）。 */
 export function startHostBridge(onMessage: (message: HostToWebview) => void): () => void {
   messageHandler = onMessage;
+  const desktopBridge = getDesktopHostBridge();
+  if (desktopBridge) {
+    updateTransportState({ mode: 'ide', status: 'ide', reconnectAttempt: 0 });
+    const unsub = desktopBridge.onMessage((msg) => onMessage(msg as HostToWebview));
+    const onVisibilityChange = () => {
+      desktopBridge.setVisible(!document.hidden);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    desktopBridge.setVisible(true);
+    postToHost({ type: 'ready', payload: {} });
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      unsub();
+      if (messageHandler === onMessage) messageHandler = undefined;
+    };
+  }
   if (isIdeWebviewEnvironment()) {
     updateTransportState({ mode: 'ide', status: 'ide', reconnectAttempt: 0 });
     const onWindowMessage = (event: MessageEvent<HostToWebview>) => onMessage(event.data);
@@ -586,12 +603,17 @@ export function startHostBridge(onMessage: (message: HostToWebview) => void): ()
   };
 }
 
-/** 向 Extension Host 发消息。 */
+/** 向 Extension Host / 独立桌面 Sidecar 发消息。 */
 export function postToHost(message: WebviewToHost): void {
   const stamped = stampCommandId(message);
   const api = getVsCodeApi();
   if (api) {
     api.postMessage(stamped);
+    return;
+  }
+  const desktopBridge = getDesktopHostBridge();
+  if (desktopBridge) {
+    desktopBridge.postMessage(stamped);
     return;
   }
   supervisor?.sendMessage(stamped);

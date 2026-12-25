@@ -318,19 +318,25 @@ export class SessionChannelStore {
     return changed;
   }
 
-  /** 删除某个官方账号时清理指向它的过期会话/草稿绑定。 */
+  /** 删除某个官方账号时清理指向它的过期会话/草稿绑定（删除 `system:<backendId>` 时同步匹配缺省 `accountId`）。 */
   pruneAccount(backendId: string, accountId: string): boolean {
-    const prefix = `${backendId.trim()}${SCOPE_SEP}`;
+    const cleanBackend = backendId.trim();
+    const prefix = `${cleanBackend}${SCOPE_SEP}`;
+    const isDeletedSystem = accountId === systemAccountId(cleanBackend);
+    const matchesOfficial = (binding: BackendChannelBinding): boolean =>
+      binding.mode === 'official' &&
+      (binding.accountId === accountId || (isDeletedSystem && !binding.accountId));
     let changed = false;
     for (const [k, entry] of [...this.sessionBindings.entries()]) {
-      if (k.startsWith(prefix) && entry.binding.mode === 'official' && entry.binding.accountId === accountId) {
+      if (k.startsWith(prefix) && matchesOfficial(entry.binding)) {
         this.sessionBindings.delete(k);
         changed = true;
       }
     }
     for (const [tabKey, entry] of [...this.draftTabBindings.entries()]) {
-      if (entry.backendId === backendId && entry.binding.mode === 'official' && entry.binding.accountId === accountId) {
+      if (entry.backendId === cleanBackend && matchesOfficial(entry.binding)) {
         this.draftTabBindings.delete(tabKey);
+        changed = true;
       }
     }
     if (changed) this.persist();

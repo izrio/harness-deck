@@ -861,7 +861,7 @@ export function FilesView() {
               </>
             ) : null}
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-              {activeFileTab ? <FileStageView tab={activeFileTab} /> : null}
+              {activeFileTab ? <FileStageView key={activeFileTab.key} tab={activeFileTab} /> : null}
             </div>
           </>
         ) : (
@@ -872,7 +872,7 @@ export function FilesView() {
                 if (drawerOpen) setDrawerOpen(false);
               }}
             >
-              {activeFileTab ? <FileStageView tab={activeFileTab} /> : null}
+              {activeFileTab ? <FileStageView key={activeFileTab.key} tab={activeFileTab} /> : null}
             </div>
             {drawerOpen ? (
               <aside

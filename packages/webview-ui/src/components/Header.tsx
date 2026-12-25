@@ -9,11 +9,13 @@ import { openSettingsPage, setActiveModule, setSettingsTab, toggleRightPanel, us
 import { postToHost, reconnectMobileTransport, useTransportState } from '../vscode.ts';
 import { useIsMobile } from '../hooks/use-mobile.ts';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
+import { getDesktopPlatform, getDesktopWindowApi } from '../lib/desktopShell.ts';
 import { cn } from '../lib/utils.ts';
 import {
   CheckIcon,
   CopyIcon,
   ExpandPanelIcon,
+  GitBranchIcon,
   PanelRightIcon,
   QrCodeIcon,
   SettingsIcon,
@@ -23,6 +25,7 @@ import {
   WifiOffIcon,
 } from './icons.tsx';
 import { BackendLogo } from './BackendLogo.tsx';
+import { PortsPopover } from './PortsPopover.tsx';
 import { QrCodeSvg } from './QrCodeSvg.tsx';
 import { WorkbenchModuleIcon } from './workbench/moduleIcon.tsx';
 import { Button } from '@/components/ui/button';
@@ -32,14 +35,20 @@ import { useT, type MessageKey } from '../i18n.ts';
 
 export function Header({
   sidebarOpen = true,
+  desktopImmersive = false,
   onToggleSidebar,
   onOpenMobileDrawer,
 }: {
   readonly sidebarOpen?: boolean;
+  readonly desktopImmersive?: boolean;
   readonly onToggleSidebar?: () => void;
   readonly onOpenMobileDrawer?: () => void;
 }) {
   const isMobile = useIsMobile();
+  const desktopPlatform = desktopImmersive ? getDesktopPlatform() : undefined;
+  const isMacDesktop = desktopPlatform === 'darwin';
+  const reserveWinOverlayRight = desktopImmersive && !isMacDesktop;
+  const reserveMacTrafficLeft = desktopImmersive && isMacDesktop && !sidebarOpen;
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
@@ -50,6 +59,10 @@ export function Header({
   const connection = useView((s) => s.connection);
   const runtime = useView((s) => s.runtime);
   const sessionRunning = useView((s) => s.session.running);
+  const sessionTitle = useView((s) => s.session.title);
+  const activeBranch = useView((s) =>
+    s.workbench.sourceControl?.available ? s.workbench.sourceControl.branch : undefined,
+  );
   const interactionsCount = useView((s) => s.interactions.length);
   const sessionGroups = useView((s) => s.workbench.sessionGroups);
   const tabs = useView((s) => s.tabs.items);
@@ -86,11 +99,34 @@ export function Header({
 
   const currentTitle = settingsOpen
     ? t('header.settings')
-    : t(`wb.nav.${activeModule}` as MessageKey);
+    : desktopImmersive && activeModule === 'sessions' && sessionTitle
+      ? sessionTitle
+      : t(`wb.nav.${activeModule}` as MessageKey);
 
   return (
-    <header className="header surface-glass flex shrink-0 flex-col border-b border-line/65">
-      <div className="flex items-center justify-between gap-2 px-3 py-1 max-md:px-2">
+    <header
+      data-testid={desktopImmersive ? 'desktop-immersive-header' : undefined}
+      onDoubleClick={
+        desktopImmersive
+          ? (event) => {
+              const target = event.target as HTMLElement | null;
+              if (target?.closest('button, a, input, [role="button"], [role="tab"]')) return;
+              getDesktopWindowApi()?.toggleMaximize();
+            }
+          : undefined
+      }
+      className={cn(
+        'header surface-glass flex shrink-0 flex-col border-b border-line/65',
+        desktopImmersive && 'desktop-drag-region h-[38px] justify-center border-line/50 bg-canvas/85',
+      )}
+    >
+      <div
+        className={cn(
+          'flex items-center justify-between gap-2 px-3 py-1 max-md:px-2',
+          reserveWinOverlayRight && 'pr-[138px]',
+          reserveMacTrafficLeft && 'pl-[76px]',
+        )}
+      >
         <div className="flex min-w-0 items-center gap-1.5">
           {isMobile ? (
             <Button
@@ -132,6 +168,15 @@ export function Header({
                 </span>
                 <span className="truncate leading-4">{currentTitle}</span>
               </span>
+              {desktopImmersive && !settingsOpen && activeBranch ? (
+                <span
+                  data-testid="desktop-header-branch"
+                  className="hidden items-center gap-1 rounded-full bg-field/85 px-2 py-0.5 font-mono text-micro text-ink-2 sm:inline-flex dark:bg-surface/75"
+                >
+                  <GitBranchIcon className="size-3 shrink-0 text-ink-3" />
+                  <span className="max-w-36 truncate">{activeBranch}</span>
+                </span>
+              ) : null}
             </>
           )}
         </div>
@@ -251,8 +296,9 @@ export function Header({
               ) : null}
             </button>
           ) : null}
+          <PortsPopover className="hidden sm:inline-flex" />
           {clientSurface !== 'mobile-web' ? <IdeRemoteQuickPopover /> : null}
-          {clientSurface !== 'mobile-web' ? (
+          {clientSurface !== 'mobile-web' && !desktopImmersive ? (
             <Button
               type="button"
               variant="ghost"
@@ -292,9 +338,17 @@ function IdeRemoteQuickPopover() {
   const remote = useView((s) => s.remote);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const copyCodeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  useEffect(() => () => clearTimeout(copyTimerRef.current), []);
+  useEffect(
+    () => () => {
+      clearTimeout(copyTimerRef.current);
+      clearTimeout(copyCodeTimerRef.current);
+    },
+    [],
+  );
 
   const enabled = remote?.enabled === true;
   const running = remote?.running === true;
@@ -319,6 +373,16 @@ function IdeRemoteQuickPopover() {
       setCopied(true);
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1_500);
+    });
+  };
+
+  const copyPairingCode = () => {
+    if (!pairing?.code) return;
+    void copyTextToClipboard(pairing.code).then((ok) => {
+      if (!ok) return;
+      setCopiedCode(true);
+      clearTimeout(copyCodeTimerRef.current);
+      copyCodeTimerRef.current = setTimeout(() => setCopiedCode(false), 1_500);
     });
   };
 
@@ -370,6 +434,30 @@ function IdeRemoteQuickPopover() {
               {pairing ? (
                 <div className="flex flex-col items-center gap-2.5 rounded-xl bg-field/65 p-3 dark:bg-surface/80">
                   <QrCodeSvg value={pairing.url} size={156} />
+                  <div className="flex w-full items-center justify-between gap-2 rounded-lg bg-canvas/85 px-2.5 py-1.5 dark:bg-page/60">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <span className="shrink-0 text-micro text-ink-3">{t('remote.pairingCodeLabel')}</span>
+                      <code
+                        data-testid="ide-remote-pairing-code"
+                        className="truncate font-mono text-caption font-semibold tracking-wider text-ink select-all"
+                        title={pairing.code}
+                      >
+                        {pairing.code}
+                      </code>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="shrink-0 text-ink-2 hover:text-ink"
+                      aria-label={t('remote.copyPairingCode')}
+                      title={t('remote.copyPairingCode')}
+                      data-testid="ide-remote-copy-code-btn"
+                      onClick={copyPairingCode}
+                    >
+                      {copiedCode ? <CheckIcon className="size-3 text-green" /> : <CopyIcon className="size-3" />}
+                    </Button>
+                  </div>
                   <div className="flex w-full items-center justify-between gap-1.5">
                     <span className="truncate text-caption text-ink-3">
                       {t(`remote.route.${pairing.routeKind}` as MessageKey)}

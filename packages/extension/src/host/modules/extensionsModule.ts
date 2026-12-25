@@ -1,4 +1,4 @@
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   DiscoveredGitSkill,
   ExtensionsState,
@@ -50,6 +50,8 @@ import {
   syncInstalledSkill,
   updateSkillEntry,
 } from '../../extensions/skillService.ts';
+import { isSafeHttpUrl } from '../../extensions/pluginManifest.ts';
+import type { PluginRegistry } from '../../extensions/pluginRegistry.ts';
 import { t } from '../../i18n.ts';
 import { createProxyAwareFetch } from '../../providers/proxyFetch.ts';
 import { safeProfile } from '../../runtime/launch.ts';
@@ -73,6 +75,9 @@ export interface ExtensionsModuleDeps {
   readonly isCircleEnabled?: () => boolean;
   readonly getCircleMcpInfo?: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
   readonly getPluginsState?: () => PluginsState;
+  readonly pluginRegistry?: PluginRegistry;
+  readonly onPluginsChanged?: () => void;
+  readonly onPluginActionPrompt?: (value: string, kind: 'prompt' | 'command') => void;
   readonly notifyExtensionsChanged: (state: ExtensionsState) => void;
   readonly reloadActiveIfExtensionsChanged: () => void;
   readonly isDisposed: () => boolean;
@@ -166,6 +171,7 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
   const mcpProbeSeq = new Map<string, number>();
   const mcpOAuthStore = new McpOAuthStore(platform.secrets);
   let mcpOAuthRevision = 0;
+  let pluginRevision = 0;
   let mcpOAuthProgress:
     | {
         readonly serverId: string;
@@ -178,7 +184,32 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
 
   const resolveMcpServersForLaunch = async (): Promise<readonly McpServerConfig[]> => {
     const fetchImpl = deps.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
-    return mcpOAuthStore.applyToServers(readEffectiveMcpServers(), fetchImpl);
+    const baseServers = readEffectiveMcpServers();
+    const existingNames = new Set(baseServers.map((s) => s.name.trim().toLowerCase()));
+    const pluginServers: McpServerConfig[] = [];
+    if (deps.pluginRegistry) {
+      const allAgents = deps.getProfiles().map((p) => p.id);
+      const resolved = await deps.pluginRegistry.resolveEnabledMcpServers();
+      for (const spec of resolved) {
+        const normalizedName = spec.name.trim().toLowerCase();
+        if (!normalizedName || existingNames.has(normalizedName)) continue;
+        existingNames.add(normalizedName);
+        pluginServers.push({
+          id: `plugin:${spec.pluginId}:${normalizeMcpId(spec.name)}`,
+          name: spec.name,
+          transport: spec.transport,
+          ...(spec.command !== undefined ? { command: spec.command } : {}),
+          ...(spec.args !== undefined ? { args: spec.args } : {}),
+          ...(spec.env !== undefined ? { env: spec.env } : {}),
+          ...(spec.url !== undefined ? { url: spec.url } : {}),
+          ...(spec.headers !== undefined ? { headers: spec.headers } : {}),
+          enabled: true,
+          agents: allAgents,
+          importedFrom: spec.pluginId,
+        });
+      }
+    }
+    return mcpOAuthStore.applyToServers([...baseServers, ...pluginServers], fetchImpl);
   };
 
   const getState = (): ExtensionsState => {
@@ -228,7 +259,11 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
         ...(mcpScannedSources !== undefined ? { scannedSources: mcpScannedSources } : {}),
         ...(mcpMarket ? { market: mcpMarket } : {}),
       },
-      ...(deps.getPluginsState ? { plugins: deps.getPluginsState() } : {}),
+      ...(deps.getPluginsState
+        ? { plugins: deps.getPluginsState() }
+        : deps.pluginRegistry
+          ? { plugins: deps.pluginRegistry.getState() }
+          : {}),
     };
   };
 
@@ -308,6 +343,7 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
       browserAiEnabled: deps.isBrowserAiEnabled(),
       orchestrationEnabled: deps.isOrchestrationEnabled?.() ?? false,
       mcpOAuthRevision,
+      pluginRevision,
     });
 
   const cancelActiveOAuth = (): void => {
@@ -909,6 +945,284 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
         });
         deps.reloadActiveIfExtensionsChanged();
         probeMcpServerBatch(readMcpServers().filter((s) => importedIds.has(s.id)));
+      })();
+      return true;
+    }
+
+    if (message.type === 'togglePlugin') {
+      // 官方插件 halo.circle 由 circleModule 独占处理（含 MCP/Hub 生命周期管理）
+      if (message.payload.id === 'halo.circle') return false;
+      const registry = deps.pluginRegistry;
+      if (!registry) return false;
+      const { id, enabled } = message.payload;
+      void (async () => {
+        try {
+          const preCheck = registry.getPlugin(id);
+          if (enabled && preCheck?.error) {
+            const text = t('plugins.actionFailed', preCheck.error);
+            post({
+              type: 'pluginActionResult',
+              payload: { pluginId: id, action: 'refresh', ok: false, message: text },
+            });
+            post({ type: 'toast', payload: { level: 'error', text } });
+            return;
+          }
+          const changed = await registry.setEnabled(id, enabled);
+          const plugin = registry.getPlugin(id);
+          const displayName = plugin?.name ?? id;
+          if (changed) {
+            pluginRevision += 1;
+            deps.onPluginsChanged?.();
+            deps.reloadActiveIfExtensionsChanged();
+          }
+          push();
+          const text = t('plugins.toggled', displayName);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId: id, action: 'refresh', ok: true, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId: id, action: 'refresh', ok: false, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'installLocalPlugin') {
+      const registry = deps.pluginRegistry;
+      void (async () => {
+        if (!registry) {
+          const text = t('plugins.actionFailed', 'Plugin registry is unavailable');
+          post({ type: 'pluginActionResult', payload: { action: 'install', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+          return;
+        }
+        try {
+          const { dirPath, manifestJson, templateId } = message.payload;
+          if (dirPath && !platform.isWorkspaceTrusted()) {
+            const text = t('workspace.untrusted');
+            post({ type: 'pluginActionResult', payload: { action: 'install', ok: false, message: text } });
+            post({ type: 'toast', payload: { level: 'error', text } });
+            return;
+          }
+          const plugin = dirPath
+            ? await registry.installFromDirectory(dirPath)
+            : manifestJson
+              ? await registry.installFromManifestJson(manifestJson)
+              : templateId
+                ? await registry.installTemplate(templateId)
+                : (() => {
+                    throw new Error('Missing plugin source (dirPath, manifestJson, or templateId)');
+                  })();
+          pluginRevision += 1;
+          deps.onPluginsChanged?.();
+          push();
+          deps.reloadActiveIfExtensionsChanged();
+          const text = t('plugins.installed', plugin.name);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId: plugin.id, action: 'install', ok: true, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({ type: 'pluginActionResult', payload: { action: 'install', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'uninstallPlugin') {
+      const registry = deps.pluginRegistry;
+      const { id } = message.payload;
+      void (async () => {
+        if (!registry) {
+          const text = t('plugins.actionFailed', 'Plugin registry is unavailable');
+          post({ type: 'pluginActionResult', payload: { pluginId: id, action: 'uninstall', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+          return;
+        }
+        try {
+          await registry.uninstallPlugin(id);
+          pluginRevision += 1;
+          deps.onPluginsChanged?.();
+          push();
+          deps.reloadActiveIfExtensionsChanged();
+          const text = t('plugins.uninstalled', id);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId: id, action: 'uninstall', ok: true, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId: id, action: 'uninstall', ok: false, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'savePluginSecret') {
+      const registry = deps.pluginRegistry;
+      const { pluginId, key, value } = message.payload;
+      void (async () => {
+        if (!registry) {
+          const text = t('plugins.actionFailed', 'Plugin registry is unavailable');
+          post({ type: 'pluginActionResult', payload: { pluginId, action: 'saveSecret', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+          return;
+        }
+        try {
+          await registry.saveSecret(pluginId, key, value);
+          pluginRevision += 1;
+          deps.onPluginsChanged?.();
+          push();
+          deps.reloadActiveIfExtensionsChanged();
+          const text = t('plugins.secretSaved', key);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId, action: 'saveSecret', ok: true, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId, action: 'saveSecret', ok: false, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'deletePluginSecret') {
+      const registry = deps.pluginRegistry;
+      const { pluginId, key } = message.payload;
+      void (async () => {
+        if (!registry) {
+          const text = t('plugins.actionFailed', 'Plugin registry is unavailable');
+          post({ type: 'pluginActionResult', payload: { pluginId, action: 'deleteSecret', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+          return;
+        }
+        try {
+          await registry.deleteSecret(pluginId, key);
+          pluginRevision += 1;
+          deps.onPluginsChanged?.();
+          push();
+          deps.reloadActiveIfExtensionsChanged();
+          const text = t('plugins.secretDeleted', key);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId, action: 'deleteSecret', ok: true, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'info', text } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId, action: 'deleteSecret', ok: false, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'pickPluginDir') {
+      void (async () => {
+        const picked = await platform.pickOpenDialog({
+          canSelectMany: false,
+          canSelectFiles: false,
+          canSelectFolders: true,
+          defaultPath: workspacePath,
+          title: t('skills.pickDirTitle'),
+        });
+        const dirPath = picked[0];
+        post({ type: 'pluginDirPicked', payload: dirPath ? { dirPath } : {} });
+      })();
+      return true;
+    }
+
+    if (message.type === 'invokePluginAction') {
+      const { pluginId, kind, value } = message.payload;
+      void (async () => {
+        try {
+          if (kind === 'openUrl') {
+            if (!isSafeHttpUrl(value)) {
+              const text = t('plugins.actionFailed', 'Only http:// or https:// URLs are allowed');
+              post({
+                type: 'pluginActionResult',
+                payload: { pluginId, action: 'invoke', ok: false, message: text },
+              });
+              post({ type: 'toast', payload: { level: 'error', text } });
+              return;
+            }
+            await platform.openExternal(value.trim());
+            post({ type: 'pluginActionResult', payload: { pluginId, action: 'invoke', ok: true } });
+            return;
+          }
+          if (deps.onPluginActionPrompt) {
+            deps.onPluginActionPrompt(value, kind);
+          } else {
+            post({ type: 'switchWorkbenchModule', payload: { module: 'sessions' } });
+            post({ type: 'restoreDraft', payload: { text: value } });
+            post({ type: 'focusComposer', payload: {} });
+          }
+          post({ type: 'pluginActionResult', payload: { pluginId, action: 'invoke', ok: true, message: value } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({
+            type: 'pluginActionResult',
+            payload: { pluginId, action: 'invoke', ok: false, message: text },
+          });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'refreshPlugins') {
+      const registry = deps.pluginRegistry;
+      void (async () => {
+        if (!registry) {
+          const text = t('plugins.actionFailed', 'Plugin registry is unavailable');
+          post({ type: 'pluginActionResult', payload: { action: 'refresh', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+          return;
+        }
+        try {
+          const workspacePluginsDir = workspacePath ? join(workspacePath, '.halo', 'plugins') : undefined;
+          await registry.reload(workspacePluginsDir);
+          pluginRevision += 1;
+          deps.onPluginsChanged?.();
+          push();
+          deps.reloadActiveIfExtensionsChanged();
+          post({ type: 'pluginActionResult', payload: { action: 'refresh', ok: true } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const text = t('plugins.actionFailed', msg);
+          post({ type: 'pluginActionResult', payload: { action: 'refresh', ok: false, message: text } });
+          post({ type: 'toast', payload: { level: 'error', text } });
+        }
       })();
       return true;
     }

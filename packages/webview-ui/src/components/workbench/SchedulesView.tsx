@@ -14,28 +14,69 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import type { ScheduleRule } from '@harness-deck/shared';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Switch } from '@/components/ui/switch';
 import { useT } from '../../i18n.ts';
-import type { RoutineExampleTemplate } from '../../lib/scheduleFormat.ts';
+import {
+  formatDurationMs,
+  formatRunTimestamp,
+  formatScopePill,
+  type RoutineExampleTemplate,
+} from '../../lib/scheduleFormat.ts';
+import { cn } from '../../lib/utils.ts';
 import {
   clearInspectScheduleRuleId,
   consumePendingCreateSchedule,
   useView,
 } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
-import { ArrowLeftIcon, CheckCheckIcon, PlusIcon } from '../icons.tsx';
+import { BackendLogo } from '../BackendLogo.tsx';
+import { LoaderGrid } from '../beautifului/LoaderGrid.tsx';
+import {
+  ArrowLeftIcon,
+  BellIcon,
+  CheckCheckIcon,
+  ClockIcon,
+  CopyIcon,
+  EyeOffIcon,
+  MoreIcon,
+  PlayIcon,
+  PlusIcon,
+  StopIcon,
+  TrashIcon,
+  ZapIcon,
+} from '../icons.tsx';
 import { DeleteScheduleDialog } from './schedules/DeleteScheduleDialog.tsx';
 import { ExamplesGrid } from './schedules/ExamplesGrid.tsx';
 import { ScheduleEditorPage } from './schedules/ScheduleEditorPage.tsx';
 import {
+  formatNotifyPolicy,
+  formatTriggerSummary,
   inferScope,
   mapScopeToPermission,
+  normalizeNotifyPolicy,
+  normalizeTrigger,
   projectBaseName,
   toMutableFrequency,
+  toMutableTrigger,
   type RoutineDraft,
 } from './schedules/scheduleHelpers.ts';
-import { ScheduleListRow } from './schedules/ScheduleListRow.tsx';
 import { WeekDotMatrix } from './schedules/WeekDotMatrix.tsx';
 
 type EditorMode =
@@ -80,6 +121,8 @@ export function SchedulesView() {
     scope: template ? template.scope : { level: 'read', web: false },
     timeLimitMinutes: 60,
     enabled: true,
+    trigger: { kind: 'schedule' },
+    notifyPolicy: 'always',
   });
 
   useEffect(() => {
@@ -136,6 +179,8 @@ export function SchedulesView() {
         scope: inferScope(rule),
         timeLimitMinutes: rule.timeLimitMinutes ?? 60,
         enabled: true,
+        trigger: normalizeTrigger(rule.trigger),
+        notifyPolicy: normalizeNotifyPolicy(rule.notifyPolicy),
       },
     });
   };
@@ -159,6 +204,9 @@ export function SchedulesView() {
               backendId: draft.backendId,
               ...(draft.projectPath ? { projectPath: draft.projectPath } : {}),
               enabled: draft.enabled,
+              trigger: toMutableTrigger(draft.trigger),
+              notifyPolicy: draft.notifyPolicy,
+              ...(draft.webhookSecret?.trim() ? { webhookSecret: draft.webhookSecret.trim() } : {}),
               scope: draft.scope,
               permissionPreset: mapScopeToPermission(draft.scope),
               timeLimitMinutes: draft.timeLimitMinutes,
@@ -201,6 +249,8 @@ export function SchedulesView() {
             scope: inferScope(activeRule),
             timeLimitMinutes: activeRule.timeLimitMinutes ?? 60,
             enabled: activeRule.enabled,
+            trigger: normalizeTrigger(activeRule.trigger),
+            notifyPolicy: normalizeNotifyPolicy(activeRule.notifyPolicy),
           }}
           backends={backends.items}
           projectOptions={projectOptions}
@@ -220,6 +270,9 @@ export function SchedulesView() {
                 backendId: draft.backendId,
                 ...(draft.projectPath ? { projectPath: draft.projectPath } : {}),
                 enabled: draft.enabled,
+                trigger: toMutableTrigger(draft.trigger),
+                notifyPolicy: draft.notifyPolicy,
+                ...(draft.webhookSecret?.trim() ? { webhookSecret: draft.webhookSecret.trim() } : {}),
                 scope: draft.scope,
                 permissionPreset: mapScopeToPermission(draft.scope),
                 timeLimitMinutes: draft.timeLimitMinutes,
@@ -329,7 +382,7 @@ export function SchedulesView() {
                   </div>
                   <div className="flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl bg-field/55 dark:bg-surface/65">
                     {onRules.map((rule) => (
-                      <ScheduleListRow
+                      <AutomationListRow
                         key={rule.id}
                         rule={rule}
                         backendName={backendNameOf(rule.backendId)}
@@ -355,7 +408,7 @@ export function SchedulesView() {
                   </div>
                   <div className="flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl bg-field/55 dark:bg-surface/65">
                     {offRules.map((rule) => (
-                      <ScheduleListRow
+                      <AutomationListRow
                         key={rule.id}
                         rule={rule}
                         backendName={backendNameOf(rule.backendId)}
@@ -393,5 +446,250 @@ export function SchedulesView() {
         }}
       />
     </div>
+  );
+}
+
+function AutomationListRow({
+  rule,
+  backendName,
+  locale,
+  nowTick,
+  dimmed = false,
+  remoteReadOnly,
+  onOpen,
+  onDuplicate,
+  onRequestDelete,
+}: {
+  readonly rule: ScheduleRule;
+  readonly backendName: string;
+  readonly locale: 'zh' | 'en';
+  readonly nowTick: number;
+  readonly dimmed?: boolean;
+  readonly remoteReadOnly: boolean;
+  readonly onOpen: () => void;
+  readonly onDuplicate: () => void;
+  readonly onRequestDelete: () => void;
+}) {
+  const t = useT();
+  const isEvent = rule.trigger?.kind === 'event';
+  const running = rule.lastStatus === 'running';
+  const activeRun = running ? rule.runs.find((r) => r.status === 'running') : undefined;
+  const elapsedSec = activeRun ? Math.max(1, Math.round((nowTick - activeRun.startedAt) / 1000)) : undefined;
+  const unseenRuns = rule.runs.filter((r) => r.unread);
+  const failedUnseen = unseenRuns.filter((r) => r.status === 'failed');
+  const firstPromptLine = rule.prompt.split('\n')[0]?.trim() || projectBaseName(rule.projectPath);
+  const scopePill = formatScopePill(rule.scope, rule.permissionPreset, locale);
+  const triggerSummary = formatTriggerSummary(rule, t, locale);
+  const notifyPolicy = normalizeNotifyPolicy(rule.notifyPolicy);
+
+  const rowNode = (
+    <div
+      data-testid={`schedule-row-${rule.id}`}
+      className={cn(
+        'group/row flex items-start justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-hover/65',
+        dimmed && 'opacity-65 hover:opacity-95',
+      )}
+    >
+      <button
+        type="button"
+        onClick={onOpen}
+        className="flex min-w-0 flex-1 flex-col gap-1.5 text-left"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {failedUnseen.length > 0 ? (
+            <span className="size-2 shrink-0 rounded-full bg-err" aria-label={t('wb.schedules.statusFailed')} />
+          ) : unseenRuns.length > 0 ? (
+            <span className="session-status-dot-unread shrink-0" aria-label={t('wb.sessions.statusUnread')} />
+          ) : null}
+
+          <span className="truncate text-[14px] font-medium text-ink">{rule.name}</span>
+
+          <Badge
+            variant="secondary"
+            data-testid={`schedule-trigger-badge-${rule.id}`}
+            className={cn(
+              'px-1.5 py-0 text-micro font-medium',
+              isEvent ? 'bg-accent-tint text-accent-ink' : 'bg-canvas text-ink-3',
+            )}
+          >
+            {isEvent ? <ZapIcon className="size-2.5 shrink-0" /> : <ClockIcon className="size-2.5 shrink-0" />}
+            {isEvent ? t('wb.schedules.badgeEvent') : t('wb.schedules.badgeSchedule')}
+          </Badge>
+
+          {notifyPolicy !== 'always' ? (
+            <Badge
+              variant="outline"
+              data-testid={`schedule-notify-badge-${rule.id}`}
+              className="border-line/70 px-1.5 py-0 text-micro font-normal text-ink-3"
+            >
+              {notifyPolicy === 'silent' ? (
+                <EyeOffIcon className="size-2.5 shrink-0" />
+              ) : (
+                <BellIcon className="size-2.5 shrink-0" />
+              )}
+              {formatNotifyPolicy(notifyPolicy, t)}
+            </Badge>
+          ) : null}
+
+          {running ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-orange-tint px-2 py-0.5 text-caption font-medium text-orange tabular-nums">
+              <LoaderGrid variant="Chase" size="sm" dotClassName="bg-orange" />
+              <span>
+                {t('wb.schedules.statusRunning')}
+                {elapsedSec !== undefined ? ` · ${formatDurationMs(elapsedSec * 1000, locale)}` : ''}
+              </span>
+            </span>
+          ) : failedUnseen.length > 0 ? (
+            <span className="inline-flex items-center rounded-full bg-err-tint px-2 py-0.5 text-caption font-medium text-err tabular-nums">
+              {t('wb.schedules.failedCount', failedUnseen.length)}
+            </span>
+          ) : unseenRuns.length > 0 ? (
+            <span className="inline-flex items-center rounded-full bg-accent-tint px-2 py-0.5 text-caption font-medium text-accent-ink tabular-nums">
+              {t('wb.schedules.unseenCount', unseenRuns.length)}
+            </span>
+          ) : null}
+        </div>
+
+        <p className="truncate text-body-sm text-ink-2">{firstPromptLine}</p>
+
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-caption text-ink-3">
+          <span className="inline-flex items-center gap-1">
+            {isEvent ? <ZapIcon className="size-3 shrink-0" /> : <ClockIcon className="size-3 shrink-0" />}
+            <span>{triggerSummary}</span>
+          </span>
+          <span>·</span>
+          <span className="inline-flex items-center gap-1">
+            <BackendLogo backend={{ id: rule.backendId, name: backendName }} size="sm" />
+            <span>{backendName}</span>
+          </span>
+          {rule.projectPath ? (
+            <>
+              <span>·</span>
+              <span className="truncate">{projectBaseName(rule.projectPath)}</span>
+            </>
+          ) : null}
+          <span>·</span>
+          <span>{scopePill}</span>
+          {!isEvent && rule.enabled && rule.nextRunAt ? (
+            <>
+              <span>·</span>
+              <span className="tabular-nums">
+                {t('wb.schedules.nextRun', formatRunTimestamp(rule.nextRunAt, locale, nowTick))}
+              </span>
+            </>
+          ) : null}
+        </div>
+      </button>
+
+      <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+        {unseenRuns.length > 0 ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid={`schedule-mark-read-${rule.id}`}
+            onClick={() => postToHost({ type: 'markScheduleRunRead', payload: { ruleId: rule.id } })}
+          >
+            {t('wb.schedules.markRead')}
+          </Button>
+        ) : null}
+
+        {!remoteReadOnly ? (
+          running ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-testid={`schedule-stop-${rule.id}`}
+              className="text-err hover:text-err"
+              onClick={() => postToHost({ type: 'cancelScheduleRun', payload: { id: rule.id } })}
+            >
+              <StopIcon className="size-2.5" />
+              {t('wb.schedules.stopRun')}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-testid={`schedule-run-${rule.id}`}
+              onClick={() => postToHost({ type: 'runScheduleNow', payload: { id: rule.id } })}
+            >
+              <PlayIcon className="size-3" />
+              {t('wb.schedules.runNow')}
+            </Button>
+          )
+        ) : null}
+
+        {!remoteReadOnly ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t('wb.schedules.edit')}
+                data-testid={`schedule-more-${rule.id}`}
+              >
+                <MoreIcon className="size-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-40">
+              <DropdownMenuItem onSelect={onOpen}>{t('wb.schedules.edit')}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={onDuplicate}>
+                <CopyIcon className="size-3.5" />
+                {t('wb.schedules.duplicate')}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onSelect={onRequestDelete}>
+                <TrashIcon className="size-3.5" />
+                {t('common.delete')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
+
+        <Switch
+          disabled={remoteReadOnly}
+          checked={rule.enabled}
+          data-testid={`schedule-toggle-${rule.id}`}
+          aria-label={rule.name}
+          onCheckedChange={(checked) =>
+            postToHost({ type: 'toggleSchedule', payload: { id: rule.id, enabled: checked } })
+          }
+        />
+      </div>
+    </div>
+  );
+
+  if (remoteReadOnly) return rowNode;
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{rowNode}</ContextMenuTrigger>
+      <ContextMenuContent className="w-44">
+        <ContextMenuItem onSelect={onOpen}>{t('wb.schedules.edit')}</ContextMenuItem>
+        {!running ? (
+          <ContextMenuItem onSelect={() => postToHost({ type: 'runScheduleNow', payload: { id: rule.id } })}>
+            <PlayIcon className="size-3.5" />
+            {t('wb.schedules.runNow')}
+          </ContextMenuItem>
+        ) : (
+          <ContextMenuItem onSelect={() => postToHost({ type: 'cancelScheduleRun', payload: { id: rule.id } })}>
+            <StopIcon className="size-3.5" />
+            {t('wb.schedules.stopRun')}
+          </ContextMenuItem>
+        )}
+        <ContextMenuItem onSelect={onDuplicate}>
+          <CopyIcon className="size-3.5" />
+          {t('wb.schedules.duplicate')}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem variant="destructive" onSelect={onRequestDelete}>
+          <TrashIcon className="size-3.5" />
+          {t('common.delete')}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

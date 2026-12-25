@@ -54,6 +54,7 @@ describe('parseWebviewMessage', () => {
         type: 'setAppearance',
         payload: {
           theme: 'dark',
+          motion: 'on',
           fontSize: 16,
           lineHeight: 1.7,
           paragraphSpacing: 12,
@@ -66,6 +67,7 @@ describe('parseWebviewMessage', () => {
       type: 'setAppearance',
       payload: {
         theme: 'dark',
+        motion: 'on',
         fontSize: 16,
         lineHeight: 1.7,
         paragraphSpacing: 12,
@@ -120,6 +122,102 @@ describe('parseWebviewMessage', () => {
         chatCommands: [
           { name: 'review', description: '代码审查', prompt: '请审查以下改动：' },
         ],
+      },
+    });
+    expect(
+      parseWebviewMessage({
+        type: 'setPreferences',
+        payload: {
+          orchestration: {
+            enabled: true,
+            recipes: [
+              {
+                id: 'recipe-review',
+                name: 'review-flow',
+                title: 'Review Flow',
+                description: 'Plan then review',
+                mode: 'guided',
+                steps: [
+                  {
+                    id: 'plan',
+                    label: 'Plan',
+                    backendId: 'dsh',
+                    permission: 'read-only',
+                    rolePrompt: 'Draft a concise plan.',
+                  },
+                  {
+                    id: 'impl',
+                    label: 'Implement',
+                    backendId: 'claude',
+                    model: 'claude-sonnet-4-5',
+                    reasoningEffort: 'high',
+                    after: ['plan'],
+                  },
+                ],
+                builtin: false,
+              },
+            ],
+          },
+        },
+      }),
+    ).toEqual({
+      type: 'setPreferences',
+      payload: {
+        orchestration: {
+          enabled: true,
+          recipes: [
+            {
+              id: 'recipe-review',
+              name: 'review-flow',
+              title: 'Review Flow',
+              description: 'Plan then review',
+              mode: 'guided',
+              steps: [
+                {
+                  id: 'plan',
+                  label: 'Plan',
+                  backendId: 'dsh',
+                  permission: 'read-only',
+                  rolePrompt: 'Draft a concise plan.',
+                },
+                {
+                  id: 'impl',
+                  label: 'Implement',
+                  backendId: 'claude',
+                  model: 'claude-sonnet-4-5',
+                  reasoningEffort: 'high',
+                  after: ['plan'],
+                },
+              ],
+              builtin: false,
+            },
+          ],
+        },
+      },
+    });
+    expect(
+      parseWebviewMessage({
+        type: 'startSubSessionWorkflow',
+        payload: {
+          goal: 'Refactor authentication',
+          steps: [
+            { id: 'audit', label: 'Audit', backendId: 'dsh', permission: 'read-only' },
+            { id: 'fix', label: 'Fix', backendId: 'claude', after: ['audit'], rolePrompt: 'Apply minimal patch' },
+          ],
+          parentSessionId: 'sess-1',
+          parentTabKey: 'tab-1',
+        },
+      }),
+    ).toEqual({
+      type: 'startSubSessionWorkflow',
+      payload: {
+        goal: 'Refactor authentication',
+        steps: [
+          { id: 'audit', label: 'Audit', backendId: 'dsh', permission: 'read-only' },
+          { id: 'fix', label: 'Fix', backendId: 'claude', after: ['audit'], rolePrompt: 'Apply minimal patch' },
+        ],
+        parentSessionId: 'sess-1',
+        parentTabKey: 'tab-1',
       },
     });
     expect(parseWebviewMessage({ type: 'pickFiles', payload: {} })).toEqual({ type: 'pickFiles', payload: {} });
@@ -376,6 +474,17 @@ describe('parseWebviewMessage', () => {
   it('拒绝未知类型和缺少 payload 的消息', () => {
     expect(parseWebviewMessage({ type: 'runCommand', payload: { command: 'rm -rf /' } })).toBeUndefined();
     expect(parseWebviewMessage({ type: 'setPreferences', payload: { chatCommands: [{ name: '', prompt: 'hi' }] } })).toBeUndefined();
+    expect(
+      parseWebviewMessage({
+        type: 'setPreferences',
+        payload: {
+          orchestration: {
+            recipes: [{ id: 'r1', name: 'bad', title: 'Bad', mode: 'invalid', steps: [] }],
+          },
+        },
+      }),
+    ).toBeUndefined();
+    expect(parseWebviewMessage({ type: 'startSubSessionWorkflow', payload: { goal: '', steps: [] } })).toBeUndefined();
     expect(parseWebviewMessage({ type: 'installGitSkills', payload: { repoUrl: '' } })).toBeUndefined();
     expect(parseWebviewMessage({ type: 'importLocalSkills', payload: { skills: [] } })).toBeUndefined();
     expect(parseWebviewMessage({ type: 'importMcpServers', payload: { servers: [], agents: ['dsh'] } })).toBeUndefined();

@@ -12,6 +12,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '../lib/utils.ts';
 import { getState, useView } from '../store.ts';
+import { isReducedMotionActive } from '../theme.ts';
 import { postToHost } from '../vscode.ts';
 import { useT } from '../i18n.ts';
 import { CoinsIcon } from './icons.tsx';
@@ -26,14 +27,6 @@ const TRANSIENT_RETRY_DELAYS_MS = [3_000, 10_000, 30_000] as const;
 const FOCUS_RETRY_COOLDOWN_MS = 15_000;
 /** 额度数字平滑插值动画时长（ms）。 */
 const NUMBER_TWEEN_MS = 420;
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
 
 function roundWithDecimals(value: number, decimals: number): number {
   if (decimals <= 0) return Math.round(value);
@@ -68,7 +61,7 @@ function useAnimatedNumber(
     const dir: 'up' | 'down' = rounded < from ? 'down' : 'up';
     setTickMeta((prev) => ({ key: prev.key + 1, dir }));
 
-    if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+    if (isReducedMotionActive() || typeof requestAnimationFrame !== 'function') {
       currentRef.current = rounded;
       setDisplay(rounded);
       return;

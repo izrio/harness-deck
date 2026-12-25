@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'vitest';
 import type { ProviderConfig } from '@harness-deck/shared';
 import {
+  MAX_ACCOUNT_ID_LENGTH,
   accountApiKeySecretKey,
   accountSlotSecretKey,
   activeOfficialAccountId,
   deleteAccountSetting,
   effectiveProviderForBackend,
   maskSecretValue,
+  normalizeAccountId,
   parseAccountsSetting,
   parseBackendChannelsSetting,
   resolveBackendChannel,
@@ -19,12 +21,16 @@ import {
   upsertAccountSetting,
 } from '../src/accounts/AccountStore.ts';
 import {
+  accountIsolationDir,
+  accountStripEnvKeys,
   antigravityAccountIsolationPaths,
+  antigravityFallbackTokenPath,
   antigravityPrimaryTokenPath,
   antigravityQuotaEnvForAccount,
   antigravityTokensSameAccount,
   buildAccountIsolationSpec,
   clearAccountCredentials,
+  clearCodebuddyDiskAuth,
   codebuddyAuthDir,
   codebuddyInternetEnvForRegion,
   ensureZcodeManagedSecretFile,
@@ -32,10 +38,16 @@ import {
   prepareAccountLaunchPatch,
   removeIsolatedAccountData,
   resolveZcodeCredentialsPath,
+  safeSegment,
   switchAntigravityCredentialSlot,
   switchCodebuddyCredentialSlot,
   syncActiveAntigravitySlotFromDisk,
+  SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY,
 } from '../src/accounts/AccountIsolation.ts';
+import { parseImportedAccountsJson } from '../src/accounts/AccountPortability.ts';
+import { pruneDeletedReferencesFromProfiles, upsertSceneProfile } from '../src/accounts/SceneProfileStore.ts';
+import { SessionChannelStore } from '../src/accounts/SessionIsolationStore.ts';
+import { isCustomIsolatedAccountTarget, processEnvWithProxy } from '../src/backend/host.ts';
 import { decodeJwtPayloadUnsafe, inspectOfficialAccount } from '../src/accounts/AccountInspector.ts';
 import type { SecretStore } from '../src/host/HostPlatform.ts';
 
@@ -1143,6 +1155,662 @@ describe('AccountIsolation & AccountInspector', () => {
         baseEnv: env,
       });
       assert.equal(claudeIsolatedSpec.writablePaths?.includes(join(fakeHome, '.claude', 'projects')) ?? false, false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects dot/traversal ids, preserves isolateSessions/region on partial upsert, and skips hidden system account on delete', async () => {
+    assert.equal(normalizeAccountId('.'), '');
+    assert.equal(normalizeAccountId('..'), '');
+    assert.equal(normalizeAccountId('...'), '');
+    assert.equal(normalizeAccountId(' -..- '), '');
+    assert.equal(normalizeAccountId('a'.repeat(200)).length, MAX_ACCOUNT_ID_LENGTH);
+
+    assert.equal(safeSegment(''), 'default');
+    assert.equal(safeSegment('.'), 'default');
+    assert.equal(safeSegment('..'), 'default');
+    assert.equal(safeSegment('...'), 'default');
+    assert.equal(accountIsolationDir('/data', 'Claude', 'acct-1'), accountIsolationDir('/data', 'claude', 'acct-1'));
+
+    const created = upsertAccountSetting([], {
+      backendId: 'codebuddy',
+      label: 'CN Work',
+      isolateSessions: true,
+      region: 'cn',
+    });
+    const renamed = upsertAccountSetting(created.accounts, {
+      id: created.account.id,
+      backendId: 'codebuddy',
+      label: 'CN Work Renamed',
+    });
+    assert.equal(renamed.account.isolateSessions, true);
+    assert.equal(renamed.account.region, 'cn');
+
+    assert.throws(() =>
+      upsertAccountSetting(renamed.accounts, {
+        id: created.account.id,
+        backendId: 'claude',
+        label: 'Conflict',
+      }),
+    );
+
+    const explicitCleared = upsertAccountSetting(renamed.accounts, {
+      id: created.account.id,
+      backendId: 'codebuddy',
+      label: 'CN Work Shared',
+      isolateSessions: false,
+    });
+    assert.equal(explicitCleared.account.isolateSessions, undefined);
+    assert.equal(explicitCleared.account.region, 'cn');
+
+    const withSecond = upsertAccountSetting(explicitCleared.accounts, {
+      backendId: 'codebuddy',
+      label: 'Disabled Backup',
+      disabled: true,
+    });
+    const withThird = upsertAccountSetting(withSecond.accounts, {
+      backendId: 'codebuddy',
+      label: 'Active Backup',
+    });
+    const hiddenSys = new Set([systemAccountId('codebuddy')]);
+    const channels = setBackendChannelSetting({}, 'codebuddy', {
+      mode: 'official',
+      accountId: created.account.id,
+    });
+    const delWithFallback = deleteAccountSetting(withThird.accounts, channels, created.account.id, hiddenSys);
+    assert.deepEqual(delWithFallback.channels.codebuddy, {
+      mode: 'official',
+      accountId: withThird.account.id,
+    });
+
+    const delWithoutFallback = deleteAccountSetting(
+      withSecond.accounts,
+      channels,
+      created.account.id,
+      hiddenSys,
+    );
+    assert.equal(delWithoutFallback.channels.codebuddy, undefined);
+
+    // removeIsolatedAccountData refuses traversal/dot/system ids and symlink targets
+    const root = await mkdtemp(join(tmpdir(), 'hd-rm-safe-'));
+    try {
+      const storageRoot = join(root, 'storage');
+      const outside = join(root, 'outside');
+      const secrets = memorySecrets();
+      await mkdir(outside, { recursive: true });
+      await writeFile(join(outside, 'keep.txt'), 'safe', 'utf8');
+      await mkdir(join(storageRoot, 'accounts', 'claude'), { recursive: true });
+      await symlink(outside, join(storageRoot, 'accounts', 'claude', 'symlink-acct'));
+
+      await removeIsolatedAccountData({
+        backendId: 'claude',
+        accountId: '..',
+        storageRoot,
+        secrets,
+      });
+      await removeIsolatedAccountData({
+        backendId: 'claude',
+        accountId: 'symlink-acct',
+        storageRoot,
+        secrets,
+      });
+      await removeIsolatedAccountData({
+        backendId: 'claude',
+        accountId: systemAccountId('claude'),
+        storageRoot,
+        secrets,
+      });
+      assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'safe');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('strips conflicting host env vars across backends, isolates ZCode accounts, cleans Claude oauthAccount & CodeBuddy disk auth, and unlinks shared symlinks when isolateSessions=true', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-accounts-hardening-'));
+    try {
+      const fakeHome = join(root, 'home');
+      const storageRoot = join(root, 'storage');
+      const secrets = memorySecrets();
+      const baseEnv = {
+        HOME: fakeHome,
+        ANTHROPIC_API_KEY: 'host-anth',
+        ANTHROPIC_AUTH_TOKEN: 'host-auth',
+        ANTHROPIC_BASE_URL: 'https://host-anth',
+        CLAUDE_CODE_OAUTH_TOKEN: 'host-oauth',
+        CLAUDE_CODE_USE_BEDROCK: '1',
+        CLAUDE_CODE_USE_VERTEX: '1',
+        CLAUDE_CODE_USE_FOUNDRY: '1',
+        OPENAI_API_KEY: 'host-openai',
+        OPENAI_BASE_URL: 'https://host-openai',
+        OPENAI_ORG_ID: 'org-host',
+        OPENAI_ORGANIZATION: 'org-host-2',
+        CODEX_API_KEY: 'host-codex',
+        GEMINI_API_KEY: 'host-gemini',
+        GOOGLE_API_KEY: 'host-google',
+        GOOGLE_APPLICATION_CREDENTIALS: '/tmp/host-creds.json',
+        GEMINI_CLI_HOME: '/tmp/host-gemini-home',
+        DEEPSEEK_API_KEY: 'host-ds',
+        CODEBUDDY_COOKIE: 'session=host-cb',
+        CODEBUDDY_API_KEY: 'host-cb-key',
+      };
+
+      assert.deepEqual(accountStripEnvKeys('claude', systemAccountId('claude')), []);
+      assert.ok(accountStripEnvKeys('pi', 'pi-1').includes('DEEPSEEK_API_KEY'));
+      assert.ok(accountStripEnvKeys('oh-my-pi', 'omp-1').includes('OPENAI_API_KEY'));
+      assert.ok(accountStripEnvKeys('opencode', 'oc-1').includes('GEMINI_API_KEY'));
+
+      // dsh non-system account without API key MUST strip host DEEPSEEK_API_KEY
+      const dshEmpty = await prepareAccountLaunchPatch({
+        backendId: 'dsh',
+        accountId: 'dsh-empty',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      assert.equal(dshEmpty.env.DEEPSEEK_API_KEY, undefined);
+      assert.deepEqual(dshEmpty.stripEnvKeys, ['DEEPSEEK_API_KEY']);
+
+      // claude non-system account strips all Anthropic/Cloud env vars
+      const claudePatch = await prepareAccountLaunchPatch({
+        backendId: 'claude',
+        accountId: 'claude-iso',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      for (const k of accountStripEnvKeys('claude', 'claude-iso')) {
+        assert.equal(claudePatch.env[k], undefined);
+        assert.ok(claudePatch.stripEnvKeys?.includes(k));
+      }
+
+      // codex, pi, opencode, antigravity all strip their conflicting host vars
+      const codexPatch = await prepareAccountLaunchPatch({
+        backendId: 'codex',
+        accountId: 'codex-iso',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      assert.equal(codexPatch.env.OPENAI_API_KEY, undefined);
+      assert.equal(codexPatch.env.CODEX_API_KEY, undefined);
+
+      const agyPatch = await prepareAccountLaunchPatch({
+        backendId: 'antigravity',
+        accountId: 'agy-iso',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      assert.equal(agyPatch.env.GEMINI_API_KEY, undefined);
+      assert.equal(agyPatch.env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+      assert.equal(agyPatch.env.GEMINI_CLI_HOME, undefined);
+
+      // ZCode non-system account uses isolated credentials.json and logout never deletes host credentials
+      const hostZcodeCreds = join(fakeHome, '.zcode', 'v2', 'credentials.json');
+      const hostZcodeAuth = join(fakeHome, '.zcode', 'auth.json');
+      await mkdir(join(fakeHome, '.zcode', 'v2'), { recursive: true });
+      await writeFile(hostZcodeCreds, '{"host":true}', 'utf8');
+      await writeFile(hostZcodeAuth, '{"host":true}', 'utf8');
+
+      const zcodePatch = await prepareAccountLaunchPatch({
+        backendId: 'zcode',
+        accountId: 'zcode-alt',
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+        platform: 'linux',
+        procVersion: 'Linux 6.8.0-generic',
+      });
+      assert.equal(
+        zcodePatch.env.ZCODE_CLI_CREDENTIALS_FILE,
+        join(accountIsolationDir(storageRoot, 'zcode', 'zcode-alt'), 'credentials.json'),
+      );
+      await writeFile(zcodePatch.env.ZCODE_CLI_CREDENTIALS_FILE!, '{"alt":true}', 'utf8');
+      await clearAccountCredentials({
+        backendId: 'zcode',
+        accountId: 'zcode-alt',
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+      });
+      await assert.rejects(() => stat(zcodePatch.env.ZCODE_CLI_CREDENTIALS_FILE!));
+      assert.equal(await readFile(hostZcodeCreds, 'utf8'), '{"host":true}');
+      assert.equal(await readFile(hostZcodeAuth, 'utf8'), '{"host":true}');
+
+      // Claude clearAccountCredentials removes oauthAccount from .claude.json and preserves other fields
+      const claudeJsonPath = join(claudePatch.configDir!, '.claude.json');
+      await writeFile(
+        claudeJsonPath,
+        JSON.stringify({ oauthAccount: { emailAddress: 'x@example.com' }, theme: 'dark' }),
+        'utf8',
+      );
+      await clearAccountCredentials({
+        backendId: 'claude',
+        accountId: 'claude-iso',
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+      });
+      const updatedClaudeJson = JSON.parse(await readFile(claudeJsonPath, 'utf8')) as Record<string, unknown>;
+      assert.equal('oauthAccount' in updatedClaudeJson, false);
+      assert.equal(updatedClaudeJson.theme, 'dark');
+
+      // Invalid .claude.json is left untouched
+      await writeFile(claudeJsonPath, '{broken-json', 'utf8');
+      await clearAccountCredentials({
+        backendId: 'claude',
+        accountId: 'claude-iso',
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+      });
+      assert.equal(await readFile(claudeJsonPath, 'utf8'), '{broken-json');
+
+      // CodeBuddy clearDiskAuth + Linux ~/.config auth cleanup + validAccountIds anti-resurrection
+      const primaryCbAuth = codebuddyAuthDir({ HOME: fakeHome }, 'linux');
+      const configCbAuth = join(fakeHome, '.config', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+      await mkdir(primaryCbAuth, { recursive: true });
+      await mkdir(configCbAuth, { recursive: true });
+      await writeFile(join(primaryCbAuth, 'a.info'), 'p-data', 'utf8');
+      await writeFile(join(configCbAuth, 'b.info'), 'c-data', 'utf8');
+      await clearCodebuddyDiskAuth({ HOME: fakeHome }, 'linux');
+      await assert.rejects(() => stat(join(primaryCbAuth, 'a.info')));
+      await assert.rejects(() => stat(join(configCbAuth, 'b.info')));
+
+      await writeFile(join(primaryCbAuth, 'live.info'), 'live-data', 'utf8');
+      await clearAccountCredentials({
+        backendId: 'codebuddy',
+        accountId: 'cb-non-sys',
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+        clearDiskAuth: true,
+      });
+      await assert.rejects(() => stat(join(primaryCbAuth, 'live.info')));
+
+      await writeFile(join(primaryCbAuth, 'owner.info'), 'owner-data', 'utf8');
+      await switchCodebuddyCredentialSlot({
+        targetAccountId: systemAccountId('codebuddy'),
+        previousAccountId: 'deleted-cb-account',
+        validAccountIds: new Set(['still-alive']),
+        secrets,
+        env: { HOME: fakeHome },
+        platform: 'linux',
+      });
+      assert.equal(secrets.map.get(accountSlotSecretKey('deleted-cb-account')), undefined);
+
+      // isolateSessions: true unlinks existing shared symlinks without deleting host directory
+      await mkdir(join(fakeHome, '.claude', 'projects'), { recursive: true });
+      await writeFile(join(fakeHome, '.claude', 'projects', 'keep.jsonl'), '{}', 'utf8');
+      const claudeRelink = await prepareAccountLaunchPatch({
+        backendId: 'claude',
+        accountId: 'claude-toggle',
+        account: { id: 'claude-toggle', backendId: 'claude', label: 'Toggle', isolateSessions: false, createdAt: 1 },
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+      });
+      assert.equal((await lstat(join(claudeRelink.configDir!, 'projects'))).isSymbolicLink(), true);
+
+      await prepareAccountLaunchPatch({
+        backendId: 'claude',
+        accountId: 'claude-toggle',
+        account: { id: 'claude-toggle', backendId: 'claude', label: 'Toggle', isolateSessions: true, createdAt: 1 },
+        storageRoot,
+        baseEnv: { HOME: fakeHome },
+        secrets,
+      });
+      await assert.rejects(() => lstat(join(claudeRelink.configDir!, 'projects')));
+      assert.equal(await readFile(join(fakeHome, '.claude', 'projects', 'keep.jsonl'), 'utf8'), '{}');
+
+      // buildAccountIsolationSpec merges otherAccountDirs & stripEnvKeys cleanly (deduped, excludes self & overridden keys)
+      const selfDir = accountIsolationDir(storageRoot, 'dsh', 'dsh-team');
+      const crossDir = accountIsolationDir(storageRoot, 'claude', 'claude-other');
+      const spec = buildAccountIsolationSpec({
+        backendId: 'dsh',
+        accountId: 'dsh-team',
+        otherAccountDirs: [crossDir, crossDir, selfDir],
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: { HOME: fakeHome, DEEPSEEK_API_KEY: 'sk-account-override' },
+        stripEnvKeys: ['CUSTOM_STRIP', 'CUSTOM_STRIP'],
+      });
+      assert.deepEqual(spec.denyReadPaths, [crossDir]);
+      assert.deepEqual(spec.stripEnvKeys, ['CUSTOM_STRIP']);
+
+      const specUnset = buildAccountIsolationSpec({
+        backendId: 'dsh',
+        accountId: 'dsh-empty',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: { HOME: fakeHome },
+      });
+      assert.deepEqual(specUnset.stripEnvKeys, ['DEEPSEEK_API_KEY']);
+
+      // AccountPortability ignores invalid JSON slotRaw with warning
+      const badSlotImport = parseImportedAccountsJson(
+        JSON.stringify([
+          { platform: 'antigravity', label: 'Bad AGY', slotRaw: '{not-json' },
+          { platform: 'codebuddy', label: 'Bad CB', slotRaw: '["not-an-object"]' },
+        ]),
+      );
+      assert.equal(badSlotImport.entries[0]?.antigravitySlotRaw, undefined);
+      assert.equal(badSlotImport.entries[1]?.codebuddySlotRaw, undefined);
+      assert.equal(badSlotImport.warnings.length, 2);
+
+      // SceneProfileStore & SessionChannelStore prune system:<backendId> matching bare { mode: 'official' }
+      const { state: profileState } = upsertSceneProfile(
+        { items: [] },
+        {
+          name: 'Sys',
+          entries: [
+            { backendId: 'claude', channel: { mode: 'official' } },
+            { backendId: 'codex', channel: { mode: 'official', accountId: 'system:codex' } },
+          ],
+        },
+      );
+      const prunedProfiles = pruneDeletedReferencesFromProfiles(profileState, {
+        deletedAccountId: 'system:claude',
+      });
+      assert.equal(prunedProfiles.items[0]?.entries.length, 1);
+      assert.equal(prunedProfiles.items[0]?.entries[0]?.backendId, 'codex');
+
+      const sessionStore = new SessionChannelStore({
+        load: () => ({
+          'claude::s1': { binding: { mode: 'official' }, updatedAt: 10 },
+          'claude::s2': { binding: { mode: 'official', accountId: 'claude-alt' }, updatedAt: 20 },
+        }),
+        save: () => undefined,
+      });
+      assert.equal(sessionStore.pruneAccount('claude', 'system:claude'), true);
+      assert.equal(sessionStore.getSessionBinding('claude', 's1'), undefined);
+      assert.deepEqual(sessionStore.getSessionBinding('claude', 's2'), {
+        mode: 'official',
+        accountId: 'claude-alt',
+      });
+
+      // processEnvWithProxy overrides empty string proxy vars and syncs case
+      const proxiedEnv = processEnvWithProxy(
+        { HTTPS_PROXY: '', https_proxy: '', HTTP_PROXY: '  ', http_proxy: '' },
+        'http://127.0.0.1:7890',
+      );
+      assert.equal(proxiedEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+      assert.equal(proxiedEnv.https_proxy, 'http://127.0.0.1:7890');
+      assert.equal(proxiedEnv.HTTP_PROXY, 'http://127.0.0.1:7890');
+      assert.equal(proxiedEnv.http_proxy, 'http://127.0.0.1:7890');
+
+      // isCustomIsolatedAccountTarget detects custom accounts even for dsh/zcode via providerSignature
+      assert.equal(
+        isCustomIsolatedAccountTarget(
+          {
+            providerSignature: () => JSON.stringify({ channel: { mode: 'official', accountId: 'dsh-team' } }),
+          },
+          'dsh',
+        ),
+        true,
+      );
+      assert.equal(
+        isCustomIsolatedAccountTarget(
+          {
+            providerSignature: () => JSON.stringify({ channel: { mode: 'official', accountId: 'system:dsh' } }),
+          },
+          'dsh',
+        ),
+        false,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('handles Round 2 isolation, slot ownership, logout marker, writablePaths, stripEnvKeys, and draft prune fixes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-accounts-r2-'));
+    try {
+      const fakeHome = join(root, 'home');
+      const storageRoot = join(root, 'storage');
+      const secrets = memorySecrets();
+      const baseEnv = { HOME: fakeHome };
+
+      // 1. CodeBuddy API-Key 账号不占用磁盘 OAuth 槽位，仍先备份前一个 OAuth 账号（且遵守 validAccountIds）
+      const cbAuthDir = codebuddyAuthDir(baseEnv, 'linux');
+      await mkdir(cbAuthDir, { recursive: true });
+      await writeFile(join(cbAuthDir, 'prev.info'), 'prev-oauth-snapshot', 'utf8');
+      await secrets.store(accountApiKeySecretKey('cb-apikey'), 'cb-live-key-1234');
+      const apiKeySw = await switchCodebuddyCredentialSlot({
+        targetAccountId: 'cb-apikey',
+        previousAccountId: systemAccountId('codebuddy'),
+        validAccountIds: new Set(['cb-apikey']),
+        secrets,
+        env: baseEnv,
+        platform: 'linux',
+      });
+      assert.deepEqual(apiKeySw, { activated: false, hasStoredSlot: true, usedApiKey: true });
+      assert.ok(secrets.map.get(accountSlotSecretKey(systemAccountId('codebuddy')))?.includes('prev-oauth-snapshot'));
+
+      // 已删除的前置账号不会被复活回写
+      await switchCodebuddyCredentialSlot({
+        targetAccountId: 'cb-apikey',
+        previousAccountId: 'deleted-prev-cb',
+        validAccountIds: new Set(['cb-apikey']),
+        secrets,
+        env: baseEnv,
+        platform: 'linux',
+      });
+      assert.equal(secrets.map.get(accountSlotSecretKey('deleted-prev-cb')), undefined);
+
+      // prepareAccountLaunchPatch：API Key 账号不标记 usedCodebuddyDiskSlot；OAuth 槽位激活时标记为 true
+      const cbApiPatch = await prepareAccountLaunchPatch({
+        backendId: 'codebuddy',
+        accountId: 'cb-apikey',
+        storageRoot,
+        baseEnv,
+        secrets,
+        activateSlot: true,
+        previousAccountId: systemAccountId('codebuddy'),
+        validAccountIds: new Set(['cb-apikey']),
+      });
+      assert.equal(cbApiPatch.usedCodebuddyDiskSlot, undefined);
+
+      await secrets.store(
+        accountSlotSecretKey('cb-oauth-2'),
+        JSON.stringify({ files: { 'alt.info': 'alt-oauth-snapshot' } }),
+      );
+      const cbOauthPatch = await prepareAccountLaunchPatch({
+        backendId: 'codebuddy',
+        accountId: 'cb-oauth-2',
+        storageRoot,
+        baseEnv,
+        secrets,
+        activateSlot: true,
+        previousAccountId: systemAccountId('codebuddy'),
+        validAccountIds: new Set(['cb-oauth-2']),
+      });
+      assert.equal(cbOauthPatch.usedCodebuddyDiskSlot, true);
+
+      // 2. buildAccountIsolationSpec 显式 stripEnvKeys 不被 baseEnv 反向过滤；显式 [] 不回退
+      const explicitStripSpec = buildAccountIsolationSpec({
+        backendId: 'claude',
+        accountId: 'claude-2',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: { HOME: fakeHome, ANTHROPIC_API_KEY: 'host-key-to-strip' },
+        stripEnvKeys: ['ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY'],
+      });
+      assert.deepEqual(explicitStripSpec.stripEnvKeys, ['ANTHROPIC_API_KEY']);
+
+      const emptyStripSpec = buildAccountIsolationSpec({
+        backendId: 'claude',
+        accountId: 'claude-2',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: { HOME: fakeHome },
+        stripEnvKeys: [],
+      });
+      assert.equal(emptyStripSpec.stripEnvKeys, undefined);
+
+      // 3. Linux 非系统 Antigravity：未登录无 tokenPath 时不加 ENOENT bindMount，改为 denyReadPaths；存在时才挂载
+      const hostPrimaryToken = antigravityPrimaryTokenPath(baseEnv);
+      const hostFallbackToken = antigravityFallbackTokenPath(baseEnv);
+      const unloggedAgySpec = buildAccountIsolationSpec({
+        backendId: 'antigravity',
+        accountId: 'agy-unlogged-linux',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv,
+        platform: 'linux',
+      });
+      assert.equal(unloggedAgySpec.bindMounts, undefined);
+      assert.ok(unloggedAgySpec.denyReadPaths?.includes(hostPrimaryToken));
+      assert.ok(unloggedAgySpec.denyReadPaths?.includes(hostFallbackToken));
+
+      const loggedPaths = antigravityAccountIsolationPaths(storageRoot, 'antigravity', 'agy-logged-linux');
+      await mkdir(loggedPaths.appDataDir, { recursive: true });
+      await writeFile(loggedPaths.tokenPath, '{"token":{"access_token":"tok"}}', 'utf8');
+      const loggedAgySpec = buildAccountIsolationSpec({
+        backendId: 'antigravity',
+        accountId: 'agy-logged-linux',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv,
+        platform: 'linux',
+      });
+      assert.deepEqual(loggedAgySpec.bindMounts, [
+        { source: loggedPaths.tokenPath, target: hostPrimaryToken, readOnly: false },
+      ]);
+      assert.equal(loggedAgySpec.denyReadPaths?.includes(hostPrimaryToken) ?? false, false);
+      assert.ok(loggedAgySpec.denyReadPaths?.includes(hostFallbackToken));
+
+      // 显式 hasAntigravityToken 覆盖探测（即使 token 文件存在/不存在）
+      const forcedFalseSpec = buildAccountIsolationSpec({
+        backendId: 'antigravity',
+        accountId: 'agy-logged-linux',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv,
+        hasAntigravityToken: false,
+        platform: 'linux',
+      });
+      assert.equal(forcedFalseSpec.bindMounts, undefined);
+      assert.ok(forcedFalseSpec.denyReadPaths?.includes(hostPrimaryToken));
+
+      const forcedTrueSpec = buildAccountIsolationSpec({
+        backendId: 'antigravity',
+        accountId: 'agy-unlogged-linux',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv,
+        hasAntigravityToken: true,
+        platform: 'linux',
+      });
+      assert.equal(forcedTrueSpec.bindMounts?.length, 1);
+      assert.equal(forcedTrueSpec.denyReadPaths?.includes(hostPrimaryToken) ?? false, false);
+
+      // 4. writablePaths 细节（CodeBuddy API Key / OpenCode system / ZCode system 自定义目录）
+      const cbApiSpec = buildAccountIsolationSpec({
+        backendId: 'codebuddy',
+        accountId: 'cb-apikey',
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: { HOME: fakeHome, CODEBUDDY_API_KEY: 'cb-key' },
+        platform: 'linux',
+      });
+      assert.equal(cbApiSpec.writablePaths?.includes(cbAuthDir) ?? false, false);
+
+      const opencodeSysSpec = buildAccountIsolationSpec({
+        backendId: 'opencode',
+        accountId: systemAccountId('opencode'),
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: {
+          HOME: fakeHome,
+          XDG_DATA_HOME: join(root, 'xdg-data'),
+          XDG_CONFIG_HOME: join(root, 'xdg-config'),
+        },
+        platform: 'linux',
+      });
+      assert.deepEqual(opencodeSysSpec.writablePaths, [
+        join(root, 'xdg-data', 'opencode'),
+        join(root, 'xdg-config', 'opencode'),
+      ]);
+
+      const zcodeSysSpec = buildAccountIsolationSpec({
+        backendId: 'zcode',
+        accountId: systemAccountId('zcode'),
+        storageRoot,
+        workspaceDir: join(root, 'repo'),
+        baseEnv: {
+          HOME: fakeHome,
+          ZCODE_DATA_BASE_DIR: join(root, 'zcode-base'),
+          ZCODE_CLI_CREDENTIALS_FILE: join(root, 'zcode-creds', 'credentials.json'),
+        },
+        platform: 'linux',
+      });
+      assert.deepEqual(zcodeSysSpec.writablePaths, [
+        join(fakeHome, '.zcode'),
+        join(root, 'zcode-base'),
+        join(root, 'zcode-creds'),
+      ]);
+
+      // 5. system:antigravity 退出后不被 IDE fallback token 判回已登录；主 token 重现后自动清除标记
+      await mkdir(join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      const nowMs = 1_800_000_000_000;
+      const ideFallback = JSON.stringify({
+        email: 'ide@gmail.com',
+        token: { access_token: 'ide-tok', refresh_token: 'ide-ref', expiry: new Date(nowMs + 3600_000).toISOString() },
+      });
+      const cliPrimary = JSON.stringify({
+        email: 'cli@gmail.com',
+        token: { access_token: 'cli-tok', refresh_token: 'cli-ref', expiry: new Date(nowMs + 3600_000).toISOString() },
+      });
+      await writeFile(hostFallbackToken, ideFallback, 'utf8');
+      await writeFile(hostPrimaryToken, cliPrimary, 'utf8');
+
+      await clearAccountCredentials({
+        backendId: 'antigravity',
+        accountId: systemAccountId('antigravity'),
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      assert.equal(secrets.map.get(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY), '1');
+      assert.equal(await readFile(hostFallbackToken, 'utf8'), ideFallback);
+
+      const afterSysLogout = await inspectOfficialAccount({
+        backendId: 'antigravity',
+        accountId: systemAccountId('antigravity'),
+        storageRoot,
+        baseEnv,
+        secrets,
+        now: () => nowMs,
+      });
+      assert.equal(afterSysLogout.status, 'unauthenticated');
+      assert.equal(secrets.map.get(accountSlotSecretKey(systemAccountId('antigravity'))), undefined);
+
+      // 主 CLI token 重新落地后自动清除登出标记并恢复识别
+      await writeFile(hostPrimaryToken, cliPrimary, 'utf8');
+      const afterRelogin = await inspectOfficialAccount({
+        backendId: 'antigravity',
+        accountId: systemAccountId('antigravity'),
+        storageRoot,
+        baseEnv,
+        secrets,
+        now: () => nowMs,
+      });
+      assert.equal(afterRelogin.status, 'authenticated');
+      assert.equal(afterRelogin.identity, 'cli@gmail.com');
+      assert.equal(secrets.map.get(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY), undefined);
+
+      // 6. SessionChannelStore.pruneAccount 删除 draftTabBindings 时返回 true
+      const draftStore = new SessionChannelStore({
+        load: () => ({}),
+        save: () => undefined,
+      });
+      draftStore.setDraftTabChannel('tab-1', 'claude', { mode: 'official', accountId: 'claude-draft' });
+      assert.equal(draftStore.pruneAccount('claude', 'claude-draft'), true);
+      assert.equal(draftStore.getDraftTabBinding('tab-1', 'claude'), undefined);
+      assert.equal(draftStore.pruneAccount('claude', 'claude-draft'), false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -397,6 +397,8 @@ describe('HD-23 本地 QR 编码与远程互通设置页', () => {
     expect(screen.getByTestId('remote-tab-imbot')).toBeTruthy();
     expect(screen.getByTestId('remote-tab-push')).toBeTruthy();
     expect(screen.getByTestId('remote-pairing-qr')).toBeTruthy();
+    expect(screen.getByTestId('remote-pairing-code').textContent).toBe('oneTimeCode');
+    expect(screen.getByTestId('remote-copy-pairing-code-btn')).toBeTruthy();
     expect(screen.getByTestId('remote-device-dev-1')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('remote-generate-pairing-btn'));
@@ -448,6 +450,74 @@ describe('HD-23 本地 QR 编码与远程互通设置页', () => {
     fireEvent.click(screen.getByTestId('remote-tab-push'));
     fireEvent.click(screen.getByTestId('remote-test-push-btn'));
     expect(vscode.posted).toContainEqual({ type: 'testRemotePush', payload: {} });
+  });
+
+  it('RemoteSettings 方案 A 支持 3 列状态总览条快捷跳转、分段权限切换与 3×3 可视化 Webhook 渠道选择', () => {
+    act(() =>
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          remote: {
+            enabled: true,
+            running: true,
+            port: 37890,
+            bindHost: '0.0.0.0',
+            interfaces: [{ name: 'en0', address: '192.168.1.42' }],
+            selectedHost: '192.168.1.42',
+            scope: 'operate',
+            connectedClients: 2,
+            devices: [
+              {
+                id: 'dev-1',
+                name: 'iPhone 16 Pro',
+                scope: 'operate',
+                createdAt: 1000,
+                lastSeenAt: 2000,
+                connected: true,
+                pushSubscribed: true,
+              },
+            ],
+            push: {
+              webPushEnabled: true,
+              suppressWhenFocused: true,
+              webhook: { enabled: true, preset: 'bark', url: 'https://api.day.app/testkey/' },
+            },
+          },
+        }),
+      }),
+    );
+
+    render(<RemoteSettings />);
+
+    // 3 列状态总览条渲染并支持点击跳转到各子页
+    expect(screen.getByTestId('remote-summary-strip')).toBeTruthy();
+    expect(screen.getByTestId('remote-summary-web').textContent).toContain('2');
+    expect(screen.getByTestId('remote-summary-push').textContent).toContain('Bark');
+
+    // 分段权限切换（operate -> read-only）并按新权限生成配对二维码
+    fireEvent.click(screen.getByTestId('remote-scope-read-only'));
+    expect(vscode.posted).toContainEqual({
+      type: 'setRemoteConfig',
+      payload: { scope: 'read-only' },
+    });
+    fireEvent.click(screen.getByTestId('remote-generate-pairing-btn'));
+    expect(vscode.posted).toContainEqual({
+      type: 'generateRemotePairing',
+      payload: { scope: 'read-only', routeKind: 'lan' },
+    });
+
+    // 通过总览条点击跳转到 IM 机器人，再跳转到消息推送，并点击 3×3 渠道格切换至飞书
+    fireEvent.click(screen.getByTestId('remote-summary-imbot'));
+    expect(screen.getByTestId('remote-panel-imbot')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('remote-summary-push'));
+    expect(screen.getByTestId('remote-panel-push')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('remote-webhook-preset-item-feishu'));
+    expect(vscode.posted).toContainEqual({
+      type: 'setRemotePushConfig',
+      payload: { webhook: { preset: 'feishu' } },
+    });
   });
 
   it('RemoteSettings 开启外网隧道就绪后自动同步步骤 2 配对入口路由', () => {

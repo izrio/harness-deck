@@ -47,6 +47,10 @@ export function AccountSummaryStrip({
   }
 
   const syncCaption = formatRelativeSyncTime(accounts, t);
+  const autoCheckinOn = automation?.codebuddyAutoCheckin === true;
+  const refreshSecondary = autoCheckinOn
+    ? `${syncCaption} · ${t('settings.accounts.summary.autoCheckinShort')}`
+    : syncCaption;
 
   return (
     <Card
@@ -90,7 +94,9 @@ export function AccountSummaryStrip({
               ? t('settings.accounts.automation.refreshMin', refreshInterval)
               : t('settings.accounts.summary.refreshManual')}
           </span>
-          <span className="truncate text-micro text-ink-3 tabular-nums">{syncCaption}</span>
+          <span className="truncate text-micro text-ink-3 tabular-nums" title={refreshSecondary}>
+            {refreshSecondary}
+          </span>
         </div>
 
         {/* 列 3：池内健康状态 + 策略入口 */}

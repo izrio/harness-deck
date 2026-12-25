@@ -5,6 +5,7 @@
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { McpServerConfig } from '@harness-deck/shared';
 import type { BackendProfile } from '../../backend/types.ts';
+import type { SessionIsolationSpec } from '../../daemon/types.ts';
 import type { DshClient } from '../../dsh/DshClient.ts';
 import type { PreparedBackendLaunch } from '../../extensions/mcpService.ts';
 
@@ -28,6 +29,8 @@ export interface UnattendedRunRequest {
   readonly extraMcpServers?: readonly McpServerConfig[];
   readonly excludeOrchestrationMcp?: boolean;
   readonly onSessionCreated: (sessionId: string) => void;
+  /** 运行中节流推送的实时输出与当前工具步骤（供多智能体编排画布实时检视）。 */
+  readonly onProgress?: (progress: { readonly output?: string; readonly currentActivity?: string }) => void;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -43,6 +46,7 @@ export interface UnattendedLaunchContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly extraArgs?: readonly string[];
   readonly launcherArgs?: readonly string[];
+  readonly isolation?: SessionIsolationSpec;
   readonly cleanup?: () => Promise<void>;
 }
 
@@ -82,6 +86,7 @@ export interface UnattendedRunnerHost {
   readonly prepareLaunchContext?: (
     profile: BackendProfile,
     baseEnv: Readonly<Record<string, string | undefined>>,
+    options?: { readonly projectPath?: string },
   ) => Promise<UnattendedLaunchContext | undefined>;
   readonly extensionVersion: string;
   readonly log: (line: string) => void;
@@ -146,4 +151,76 @@ export function collectAssistantMarkdown(
     .filter(Boolean)
     .join('\n\n')
     .slice(0, MAX_OUTPUT_CHARS);
+}
+
+export function extractLatestActivity(
+  items: readonly { readonly kind: string; readonly label?: string; readonly tool?: string; readonly status?: string }[],
+): string | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (item.kind === 'activity') {
+      const label = (item.label ?? item.tool ?? '').trim();
+      if (label) return label.slice(0, 140);
+    }
+  }
+  return undefined;
+}
+
+export function createProgressReporter(
+  onProgress: UnattendedRunRequest['onProgress'],
+  minIntervalMs = 400,
+): {
+  readonly report: (
+    items: readonly { readonly kind: string; readonly markdown?: string; readonly label?: string; readonly tool?: string; readonly status?: string }[],
+  ) => void;
+  readonly dispose: () => void;
+} {
+  if (!onProgress) {
+    return { report: () => undefined, dispose: () => undefined };
+  }
+  let lastEmitAt = 0;
+  let lastOutput = '';
+  let lastActivity: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pending: { readonly output?: string; readonly currentActivity?: string } | undefined;
+
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (!pending) return;
+    const payload = pending;
+    pending = undefined;
+    lastEmitAt = Date.now();
+    onProgress(payload);
+  };
+
+  return {
+    report(items) {
+      const output = collectAssistantMarkdown(items);
+      const currentActivity = extractLatestActivity(items);
+      if (output === lastOutput && currentActivity === lastActivity) return;
+      lastOutput = output;
+      lastActivity = currentActivity;
+      pending = {
+        ...(output ? { output } : {}),
+        ...(currentActivity ? { currentActivity } : {}),
+      };
+      const elapsed = Date.now() - lastEmitAt;
+      if (elapsed >= minIntervalMs) {
+        flush();
+      } else if (!timer) {
+        timer = setTimeout(flush, minIntervalMs - elapsed);
+        timer.unref?.();
+      }
+    },
+    dispose() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      pending = undefined;
+    },
+  };
 }

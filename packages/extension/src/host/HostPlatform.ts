@@ -73,6 +73,7 @@ export type HostCommandId =
   | 'selectChannel'
   | 'switchSceneProfile'
   | 'loginAccount'
+  | 'checkinAccounts'
   | 'selectModel'
   | 'explainSelection'
   | 'fixSelection'

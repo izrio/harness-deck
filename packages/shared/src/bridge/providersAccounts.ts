@@ -109,7 +109,7 @@ export const providersAccountsMessages = [
       backendId: z.string().min(1).max(100),
       label: z.string().max(120),
       isolateSessions: z.boolean().optional(),
-      region: z.enum(['cn', 'ai', 'internal']).optional(),
+      region: z.enum(['cn', 'ai', 'internal', '']).optional(),
       /** 仅 dsh 官方 API Key 账号使用：undefined 保留原密钥，空串清除，非空写入 SecretStorage。 */
       apiKey: z.string().max(4_000).optional(),
       /** 仅 CodeBuddy 官方额度查询 Cookie 使用：undefined 保留，空串清除，非空写入 SecretStorage。 */
@@ -145,6 +145,15 @@ export const providersAccountsMessages = [
       autoSwitchStrategy: z.enum(['highest-quota', 'round-robin', 'expiring-soon']).optional(),
       cacheStickySession: z.boolean().optional(),
       autoRefreshIntervalMin: z.number().int().min(0).max(1_440).optional(),
+      codebuddyAutoCheckin: z.boolean().optional(),
+    }),
+  }),
+  /** 触发指定账号或支持签到的全部官方账号（如 CodeBuddy）的每日签到。 */
+  z.object({
+    type: z.literal('checkinAccount'),
+    payload: z.object({
+      id: z.string().min(1).max(120).optional(),
+      backendId: z.string().min(1).max(100).optional(),
     }),
   }),
   z.object({
@@ -184,6 +193,12 @@ export const providersAccountsMessages = [
       code: z.string().trim().min(1).max(8192),
     }),
   }),
+  z.object({
+    type: z.literal('checkAccountLogin'),
+    payload: z.object({
+      id: z.string().max(120).optional(),
+    }),
+  }),
   z.object({ type: z.literal('logoutAccount'), payload: z.object({ id: z.string().min(1).max(120) }) }),
   z.object({
     type: z.literal('refreshAccounts'),
@@ -199,7 +214,7 @@ export const providersAccountsMessages = [
       mode: z.enum(['official', 'provider']),
       accountId: z.string().max(120).optional(),
       providerId: z.string().max(100).optional(),
-      /** `'session'` 仅对当前会话/标签生效（隔离其他会话与工具默认渠道）；缺省或 `'default'` 修改该智能体的默认渠道。 */
+      /** `'session'` 隔离其他已打开标签与已提交历史会话，同时记住本次选择作为后续新建会话的默认渠道；缺省或 `'default'` 修改该智能体的默认渠道并同步当前空闲活动会话。 */
       scope: z.enum(['session', 'default']).optional(),
       sessionId: z.string().max(200).optional(),
       tabKey: z.string().max(120).optional(),

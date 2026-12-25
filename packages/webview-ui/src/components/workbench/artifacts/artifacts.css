@@ -712,11 +712,23 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .k-art[data-form='tile']:hover .k-th__page,
-  .k-art[data-form='tile']:hover .k-th__window,
-  .k-art[data-form='tile']:hover .k-th__sheet-card,
-  .k-art[data-form='tile']:hover .k-th__slide,
-  .k-art[data-form='tile']:hover .k-th--image[data-canvas] img {
+  :root:not([data-motion='on']) {
+    & .k-art[data-form='tile']:hover .k-th__page,
+    & .k-art[data-form='tile']:hover .k-th__window,
+    & .k-art[data-form='tile']:hover .k-th__sheet-card,
+    & .k-art[data-form='tile']:hover .k-th__slide,
+    & .k-art[data-form='tile']:hover .k-th--image[data-canvas] img {
+      transform: none;
+    }
+  }
+}
+
+:root[data-motion='reduced'] {
+  & .k-art[data-form='tile']:hover .k-th__page,
+  & .k-art[data-form='tile']:hover .k-th__window,
+  & .k-art[data-form='tile']:hover .k-th__sheet-card,
+  & .k-art[data-form='tile']:hover .k-th__slide,
+  & .k-art[data-form='tile']:hover .k-th--image[data-canvas] img {
     transform: none;
   }
 }
@@ -1316,9 +1328,19 @@ button.k-viewer__switcher:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .k-viewer__canvas-img,
-  .k-viewer__web-sheet,
-  .k-viewer__doc-scroll {
+  :root:not([data-motion='on']) {
+    & .k-viewer__canvas-img,
+    & .k-viewer__web-sheet,
+    & .k-viewer__doc-scroll {
+      transition: none;
+    }
+  }
+}
+
+:root[data-motion='reduced'] {
+  & .k-viewer__canvas-img,
+  & .k-viewer__web-sheet,
+  & .k-viewer__doc-scroll {
     transition: none;
   }
 }

@@ -19,6 +19,8 @@ files:
 extraResources:
   - from: ../extension/dist/sidecar.cjs
     to: sidecar.cjs
+  - from: ../extension/dist/halo-cli.mjs
+    to: halo-cli.mjs
   - from: ../extension/dist/webview
     to: webview
   - from: ../extension/media/icon.png

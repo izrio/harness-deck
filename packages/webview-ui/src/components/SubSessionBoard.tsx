@@ -8,7 +8,7 @@ import type { SubSessionView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { useT } from '../i18n.ts';
 import { cn } from '../lib/utils.ts';
-import { setFocusedSubSessionId, useView } from '../store.ts';
+import { setFocusedSubSessionId, setRightPanelOpen, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { BackendLogo } from './BackendLogo.tsx';
 import { LoaderGrid, ValuePill } from './beautifului/index.ts';
@@ -23,6 +23,7 @@ import {
   RefreshIcon,
   ShieldIcon,
   StopIcon,
+  WorkflowIcon,
 } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
 
@@ -109,6 +110,16 @@ export function SubSessionBoard({ items, parentKey }: SubSessionBoardProps) {
           </ValuePill>
         </div>
         <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid="subsession-open-canvas"
+            onClick={() => setRightPanelOpen(true, 'canvas')}
+          >
+            <WorkflowIcon className="size-3 text-accent-ink" />
+            <span>{t('subsession.openCanvas')}</span>
+          </Button>
           {activeCount > 0 ? (
             <Button
               type="button"

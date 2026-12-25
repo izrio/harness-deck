@@ -2,6 +2,7 @@
  * 协作圈默认频道与 6 大预置云端 Bot 模板（快环 4 个 + 慢环 2 个）。
  */
 import type { CircleBotTemplateId, CircleBotView, CircleChannelView } from '@harness-deck/shared';
+import { computeNextRunAt } from './cron.ts';
 
 export interface CircleBotTemplate {
   readonly templateId: Exclude<CircleBotTemplateId, 'custom'>;
@@ -156,6 +157,6 @@ export function createDefaultBots(now: number): readonly CircleBotView[] {
     builtinMcpGitlab: true,
     mcpServerIds: [],
     status: 'online',
-    nextRunAt: now + 3_600_000,
+    nextRunAt: (tpl.cronExpression ? computeNextRunAt(tpl.cronExpression, now) : undefined) ?? now + 3_600_000,
   }));
 }

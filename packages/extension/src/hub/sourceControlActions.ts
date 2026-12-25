@@ -2,9 +2,20 @@
  * 源码控制消息动作处理器（sourceControlActions）：处理来自 Webview 的所有 Git 读写、
  * Diff 打开、日志/暂存查询、草稿生成与 PR 结单消息。
  */
-import { isAbsolute, relative, resolve } from 'node:path';
-import type { SourceControlActionResult, SourceControlState, WebviewToHost } from '@harness-deck/shared';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
+import type {
+  SourceControlActionResult,
+  SourceControlDiffMode,
+  SourceControlState,
+  WebviewToHost,
+} from '@harness-deck/shared';
 import { t } from '../i18n.ts';
+import {
+  buildImageDiffData,
+  computeMergeBase,
+  isImageFilePath,
+  resolveBaseRef,
+} from '../sourceControl/gitBranchDiff.ts';
 import { generateCommitMessage, generatePrDraft } from '../sourceControl/gitDraftGenerator.ts';
 import { readGitCommitDetail, readGitLog } from '../sourceControl/gitLog.ts';
 import {
@@ -16,6 +27,7 @@ import {
   saveStash,
 } from '../sourceControl/gitStash.ts';
 import { readGitFileAtRef } from '../sourceControl/gitStatus.ts';
+import { fetchFailingCiLogs, fetchPrReviewComments } from '../sourceControl/prWorkflowService.ts';
 import {
   abortGitOperation,
   checkoutBranch,
@@ -48,10 +60,20 @@ import type { WorkbenchHubHost } from './WorkbenchHub.ts';
 export interface SourceControlActionContext {
   readonly host: WorkbenchHubHost;
   readonly getState: () => SourceControlState | undefined;
+  readonly getDiffMode?: () => SourceControlDiffMode;
+  readonly getBaseRef?: () => string | undefined;
+  readonly setDiffMode?: (mode: SourceControlDiffMode, baseRef?: string) => void;
+  readonly setBaseRef?: (baseRef: string) => void;
   readonly refreshSourceControl: (
     lastAction?: SourceControlActionResult,
     options?: { readonly checkGh?: boolean; readonly refreshPrIfAuthed?: boolean },
   ) => Promise<void>;
+  readonly dispatchGitHook?: (params: {
+    readonly hookEvent: 'post-commit' | 'post-checkout' | 'pre-push' | 'post-merge';
+    readonly repoPath: string;
+    readonly branch?: string;
+    readonly summary?: string;
+  }) => Promise<unknown> | void;
   readonly pushNow: () => void;
   readonly now: () => number;
 }
@@ -120,16 +142,155 @@ export async function handleSourceControlAction(
       await ctx.refreshSourceControl();
       return true;
 
+    case 'sourceControlSetDiffMode':
+      ctx.setDiffMode?.(message.payload.mode, message.payload.baseRef);
+      await ctx.refreshSourceControl(undefined, { checkGh: false });
+      return true;
+
+    case 'sourceControlSetDiffBaseRef':
+      ctx.setBaseRef?.(message.payload.baseRef);
+      await ctx.refreshSourceControl(undefined, { checkGh: false });
+      return true;
+
+    case 'sourceControlFetchCiLogs': {
+      const root = repoRoot(ctx);
+      const branch = message.payload.branch?.trim() || ctx.getState()?.branch;
+      const httpProxy = ctx.host.getHttpProxy?.();
+      const gitlabToken = (await ctx.host.getGitLabToken?.())?.trim();
+      const result = await fetchFailingCiLogs({
+        cwd: root,
+        ...(branch ? { branch } : {}),
+        ...(httpProxy ? { httpProxy } : {}),
+        ...(gitlabToken ? { gitlabToken } : {}),
+      });
+      ctx.host.post({
+        type: 'sourceControlCiLogsResult',
+        payload: {
+          requestId: message.payload.requestId,
+          ...result,
+        },
+      });
+      if (result.ok) {
+        ctx.host.post({
+          type: 'toast',
+          payload: {
+            level: 'info',
+            text:
+              result.items.length > 0
+                ? t('sourceControl.ciLogsFetched', result.items.length)
+                : t('sourceControl.ciLogsEmpty'),
+          },
+        });
+      } else if (result.error) {
+        ctx.host.post({
+          type: 'toast',
+          payload: { level: 'error', text: result.error },
+        });
+      }
+      return true;
+    }
+
+    case 'sourceControlFetchPrReviews': {
+      const root = repoRoot(ctx);
+      const prNumber = message.payload.prNumber ?? ctx.getState()?.pr?.number;
+      const httpProxy = ctx.host.getHttpProxy?.();
+      const gitlabToken = (await ctx.host.getGitLabToken?.())?.trim();
+      const result = await fetchPrReviewComments({
+        cwd: root,
+        ...(prNumber !== undefined ? { prNumber } : {}),
+        ...(httpProxy ? { httpProxy } : {}),
+        ...(gitlabToken ? { gitlabToken } : {}),
+      });
+      ctx.host.post({
+        type: 'sourceControlPrReviewsResult',
+        payload: {
+          requestId: message.payload.requestId,
+          ...result,
+        },
+      });
+      if (result.ok) {
+        ctx.host.post({
+          type: 'toast',
+          payload: {
+            level: 'info',
+            text:
+              result.comments.length > 0
+                ? t('sourceControl.prReviewsFetched', result.comments.length)
+                : t('sourceControl.prReviewsEmpty'),
+          },
+        });
+      } else if (result.error) {
+        ctx.host.post({
+          type: 'toast',
+          payload: { level: 'error', text: result.error },
+        });
+      }
+      return true;
+    }
+
     case 'openSourceControlDiff': {
       const root = repoRoot(ctx);
       const absPath = resolve(root, message.payload.path);
       if (!isPathInsideRoot(root, message.payload.path)) return true;
-      const fileEntry = ctx.getState()?.files.find((f) => f.path === message.payload.path);
-      if (!ctx.host.openDiff || fileEntry?.status === 'untracked') {
+      const mode: SourceControlDiffMode = message.payload.mode ?? ctx.getDiffMode?.() ?? 'working';
+      const requestedBaseRef =
+        message.payload.baseRef?.trim() || ctx.getBaseRef?.() || ctx.getState()?.branchDiff?.baseRef;
+      const filesForMode = mode === 'branch' ? (ctx.getState()?.branchDiff?.files ?? []) : (ctx.getState()?.files ?? []);
+      const fileEntry = filesForMode.find((f) => f.path === message.payload.path);
+
+      if (!ctx.host.openDiff) {
         await ctx.host.openFile?.(absPath);
         return true;
       }
-      const before = await readGitFileAtRef(root, message.payload.path, 'HEAD');
+
+      if (isImageFilePath(message.payload.path)) {
+        const imageData = await buildImageDiffData({
+          root,
+          relPath: message.payload.path,
+          diffMode: mode,
+          ...(requestedBaseRef ? { baseRef: requestedBaseRef } : {}),
+        });
+        if (imageData) {
+          ctx.host.post({
+            type: 'diffContent',
+            payload: {
+              path: message.payload.path,
+              title: basename(message.payload.path),
+              kind: 'pair',
+              before: '',
+              after: '',
+              readonly: true,
+              ...imageData,
+              diffMode: mode,
+              ...(requestedBaseRef ? { baseRef: requestedBaseRef } : {}),
+              sourceControlPath: message.payload.path,
+              staged: Boolean(message.payload.staged ?? fileEntry?.staged),
+            },
+          });
+          return true;
+        }
+      }
+
+      if (fileEntry?.status === 'untracked') {
+        await ctx.host.openFile?.(absPath);
+        return true;
+      }
+
+      let ref = 'HEAD';
+      let effectiveBaseRef: string | undefined;
+      if (mode === 'branch') {
+        effectiveBaseRef = requestedBaseRef ?? (await resolveBaseRef(root))?.baseRef;
+        if (effectiveBaseRef) {
+          const cached = ctx.getState()?.branchDiff;
+          const mergeBase =
+            cached?.baseRef === effectiveBaseRef && cached.mergeBase
+              ? cached.mergeBase
+              : await computeMergeBase(root, effectiveBaseRef);
+          ref = mergeBase ?? effectiveBaseRef;
+        }
+      }
+
+      const before = await readGitFileAtRef(root, message.payload.path, ref);
       if (before === undefined && fileEntry?.status !== 'added') {
         await ctx.host.openFile?.(absPath);
         return true;
@@ -145,6 +306,8 @@ export async function handleSourceControlAction(
         {
           sourceControlPath: message.payload.path,
           staged: Boolean(message.payload.staged ?? fileEntry?.staged),
+          diffMode: mode,
+          ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
         },
       );
       return true;
@@ -188,6 +351,23 @@ export async function handleSourceControlAction(
         ...(finalMsg ? { message: finalMsg } : {}),
       };
       await ctx.refreshSourceControl(action);
+      if (commitRes.ok) {
+        const branch = ctx.getState()?.branch;
+        void ctx.dispatchGitHook?.({
+          hookEvent: 'post-commit',
+          repoPath: cwd,
+          ...(branch ? { branch } : {}),
+          summary: message.payload.message.split(/\r?\n/u)[0],
+        });
+        if (wantPush && finalOk) {
+          void ctx.dispatchGitHook?.({
+            hookEvent: 'pre-push',
+            repoPath: cwd,
+            ...(branch ? { branch } : {}),
+            summary: `push ${branch ?? 'HEAD'}`,
+          });
+        }
+      }
       ctx.host.post({
         type: 'toast',
         payload: finalOk
@@ -220,6 +400,15 @@ export async function handleSourceControlAction(
         ...(result.message ? { message: result.message } : {}),
       };
       await ctx.refreshSourceControl(action);
+      if (result.ok) {
+        const branch = ctx.getState()?.branch;
+        void ctx.dispatchGitHook?.({
+          hookEvent: 'pre-push',
+          repoPath: repoRoot(ctx),
+          ...(branch ? { branch } : {}),
+          summary: `push ${branch ?? 'HEAD'}`,
+        });
+      }
       ctx.host.post({
         type: 'toast',
         payload: result.ok
@@ -300,6 +489,14 @@ export async function handleSourceControlAction(
       if (!ensureTrusted(ctx)) return true;
       const result = await checkoutBranch(repoRoot(ctx), message.payload.branch);
       await finishWriteAction(ctx, 'checkout', result, t('sourceControl.branchSwitched', message.payload.branch));
+      if (result.ok) {
+        void ctx.dispatchGitHook?.({
+          hookEvent: 'post-checkout',
+          repoPath: repoRoot(ctx),
+          branch: message.payload.branch,
+          summary: `checkout ${message.payload.branch}`,
+        });
+      }
       return true;
     }
 
@@ -352,6 +549,15 @@ export async function handleSourceControlAction(
       if (!ensureTrusted(ctx)) return true;
       const result = await mergeBranch(repoRoot(ctx), message.payload.branch);
       await finishWriteAction(ctx, 'merge', result, t('sourceControl.merged', message.payload.branch));
+      if (result.ok) {
+        const branch = ctx.getState()?.branch;
+        void ctx.dispatchGitHook?.({
+          hookEvent: 'post-merge',
+          repoPath: repoRoot(ctx),
+          ...(branch ? { branch } : {}),
+          summary: `merge ${message.payload.branch}`,
+        });
+      }
       return true;
     }
 

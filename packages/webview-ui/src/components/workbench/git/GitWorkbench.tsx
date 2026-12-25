@@ -12,24 +12,28 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   deriveTurns,
   type SourceControlCommitFileView,
+  type SourceControlDiffMode,
   type SourceControlFileView,
   type SourceControlStashView,
 } from '@harness-deck/shared';
 import { useIsMobile } from '../../../hooks/use-mobile.ts';
 import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
-import { setRightPanelOpen, useView } from '../../../store.ts';
+import { requestPrefill, setActiveModule, setRightPanelOpen, showToast, useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
 import {
+  AlertTriangleIcon,
   ArchiveIcon,
   CheckIcon,
   ChevronDownIcon,
+  CircleDotIcon,
   DownloadIcon,
   ExternalLinkIcon,
   GitBranchIcon,
   GitCommitIcon,
   GitPullRequestIcon,
   HistoryIcon,
+  MessageSquarePlusIcon,
   PlusIcon,
   RefreshIcon,
   SearchIcon,
@@ -53,6 +57,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { GitBranchesPane } from './GitBranchesPane.tsx';
@@ -75,17 +80,22 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
   const session = useView((s) => s.session);
   const items = useView((s) => s.items);
   const draftResult = useView((s) => s.draftGeneratedResult);
+  const ciLogsResult = useView((s) => s.ciLogsResult);
+  const prReviewsResult = useView((s) => s.prReviewsResult);
   const activeDiffPath = useView((s) =>
     s.diffContent && s.diffContent.kind !== 'file' ? s.diffContent.path.replace(/\\/gu, '/') : undefined,
   );
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
 
   const [subTab, setSubTab] = useState<GitSubTab>('commit');
+  const [diffMode, setDiffMode] = useState<SourceControlDiffMode>('working');
   const [commitMessage, setCommitMessage] = useState('');
   const [amend, setAmend] = useState(false);
   const [busy, setBusy] = useState(false);
   const [generatingCommit, setGeneratingCommit] = useState(false);
   const [generatingPr, setGeneratingPr] = useState(false);
+  const [fetchingCiLogs, setFetchingCiLogs] = useState(false);
+  const [fetchingPrReviews, setFetchingPrReviews] = useState(false);
 
   // 分支快捷 Popover 状态
   const [branchPopoverOpen, setBranchPopoverOpen] = useState(false);
@@ -102,6 +112,10 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
   const [prOpen, setPrOpen] = useState(false);
   const [prTitle, setPrTitle] = useState('');
   const [prBody, setPrBody] = useState('');
+  const [issueWtOpen, setIssueWtOpen] = useState(false);
+  const [issueWtRef, setIssueWtRef] = useState('');
+  const [issueWtBranch, setIssueWtBranch] = useState('');
+  const [issueWtAutoStart, setIssueWtAutoStart] = useState(true);
   const [discardTarget, setDiscardTarget] = useState<SourceControlFileView | null>(null);
   const [discardAllOpen, setDiscardAllOpen] = useState(false);
   const [resetHardTarget, setResetHardTarget] = useState<string | null>(null);
@@ -116,6 +130,8 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
   const lastActionAtRef = useRef<number | undefined>(undefined);
   const pendingCommitReqRef = useRef<number | undefined>(undefined);
   const pendingPrReqRef = useRef<number | undefined>(undefined);
+  const pendingCiLogsReqRef = useRef<number | undefined>(undefined);
+  const pendingPrReviewsReqRef = useRef<number | undefined>(undefined);
 
   const sessionPaths = useMemo(() => {
     const turns = session.turns ?? deriveTurns(items, session.running);
@@ -179,7 +195,97 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
     }
   }, [draftResult]);
 
+  // 同步宿主下发的 diffMode（working / branch merge-base）
+  useEffect(() => {
+    if (state?.diffMode) setDiffMode(state.diffMode);
+  }, [state?.diffMode]);
+
+  // 接收失败 CI 日志并回填至对话输入框（F3）
+  useEffect(() => {
+    if (!ciLogsResult || ciLogsResult.requestId !== pendingCiLogsReqRef.current) return;
+    pendingCiLogsReqRef.current = undefined;
+    setFetchingCiLogs(false);
+    if (ciLogsResult.ok && ciLogsResult.formattedPrompt?.trim()) {
+      setActiveModule('sessions');
+      requestPrefill(ciLogsResult.formattedPrompt, 'append');
+    } else if (!ciLogsResult.ok && ciLogsResult.error) {
+      showToast('error', ciLogsResult.error);
+    } else {
+      showToast('info', t('wb.changes.ciLogsEmpty'));
+    }
+  }, [ciLogsResult, t]);
+
+  // 接收 PR/MR 评审评论并回填至对话输入框（F3）
+  useEffect(() => {
+    if (!prReviewsResult || prReviewsResult.requestId !== pendingPrReviewsReqRef.current) return;
+    pendingPrReviewsReqRef.current = undefined;
+    setFetchingPrReviews(false);
+    if (prReviewsResult.ok && prReviewsResult.formattedPrompt?.trim()) {
+      setActiveModule('sessions');
+      requestPrefill(prReviewsResult.formattedPrompt, 'append');
+    } else if (!prReviewsResult.ok && prReviewsResult.error) {
+      showToast('error', prReviewsResult.error);
+    } else {
+      showToast('info', t('wb.changes.prReviewsEmpty'));
+    }
+  }, [prReviewsResult, t]);
+
   // ── 动作派发 ──
+  const handleDiffModeChange = (mode: SourceControlDiffMode): void => {
+    setDiffMode(mode);
+    post({
+      type: 'sourceControlSetDiffMode',
+      payload: {
+        mode,
+        ...(mode === 'branch' && state?.branchDiff?.baseRef ? { baseRef: state.branchDiff.baseRef } : {}),
+      },
+    });
+  };
+
+  const handleDiffBaseRefChange = (baseRef: string): void => {
+    post({ type: 'sourceControlSetDiffBaseRef', payload: { baseRef } });
+  };
+
+  const requestCiLogs = (): void => {
+    if (fetchingCiLogs || remoteReadOnly) return;
+    const reqId = ++draftRequestSeq;
+    pendingCiLogsReqRef.current = reqId;
+    setFetchingCiLogs(true);
+    post({
+      type: 'sourceControlFetchCiLogs',
+      payload: { requestId: reqId, ...(state?.branch ? { branch: state.branch } : {}) },
+    });
+  };
+
+  const requestPrReviews = (): void => {
+    if (fetchingPrReviews || remoteReadOnly || !state?.pr) return;
+    const reqId = ++draftRequestSeq;
+    pendingPrReviewsReqRef.current = reqId;
+    setFetchingPrReviews(true);
+    post({
+      type: 'sourceControlFetchPrReviews',
+      payload: { requestId: reqId, prNumber: state.pr.number },
+    });
+  };
+
+  const submitIssueWorktree = (): void => {
+    const trimmedRef = issueWtRef.trim();
+    if (!trimmedRef || remoteReadOnly) return;
+    const trimmedBranch = issueWtBranch.trim();
+    post({
+      type: 'createWorktreeFromIssueOrPr',
+      payload: {
+        reference: trimmedRef,
+        ...(trimmedBranch ? { branch: trimmedBranch } : {}),
+        autoStartAgent: issueWtAutoStart,
+      },
+    });
+    setIssueWtOpen(false);
+    setIssueWtRef('');
+    setIssueWtBranch('');
+    setIssueWtAutoStart(true);
+  };
+
   const runCommit = (options: { readonly files?: readonly string[]; readonly amend: boolean; readonly push: boolean }) => {
     if (!commitMessage.trim() || busy || remoteReadOnly || !state?.available) return;
     setBusy(true);
@@ -393,7 +499,18 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
   };
 
   const openDiff = (file: SourceControlFileView): void => {
-    post({ type: 'openSourceControlDiff', payload: { path: file.path, staged: file.staged } });
+    if (diffMode === 'branch') {
+      post({
+        type: 'openSourceControlDiff',
+        payload: {
+          path: file.path,
+          mode: 'branch',
+          ...(state?.branchDiff?.baseRef ? { baseRef: state.branchDiff.baseRef } : {}),
+        },
+      });
+    } else {
+      post({ type: 'openSourceControlDiff', payload: { path: file.path, staged: file.staged } });
+    }
     if (isMobile) setRightPanelOpen(false);
   };
 
@@ -628,15 +745,42 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
             </span>
           ) : null}
 
-          {state?.available && (state.additions > 0 || state.deletions > 0) ? (
+          {state?.available && (
+            (diffMode === 'branch' && state.branchDiff
+              ? state.branchDiff.additions > 0 || state.branchDiff.deletions > 0
+              : state.additions > 0 || state.deletions > 0)
+          ) ? (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-field/85 px-1.5 py-0.5 font-mono text-micro leading-none tabular-nums">
-              {state.additions > 0 ? <span className="text-green">+{state.additions}</span> : null}
-              {state.deletions > 0 ? <span className="text-red">−{state.deletions}</span> : null}
+              {((diffMode === 'branch' && state.branchDiff ? state.branchDiff.additions : state.additions) > 0) ? (
+                <span className="text-green">
+                  +{diffMode === 'branch' && state.branchDiff ? state.branchDiff.additions : state.additions}
+                </span>
+              ) : null}
+              {((diffMode === 'branch' && state.branchDiff ? state.branchDiff.deletions : state.deletions) > 0) ? (
+                <span className="text-red">
+                  −{diffMode === 'branch' && state.branchDiff ? state.branchDiff.deletions : state.deletions}
+                </span>
+              ) : null}
             </span>
           ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {state?.available && !remoteReadOnly ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-testid="changes-worktree-from-issue-btn"
+              onClick={() => setIssueWtOpen(true)}
+              aria-label={t('wb.changes.worktreeFromIssueTitle')}
+              title={t('wb.changes.worktreeFromIssueTitle')}
+              className="text-ink-2 hover:bg-hover hover:text-ink"
+            >
+              <CircleDotIcon className="size-3.5" />
+              <span className="hidden sm:inline">{t('wb.changes.worktreeFromIssue')}</span>
+            </Button>
+          ) : null}
           {state?.available && state.remote && !remoteReadOnly ? (
             <Button
               type="button"
@@ -718,7 +862,33 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
               </span>
             ) : null}
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 flex-wrap items-center gap-1">
+            {pr.checks && pr.checks.failed > 0 && !remoteReadOnly ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="changes-pr-send-ci-logs"
+                disabled={fetchingCiLogs}
+                onClick={requestCiLogs}
+              >
+                {fetchingCiLogs ? <SpinnerIcon className="size-3" /> : <AlertTriangleIcon className="size-3 text-red" />}
+                <span>{fetchingCiLogs ? t('wb.changes.sendingCiLogs') : t('wb.changes.sendCiLogs')}</span>
+              </Button>
+            ) : null}
+            {pr.state === 'OPEN' && !remoteReadOnly ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                data-testid="changes-pr-send-reviews"
+                disabled={fetchingPrReviews}
+                onClick={requestPrReviews}
+              >
+                {fetchingPrReviews ? <SpinnerIcon className="size-3" /> : <MessageSquarePlusIcon className="size-3" />}
+                <span>{fetchingPrReviews ? t('wb.changes.sendingPrReviews') : t('wb.changes.sendPrReviews')}</span>
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="ghost"
@@ -847,6 +1017,9 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
                 setBusy(true);
                 post({ type: 'sourceControlResolveConflict', payload: { path, strategy } });
               }}
+              diffMode={diffMode}
+              onDiffModeChange={handleDiffModeChange}
+              onDiffBaseRefChange={handleDiffBaseRefChange}
             />
           </TabsContent>
 
@@ -1204,6 +1377,72 @@ export function GitWorkbench({ compact = false }: { readonly compact?: boolean }
             <Button type="button" size="sm" data-testid="changes-pr-confirm" onClick={createPr} disabled={busy || !prTitle.trim()}>
               <GitPullRequestIcon className="size-3.5" />
               <span>{t('wb.changes.confirmPr')}</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 从 Issue / PR 创建独立 Worktree 弹窗（F3） */}
+      <Dialog open={issueWtOpen} onOpenChange={setIssueWtOpen}>
+        <DialogContent data-testid="worktree-from-issue-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('wb.changes.worktreeFromIssueTitle')}</DialogTitle>
+            <DialogDescription>{t('wb.changes.worktreeFromIssueDesc')}</DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="issue-wt-ref">{t('wb.changes.worktreeIssueRefLabel')}</Label>
+              <Input
+                id="issue-wt-ref"
+                size="sm"
+                data-testid="worktree-issue-ref-input"
+                value={issueWtRef}
+                onChange={(e) => setIssueWtRef(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && issueWtRef.trim()) {
+                    e.preventDefault();
+                    submitIssueWorktree();
+                  }
+                }}
+                placeholder={t('wb.changes.worktreeIssueRefPlaceholder')}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="issue-wt-branch">{t('wb.changes.worktreeCustomBranchLabel')}</Label>
+              <Input
+                id="issue-wt-branch"
+                size="sm"
+                data-testid="worktree-issue-branch-input"
+                value={issueWtBranch}
+                onChange={(e) => setIssueWtBranch(e.target.value)}
+                placeholder={t('wb.changes.worktreeCustomBranchPlaceholder')}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-field/50 px-3 py-2.5">
+              <Label htmlFor="issue-wt-autostart" className="cursor-pointer text-body-sm text-ink">
+                {t('wb.changes.worktreeAutoStartAgent')}
+              </Label>
+              <Switch
+                id="issue-wt-autostart"
+                data-testid="worktree-issue-autostart-switch"
+                checked={issueWtAutoStart}
+                onCheckedChange={setIssueWtAutoStart}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setIssueWtOpen(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="worktree-issue-submit-btn"
+              disabled={!issueWtRef.trim()}
+              onClick={submitIssueWorktree}
+            >
+              <CircleDotIcon className="size-3.5" />
+              <span>{t('wb.changes.worktreeCreateConfirm')}</span>
             </Button>
           </DialogFooter>
         </DialogContent>

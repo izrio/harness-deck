@@ -1,5 +1,6 @@
+import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import type { HostToWebview, RecentProject, WebviewToHost } from '@harness-deck/shared';
+import type { HostToWebview, PortsState, RecentProject, WebviewToHost } from '@harness-deck/shared';
 import { processEnvWithProxy } from '../../backend/host.ts';
 import {
   BrowserMcpServer,
@@ -8,7 +9,18 @@ import {
 } from '../../browser/BrowserMcpServer.ts';
 import { EmbeddedBrowserManager } from '../../browser/EmbeddedBrowserManager.ts';
 import { t } from '../../i18n.ts';
-import { normalizeProjectPath } from '../../projects/ProjectService.ts';
+import {
+  buildWorktreeEnv,
+  getWorktreePortOffset,
+  listGitWorktrees,
+  normalizeProjectPath,
+  projectBaseName,
+  resolveEnclosingProjectPath,
+} from '../../projects/ProjectService.ts';
+import {
+  ActivePortsAggregator,
+  type WorktreePortMetadata,
+} from '../../terminal/ActivePortsAggregator.ts';
 import { EmbeddedTerminalManager } from '../../terminal/EmbeddedTerminalManager.ts';
 import type { HostPlatform } from '../HostPlatform.ts';
 
@@ -38,25 +50,149 @@ export interface TerminalBrowserModule {
   readonly listBrowsers: () => readonly BrowserTabSummary[];
   readonly resolveBrowserForSession: (scopeId?: string) => { readonly tabId: string; readonly browser: EmbeddedBrowserManager };
   readonly closeBrowserTab: (tabId: string) => Promise<boolean>;
+  readonly getPortsState: () => PortsState;
   readonly handleMessage: (message: WebviewToHost) => boolean;
   readonly dispose: () => Promise<void>;
 }
 
+const WORKTREE_ENV_KEYS = [
+  'HALO_ROOT_PATH',
+  'HALO_WORKTREE_PATH',
+  'HALO_WORKTREE_BRANCH',
+  'HALO_PORT_OFFSET',
+  'ORCA_ROOT_PATH',
+  'ORCA_WORKTREE_PATH',
+] as const;
+
+interface CachedWorktreeMeta {
+  readonly mainRepoPath: string;
+  readonly worktreePath: string;
+  readonly branch?: string;
+}
+
 export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): TerminalBrowserModule {
   const { platform, post, log } = deps;
+  const effectiveStorageRoot = platform.storageRoot || join(homedir(), '.halo');
+
+  const worktreeCache = new Map<string, CachedWorktreeMeta>();
+  const worktreeRefreshInFlight = new Set<string>();
+
+  const scheduleWorktreeRefresh = (cwd: string): void => {
+    const normCwd = normalizeProjectPath(cwd);
+    if (!normCwd || worktreeRefreshInFlight.has(normCwd)) return;
+    worktreeRefreshInFlight.add(normCwd);
+    void listGitWorktrees(cwd)
+      .then((entries) => {
+        const mainRepoPath = entries[0]?.path;
+        if (!mainRepoPath) return;
+        for (const entry of entries) {
+          const normEntry = normalizeProjectPath(entry.path);
+          if (!normEntry) continue;
+          worktreeCache.set(normEntry, {
+            mainRepoPath,
+            worktreePath: entry.path,
+            ...(entry.branch ? { branch: entry.branch } : {}),
+          });
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        worktreeRefreshInFlight.delete(normCwd);
+      });
+  };
+
+  const resolveWorktreeInfo = (cwd: string): {
+    readonly mainRepoPath: string;
+    readonly worktreePath: string;
+    readonly branch?: string;
+    readonly portOffset?: number;
+  } => {
+    const normCwd = normalizeProjectPath(cwd);
+    const cached =
+      (normCwd ? worktreeCache.get(normCwd) : undefined) ??
+      (() => {
+        if (!normCwd) return undefined;
+        const enclosing = resolveEnclosingProjectPath(normCwd, worktreeCache.keys());
+        return enclosing ? worktreeCache.get(enclosing) : undefined;
+      })();
+    if (!cached && normCwd) {
+      scheduleWorktreeRefresh(cwd);
+    }
+
+    const knownRoots = [
+      deps.getWorkspacePath(),
+      deps.getActiveWorkspacePath() ?? '',
+      ...deps.readRecentProjects().map((p) => p.path),
+    ].filter(Boolean);
+    const worktreePath = cached?.worktreePath ?? cwd;
+    const mainRepoPath = cached?.mainRepoPath ?? resolveEnclosingProjectPath(cwd, knownRoots) ?? deps.getWorkspacePath() ?? cwd;
+    const portOffset =
+      getWorktreePortOffset(platform.globalState, worktreePath) ??
+      (cwd !== worktreePath ? getWorktreePortOffset(platform.globalState, cwd) : undefined);
+
+    return {
+      mainRepoPath,
+      worktreePath,
+      ...(cached?.branch ? { branch: cached.branch } : {}),
+      ...(portOffset !== undefined ? { portOffset } : {}),
+    };
+  };
+
+  const resolveWorktreePortMeta = (cwd: string): WorktreePortMetadata => {
+    const info = resolveWorktreeInfo(cwd);
+    return {
+      worktreePath: info.worktreePath,
+      worktreeName: projectBaseName(info.worktreePath) || info.worktreePath,
+      ...(info.branch ? { branch: info.branch } : {}),
+      ...(info.portOffset !== undefined ? { portOffset: info.portOffset } : {}),
+    };
+  };
+
+  let portsAggregatorRef: ActivePortsAggregator | undefined;
 
   const terminalManager = new EmbeddedTerminalManager({
     onStateChange: (state) => post({ type: 'terminalState', payload: state }),
     onOutput: (event) => post({ type: 'terminalOutput', payload: event }),
+    onUrlsChanged: () => {
+      void portsAggregatorRef?.refresh();
+    },
     getEnv: () => {
       const env: NodeJS.ProcessEnv = { ...process.env };
       processEnvWithProxy(env, platform.settings.getHttpProxy());
       return env;
     },
-    storageRoot: platform.storageRoot,
+    envProvider: (cwd) => {
+      const info = resolveWorktreeInfo(cwd);
+      const built = buildWorktreeEnv({
+        mainRepoPath: info.mainRepoPath,
+        worktreePath: info.worktreePath,
+        branch: info.branch ?? '',
+        ...(info.portOffset !== undefined ? { portOffset: info.portOffset } : {}),
+        httpProxy: platform.settings.getHttpProxy(),
+      });
+      const result: Record<string, string> = {};
+      for (const key of WORKTREE_ENV_KEYS) {
+        const value = built[key];
+        if (typeof value === 'string' && value.length > 0) {
+          result[key] = value;
+        }
+      }
+      return result;
+    },
+    storageRoot: effectiveStorageRoot,
     ...(platform.appRoot ? { appRoot: platform.appRoot } : {}),
     log,
   });
+
+  const portsAggregator = new ActivePortsAggregator({
+    getSessions: () => terminalManager.getSessionPortContext(),
+    resolveWorktree: resolveWorktreePortMeta,
+    onStateChange: (state) => {
+      post({ type: 'portsState', payload: state });
+    },
+  });
+  portsAggregatorRef = portsAggregator;
+  portsAggregator.startPolling();
 
   let browserMcpBridgePath: string | undefined;
   let browserAiEnabled = platform.globalState.get<boolean>(BROWSER_AI_ENABLED_KEY) ?? true;
@@ -287,11 +423,21 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
 
     if (message.type === 'terminalClose') {
       terminalManager.close(message.payload.id);
+      void portsAggregator.refresh();
       return true;
     }
 
     if (message.type === 'terminalCloseAll') {
       terminalManager.closeAll();
+      void portsAggregator.refresh();
+      return true;
+    }
+
+    if (message.type === 'refreshPorts') {
+      void (async () => {
+        const state = await portsAggregator.refresh();
+        post({ type: 'portsState', payload: state });
+      })();
       return true;
     }
 
@@ -689,8 +835,11 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
     listBrowsers,
     resolveBrowserForSession,
     closeBrowserTab,
+    getPortsState: () => portsAggregator.getState(),
     handleMessage,
     dispose: async () => {
+      portsAggregator.dispose();
+      await terminalManager.flushScrollback().catch(() => undefined);
       terminalManager.dispose();
       await browserMcpServer.stop();
       sessionToTabId.clear();

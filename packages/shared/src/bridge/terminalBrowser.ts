@@ -35,6 +35,8 @@ export const terminalBrowserMessages = [
   z.object({ type: z.literal('terminalRestart'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({ type: z.literal('terminalClear'), payload: z.object({ id: z.string().min(1).max(100) }) }),
   z.object({ type: z.literal('terminalSelect'), payload: z.object({ id: z.string().min(1).max(100) }) }),
+  /** 手动刷新多 worktree 活跃开发端口聚合视图（F7）。 */
+  z.object({ type: z.literal('refreshPorts'), payload: empty }),
   /** 右侧栏内置浏览器控制与交互（支持多浏览器标签实例隔离 + CDP 实时画面 + AI MCP 连接）。 */
   z.object({
     type: z.literal('browserSelectTab'),

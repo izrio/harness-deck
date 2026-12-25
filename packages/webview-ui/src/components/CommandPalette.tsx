@@ -44,6 +44,7 @@ import {
   SunIcon,
   TerminalIcon,
   UsersIcon,
+  WorkflowIcon,
 } from './icons.tsx';
 
 export interface CommandPaletteProps {
@@ -217,6 +218,17 @@ export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPal
           >
             <GlobeIcon className="size-3.5" />
             <span>{t('cmdPalette.openBrowser')}</span>
+          </CommandItem>
+          <CommandItem
+            onSelect={() =>
+              run(() => {
+                setRightPanelTab('canvas');
+                setRightPanelOpen(true);
+              })
+            }
+          >
+            <WorkflowIcon className="size-3.5" />
+            <span>{t('cmdPalette.openCanvas')}</span>
           </CommandItem>
         </CommandGroup>
 

@@ -5,7 +5,7 @@
  * - 支持局域网直连、Tailscale HTTPS 反代（`tailscale serve`）、Quick Tunnel、自建中继与 BYO 自定义隧道入口
  */
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -38,7 +38,7 @@ import type { WslHostNetworkProbe } from './NetworkInterfaces.ts';
 import { HandoffManager, PairingManager } from './PairingManager.ts';
 import type { PushService } from './PushService.ts';
 import type { QuickTunnelExec, QuickTunnelSpawn } from './QuickTunnelService.ts';
-import { handleRemoteHttpRequest } from './remoteHttpHelpers.ts';
+import { handleRemoteHttpRequest, type RemoteWebhookHandler } from './remoteHttpHelpers.ts';
 import {
   DEFAULT_REMOTE_PORT,
   parseRemoteConfig,
@@ -63,9 +63,12 @@ export interface RemoteBridgeServerOptions {
   readonly webviewDistRoot?: string;
   readonly port?: number;
   readonly bindHost?: string;
+  readonly staticAuthToken?: string;
+  readonly staticAuthScope?: RemoteScope;
   readonly locale: () => 'zh' | 'en';
   readonly onWebviewMessage: (message: WebviewToHost, clientId: string) => void;
   readonly onStateChange: () => void;
+  readonly onWebhook?: RemoteWebhookHandler;
   readonly log: (line: string) => void;
   readonly tailscaleExec?: TailscaleExec;
   readonly quickTunnelExec?: QuickTunnelExec;
@@ -85,8 +88,14 @@ export class RemoteBridgeServer {
   private listeningPort: number | undefined;
   private errorMessage: string | undefined;
   private pairingExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private webhookHandler: RemoteWebhookHandler | undefined;
+  private staticAuthToken: string | undefined;
+  private staticAuthScope: RemoteScope;
 
   constructor(private readonly options: RemoteBridgeServerOptions) {
+    this.webhookHandler = options.onWebhook;
+    this.staticAuthToken = options.staticAuthToken?.trim() || undefined;
+    this.staticAuthScope = options.staticAuthScope ?? 'operate';
     this.pairing = new PairingManager(options.now);
     this.handoffs = new HandoffManager(options.now);
     this.config = parseRemoteConfig(options.globalState.get<unknown>(REMOTE_CONFIG_KEY));
@@ -103,6 +112,10 @@ export class RemoteBridgeServer {
       onStateChange: () => options.onStateChange(),
       log: options.log,
     });
+  }
+
+  setWebhookHandler(handler: RemoteWebhookHandler | undefined): void {
+    this.webhookHandler = handler;
   }
 
   get isRunning(): boolean {
@@ -393,6 +406,8 @@ export class RemoteBridgeServer {
           getRoutes: () => this.getRoutes(),
           revokeDevice: (deviceId) => this.revokeDevice(deviceId),
           onStateChange: () => this.options.onStateChange(),
+          ...(this.webhookHandler ? { onWebhook: this.webhookHandler } : {}),
+          verifyStaticBearer: (r) => this.verifyStaticBearer(r),
         },
         req,
         res,
@@ -515,6 +530,21 @@ export class RemoteBridgeServer {
     return isAllowedOriginHeader(originHeader, hosts, origins);
   }
 
+  private verifyStaticBearer(req: IncomingMessage): { readonly scope: RemoteScope } | undefined {
+    const expected = this.staticAuthToken;
+    if (!expected) return undefined;
+    const rawAuth = req.headers.authorization;
+    const header = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+    if (!header) return undefined;
+    const match = /^Bearer\s+(.+)$/iu.exec(header.trim());
+    const provided = match?.[1]?.trim();
+    if (!provided) return undefined;
+    const a = createHash('sha256').update(provided).digest();
+    const b = createHash('sha256').update(expected).digest();
+    if (!timingSafeEqual(a, b)) return undefined;
+    return { scope: this.staticAuthScope };
+  }
+
   private handleWsUpgrade(
     req: IncomingMessage,
     socket: Duplex,
@@ -533,7 +563,18 @@ export class RemoteBridgeServer {
       return;
     }
     const cookies = parseCookieHeader(req.headers.cookie);
-    const device = this.options.deviceAuth.verifyCookie(cookies[REMOTE_COOKIE_NAME]);
+    const cookieDevice = this.options.deviceAuth.verifyCookie(cookies[REMOTE_COOKIE_NAME]);
+    const staticBearer = cookieDevice ? undefined : this.verifyStaticBearer(req);
+    const device =
+      cookieDevice ??
+      (staticBearer
+        ? {
+            id: 'static-token',
+            name: 'Static Token',
+            scope: staticBearer.scope,
+            e2eeFingerprint: undefined,
+          }
+        : undefined);
     if (!device) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();

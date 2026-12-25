@@ -196,7 +196,7 @@ interface TestHarness {
   readonly pushProviders: ReturnType<typeof vi.fn>;
   readonly pushAccounts: ReturnType<typeof vi.fn>;
   readonly pushProjects: ReturnType<typeof vi.fn>;
-  readonly applySyncedPayload: ReturnType<typeof vi.fn<(payload: HaloSyncPayload) => Promise<void>>>;
+  readonly applySyncedPayload: ReturnType<typeof vi.fn<(payload: HaloSyncPayload, strategy?: 'merge' | 'overwrite') => Promise<void>>>;
   readonly relocateHaloProjectRefs: ReturnType<typeof vi.fn<(from: string, to: string) => Promise<void>>>;
   state: {
     providers: ProviderConfig[];
@@ -661,6 +661,62 @@ describe('gatewayGovernanceModule', () => {
     );
     expect(overwritePull?.payload.ok).toBe(true);
     expect(devB.state.providers.map((p) => p.id)).toEqual(['prov-remote']);
+    expect(devB.applySyncedPayload).toHaveBeenLastCalledWith(expect.any(Object), 'overwrite');
+  });
+
+  it('rejects concurrent runConfigSync calls while another sync is in flight', async () => {
+    let releaseUpload!: () => void;
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    const blockingAdapter = new FakeRemoteStorageAdapter();
+    blockingAdapter.upload = async () => {
+      await uploadGate;
+    };
+    const h = createHarness(join(tempDir, 'sync-mutex'), { adapter: blockingAdapter });
+    modulesToDispose.push(h.module);
+    await h.module.hydrateOnBoot();
+    h.module.handleMessage({
+      type: 'setConfigSync',
+      payload: {
+        enabled: true,
+        storageId: 'remote-1',
+        remoteFileName: 'mutex.enc.json',
+        includeSecrets: false,
+        passphrase: 'mutex-passphrase',
+      },
+    });
+    await h.module.flush();
+
+    h.module.handleMessage({
+      type: 'runConfigSync',
+      payload: { requestId: 501, direction: 'push' },
+    });
+    h.module.handleMessage({
+      type: 'runConfigSync',
+      payload: { requestId: 502, direction: 'push' },
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        h.posted.some(
+          (m) => m.type === 'configSyncDone' && m.payload.requestId === 502 && !m.payload.ok,
+        ),
+      ).toBe(true);
+    });
+    const rejected = h.posted.find(
+      (m): m is Extract<HostToWebview, { type: 'configSyncDone' }> =>
+        m.type === 'configSyncDone' && m.payload.requestId === 502,
+    );
+    expect(rejected?.payload.message).toContain('in progress');
+
+    releaseUpload();
+    await h.module.flush();
+    const firstDone = h.posted.find(
+      (m): m is Extract<HostToWebview, { type: 'configSyncDone' }> =>
+        m.type === 'configSyncDone' && m.payload.requestId === 501,
+    );
+    expect(firstDone?.payload.ok).toBe(true);
   });
 
   it('previews, executes, and rolls back session relocation while updating history and Halo project refs', async () => {

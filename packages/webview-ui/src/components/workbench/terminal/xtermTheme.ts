@@ -1,4 +1,5 @@
 import type { TerminalSessionView } from '@harness-deck/shared';
+import { readDocumentCspNonce } from '../../../lib/cspNonce.ts';
 
 export function resolveCssColorForXterm(raw: string, fallback: string): string {
   const value = raw.trim();
@@ -35,14 +36,7 @@ export function resolveCssColorForXterm(raw: string, fallback: string): string {
  */
 export function createNonceDocumentOverride(): Document | undefined {
   if (typeof document === 'undefined') return undefined;
-  let nonce = '';
-  for (const script of document.querySelectorAll<HTMLScriptElement>('script[nonce]')) {
-    const candidate = script.nonce || script.getAttribute('nonce') || '';
-    if (candidate) {
-      nonce = candidate;
-      break;
-    }
-  }
+  const nonce = readDocumentCspNonce(document);
   if (!nonce) return undefined;
   return new Proxy(document, {
     get(target, prop) {

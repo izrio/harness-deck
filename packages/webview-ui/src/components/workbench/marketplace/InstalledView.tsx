@@ -6,6 +6,7 @@
  * - 空态提供「去发现看看」与「从本机智能体导入」快捷入口。
  */
 import type {
+  HaloPluginSource,
   InstalledPluginView,
   InstalledSkillView,
   Locale,
@@ -13,17 +14,22 @@ import type {
   McpServerConfig,
   McpServerStatusView,
 } from '@harness-deck/shared';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
 import {
+  AlertTriangleIcon,
   DownloadIcon,
   KeyIcon,
   PencilIcon,
   PlugIcon,
+  PlusIcon,
+  RefreshIcon,
   SparklesIcon,
   StoreIcon,
+  TrashIcon,
 } from '../../icons.tsx';
 import { McpServerCard } from '../../settings/mcp/McpServerCard.tsx';
 import { InstalledSkillsTab } from '../../settings/skills/InstalledSkillsTab.tsx';
@@ -47,6 +53,10 @@ export interface InstalledViewProps {
   readonly onOpenPluginDetail: (plugin: InstalledPluginView) => void;
   readonly onTogglePluginEnabled: (plugin: InstalledPluginView, enabled: boolean) => void;
   readonly onOpenPluginWorkbench: (plugin: InstalledPluginView) => void;
+  readonly onOpenPluginPanel?: (plugin: InstalledPluginView) => void;
+  readonly onUninstallPlugin?: (plugin: InstalledPluginView) => void;
+  readonly onOpenInstallPlugin?: () => void;
+  readonly onRefreshPlugins?: () => void;
   readonly onOpenImportSkills: () => void;
   readonly onOpenImportMcp: () => void;
   readonly onToggleSkillEnabled: (skill: InstalledSkillView, enabled: boolean) => void;
@@ -76,6 +86,10 @@ export function InstalledView(props: InstalledViewProps) {
     onOpenPluginDetail,
     onTogglePluginEnabled,
     onOpenPluginWorkbench,
+    onOpenPluginPanel,
+    onUninstallPlugin,
+    onOpenInstallPlugin,
+    onRefreshPlugins,
     onOpenImportSkills,
     onOpenImportMcp,
     onToggleSkillEnabled,
@@ -97,6 +111,21 @@ export function InstalledView(props: InstalledViewProps) {
     return st?.status === 'auth_required' || st?.status === 'error';
   });
 
+  const resolvePluginSource = (plugin: InstalledPluginView): HaloPluginSource =>
+    plugin.source ?? (plugin.official ? 'official' : 'local');
+
+  const pluginSourceLabel = (source: HaloPluginSource) => {
+    switch (source) {
+      case 'official':
+        return t('wb.market.pluginSourceOfficial');
+      case 'workspace':
+        return t('wb.market.pluginSourceWorkspace');
+      case 'local':
+      default:
+        return t('wb.market.pluginSourceLocal');
+    }
+  };
+
   if (totalInstalled === 0) {
     return (
       <div
@@ -115,6 +144,18 @@ export function InstalledView(props: InstalledViewProps) {
             <SparklesIcon className="size-3.5" />
             <span>{t('wb.market.goDiscover')}</span>
           </Button>
+          {onOpenInstallPlugin ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="installed-empty-install-plugin"
+              onClick={onOpenInstallPlugin}
+            >
+              <PlusIcon className="size-3.5" />
+              <span>{t('wb.market.pluginInstall')}</span>
+            </Button>
+          ) : null}
           <Button type="button" variant="secondary" size="sm" onClick={onOpenImportMcp}>
             <DownloadIcon className="size-3.5" />
             <span>{t('wb.market.importMcp')}</span>
@@ -130,7 +171,9 @@ export function InstalledView(props: InstalledViewProps) {
 
   const kindChips: readonly { readonly id: InstalledKind; readonly label: string; readonly count: number }[] = [
     { id: 'all', label: t('wb.market.kindAll'), count: totalInstalled },
-    ...(totalPlugins > 0 ? [{ id: 'plugins' as const, label: t('wb.market.kindPlugins'), count: totalPlugins }] : []),
+    ...(totalPlugins > 0 || onOpenInstallPlugin
+      ? [{ id: 'plugins' as const, label: t('wb.market.kindPlugins'), count: totalPlugins }]
+      : []),
     { id: 'skills', label: t('wb.market.kindSkills'), count: totalSkills },
     { id: 'mcp', label: t('wb.market.kindMcp'), count: totalMcp },
   ];
@@ -218,24 +261,62 @@ export function InstalledView(props: InstalledViewProps) {
         })}
       </div>
 
-      {/* 已启用官方插件分组 */}
-      {(kind === 'all' || kind === 'plugins') && totalPlugins > 0 ? (
+      {/* 已安装插件分组（含已启用官方插件与全部第三方插件） */}
+      {(kind === 'all' || kind === 'plugins') &&
+      (totalPlugins > 0 || (kind === 'plugins' && Boolean(onOpenInstallPlugin))) ? (
         <section className="flex flex-col gap-3" data-testid="marketplace-installed-plugins">
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="m-0 text-[15px] leading-5 font-medium text-ink">
               {t('wb.market.kindPlugins')}
               <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">{totalPlugins}</span>
             </h2>
+            <div className="flex items-center gap-1.5">
+              {onRefreshPlugins ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="installed-plugins-refresh-btn"
+                  onClick={onRefreshPlugins}
+                  className="text-ink-2"
+                >
+                  <RefreshIcon className="size-3" />
+                  <span>{t('wb.market.pluginRefresh')}</span>
+                </Button>
+              ) : null}
+              {onOpenInstallPlugin ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="installed-install-plugin-btn"
+                  onClick={onOpenInstallPlugin}
+                  className="gap-1"
+                >
+                  <PlusIcon className="size-3" />
+                  <span>{t('wb.market.pluginInstall')}</span>
+                </Button>
+              ) : null}
+            </div>
           </div>
           {filteredPlugins.length === 0 ? (
-            <div className="rounded-2xl bg-field/45 px-4 py-8 text-center text-body-sm text-ink-3 dark:bg-surface/45">
-              {t('wb.market.pluginEmpty')}
+            <div className="flex flex-col items-center gap-3 rounded-2xl bg-field/45 px-4 py-8 text-center text-body-sm text-ink-3 dark:bg-surface/45">
+              <span>{t('wb.market.pluginEmpty')}</span>
+              {onOpenInstallPlugin ? (
+                <Button type="button" variant="secondary" size="sm" onClick={onOpenInstallPlugin} className="gap-1">
+                  <PlusIcon className="size-3.5" />
+                  <span>{t('wb.market.pluginInstall')}</span>
+                </Button>
+              ) : null}
             </div>
           ) : (
             <div className="flex flex-col divide-y divide-line/55 overflow-hidden rounded-2xl bg-field/55 px-4 dark:bg-surface/65">
               {filteredPlugins.map((plugin) => {
-                const title = locale === 'zh' ? plugin.nameZh : plugin.nameEn;
-                const tagline = locale === 'zh' ? plugin.taglineZh : plugin.taglineEn;
+                const title = (locale === 'zh' ? plugin.nameZh : plugin.nameEn) || plugin.name;
+                const tagline =
+                  (locale === 'zh' ? plugin.taglineZh : plugin.taglineEn) ||
+                  (locale === 'zh' ? plugin.descriptionZh : plugin.descriptionEn);
+                const source = resolvePluginSource(plugin);
                 return (
                   <div
                     key={plugin.id}
@@ -249,8 +330,22 @@ export function InstalledView(props: InstalledViewProps) {
                     >
                       <MarketItemTile kind="plugin" id={plugin.id} name={title} size="sm" />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] leading-5 font-medium text-ink">{title}</div>
-                        <div className="truncate text-caption text-ink-3">{tagline}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13px] leading-5 font-medium text-ink">{title}</span>
+                          <Badge
+                            variant={source === 'official' ? 'secondary' : 'outline'}
+                            className="shrink-0 text-micro font-normal"
+                          >
+                            {pluginSourceLabel(source)}
+                          </Badge>
+                          {plugin.error ? (
+                            <Badge variant="destructive" className="shrink-0 gap-1 text-micro font-normal">
+                              <AlertTriangleIcon className="size-2.5" />
+                              <span>{t('wb.market.pluginErrorBadge')}</span>
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="truncate text-caption text-ink-3">{plugin.error || tagline}</div>
                       </div>
                     </button>
                     {plugin.enabled && plugin.workbenchModule ? (
@@ -262,6 +357,30 @@ export function InstalledView(props: InstalledViewProps) {
                         onClick={() => onOpenPluginWorkbench(plugin)}
                       >
                         {t('wb.market.openCircle')}
+                      </Button>
+                    ) : null}
+                    {plugin.enabled && plugin.panel && onOpenPluginPanel ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="xs"
+                        data-testid={`installed-plugin-open-panel-${plugin.id}`}
+                        onClick={() => onOpenPluginPanel(plugin)}
+                      >
+                        {t('wb.market.pluginOpenPanel')}
+                      </Button>
+                    ) : null}
+                    {!plugin.official && onUninstallPlugin ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        data-testid={`installed-plugin-uninstall-${plugin.id}`}
+                        aria-label={t('wb.market.pluginUninstall')}
+                        onClick={() => onUninstallPlugin(plugin)}
+                        className="text-ink-3 hover:text-destructive"
+                      >
+                        <TrashIcon className="size-3.5" />
                       </Button>
                     ) : null}
                     <Switch

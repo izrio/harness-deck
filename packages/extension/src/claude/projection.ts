@@ -10,7 +10,14 @@ import { cleanReplayUserText, splitContext } from '../vm/context.ts';
 import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
 import { displayPath } from '../vm/paths.ts';
 import { canonicalTool } from '../vm/toolNames.ts';
-import { activityLabel, parseArguments, summarizeExplore, toolVariant } from '../vm/toolRows.ts';
+import {
+  activityLabel,
+  extractFilePathFromResult,
+  parseArguments,
+  summarizeExplore,
+  toolVariant,
+  tryParseJsonObject,
+} from '../vm/toolRows.ts';
 import {
   addUsage,
   inferContextWindowFromObservedTokens,
@@ -47,6 +54,9 @@ export class ClaudeSessionProjection {
   private changesCache: { readonly version: number; readonly value: readonly ClaudeFileChange[] } | undefined;
   private streamedText = false;
   private streamedThinking = false;
+  /** 流式 `content_block_start` / `input_json_delta` 累积中的工具调用参数，按 block index 索引。 */
+  private readonly streamingTools = new Map<number, { toolCallId: string; toolName: string; partialJson: string }>();
+  private lastStreamingToolIndex?: number;
   private contextWindow = DEFAULT_CONTEXT_WINDOW;
   private contextWindowAuthoritative = false;
   /** 每次模型请求（按 API 消息 id）的用量：流式时 message_start / message_delta / assistant 会多次报告同一条消息，取各字段最大值。 */
@@ -167,6 +177,8 @@ export class ClaudeSessionProjection {
     this.contextWindowAuthoritative = false;
     this.streamedText = false;
     this.streamedThinking = false;
+    this.streamingTools.clear();
+    this.lastStreamingToolIndex = undefined;
     // 历史回放会重新统计每次请求的用量；费用只来自实时 result，保留
     this.messageUsage.clear();
     this.currentMessageId = undefined;
@@ -230,6 +242,8 @@ export class ClaudeSessionProjection {
     if (this.runningSince === undefined) this.runningSince = now;
     this.streamedText = false;
     this.streamedThinking = false;
+    this.streamingTools.clear();
+    this.lastStreamingToolIndex = undefined;
     this.turnSeq += 1;
     this.turnRecordedUsage = false;
     this.timing.start(now);
@@ -244,6 +258,8 @@ export class ClaudeSessionProjection {
     this.timing.finish(last?.output, now);
     this.streamedText = false;
     this.streamedThinking = false;
+    this.streamingTools.clear();
+    this.lastStreamingToolIndex = undefined;
     this.currentMessageId = undefined;
     this.items = this.items.map((item) =>
       item.kind === 'assistant' && item.streaming
@@ -364,6 +380,8 @@ export class ClaudeSessionProjection {
         if (evType === 'message_start') {
           this.streamedText = false;
           this.streamedThinking = false;
+          this.streamingTools.clear();
+          this.lastStreamingToolIndex = undefined;
           if (!isReplay) this.timing.start(now);
           const msg = event.message && typeof event.message === 'object' ? (event.message as Record<string, unknown>) : undefined;
           this.currentMessageId =
@@ -379,6 +397,9 @@ export class ClaudeSessionProjection {
               : undefined;
           if (cb?.type === 'tool_use' && typeof cb.id === 'string' && typeof cb.name === 'string') {
             this.settleText();
+            const blockIndex = typeof event.index === 'number' ? event.index : this.streamingTools.size;
+            this.streamingTools.set(blockIndex, { toolCallId: cb.id, toolName: cb.name, partialJson: '' });
+            this.lastStreamingToolIndex = blockIndex;
             const input = parseArguments(cb.input);
             this.upsertTool({
               toolCallId: cb.id,
@@ -398,6 +419,28 @@ export class ClaudeSessionProjection {
             this.streamedThinking = true;
           } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string' && delta.partial_json) {
             if (!isReplay) this.timing.markFirstToken(now);
+            const blockIndex = typeof event.index === 'number' ? event.index : this.lastStreamingToolIndex;
+            const pending = blockIndex !== undefined ? this.streamingTools.get(blockIndex) : undefined;
+            if (pending) {
+              pending.partialJson += delta.partial_json;
+              const parsed = tryParseJsonObject(pending.partialJson);
+              if (parsed && Object.keys(parsed).length > 0) {
+                this.applyStreamedToolInput(pending.toolCallId, pending.toolName, parsed);
+              }
+            }
+          }
+        } else if (evType === 'content_block_stop') {
+          const blockIndex = typeof event.index === 'number' ? event.index : this.lastStreamingToolIndex;
+          if (blockIndex !== undefined) {
+            const pending = this.streamingTools.get(blockIndex);
+            this.streamingTools.delete(blockIndex);
+            if (this.lastStreamingToolIndex === blockIndex) this.lastStreamingToolIndex = undefined;
+            if (pending && pending.partialJson) {
+              const parsed = tryParseJsonObject(pending.partialJson);
+              if (parsed && Object.keys(parsed).length > 0) {
+                this.applyStreamedToolInput(pending.toolCallId, pending.toolName, parsed);
+              }
+            }
           }
         } else if (evType === 'message_delta') {
           if (event.usage) {
@@ -488,10 +531,16 @@ export class ClaudeSessionProjection {
               const prev = this.tools.get(callId);
               if (!prev) continue;
               const isError = tr.is_error === true;
-              const output = extractToolResultText(tr.content, raw.tool_use_result);
-              const refinedDiffs = refineDiffsFromToolResult(prev, raw.tool_use_result);
+              const rawResultMeta = raw.tool_use_result ?? raw.toolUseResult;
+              const output = extractToolResultText(tr.content, rawResultMeta);
+              const refinedDiffs = refineDiffsFromToolResult(prev, rawResultMeta);
+              const fallbackPath =
+                toolResults.length === 1 && !inputFilePath(prev.input)
+                  ? extractFilePathFromResult(rawResultMeta)
+                  : undefined;
               this.upsertTool({
                 ...prev,
+                ...(fallbackPath ? { input: { ...prev.input, file_path: fallbackPath } } : {}),
                 status: isError ? 'error' : 'ok',
                 ...(output ? { output } : {}),
                 diffs: refinedDiffs,
@@ -624,6 +673,24 @@ export class ClaudeSessionProjection {
   private settleText(): void {
     if (!this.items.some((item) => item.kind === 'assistant' && item.streaming)) return;
     this.items = this.items.map((item) => (item.kind === 'assistant' && item.streaming ? { ...item, streaming: false } : item));
+  }
+
+  private applyStreamedToolInput(toolCallId: string, toolName: string, input: Record<string, unknown>): void {
+    const existing = this.tools.get(toolCallId);
+    const resolvedName = toolName || existing?.toolName || 'tool';
+    const call: ClaudeToolState = {
+      toolCallId,
+      toolName: resolvedName,
+      status: existing?.status === 'ok' || existing?.status === 'error' ? existing.status : 'running',
+      input,
+      ...(existing?.output !== undefined ? { output: existing.output } : {}),
+      diffs: extractClaudeDiffs(resolvedName, input),
+    };
+    const todos = extractTodosFromTool(call);
+    if (todos) this.todos = todos;
+    const goal = extractGoalFromTool(call);
+    if (goal) this.goal = goal;
+    this.upsertTool(call);
   }
 
   private upsertTool(call: ClaudeToolState): void {

@@ -20,6 +20,7 @@ import {
   readAntigravityPrimaryTokenRaw,
   readCodebuddyDiskAuthSnapshot,
   syncActiveAntigravitySlotFromDisk,
+  SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY,
 } from '../../accounts/AccountIsolation.ts';
 import {
   accountSlotSecretKey,
@@ -29,6 +30,7 @@ import {
 } from '../../accounts/AccountStore.ts';
 import type { BackendProfile } from '../../backend/types.ts';
 import { t } from '../../i18n.ts';
+import { describeFetchError } from '../../providers/proxyFetch.ts';
 import {
   clearAntigravityQuotaCache,
 } from '../../quota/antigravity.ts';
@@ -60,6 +62,9 @@ export interface QuotaModuleDeps {
   readonly processEnv: (extra?: Readonly<Record<string, string | undefined>>) => Record<string, string | undefined>;
   readonly getLastActiveAntigravityAccountId: () => string | undefined;
   readonly getLastActiveCodebuddyAccountId: () => string | undefined;
+  readonly getActiveCodebuddyLoginAccountId?: () => string | undefined;
+  readonly getAccountRevision?: (backendId: string, accountId?: string) => number;
+  readonly isAccountActiveOrKnown?: (backendId: string, accountId: string) => boolean;
   readonly resolveAntigravityCliCommand: (profile: BackendProfile | undefined) => Promise<string | undefined>;
   readonly accountInspections: Map<string, AccountInspectionResult & { readonly checkedAt: number }>;
   readonly lastQuotaFailureLog: Map<string, string>;
@@ -122,6 +127,7 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
           deps.activeOfficialAccountIdForSession(backendId) ??
           activeOfficialAccountId(backendId, deps.readBackendChannels(), deps.readProviders(), deps.readAccounts()) ??
           systemAccountId(backendId);
+        const revisionBefore = deps.getAccountRevision?.(backendId, activeAccId);
         const accCfg = isSystemAccountId(activeAccId)
           ? undefined
           : deps.readAccounts().find((a) => a.id === activeAccId);
@@ -164,6 +170,17 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
             // 不再覆写 `~/.gemini`；`system:antigravity` 启动 `agy acp` 时始终以 `~/.gemini` 为准，
             // 与 `AccountInspector` / `AccountIsolation` 保持单一事实来源，避免同邮箱或终端重新登录后误报 cli-unavailable。
             const diskPrimary = (await readAntigravityPrimaryTokenRaw(quotaEnv))?.trim();
+            let systemLoggedOut = Boolean(
+              (await platform.secrets.get(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY))?.trim(),
+            );
+            if (systemLoggedOut && diskPrimary) {
+              await platform.secrets.delete(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY).catch(() => undefined);
+              systemLoggedOut = false;
+            }
+            if (systemLoggedOut) {
+              post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
+              return;
+            }
             const diskCandidate =
               diskPrimary && isAntigravityTokenUsable(diskPrimary)
                 ? diskPrimary
@@ -204,20 +221,28 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
         let codebuddyRawToken: string | undefined;
         if (providerId === 'codebuddy') {
           const lastActiveCodebuddyAccountId = deps.getLastActiveCodebuddyAccountId();
+          const codebuddyLoginInProgress = Boolean(deps.getActiveCodebuddyLoginAccountId?.());
           if (!isSystemAccountId(activeAccId) && accPatch.env.CODEBUDDY_API_KEY?.trim()) {
             codebuddyRawToken = '';
           } else {
             const slotKey = accountSlotSecretKey(activeAccId);
             const storedSlot = (await platform.secrets.get(slotKey))?.trim();
-            const canReadDisk = isSystemAccountId(activeAccId)
-              ? !lastActiveCodebuddyAccountId || lastActiveCodebuddyAccountId === activeAccId
-              : lastActiveCodebuddyAccountId === activeAccId && Boolean(storedSlot);
+            // 登录期间严禁读取/回写磁盘 .info 文件，防止把新账号凭据覆写到旧账号槽位
+            const canReadDisk =
+              !codebuddyLoginInProgress &&
+              (isSystemAccountId(activeAccId)
+                ? !lastActiveCodebuddyAccountId || lastActiveCodebuddyAccountId === activeAccId
+                : lastActiveCodebuddyAccountId === activeAccId && Boolean(storedSlot));
             let resolvedSlot = storedSlot;
             if (canReadDisk) {
               const diskRaw = (await readCodebuddyDiskAuthSnapshot(deps.processEnv()))?.trim();
               if (diskRaw) {
                 resolvedSlot = diskRaw;
-                if (diskRaw !== storedSlot) {
+                if (
+                  diskRaw !== storedSlot &&
+                  deps.getAccountRevision?.(backendId, activeAccId) === revisionBefore &&
+                  deps.isAccountActiveOrKnown?.(backendId, activeAccId) !== false
+                ) {
                   await platform.secrets.store(slotKey, diskRaw).catch(() => undefined);
                 }
               }
@@ -226,12 +251,6 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
           }
         }
 
-        const query =
-          providerId === 'claude'
-            ? queryClaudeQuota
-            : providerId === 'antigravity'
-              ? queryAntigravityQuota
-              : queryCodebuddyQuota;
         const antigravityCliCommand =
           providerId === 'antigravity' && canUseAntigravityCli ? await deps.resolveAntigravityCliCommand(profile) : undefined;
         const debugReasons: string[] = [];
@@ -242,7 +261,7 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
               ? codebuddyRawToken
               : undefined;
 
-        const quota = await query({
+        const queryOptions = {
           env: providerId === 'antigravity' && antigravityQuotaEnv ? antigravityQuotaEnv : accPatch.env,
           getHttpProxy: () => platform.settings.getHttpProxy(),
           ...(rawTokenJson !== undefined ? { rawTokenJson } : {}),
@@ -250,10 +269,16 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
           ...(providerId === 'antigravity' && deps.runAntigravityUsageCli
             ? { runCliUsage: deps.runAntigravityUsageCli }
             : {}),
-          onDebug: (detail) => {
+          onDebug: (detail: string) => {
             debugReasons.push(detail);
           },
-        });
+        };
+        const quota =
+          providerId === 'claude'
+            ? await queryClaudeQuota(queryOptions)
+            : providerId === 'antigravity'
+              ? await queryAntigravityQuota({ ...queryOptions, ...(force ? { force: true } : {}) })
+              : await queryCodebuddyQuota(queryOptions);
 
         post(
           quota
@@ -263,38 +288,43 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
 
         const failureKey = `${backendId}:${activeAccId}`;
         if (quota) {
-          deps.lastQuotaFailureLog.delete(failureKey);
-          if (providerId === 'antigravity') {
-            if (staleSystemSlotReplaced && antigravityRawToken) {
-              await platform.secrets.store(accountSlotSecretKey(activeAccId), antigravityRawToken).catch(() => undefined);
-            } else if (
-              antigravityDiskMatchedSlot ||
-              (isSystemAccountId(activeAccId) && !antigravityRawToken) ||
-              canUseAntigravityCli
-            ) {
-              await syncActiveAntigravitySlotFromDisk({
-                accountId: activeAccId,
-                secrets: platform.secrets,
-                env: antigravityQuotaEnv ?? accPatch.env,
-              }).catch(() => undefined);
+          const revisionAfter = deps.getAccountRevision?.(backendId, activeAccId);
+          const revisionChanged = revisionBefore !== undefined && revisionAfter !== revisionBefore;
+          const accountStillValid = deps.isAccountActiveOrKnown?.(backendId, activeAccId) !== false;
+          if (!revisionChanged && accountStillValid) {
+            deps.lastQuotaFailureLog.delete(failureKey);
+            if (providerId === 'antigravity') {
+              if (staleSystemSlotReplaced && antigravityRawToken) {
+                await platform.secrets.store(accountSlotSecretKey(activeAccId), antigravityRawToken).catch(() => undefined);
+              } else if (
+                antigravityDiskMatchedSlot ||
+                (isSystemAccountId(activeAccId) && !antigravityRawToken) ||
+                canUseAntigravityCli
+              ) {
+                await syncActiveAntigravitySlotFromDisk({
+                  accountId: activeAccId,
+                  secrets: platform.secrets,
+                  env: antigravityQuotaEnv ?? accPatch.env,
+                }).catch(() => undefined);
+              }
             }
-          }
-          const prev = deps.accountInspections.get(activeAccId);
-          deps.accountInspections.set(activeAccId, {
-            status: 'authenticated',
-            ...(prev?.identity ? { identity: prev.identity } : {}),
-            ...(prev?.plan ? { plan: prev.plan } : {}),
-            ...(prev?.expiresAt !== undefined ? { expiresAt: prev.expiresAt } : {}),
-            ...(prev?.hasSecret !== undefined ? { hasSecret: prev.hasSecret } : {}),
-            ...(prev?.hasUsageCookie !== undefined ? { hasUsageCookie: prev.hasUsageCookie } : {}),
-            quota,
-            checkedAt: Date.now(),
-          });
-          if (prev?.quota?.queriedAt !== quota.queriedAt || prev?.status !== 'authenticated') {
-            deps.pushAccounts();
-          }
-          if (deps.getAccountAutomation().autoSwitchEnabled) {
-            void deps.evaluateAutoSwitch(backendId);
+            const prev = deps.accountInspections.get(activeAccId);
+            deps.accountInspections.set(activeAccId, {
+              status: 'authenticated',
+              ...(prev?.identity ? { identity: prev.identity } : {}),
+              ...(prev?.plan ? { plan: prev.plan } : {}),
+              ...(prev?.expiresAt !== undefined ? { expiresAt: prev.expiresAt } : {}),
+              ...(prev?.hasSecret !== undefined ? { hasSecret: prev.hasSecret } : {}),
+              ...(prev?.hasUsageCookie !== undefined ? { hasUsageCookie: prev.hasUsageCookie } : {}),
+              quota,
+              checkedAt: Date.now(),
+            });
+            if (prev?.quota?.queriedAt !== quota.queriedAt || prev?.status !== 'authenticated') {
+              deps.pushAccounts();
+            }
+            if (deps.getAccountAutomation().autoSwitchEnabled) {
+              void deps.evaluateAutoSwitch(backendId);
+            }
           }
         } else {
           const reasonText = debugReasons.length > 0 ? debugReasons.join('; ') : 'unavailable';
@@ -311,7 +341,7 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
         }
       } catch (error) {
         if (platform.settings.get<boolean>('backendTrace', false)) {
-          log(`订阅额度查询异常（backend=${backendId}）：${error instanceof Error ? error.message : String(error)}`);
+          log(`订阅额度查询异常（backend=${backendId}）：${describeFetchError(error)}`);
         }
         post({ type: 'quotaFetched', payload: { requestId, error: t('usage.unavailable') } });
       }

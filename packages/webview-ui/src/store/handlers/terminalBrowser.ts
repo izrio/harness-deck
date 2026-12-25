@@ -25,6 +25,7 @@ export type TerminalBrowserHostMessage = Extract<
     type:
       | 'terminalState'
       | 'terminalOutput'
+      | 'portsState'
       | 'browserState'
       | 'browserFrame'
       | 'browserInspectResult'
@@ -101,6 +102,9 @@ export function handleTerminalBrowserMessage(message: TerminalBrowserHostMessage
       emitTerminalOutput(message.payload);
       return;
     }
+    case 'portsState':
+      set({ ports: message.payload });
+      return;
     case 'browserState': {
       const nextBrowser = message.payload;
       const activeBrowserTabId =

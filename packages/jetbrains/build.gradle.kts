@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "io.harnessdeck"
-version = "0.32.0"
+version = "0.33.0"
 
 repositories {
     mavenCentral()
@@ -39,6 +39,9 @@ val generatedAssetsDir = layout.buildDirectory.dir("generated-assets")
 
 val syncBundleAssets by tasks.registering(Sync::class) {
     from(extensionDistDir.file("sidecar.cjs")) {
+        into("harness-deck")
+    }
+    from(extensionDistDir.file("halo-cli.mjs")) {
         into("harness-deck")
     }
     from(extensionDistDir.dir("webview")) {

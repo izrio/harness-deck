@@ -2,7 +2,12 @@
  * 源码控制状态控制器（SourceControlController）：管理 GitWorkspaceWatcher 生命周期、
  * 工作区源码控制快照缓存、刷新并发序保护、后台节流刷新与 PR 状态异步补齐。
  */
-import type { SourceControlActionResult, SourceControlState, WebviewToHost } from '@harness-deck/shared';
+import type {
+  SourceControlActionResult,
+  SourceControlDiffMode,
+  SourceControlState,
+  WebviewToHost,
+} from '@harness-deck/shared';
 import { normalizeProjectPath } from '../projects/ProjectService.ts';
 import { readCurrentPrStatus, readGitStatus } from '../sourceControl/gitStatus.ts';
 import { GitWorkspaceWatcher, type GitChangeEvent } from '../sourceControl/gitWatcher.ts';
@@ -15,10 +20,18 @@ export interface SourceControlControllerDeps {
   readonly now: () => number;
   readonly schedulePush: () => void;
   readonly pushNow: () => void;
+  readonly dispatchGitHook?: (params: {
+    readonly hookEvent: 'post-commit' | 'post-checkout' | 'pre-push' | 'post-merge';
+    readonly repoPath: string;
+    readonly branch?: string;
+    readonly summary?: string;
+  }) => Promise<unknown> | void;
 }
 
 export class SourceControlController {
   private sourceControl: SourceControlState | undefined;
+  private diffMode: SourceControlDiffMode = 'working';
+  private baseRef: string | undefined;
   private sourceControlSeq = 0;
   private sourceControlRefreshInFlight = 0;
   private pendingSourceControlAction:
@@ -108,11 +121,16 @@ export class SourceControlController {
       const next = await readGitStatus(targetPath, {
         ...(lastAction ? { lastAction } : {}),
         ...(options?.checkGh !== undefined ? { checkGh: options.checkGh } : {}),
+        diffMode: this.diffMode,
+        ...(this.baseRef ? { baseRef: this.baseRef } : {}),
       });
       if (seq !== this.sourceControlSeq || this.deps.signal.aborted) return;
 
       const nextRootNorm = next.root ? normalizeProjectPath(next.root) : undefined;
       const sameRepo = Boolean(prev?.available && next.available && prevRootNorm && prevRootNorm === nextRootNorm);
+      if (prevRootNorm && nextRootNorm && prevRootNorm !== nextRootNorm) {
+        this.baseRef = undefined;
+      }
       const sameBranch = sameRepo && prev?.branch === next.branch;
       const skipGh = options?.checkGh === false;
 
@@ -175,7 +193,21 @@ export class SourceControlController {
     return handleSourceControlAction(message, {
       host: this.deps.host,
       getState: () => this.sourceControl,
+      getDiffMode: () => this.diffMode,
+      getBaseRef: () => this.baseRef,
+      setDiffMode: (mode, baseRef) => {
+        this.diffMode = mode;
+        if (baseRef !== undefined) {
+          const trimmed = baseRef.trim();
+          this.baseRef = trimmed || undefined;
+        }
+      },
+      setBaseRef: (baseRef) => {
+        const trimmed = baseRef.trim();
+        this.baseRef = trimmed || undefined;
+      },
       refreshSourceControl: (lastAction, options) => this.refreshSourceControl(lastAction, options),
+      ...(this.deps.dispatchGitHook ? { dispatchGitHook: this.deps.dispatchGitHook } : {}),
       pushNow: () => this.deps.pushNow(),
       now: () => this.deps.now(),
     });

@@ -7,6 +7,7 @@
  * 4. 智能体（agents）：管理智能体专长/指令/模型/工具配置，支持直接开始会话或委派并立即发起会话
  * 5. 会话（sessions）：跨项目会话注册表与按项目分组会话管理
  */
+import { randomBytes } from 'node:crypto';
 import type {
   AgentProfile,
   HostSnapshot,
@@ -22,8 +23,16 @@ import type {
 import type { BackendProfile, CrossProjectSession, ProgrammaticSessionRequest, SessionObservation } from '../backend/types.ts';
 import type { DiffRequest } from '../vm/workbench.ts';
 import type { DirectProviderCandidate } from '../sourceControl/gitDraftGenerator.ts';
+import { t } from '../i18n.ts';
 import { normalizeProjectPath } from '../projects/ProjectService.ts';
 import { ArtifactLibrary } from './ArtifactLibrary.ts';
+import {
+  AutomationEventBus,
+  type GitHookDispatchParams,
+  type GitHookDispatchResult,
+  type WebhookDispatchParams,
+  type WebhookDispatchResult,
+} from './AutomationEventBus.ts';
 import {
   composeAgentPrompt,
   deleteStoredAgent,
@@ -39,8 +48,10 @@ import {
   deleteScheduleRule,
   findDueRules,
   finishScheduleRun,
+  hasActionableFindings,
   markScheduleRunAsRead,
   parseStoredScheduleData,
+  shouldNotifyForRule,
   toggleScheduleRule,
   upsertScheduleRule,
   type StoredScheduleData,
@@ -51,6 +62,7 @@ import { SessionRegistry } from './sessionRegistry.ts';
 import { SourceControlController } from './sourceControlController.ts';
 
 const SCHEDULES_STORAGE_KEY = 'harnessDeck.hub.schedules';
+const AUTOMATION_SEEN_IDS_KEY = 'harnessDeck.hub.automationSeenIds';
 const AGENTS_STORAGE_KEY = 'harnessDeck.hub.agents';
 const TICK_INTERVAL_MS = 15_000;
 
@@ -85,8 +97,29 @@ export interface WorkbenchHubHost {
   readonly openFile?: (path: string) => Promise<void>;
   readonly openDiff?: (
     request: DiffRequest,
-    meta?: { readonly sourceControlPath?: string; readonly staged?: boolean },
+    meta?: {
+      readonly sourceControlPath?: string;
+      readonly staged?: boolean;
+      readonly diffMode?: 'working' | 'branch';
+      readonly baseRef?: string;
+      readonly mediaDataUrl?: string;
+      readonly mediaMimeType?: string;
+      readonly beforeMediaDataUrl?: string;
+      readonly beforeMediaMimeType?: string;
+    },
   ) => Promise<void>;
+  /** 获取用户配置的 HTTP 代理地址（供 CI/PR 拉取与事件轮询走代理）。 */
+  readonly getHttpProxy?: () => string | undefined;
+  /** 获取 Webhook 外部基地址（缺省回退为 `/api/webhooks/<id>`）。 */
+  readonly getWebhookBaseUrl?: () => string | undefined;
+  /** 读取指定自动化规则的 Webhook 签名密钥。 */
+  readonly getWebhookSecret?: (ruleId: string) => Promise<string | undefined>;
+  /** 写入指定自动化规则的 Webhook 签名密钥。 */
+  readonly setWebhookSecret?: (ruleId: string, secret: string) => Promise<void>;
+  /** 删除指定自动化规则的 Webhook 签名密钥。 */
+  readonly deleteWebhookSecret?: (ruleId: string) => Promise<void>;
+  /** 获取 GitLab 访问令牌（供事件轮询使用）。 */
+  readonly getGitLabToken?: () => Promise<string | undefined> | string | undefined;
   /** 确认高危操作（如撤销改动）；未提供时默认允许（由前端弹确认框后带 confirmed=true）。 */
   readonly confirm?: (message: string, detail: string, action: string) => Promise<boolean>;
   /** 获取可用于快速生成 Commit/PR 的直连 Provider（含 API Key）。 */
@@ -148,6 +181,7 @@ export class WorkbenchHub {
   private readonly sessions: SessionRegistry;
   private readonly sourceControlController: SourceControlController;
   private readonly artifacts: ArtifactLibrary;
+  private readonly eventBus: AutomationEventBus;
 
   constructor(private readonly host: WorkbenchHubHost) {
     const now = this.now();
@@ -185,13 +219,36 @@ export class WorkbenchHub {
       now: () => this.now(),
       schedulePush: () => this.schedulePush(),
       pushNow: () => this.pushNow(),
+      dispatchGitHook: (params) => this.dispatchGitHook(params),
     });
 
     this.unsubscribeExternalState = host.globalState.onDidExternalChange?.(() => {
       this.reloadSchedulesFromStore();
     });
 
+    this.eventBus = new AutomationEventBus({
+      getRules: () => this.scheduleData.rules,
+      onTrigger: (event) => {
+        const promptOverride = event.eventSummary
+          ? `${event.rule.prompt}\n\n---\nEvent context (${event.source}): ${event.eventSummary}`
+          : undefined;
+        void this.executeScheduleRule(event.rule.id, 'event', {
+          eventSummary: event.eventSummary,
+          ...(promptOverride ? { promptOverride } : {}),
+        });
+      },
+      ...(host.getHttpProxy ? { getHttpProxy: host.getHttpProxy } : {}),
+      ...(host.getGitLabToken ? { getGitLabToken: host.getGitLabToken } : {}),
+      log: host.log,
+      ...(host.now ? { now: host.now } : {}),
+      loadSeenIds: () => host.globalState.get<readonly string[]>(AUTOMATION_SEEN_IDS_KEY),
+      saveSeenIds: async (ids) => {
+        await host.globalState.update(AUTOMATION_SEEN_IDS_KEY, ids);
+      },
+    });
+
     if (host.enableTimer !== false) {
+      this.eventBus.startPolling();
       this.tickTimer = setInterval(() => {
         void this.tickSchedules();
       }, TICK_INTERVAL_MS);
@@ -226,9 +283,34 @@ export class WorkbenchHub {
     this.abort.abort(new Error('Extension deactivated'));
     this.unsubscribeExternalState?.();
     this.unsubscribeExternalState = undefined;
+    this.eventBus.dispose();
     this.sourceControlController.dispose();
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.pushTimer) clearTimeout(this.pushTimer);
+  }
+
+  /** 暴露内部事件总线（供 Wave 4 `HarnessHostRuntime` 与 `RemoteBridgeServer` 接入）。 */
+  getAutomationEventBus(): AutomationEventBus {
+    return this.eventBus;
+  }
+
+  /** 派发外部 Webhook 请求至对应自动化规则。 */
+  dispatchWebhook(
+    params: Omit<WebhookDispatchParams, 'getSecret'> & Partial<Pick<WebhookDispatchParams, 'getSecret'>>,
+  ): Promise<WebhookDispatchResult> {
+    const getSecret = params.getSecret ?? this.host.getWebhookSecret;
+    return this.eventBus.dispatchWebhook({
+      ruleId: params.ruleId,
+      rawBody: params.rawBody,
+      headers: params.headers,
+      ...(getSecret ? { getSecret } : {}),
+      ...(params.authenticatedByBearer !== undefined ? { authenticatedByBearer: params.authenticatedByBearer } : {}),
+    });
+  }
+
+  /** 派发 Git Hook 事件至匹配的自动化规则。 */
+  dispatchGitHook(params: GitHookDispatchParams): Promise<GitHookDispatchResult> {
+    return this.eventBus.dispatchGitHook(params);
   }
 
   /** 登记协作子会话 id 为隐藏会话，避免作为独立主会话重复出现在项目分组列表里。 */
@@ -577,7 +659,7 @@ export class WorkbenchHub {
 
       case 'upsertSchedule': {
         const projectPath = message.payload.projectPath || this.host.workspacePath();
-        const { rules } = upsertScheduleRule(
+        const { rules, rule } = upsertScheduleRule(
           this.scheduleData.rules,
           {
             ...(message.payload.id ? { id: message.payload.id } : {}),
@@ -587,6 +669,8 @@ export class WorkbenchHub {
             backendId: message.payload.backendId,
             projectPath,
             ...(message.payload.enabled !== undefined ? { enabled: message.payload.enabled } : {}),
+            ...(message.payload.trigger ? { trigger: message.payload.trigger } : {}),
+            ...(message.payload.notifyPolicy ? { notifyPolicy: message.payload.notifyPolicy } : {}),
             ...(message.payload.scope ? { scope: message.payload.scope } : {}),
             ...(message.payload.permissionPreset ? { permissionPreset: message.payload.permissionPreset } : {}),
             ...(message.payload.timeLimitMinutes !== undefined
@@ -595,8 +679,59 @@ export class WorkbenchHub {
           },
           this.now(),
         );
-        await this.saveScheduleData({ ...this.scheduleData, rules });
+        const baseUrl = this.host.getWebhookBaseUrl?.()?.trim().replace(/\/+$/u, '');
+        const isWebhookRule = rule.trigger?.kind === 'event' && rule.trigger.source === 'webhook';
+        let hasWebhookSecret = Boolean(rule.hasWebhookSecret);
+        if (isWebhookRule) {
+          const suppliedSecret = message.payload.webhookSecret?.trim();
+          if (suppliedSecret) {
+            await this.host.setWebhookSecret?.(rule.id, suppliedSecret);
+            hasWebhookSecret = true;
+          } else {
+            const existingSecret = (await this.host.getWebhookSecret?.(rule.id))?.trim();
+            if (existingSecret) {
+              hasWebhookSecret = true;
+            } else if (this.host.setWebhookSecret) {
+              const generated = randomBytes(32).toString('hex');
+              await this.host.setWebhookSecret(rule.id, generated);
+              hasWebhookSecret = true;
+            }
+          }
+        } else {
+          await this.host.deleteWebhookSecret?.(rule.id);
+          hasWebhookSecret = false;
+        }
+        const finalRules = isWebhookRule
+          ? rules.map((r) => {
+              if (r.id !== rule.id || r.trigger?.kind !== 'event') return r;
+              const webhookPath = r.trigger.webhookPath ?? `/api/webhooks/${r.id}`;
+              return {
+                ...r,
+                trigger: { ...r.trigger, webhookPath },
+                webhookUrl: baseUrl ? `${baseUrl}${webhookPath}` : webhookPath,
+                ...(hasWebhookSecret ? { hasWebhookSecret: true } : {}),
+              };
+            })
+          : rules.map((r) => {
+              if (r.id !== rule.id || (!r.webhookUrl && !r.hasWebhookSecret)) return r;
+              const { webhookUrl: _drop, hasWebhookSecret: _dropSecret, ...rest } = r;
+              return rest;
+            });
+        await this.saveScheduleData({ ...this.scheduleData, rules: finalRules });
         this.pushNow();
+        return true;
+      }
+
+      case 'testAutomationEvent': {
+        const rule = this.scheduleData.rules.find((r) => r.id === message.payload.id);
+        if (!rule) return true;
+        const result = await this.eventBus.dispatchTestEvent(message.payload.id, message.payload.summary);
+        if (result.ok) {
+          this.host.post({
+            type: 'toast',
+            payload: { level: 'info', text: t('automation.testTriggered', rule.name) },
+          });
+        }
         return true;
       }
 
@@ -609,6 +744,7 @@ export class WorkbenchHub {
 
       case 'deleteSchedule': {
         this.runningRuleAborts.get(message.payload.id)?.abort();
+        await this.host.deleteWebhookSecret?.(message.payload.id);
         const rules = deleteScheduleRule(this.scheduleData.rules, message.payload.id);
         await this.saveScheduleData({ ...this.scheduleData, rules });
         this.pushNow();
@@ -708,8 +844,12 @@ export class WorkbenchHub {
     }
   }
 
-  /** 立即在隔离后台会话里执行一条定时规则。 */
-  async executeScheduleRule(ruleId: string, trigger: 'schedule' | 'manual' = 'schedule'): Promise<void> {
+  /** 立即在隔离后台会话里执行一条定时或事件驱动规则。 */
+  async executeScheduleRule(
+    ruleId: string,
+    trigger: 'schedule' | 'manual' | 'event' = 'schedule',
+    options?: { readonly eventSummary?: string; readonly promptOverride?: string },
+  ): Promise<void> {
     if (this.runningRuleIds.has(ruleId)) return;
     const rule = this.scheduleData.rules.find((r) => r.id === ruleId);
     if (!rule) return;
@@ -740,7 +880,13 @@ export class WorkbenchHub {
     }
     this.runningRuleAborts.set(ruleId, runAbort);
 
-    const { rules: startedRules, run } = beginScheduleRun(this.scheduleData.rules, ruleId, this.now(), trigger);
+    const { rules: startedRules, run } = beginScheduleRun(
+      this.scheduleData.rules,
+      ruleId,
+      this.now(),
+      trigger,
+      options?.eventSummary,
+    );
     if (!run) {
       this.runningRuleIds.delete(ruleId);
       this.runningRuleAborts.delete(ruleId);
@@ -760,11 +906,17 @@ export class WorkbenchHub {
             ? 'danger-full-access'
             : this.host.schedulePermission());
 
+    const basePrompt = options?.promptOverride ?? rule.prompt;
+    const effectivePrompt =
+      rule.notifyPolicy === 'on-findings'
+        ? `${basePrompt}\n\n(If there are no actionable issues or findings, reply with NO_FINDINGS.)`
+        : basePrompt;
+
     try {
       const outcome = await this.host.runner.run({
         profile,
         projectPath: rule.projectPath,
-        prompt: rule.prompt,
+        prompt: effectivePrompt,
         permission: resolvedPermission,
         ...(rule.timeLimitMinutes ? { timeoutMs: rule.timeLimitMinutes * 60_000 } : {}),
         signal: runAbort.signal,
@@ -775,11 +927,16 @@ export class WorkbenchHub {
 
       const wasCancelled = runAbort.signal.aborted && !this.abort.signal.aborted;
       const finalStatus: 'succeeded' | 'failed' | 'cancelled' = wasCancelled ? 'cancelled' : outcome.status;
+      const mappedStatus: 'done' | 'error' | 'cancelled' =
+        finalStatus === 'failed' ? 'error' : finalStatus === 'cancelled' ? 'cancelled' : 'done';
+      const hasFindings = hasActionableFindings(outcome.output ?? '', mappedStatus);
       const finishedRules = finishScheduleRun(this.scheduleData.rules, ruleId, run.id, {
         status: finalStatus,
         endedAt: this.now(),
         ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
         ...(outcome.output ? { output: outcome.output } : {}),
+        ...(options?.eventSummary ? { eventSummary: options.eventSummary } : {}),
+        hasFindings,
         ...(wasCancelled
           ? { error: this.host.locale() === 'zh' ? '已手动停止运行' : 'Stopped manually' }
           : outcome.error
@@ -787,7 +944,7 @@ export class WorkbenchHub {
             : {}),
       });
       await this.saveScheduleData({ ...this.scheduleData, rules: finishedRules });
-      if (finalStatus !== 'cancelled') {
+      if (finalStatus !== 'cancelled' && shouldNotifyForRule(rule, mappedStatus, hasFindings)) {
         this.host.notifyScheduledComplete?.(rule.name, finalStatus);
       }
     } catch (error) {
@@ -795,6 +952,8 @@ export class WorkbenchHub {
       const finishedRules = finishScheduleRun(this.scheduleData.rules, ruleId, run.id, {
         status: wasCancelled ? 'cancelled' : 'failed',
         endedAt: this.now(),
+        ...(options?.eventSummary ? { eventSummary: options.eventSummary } : {}),
+        hasFindings: !wasCancelled,
         error: wasCancelled
           ? this.host.locale() === 'zh'
             ? '已手动停止运行'

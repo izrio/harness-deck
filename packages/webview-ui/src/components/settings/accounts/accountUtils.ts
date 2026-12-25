@@ -8,7 +8,7 @@ import type { useT } from '../../../i18n.ts';
 
 export const REGION_DEFAULT_VALUE = '__default__';
 
-export type AccountSortMode = 'default' | 'quota' | 'expiring' | 'status';
+export type AccountSortMode = 'default' | 'quota' | 'sessionQuota' | 'expiring' | 'status';
 export type AccountViewMode = 'grouped' | 'table';
 export type AccountHealthFilter = 'all' | 'available' | 'low' | 'issue';
 
@@ -24,8 +24,10 @@ export interface AccountEditorState {
   readonly notes: string;
   readonly apiKey: string;
   readonly hasSecret: boolean;
+  readonly clearApiKey: boolean;
   readonly usageCookie: string;
   readonly hasUsageCookie: boolean;
+  readonly clearUsageCookie: boolean;
   readonly setActive: boolean;
 }
 
@@ -49,8 +51,10 @@ export function emptyEditor(backendId: string): AccountEditorState {
     notes: '',
     apiKey: '',
     hasSecret: false,
+    clearApiKey: false,
     usageCookie: '',
     hasUsageCookie: false,
+    clearUsageCookie: false,
     setActive: true,
   };
 }
@@ -68,8 +72,10 @@ export function editorFromAccount(account: AccountView): AccountEditorState {
     notes: account.notes ?? '',
     apiKey: '',
     hasSecret: account.hasSecret === true,
+    clearApiKey: false,
     usageCookie: '',
     hasUsageCookie: account.hasUsageCookie === true,
+    clearUsageCookie: false,
     setActive: false,
   };
 }
@@ -185,6 +191,12 @@ export function minVisibleQuotaPercent(acc: AccountView): number {
   return Math.min(...wins.map((w) => Math.max(0, Math.min(100, w.remainingPercent))));
 }
 
+export function sessionQuotaPercent(acc: AccountView): number {
+  const sessionWin = visibleQuotaWindows(acc).find((w) => w.kind === 'session');
+  if (!sessionWin) return -1;
+  return Math.max(0, Math.min(100, sessionWin.remainingPercent));
+}
+
 export function earliestResetAt(acc: AccountView): number {
   const resets = visibleQuotaWindows(acc)
     .map((w) => w.resetsAt)
@@ -288,12 +300,9 @@ export function pickTableQuotaWindows(
   const sessionWin = wins.find((w) => w.kind === 'session');
   const weeklyWin = wins.find((w) => w.kind === 'weekly' || w.kind === 'weeklyModel' || w.kind === 'cycle');
   if (sessionWin || weeklyWin) {
-    const primary = sessionWin ?? (weeklyWin === wins[0] ? undefined : wins[0]);
-    const secondary =
-      weeklyWin ?? wins.find((w) => w !== primary);
     return {
-      primary: primary ?? wins[0],
-      secondary: secondary !== (primary ?? wins[0]) ? secondary : undefined,
+      ...(sessionWin ? { primary: sessionWin } : {}),
+      ...(weeklyWin ? { secondary: weeklyWin } : {}),
     };
   }
   return {

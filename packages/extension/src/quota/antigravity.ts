@@ -28,6 +28,7 @@ interface InFlightQuotaResult {
 /** 成功结果按 CLI 路径 + `.gemini` 目录缓存；并发同 key 请求共享同一在途 Promise。 */
 const cache = new Map<string, { readonly at: number; readonly value: QuotaView }>();
 const inFlight = new Map<string, Promise<InFlightQuotaResult>>();
+const keyGenerations = new Map<string, number>();
 let cacheGeneration = 0;
 
 export function clearAntigravityQuotaCache(targetGeminiDir?: string): void {
@@ -42,6 +43,7 @@ export function clearAntigravityQuotaCache(targetGeminiDir?: string): void {
   cacheGeneration += 1;
   cache.clear();
   inFlight.clear();
+  keyGenerations.clear();
 }
 
 function geminiDir(env: Readonly<Record<string, string | undefined>>): string {
@@ -281,17 +283,22 @@ async function queryViaCli(params: {
   readonly cliCommand: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly now: () => number;
+  readonly force?: boolean;
   readonly runCliUsage?: QuotaServiceOptions['runCliUsage'];
   readonly onDebug?: (detail: string) => void;
 }): Promise<QuotaView | undefined> {
-  const { cliCommand, env, now, runCliUsage, onDebug } = params;
+  const { cliCommand, env, now, force, runCliUsage, onDebug } = params;
   const cliCacheKey = `cli:${cliCommand}\0${geminiDir(env)}`;
-  const cached = cache.get(cliCacheKey);
+  const cached = force ? undefined : cache.get(cliCacheKey);
   if (cached && now() - cached.at < ANTIGRAVITY_CACHE_MS) return cached.value;
 
-  let pending = inFlight.get(cliCacheKey);
+  let pending = force ? undefined : inFlight.get(cliCacheKey);
   if (!pending) {
     const generation = cacheGeneration;
+    const localGen = (keyGenerations.get(cliCacheKey) ?? 0) + (force ? 1 : 0);
+    if (force) {
+      keyGenerations.set(cliCacheKey, localGen);
+    }
     const runner = runCliUsage ?? defaultRunAgyUsageCli;
     const retryDelayMs = runCliUsage ? 0 : CLI_TRANSIENT_RETRY_DELAY_MS;
     let created: Promise<InFlightQuotaResult>;
@@ -310,17 +317,18 @@ async function queryViaCli(params: {
         return { reason: formatCliErrorReason(err), retryable: !isPermanentCliError(err) };
       }
     };
+    const isCurrent = () => generation === cacheGeneration && (keyGenerations.get(cliCacheKey) ?? 0) === localGen;
     const run = async (): Promise<InFlightQuotaResult> => {
       const reasons: string[] = [];
       let outcome = await attemptOnce();
-      if (!outcome.view && outcome.retryable && generation === cacheGeneration) {
+      if (!outcome.view && outcome.retryable && isCurrent()) {
         if (retryDelayMs > 0) await sleep(retryDelayMs);
-        if (generation === cacheGeneration) {
+        if (isCurrent()) {
           outcome = await attemptOnce();
         }
       }
       if (outcome.view) {
-        if (generation === cacheGeneration) {
+        if (isCurrent()) {
           cache.set(cliCacheKey, { at: now(), value: outcome.view });
         }
         return { view: outcome.view, reasons };
@@ -345,7 +353,9 @@ async function queryViaCli(params: {
 }
 
 /** 查询 Antigravity 订阅额度；仅通过官方 `agy -p /usage --output-format json` CLI 获取。 */
-export async function queryAntigravityQuota(options: QuotaServiceOptions = {}): Promise<QuotaView | undefined> {
+export async function queryAntigravityQuota(
+  options: QuotaServiceOptions & { readonly force?: boolean } = {},
+): Promise<QuotaView | undefined> {
   const now = options.now ?? Date.now;
   const env = options.env ?? process.env;
   const cliCommand = options.cliCommand?.trim();
@@ -364,6 +374,7 @@ export async function queryAntigravityQuota(options: QuotaServiceOptions = {}): 
     cliCommand,
     env,
     now,
+    ...(options.force ? { force: true } : {}),
     ...(options.runCliUsage ? { runCliUsage: options.runCliUsage } : {}),
     ...(options.onDebug ? { onDebug: options.onDebug } : {}),
   });

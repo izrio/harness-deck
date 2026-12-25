@@ -4,7 +4,13 @@
  * - 「全部」且未搜索时按主题分区展示（精选 / 热门技能 / MCP 服务器），每区 3 列网格 + 查看全部；
  * - 进入单类型（技能 / MCP）时展示对应排序与细分分类，支持在线目录刷新与分页加载更多。
  */
-import type { InstalledPluginView, McpMarketState, SkillMarketSort, SkillMarketState } from '@harness-deck/shared';
+import type {
+  HaloPluginSource,
+  InstalledPluginView,
+  McpMarketState,
+  SkillMarketSort,
+  SkillMarketState,
+} from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { useT, type MessageKey } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
@@ -92,6 +98,8 @@ export interface DiscoverViewProps {
   readonly onInstallMcp: (entry: McpMarketEntry) => void;
   readonly onOpenPluginDetail: (plugin: InstalledPluginView) => void;
   readonly onTogglePlugin: (plugin: InstalledPluginView, enabled: boolean) => void;
+  readonly onOpenInstallPlugin?: () => void;
+  readonly onRefreshPlugins?: () => void;
   readonly onClearSearch: () => void;
   readonly onOpenAddMcp: () => void;
   readonly onOpenAddSkill: () => void;
@@ -128,6 +136,8 @@ export function DiscoverView(props: DiscoverViewProps) {
     onInstallMcp,
     onOpenPluginDetail,
     onTogglePlugin,
+    onOpenInstallPlugin,
+    onRefreshPlugins,
     onClearSearch,
     onOpenAddMcp,
     onOpenAddSkill,
@@ -136,20 +146,38 @@ export function DiscoverView(props: DiscoverViewProps) {
   const isSearching = query.trim().length > 0;
   const totalSearchCount = plugins.length + skills.length + mcpServers.length;
 
+  const resolvePluginSource = (plugin: InstalledPluginView): HaloPluginSource =>
+    plugin.source ?? (plugin.official ? 'official' : 'local');
+
+  const pluginSourceLabel = (source: HaloPluginSource) => {
+    switch (source) {
+      case 'official':
+        return t('wb.market.pluginSourceOfficial');
+      case 'workspace':
+        return t('wb.market.pluginSourceWorkspace');
+      case 'local':
+      default:
+        return t('wb.market.pluginSourceLocal');
+    }
+  };
+
   const renderPluginCard = (plugin: InstalledPluginView, showKindLabel: boolean) => {
-    const title = locale === 'zh' ? plugin.nameZh : plugin.nameEn;
-    const desc = locale === 'zh' ? plugin.taglineZh : plugin.taglineEn;
+    const title = (locale === 'zh' ? plugin.nameZh : plugin.nameEn) || plugin.name;
+    const desc =
+      (locale === 'zh' ? plugin.taglineZh : plugin.taglineEn) ||
+      (locale === 'zh' ? plugin.descriptionZh : plugin.descriptionEn);
+    const source = resolvePluginSource(plugin);
     return (
       <MarketCard
         key={`plugin:${plugin.id}`}
         kind="plugin"
         itemId={plugin.id}
         name={title}
-        publisher={t('wb.market.pluginOfficial')}
+        publisher={pluginSourceLabel(source)}
         kindLabel={showKindLabel ? t('wb.market.kindPluginShort') : null}
         verified={plugin.official}
-        statText={`v${plugin.version}`}
-        description={desc}
+        statText={plugin.error ? t('wb.market.pluginErrorBadge') : `v${plugin.version}`}
+        description={plugin.error || desc}
         installed={plugin.enabled}
         installedLabel={t('wb.market.pluginEnabled')}
         actionLabel={t('wb.market.pluginEnable')}
@@ -282,8 +310,37 @@ export function DiscoverView(props: DiscoverViewProps) {
           })}
         </div>
 
-        {/* 右侧刷新目录按钮（不展示易闪烁的「在线 / 内置精选」来源标识） */}
-        {kind === 'skills' ? (
+        {/* 右侧刷新目录与安装插件按钮 */}
+        {kind === 'plugins' ? (
+          <div className="flex items-center gap-1.5">
+            {onRefreshPlugins ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="plugins-refresh-btn"
+                onClick={onRefreshPlugins}
+                className="text-ink-2"
+              >
+                <RefreshIcon className="size-3" />
+                <span>{t('wb.market.pluginRefresh')}</span>
+              </Button>
+            ) : null}
+            {onOpenInstallPlugin ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                data-testid="discover-install-plugin-btn"
+                onClick={onOpenInstallPlugin}
+                className="gap-1"
+              >
+                <PlusIcon className="size-3" />
+                <span>{t('wb.market.pluginInstall')}</span>
+              </Button>
+            ) : null}
+          </div>
+        ) : kind === 'skills' ? (
           <Button
             type="button"
             variant="ghost"
@@ -473,7 +530,7 @@ export function DiscoverView(props: DiscoverViewProps) {
         )
       ) : kind === 'all' ? (
         <div className="flex flex-col gap-8">
-          {/* 官方插件分区 */}
+          {/* 官方与已安装插件分区 */}
           {plugins.length > 0 ? (
             <section className="flex flex-col gap-3" data-testid="market-section-plugins">
               <div className="flex items-baseline justify-between gap-3">
@@ -482,19 +539,34 @@ export function DiscoverView(props: DiscoverViewProps) {
                     {t('wb.market.sectionPlugins')}
                     <span className="ml-1.5 text-caption font-normal text-ink-3 tabular-nums">{plugins.length}</span>
                   </h2>
-                  <p className="mt-0.5 mb-0 text-caption text-ink-3">{t('wb.market.sectionPluginsSub')}</p>
+                  <p className="mt-0.5 mb-0 text-caption text-ink-3">{t('wb.market.pluginSectionSub')}</p>
                 </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  data-testid="market-see-all-plugins"
-                  onClick={() => onKindChange('plugins')}
-                  className="shrink-0 text-ink-2 hover:text-ink"
-                >
-                  <span>{t('wb.market.seeAll')}</span>
-                  <ChevronRightIcon className="size-3.5" />
-                </Button>
+                <div className="flex shrink-0 items-center gap-1">
+                  {onOpenInstallPlugin ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      data-testid="market-section-install-plugin"
+                      onClick={onOpenInstallPlugin}
+                      className="text-ink-2 hover:text-ink"
+                    >
+                      <PlusIcon className="size-3" />
+                      <span>{t('wb.market.pluginInstall')}</span>
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    data-testid="market-see-all-plugins"
+                    onClick={() => onKindChange('plugins')}
+                    className="shrink-0 text-ink-2 hover:text-ink"
+                  >
+                    <span>{t('wb.market.seeAll')}</span>
+                    <ChevronRightIcon className="size-3.5" />
+                  </Button>
+                </div>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="plugin-market-grid">
                 {plugins.map((entry) => renderPluginCard(entry, false))}
@@ -583,8 +655,14 @@ export function DiscoverView(props: DiscoverViewProps) {
       ) : kind === 'plugins' ? (
         <div className="flex flex-col gap-4">
           {plugins.length === 0 ? (
-            <div className="rounded-2xl bg-field/45 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
-              {t('wb.market.pluginEmpty')}
+            <div className="flex flex-col items-center gap-3 rounded-2xl bg-field/45 px-4 py-10 text-center text-body-sm text-ink-3 dark:bg-surface/45">
+              <span>{t('wb.market.pluginEmpty')}</span>
+              {onOpenInstallPlugin ? (
+                <Button type="button" variant="secondary" size="sm" onClick={onOpenInstallPlugin} className="gap-1">
+                  <PlusIcon className="size-3.5" />
+                  <span>{t('wb.market.pluginInstall')}</span>
+                </Button>
+              ) : null}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="plugin-market-grid">

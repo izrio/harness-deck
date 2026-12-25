@@ -1,6 +1,6 @@
 import type { HostToWebview } from '@harness-deck/shared';
 import { setActiveModule } from '../actions/workbench.ts';
-import { computeWorkspaceBucketSwap, getState, set } from '../core.ts';
+import { computeWorkspaceBucketSwap, getMinValidAccountsExportRequestId, getState, set } from '../core.ts';
 import type { QuotaFetchResult } from '../types.ts';
 
 const MAX_QUOTA_RESULTS = 16;
@@ -36,7 +36,11 @@ export type SettingsWorkbenchHostMessage = Extract<
       | 'circle'
       | 'remote'
       | 'taskFilesPicked'
-      | 'backendModelsFetched';
+      | 'backendModelsFetched'
+      | 'cliStatus'
+      | 'worktreeRemoveBlocked'
+      | 'pluginActionResult'
+      | 'pluginDirPicked';
   }
 >;
 
@@ -64,6 +68,15 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       });
       return;
     case 'accountsExported':
+      if (message.payload.requestId < getMinValidAccountsExportRequestId()) {
+        return;
+      }
+      if (
+        state.accountsExportResult &&
+        message.payload.requestId < state.accountsExportResult.requestId
+      ) {
+        return;
+      }
       set({ accountsExportResult: message.payload });
       return;
     case 'extensions':
@@ -204,5 +217,32 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       });
       return;
     }
+    case 'cliStatus':
+      set({ cliStatus: message.payload });
+      return;
+    case 'worktreeRemoveBlocked':
+      set({
+        worktreeRemoveBlocked: {
+          ...message.payload,
+          n: (state.worktreeRemoveBlocked?.n ?? 0) + 1,
+        },
+      });
+      return;
+    case 'pluginActionResult':
+      set({
+        pluginActionResult: {
+          ...message.payload,
+          n: (state.pluginActionResult?.n ?? 0) + 1,
+        },
+      });
+      return;
+    case 'pluginDirPicked':
+      set({
+        pickedPluginDir: {
+          ...(message.payload.dirPath ? { dirPath: message.payload.dirPath } : {}),
+          n: (state.pickedPluginDir?.n ?? 0) + 1,
+        },
+      });
+      return;
   }
 }

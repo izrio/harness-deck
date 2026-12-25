@@ -1,4 +1,5 @@
 import type { DiffContentData, HostToWebview } from '@harness-deck/shared';
+import { revalidateMarkdownImagesForDirs } from '../actions/chat.ts';
 import { allocateRightPanelTabId, fileTabKeyFor } from '../actions/rightPanel.ts';
 import {
   getLatestPanelDirRequestId,
@@ -26,7 +27,9 @@ export type FilesHostMessage = Extract<
       | 'sourceControlDraftGenerated'
       | 'sourceControlLogResult'
       | 'sourceControlCommitDetail'
-      | 'sourceControlStashDetail';
+      | 'sourceControlStashDetail'
+      | 'sourceControlCiLogsResult'
+      | 'sourceControlPrReviewsResult';
   }
 >;
 
@@ -35,7 +38,8 @@ export function handleFilesMessage(message: FilesHostMessage): void {
   switch (message.type) {
     case 'diffContent': {
       const payload = message.payload;
-      const isFilePayload = payload.kind === 'file' || payload.kind === 'cannotPreview';
+      const isFilePayload =
+        (payload.kind === 'file' || payload.kind === 'cannotPreview') && !payload.beforeMediaDataUrl;
       if (!isFilePayload) {
         set({
           diffContent: payload,
@@ -176,13 +180,15 @@ export function handleFilesMessage(message: FilesHostMessage): void {
       return;
     }
     case 'workspaceFilesChanged': {
+      const dirs = message.payload.dirs ?? [];
       set({
         panelFiles: {
           ...state.panelFiles,
           fsVersion: state.panelFiles.fsVersion + 1,
-          changedDirs: message.payload.dirs ?? [],
+          changedDirs: dirs,
         },
       });
+      revalidateMarkdownImagesForDirs(dirs, state.projects.currentPath);
       return;
     }
     case 'remoteStorages':
@@ -329,6 +335,12 @@ export function handleFilesMessage(message: FilesHostMessage): void {
       return;
     case 'sourceControlStashDetail':
       set({ gitStashDetailResult: message.payload });
+      return;
+    case 'sourceControlCiLogsResult':
+      set({ ciLogsResult: message.payload });
+      return;
+    case 'sourceControlPrReviewsResult':
+      set({ prReviewsResult: message.payload });
       return;
   }
 }

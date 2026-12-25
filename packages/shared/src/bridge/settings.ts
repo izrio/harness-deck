@@ -3,6 +3,28 @@
 import { z } from 'zod';
 import { chatCommandSchema, empty } from './primitives.ts';
 
+export const workflowStepSpecSchema = z.object({
+  id: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  backendId: z.string().min(1).max(100),
+  agentId: z.string().min(1).max(100).optional(),
+  model: z.string().min(1).max(200).optional(),
+  reasoningEffort: z.string().min(1).max(100).optional(),
+  permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+  rolePrompt: z.string().max(8_000).optional(),
+  after: z.array(z.string().min(1).max(64)).max(12).readonly().optional(),
+});
+
+export const workflowRecipeSchema = z.object({
+  id: z.string().min(1).max(100),
+  name: z.string().min(1).max(64),
+  title: z.string().min(1).max(120),
+  description: z.string().max(400).optional(),
+  mode: z.enum(['guided', 'direct']),
+  steps: z.array(workflowStepSpecSchema).min(1).max(12).readonly(),
+  builtin: z.boolean().optional(),
+});
+
 export const settingsMessages = [
   /** 切换底层（设置里配置的 dsh / ACP 代理）。 */
   z.object({ type: z.literal('selectBackend'), payload: z.object({ id: z.string().min(1).max(100) }) }),
@@ -52,6 +74,7 @@ export const settingsMessages = [
       theme: z.enum(['system', 'light', 'dark']).nullable().optional(),
       preset: z.enum(['default', 'grove', 'ocean', 'ember', 'iris']).nullable().optional(),
       highContrast: z.boolean().nullable().optional(),
+      motion: z.enum(['system', 'on', 'reduced']).nullable().optional(),
       fontSize: z.number().int().min(8).max(32).nullable().optional(),
       fontFamily: z.string().max(500).nullable().optional(),
       lineHeight: z.number().min(1.2).max(2.4).nullable().optional(),
@@ -95,6 +118,7 @@ export const settingsMessages = [
           enabled: z.boolean().optional(),
           permissionPolicy: z.enum(['inherit-capped', 'inherit-full', 'read-only', 'workspace-write']).optional(),
           maxConcurrency: z.number().int().min(1).max(8).optional(),
+          recipes: z.array(workflowRecipeSchema).max(60).readonly().optional(),
         })
         .optional(),
       notifications: z
@@ -124,7 +148,7 @@ export const settingsMessages = [
   }),
   /** 发送测试系统通知。 */
   z.object({ type: z.literal('testNotification'), payload: empty }),
-  /** 更新某个项目的 worktree 配置（复制文件、准备命令、验收命令）。 */
+  /** 更新某个项目的 worktree 配置（复制文件、准备命令、验收命令、归档命令与启动策略）。 */
   z.object({
     type: z.literal('setProjectWorktreeConfig'),
     payload: z.object({
@@ -132,8 +156,26 @@ export const settingsMessages = [
       copyFiles: z.array(z.string().max(1_000)).max(200),
       setupCommands: z.array(z.string().max(2_000)).max(50),
       verifyCommands: z.array(z.string().max(2_000)).max(50),
+      archiveCommands: z.array(z.string().max(2_000)).max(50).optional(),
+      setupAgentStartupPolicy: z.enum(['wait-for-setup', 'parallel']).optional(),
+      defaultTabs: z
+        .array(
+          z.object({
+            kind: z.enum(['terminal', 'browser', 'chat']),
+            title: z.string().max(120).optional(),
+            command: z.string().max(1_000).optional(),
+            url: z.string().max(2_000).optional(),
+          }),
+        )
+        .max(20)
+        .optional(),
+      portOffsetStep: z.number().int().min(1).max(10_000).optional(),
     }),
   }),
+  /** `halo` CLI PATH 安装管理（F2）。 */
+  z.object({ type: z.literal('getCliStatus'), payload: empty }),
+  z.object({ type: z.literal('installHaloCli'), payload: empty }),
+  z.object({ type: z.literal('uninstallHaloCli'), payload: empty }),
   /** 选择并添加一个本地项目目录到最近项目列表；传入 `path` 时直接添加（便于移动端/无头宿主输入路径）。 */
   z.object({
     type: z.literal('addRecentProject'),

@@ -440,10 +440,45 @@ describe('CodebuddySessionProjection（实时流 + JSONL 历史回放）', () =>
     const items = proj.snapshotItems();
     expect(items).toMatchObject([
       { kind: 'user', text: '查看 README' },
-      { kind: 'explore', status: 'ok', entries: [{ id: 'c1', status: 'ok' }] },
+      { kind: 'explore', status: 'ok', entries: [{ id: 'c1', label: 'Read  README.md', path: 'README.md', status: 'ok' }] },
       { kind: 'assistant', markdown: '已读取完成。', streaming: false },
     ]);
     expect(proj.model).toBe('fast-model');
+  });
+
+  it('流式 Read 通过 input_json_delta 实时解析文件路径', () => {
+    const proj = new CodebuddySessionProjection('/ws');
+    proj.startTurn(1_000);
+    proj.applyEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'cb_r1', name: 'Read', input: {} },
+      },
+    });
+    proj.applyEvent({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: '{"file_path":"/ws/src/main.ts"}' },
+      },
+    });
+    proj.applyEvent({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+    proj.applyEvent({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'cb_r1', content: 'ok' }] },
+    });
+
+    expect(proj.snapshotItems()).toMatchObject([
+      {
+        kind: 'explore',
+        summary: '读取 1 个文件',
+        status: 'ok',
+        entries: [{ id: 'cb_r1', label: 'Read  src/main.ts', path: 'src/main.ts', status: 'ok' }],
+      },
+    ]);
   });
 });
 

@@ -81,6 +81,11 @@ describe('思考轨迹卡片', () => {
     expect(runningNode?.querySelector('svg')).toBeNull();
     expect(runningNode?.closest('.timeline-row')?.classList.contains('timeline-row--active')).toBe(true);
     expect(runningNode?.closest('.timeline-row')?.querySelector('.timeline-row__ellipsis')).not.toBeNull();
+    // 轨迹容器不得在 CollapsibleDrawer 的 overflow-hidden 内部使用负水平外边距，避免裁切运行态光晕与行圆角
+    const timelineBody = screen.getByTestId('thinking-timeline');
+    expect(timelineBody.className).not.toMatch(/(?:^|\s)-mx-/u);
+    expect(timelineBody.classList.contains('px-1')).toBe(true);
+    expect(timelineBody.parentElement?.parentElement?.classList.contains('-mx-3')).toBe(true);
     // 轨迹头和运行中的活动行都不再叠加额外 spinner / loader，由底部 RunStatus 统一承载唯一 loading
     expect(trace.querySelector('.thinking__loader')).toBeNull();
     expect(trace.querySelector('.spin')).toBeNull();
@@ -235,5 +240,24 @@ describe('思考轨迹卡片', () => {
     });
     render(<Thread />);
     expect(screen.getByTestId('thinking-trace').textContent).toContain('Ran 2 tools');
+  });
+
+  it('浏览条目 label 仅含工具名但带 path 时仍展示并可点击打开具体文件', () => {
+    const readWithoutDetail: Item = {
+      kind: 'explore',
+      id: 'x-read-path-fallback',
+      summary: '读取 1 个文件',
+      status: 'ok',
+      entries: [{ id: 'e-read', label: 'Read', status: 'ok', path: 'src/demo.ts' }],
+    };
+    pushItems([readWithoutDetail], true);
+    const { container } = render(<Thread />);
+
+    const exploreBtn = container.querySelector('.activity__row') as HTMLButtonElement;
+    fireEvent.click(exploreBtn);
+
+    const entry = container.querySelector('.explore__entry');
+    expect(entry?.textContent).toContain('Read');
+    expect(entry?.textContent).toContain('src/demo.ts');
   });
 });

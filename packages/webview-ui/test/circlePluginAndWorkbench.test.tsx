@@ -418,10 +418,13 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
 
     fireEvent.click(screen.getByTestId('workbench-tab-circle'));
 
-    // 默认应进入大气引导首页而非直接平铺配置表单，且包含离线生图背景
+    // 默认应进入大气引导首页而非直接平铺配置表单，且包含明/暗双主题离线生图背景与顶部本机名片入口
     expect(screen.getByTestId('circle-onboarding-hero')).toBeTruthy();
     const heroBg = screen.getByTestId('circle-hero-bg') as HTMLImageElement;
+    const heroBgDark = screen.getByTestId('circle-hero-bg-dark') as HTMLImageElement;
     expect(heroBg.src).toBeTruthy();
+    expect(heroBgDark.src).toBeTruthy();
+    expect(screen.getByTestId('circle-hero-identity-pill')).toBeTruthy();
     expect(screen.queryByTestId('circle-setup-panel')).toBeNull();
 
     // 从引导首页点击「新建团队圈子」直接进入建圈配置页

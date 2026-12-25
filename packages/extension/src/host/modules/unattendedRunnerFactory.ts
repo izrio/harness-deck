@@ -8,14 +8,23 @@ import type {
   McpServerConfig,
   ProviderConfig,
 } from '@harness-deck/shared';
-import { prepareAccountLaunchPatch } from '../../accounts/AccountIsolation.ts';
-import { isSystemAccountId, systemAccountId } from '../../accounts/AccountStore.ts';
+import {
+  accountIsolationDir,
+  buildAccountIsolationSpec,
+  prepareAccountLaunchPatch,
+} from '../../accounts/AccountIsolation.ts';
+import {
+  accountApiKeySecretKey,
+  isSystemAccountId,
+  systemAccountId,
+} from '../../accounts/AccountStore.ts';
 import { buildProviderProxyScope } from '../../accounts/SessionIsolationStore.ts';
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
 import { buildBrowserSessionScope } from '../../browser/BrowserMcpServer.ts';
+import type { SessionIsolationSpec } from '../../daemon/types.ts';
 import { prepareBackendLaunch } from '../../extensions/mcpService.ts';
 import { BUILTIN_AGENTS_MCP_ID } from '../../orchestration/AgentOrchestrationMcpServer.ts';
-import { UnattendedRunner } from '../../hub/UnattendedRunner.ts';
+import { UnattendedRunner, type UnattendedLaunchContext } from '../../hub/UnattendedRunner.ts';
 import type { ProviderProxy } from '../../providers/ProviderProxy.ts';
 import {
   prepareAcpProviderRuntime,
@@ -41,13 +50,22 @@ export interface UnattendedRunnerFactoryDeps {
   readonly ensureAgentsMcpReady?: () => Promise<void>;
   readonly getInstalledSkills: () => readonly InstalledSkillView[];
   readonly resolveMcpServersForLaunch: () => Promise<readonly McpServerConfig[]>;
+  readonly channelFor?: (backendId: string) => BackendChannelBinding;
   readonly effectiveChannelFor: (backendId: string) => BackendChannelBinding;
   readonly readProviders: () => readonly ProviderConfig[];
   readonly readAccounts: () => readonly AccountConfig[];
   readonly readProtocolGatewayEnabled: () => boolean;
   readonly providerProxy: ProviderProxy;
   readonly getManagedExecutable?: (id: string) => string | undefined;
+  readonly getWorkspacePath?: () => string;
+  readonly isBackendRunningTurn?: (backendId: string) => boolean;
+  readonly currentSlotOwner?: (backendId: string) => string | undefined;
+  readonly setLastActiveCodebuddyAccountId?: (id: string | undefined) => void;
 }
+
+type IsolatedUnattendedLaunchContext = UnattendedLaunchContext & {
+  readonly isolation?: SessionIsolationSpec;
+};
 
 export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): UnattendedRunner {
   const { platform, storageRoot, log, runtimeLog, processEnv, providerProxy, getManagedExecutable } = deps;
@@ -100,11 +118,49 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
         ...(options?.excludeOrchestrationMcp ? { excludeMcpIds: [BUILTIN_AGENTS_MCP_ID] } : {}),
       });
     },
-    prepareLaunchContext: async (targetProfile, baseEnv) => {
-      const binding = deps.effectiveChannelFor(targetProfile.id);
+    prepareLaunchContext: async (
+      targetProfile,
+      baseEnv,
+      options?: { readonly projectPath?: string },
+    ): Promise<UnattendedLaunchContext | undefined> => {
+      const workspaceDir = options?.projectPath?.trim() || deps.getWorkspacePath?.() || process.cwd();
+      const lowerBackend = targetProfile.id.toLowerCase();
+      const allAccounts = deps.readAccounts();
+      const buildIsolation = (
+        accountId: string,
+        opts?: {
+          readonly configDir?: string;
+          readonly isolateSessions?: boolean;
+          readonly env?: Readonly<Record<string, string | undefined>>;
+          readonly stripEnvKeys?: readonly string[];
+        },
+      ): SessionIsolationSpec => {
+        const siblingAccountIds = allAccounts
+          .filter((a) => a.backendId.toLowerCase() === lowerBackend)
+          .map((a) => a.id);
+        const otherAccountDirs = allAccounts
+          .filter((a) => !(a.backendId.toLowerCase() === lowerBackend && a.id === accountId))
+          .map((a) => accountIsolationDir(storageRoot, a.backendId, a.id));
+        return buildAccountIsolationSpec({
+          backendId: targetProfile.id,
+          accountId,
+          siblingAccountIds,
+          otherAccountDirs,
+          storageRoot,
+          workspaceDir,
+          ...(opts?.configDir ? { configDir: opts.configDir } : {}),
+          ...(opts?.isolateSessions ? { isolateSessions: true } : {}),
+          ...(opts?.stripEnvKeys ? { stripEnvKeys: opts.stripEnvKeys } : {}),
+          baseEnv: opts?.env ?? baseEnv,
+        });
+      };
+
+      const binding = deps.channelFor?.(targetProfile.id) ?? deps.effectiveChannelFor(targetProfile.id);
       if (binding.mode === 'provider') {
         const provider = deps.readProviders().find((p) => p.id === binding.providerId);
-        if (!provider) return undefined;
+        if (!provider) {
+          throw new Error(`Bound provider "${binding.providerId}" for ${targetProfile.name} was not found.`);
+        }
         const origin = await providerProxy.ensureStarted();
         const runScope = buildProviderProxyScope(targetProfile.id, `unattended-${randomUUID().slice(0, 8)}`);
         const scopedToken = providerProxy.issueScopeToken(runScope);
@@ -116,6 +172,7 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
         const runCleanup = async (): Promise<void> => {
           await Promise.all(cleanups.map((fn) => fn().catch(() => undefined)));
         };
+        const providerIsolation = buildIsolation(systemAccountId(targetProfile.id), { env: baseEnv });
         if (targetProfile.kind === 'claude') {
           const adapted = prepareClaudeProviderRuntime({
             provider,
@@ -127,7 +184,7 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           });
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
           const extraArgs: string[] = [];
           try {
@@ -142,7 +199,13 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           } catch {
             // 仅环境变量回退
           }
-          return { env: adapted.env, extraArgs, cleanup: runCleanup };
+          const ctx: IsolatedUnattendedLaunchContext = {
+            env: adapted.env,
+            extraArgs,
+            isolation: { ...providerIsolation },
+            cleanup: runCleanup,
+          };
+          return ctx;
         }
         if (targetProfile.kind === 'pi') {
           const adapted = await preparePiProviderRuntime({
@@ -155,9 +218,15 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           });
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
-          return { env: adapted.env, extraArgs: adapted.args, cleanup: runCleanup };
+          const ctx: IsolatedUnattendedLaunchContext = {
+            env: adapted.env,
+            extraArgs: adapted.args,
+            isolation: providerIsolation,
+            cleanup: runCleanup,
+          };
+          return ctx;
         }
         if (targetProfile.kind === 'codex') {
           const adapted = prepareCodexProviderRuntime({
@@ -169,9 +238,15 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           });
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
-          return { env: adapted.env, extraArgs: adapted.args, cleanup: runCleanup };
+          const ctx: IsolatedUnattendedLaunchContext = {
+            env: adapted.env,
+            extraArgs: adapted.args,
+            isolation: providerIsolation,
+            cleanup: runCleanup,
+          };
+          return ctx;
         }
         if (targetProfile.kind === 'codebuddy') {
           const adapted = prepareCodebuddyProviderRuntime({
@@ -183,9 +258,14 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           });
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
-          return { env: adapted.env, cleanup: runCleanup };
+          const ctx: IsolatedUnattendedLaunchContext = {
+            env: adapted.env,
+            isolation: providerIsolation,
+            cleanup: runCleanup,
+          };
+          return ctx;
         }
         if (targetProfile.kind === 'zcode') {
           const adapted = await prepareZcodeProviderRuntime({
@@ -198,21 +278,28 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           });
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
-          return { env: adapted.env, cleanup: runCleanup };
+          const ctx: IsolatedUnattendedLaunchContext = {
+            env: adapted.env,
+            isolation: providerIsolation,
+            cleanup: runCleanup,
+          };
+          return ctx;
         }
         if (targetProfile.kind === 'dsh') {
           const adapted = await prepareDshProviderRuntime(provider, origin, scopedToken, storageRoot, runScope);
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
-          return {
+          const ctx: IsolatedUnattendedLaunchContext = {
             env: adapted.env ? processEnv(adapted.env) : baseEnv,
             launcherArgs: adapted.launcherArgs,
+            isolation: providerIsolation,
             cleanup: runCleanup,
           };
+          return ctx;
         }
         if (targetProfile.kind === 'acp') {
           const adapted = await prepareAcpProviderRuntime({
@@ -227,29 +314,87 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           });
           if (!adapted) {
             await runCleanup();
-            return undefined;
+            throw new Error(`Provider "${provider.name}" is incompatible with ${targetProfile.name}.`);
           }
-          return { env: adapted.env, extraArgs: adapted.args, cleanup: runCleanup };
+          const ctx: IsolatedUnattendedLaunchContext = {
+            env: adapted.env,
+            extraArgs: adapted.args,
+            isolation: providerIsolation,
+            cleanup: runCleanup,
+          };
+          return ctx;
         }
         await runCleanup();
-        return undefined;
+        throw new Error(`Provider mode is not supported for ${(targetProfile as BackendProfile).name}.`);
       }
 
+      const validAccountIds = new Set(allAccounts.map((a) => a.id));
       const accountId = binding.accountId ?? systemAccountId(targetProfile.id);
-      if (isSystemAccountId(accountId)) return undefined;
-      const acc = deps.readAccounts().find((a) => a.id === accountId);
+      if (isSystemAccountId(accountId)) {
+        const patch = await prepareAccountLaunchPatch({
+          backendId: targetProfile.id,
+          accountId,
+          storageRoot,
+          baseEnv,
+          secrets: platform.secrets,
+          activateSlot: false,
+          validAccountIds,
+        });
+        const ctx: IsolatedUnattendedLaunchContext = {
+          env: patch.env,
+          ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}),
+          isolation: buildIsolation(accountId, {
+            ...(patch.configDir ? { configDir: patch.configDir } : {}),
+            ...(patch.stripEnvKeys ? { stripEnvKeys: patch.stripEnvKeys } : {}),
+            env: patch.env,
+          }),
+        };
+        return ctx;
+      }
+      const acc = allAccounts.find((a) => a.id === accountId && a.backendId === targetProfile.id);
+      if (!acc) {
+        throw new Error(`Configured account "${accountId}" for ${targetProfile.name} was not found.`);
+      }
+      let activateSlot = false;
+      let previousAccountId: string | undefined;
+      if (lowerBackend === 'codebuddy') {
+        const ownApiKey = (await platform.secrets.get(accountApiKeySecretKey(accountId)))?.trim();
+        if (!ownApiKey) {
+          previousAccountId = deps.currentSlotOwner?.(targetProfile.id);
+          if (previousAccountId !== accountId && deps.isBackendRunningTurn?.(targetProfile.id)) {
+            throw new Error(
+              `CodeBuddy is running an active reply on another account; cannot switch OAuth slot to "${acc.label}" for unattended task.`,
+            );
+          }
+          activateSlot = true;
+        }
+      }
       const patch = await prepareAccountLaunchPatch({
         backendId: targetProfile.id,
         accountId,
-        ...(acc ? { account: acc } : {}),
+        account: acc,
         storageRoot,
         baseEnv,
         secrets: platform.secrets,
-        activateSlot: false,
+        activateSlot,
+        validAccountIds,
+        ...(previousAccountId ? { previousAccountId } : {}),
       });
-      return patch
-        ? { env: patch.env, ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}) }
-        : undefined;
+      if (lowerBackend === 'codebuddy' && patch.usedCodebuddyDiskSlot === true) {
+        deps.setLastActiveCodebuddyAccountId?.(accountId);
+      }
+      const isolation = buildIsolation(accountId, {
+        ...(patch.configDir ? { configDir: patch.configDir } : {}),
+        ...(acc.isolateSessions ? { isolateSessions: true } : {}),
+        ...(patch.stripEnvKeys ? { stripEnvKeys: patch.stripEnvKeys } : {}),
+        env: patch.env,
+      });
+      const ctx: IsolatedUnattendedLaunchContext = {
+        env: patch.env,
+        ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}),
+        isolation,
+      };
+      return ctx;
     },
     extensionVersion: platform.extensionVersion,
     log,

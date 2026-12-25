@@ -238,9 +238,14 @@ export function spawnManagedChild(
     return new DaemonChildAdapter(client, command, args, options) as unknown as ChildProcess;
   }
 
+  const env: NodeJS.ProcessEnv = { ...options.env };
+  for (const key of options.isolation?.stripEnvKeys ?? []) {
+    delete env[key];
+  }
+
   return nodeSpawn(command, [...args], {
     cwd: options.cwd,
-    env: options.env as NodeJS.ProcessEnv,
+    env,
     stdio: options.stdio ?? ['pipe', 'pipe', 'pipe'],
     detached: options.detached,
     windowsHide: options.windowsHide ?? true,

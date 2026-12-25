@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { backendCapabilities, type AccountRegion, type BackendView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -96,10 +96,35 @@ export function AccountEditorDialog({
   const t = useT();
   const [pickerQuery, setPickerQuery] = useState('');
 
+  useEffect(() => {
+    if (!editor) setPickerQuery('');
+  }, [editor]);
+
   const editorBackend = editor ? backends.find((b) => b.id === editor.backendId) : undefined;
   const editorAccountCap = editorBackend
     ? (editorBackend.capabilities ?? backendCapabilities(editorBackend)).account
     : undefined;
+  const showsInlineApiKey = Boolean(
+    editor &&
+      !editor.isSystemDefault &&
+      (editorAccountCap?.loginKind === 'api-key' || editorAccountCap?.supportsRegion),
+  );
+  const hasInlineApiKey = Boolean(showsInlineApiKey && !editor?.clearApiKey && editor?.apiKey.trim());
+
+  const selectBackend = (nextBackendId: string) => {
+    if (!editor || nextBackendId === editor.backendId) return;
+    onClearError();
+    onChange({
+      ...editor,
+      backendId: nextBackendId,
+      apiKey: '',
+      usageCookie: '',
+      region: '',
+      isolateSessions: false,
+      clearApiKey: false,
+      clearUsageCookie: false,
+    });
+  };
 
   const pickerBackends = useMemo(() => {
     const q = pickerQuery.trim().toLowerCase();
@@ -214,10 +239,7 @@ export function AccountEditorDialog({
                             selected={editor.backendId === b.id}
                             existingCount={accountCountsByBackend.get(b.id) ?? 0}
                             subtitle={formatBackendPickerSubtitle(cap, t)}
-                            onSelect={() => {
-                              onClearError();
-                              onChange({ ...editor, backendId: b.id });
-                            }}
+                            onSelect={() => selectBackend(b.id)}
                           />
                         );
                       })}
@@ -225,52 +247,60 @@ export function AccountEditorDialog({
                   </div>
                 ) : null}
 
-                <div className="flex flex-col gap-2">
-                  <span className="text-caption font-medium text-ink-3">
-                    {t('settings.accounts.picker.sectionApiKey')}
-                  </span>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
-                    {apiKeyBackends.map((b) => {
-                      const cap = (b.capabilities ?? backendCapabilities(b)).account;
-                      return (
-                        <BackendPickerCard
-                          key={b.id}
-                          backend={b}
-                          selected={editor.backendId === b.id}
-                          existingCount={accountCountsByBackend.get(b.id) ?? 0}
-                          subtitle={formatBackendPickerSubtitle(cap, t)}
-                          onSelect={() => {
-                            onClearError();
-                            onChange({ ...editor, backendId: b.id });
-                          }}
-                        />
-                      );
-                    })}
-
-                    <button
-                      type="button"
-                      data-testid="account-picker-goto-providers"
-                      onClick={() => {
-                        setPickerQuery('');
-                        onClose();
-                        setSettingsTab('providers');
-                      }}
-                      className="flex min-w-0 items-center gap-2.5 rounded-xl border border-dashed border-line-strong/80 bg-field/35 px-3 py-2.5 text-left transition-colors hover:border-brand/60 hover:bg-hover/45 dark:bg-page/35"
+                {apiKeyBackends.length > 0 || !pickerQuery.trim() ? (
+                  <div className="flex flex-col gap-2">
+                    <span
+                      className="text-caption font-medium text-ink-3"
+                      data-testid="account-picker-section-apikey"
                     >
-                      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-canvas text-ink-3 dark:bg-surface">
-                        <PlusIcon className="size-4" />
-                      </div>
-                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="truncate text-body-sm font-medium text-ink">
-                          {t('settings.accounts.picker.bindProviderTitle')}
-                        </span>
-                        <span className="truncate text-micro text-ink-3">
-                          {t('settings.accounts.picker.bindProviderDesc')}
-                        </span>
-                      </div>
-                    </button>
+                      {t('settings.accounts.picker.sectionApiKey')}
+                    </span>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
+                      {apiKeyBackends.map((b) => {
+                        const cap = (b.capabilities ?? backendCapabilities(b)).account;
+                        return (
+                          <BackendPickerCard
+                            key={b.id}
+                            backend={b}
+                            selected={editor.backendId === b.id}
+                            existingCount={accountCountsByBackend.get(b.id) ?? 0}
+                            subtitle={formatBackendPickerSubtitle(cap, t)}
+                            onSelect={() => selectBackend(b.id)}
+                          />
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        data-testid="account-picker-goto-providers"
+                        onClick={() => {
+                          setPickerQuery('');
+                          onClose();
+                          setSettingsTab('providers');
+                        }}
+                        className="flex min-w-0 items-center gap-2.5 rounded-xl border border-dashed border-line-strong/80 bg-field/35 px-3 py-2.5 text-left transition-colors hover:border-brand/60 hover:bg-hover/45 dark:bg-page/35"
+                      >
+                        <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-canvas text-ink-3 dark:bg-surface">
+                          <PlusIcon className="size-4" />
+                        </div>
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="truncate text-body-sm font-medium text-ink">
+                            {t('settings.accounts.picker.bindProviderTitle')}
+                          </span>
+                          <span className="truncate text-micro text-ink-3">
+                            {t('settings.accounts.picker.bindProviderDesc')}
+                          </span>
+                        </div>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                ) : null}
+
+                {pickerQuery.trim() && subscriptionBackends.length === 0 && apiKeyBackends.length === 0 ? (
+                  <div className="rounded-xl bg-field/40 px-3 py-4 text-center text-caption text-ink-3">
+                    {t('settings.accounts.table.empty')}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -305,6 +335,7 @@ export function AccountEditorDialog({
                   <Input
                     size="sm"
                     data-testid="account-form-label"
+                    maxLength={120}
                     value={editor.label}
                     placeholder={t('settings.accounts.form.labelPlaceholder')}
                     onChange={(e) => {
@@ -324,7 +355,10 @@ export function AccountEditorDialog({
                       data-testid="account-form-tags"
                       value={editor.tagsText}
                       placeholder={t('settings.accounts.form.tagsPlaceholder')}
-                      onChange={(e) => onChange({ ...editor, tagsText: e.target.value })}
+                      onChange={(e) => {
+                        onClearError();
+                        onChange({ ...editor, tagsText: e.target.value });
+                      }}
                     />
                   </label>
                 ) : null}
@@ -338,9 +372,13 @@ export function AccountEditorDialog({
                   <Input
                     size="sm"
                     data-testid="account-form-notes"
+                    maxLength={300}
                     value={editor.notes}
                     placeholder={t('settings.accounts.form.notesPlaceholder')}
-                    onChange={(e) => onChange({ ...editor, notes: e.target.value })}
+                    onChange={(e) => {
+                      onClearError();
+                      onChange({ ...editor, notes: e.target.value });
+                    }}
                   />
                 </label>
               ) : null}
@@ -381,49 +419,124 @@ export function AccountEditorDialog({
                 </div>
               ) : null}
 
-              {(editorAccountCap?.loginKind === 'api-key' || editorAccountCap?.supportsRegion) &&
-              !editor.isSystemDefault ? (
-                <label className="flex flex-col gap-1">
-                  <span className="text-body-sm font-medium text-ink-2">
-                    {editorAccountCap?.supportsRegion
-                      ? t('settings.accounts.form.codebuddyApiKey')
-                      : t('settings.accounts.form.apiKey')}
-                  </span>
+              {showsInlineApiKey ? (
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="account-form-apikey-input"
+                      className="text-body-sm font-medium text-ink-2"
+                    >
+                      {editorAccountCap?.supportsRegion
+                        ? t('settings.accounts.form.codebuddyApiKey')
+                        : t('settings.accounts.form.apiKey')}
+                    </label>
+                    {!editor.isNew && editor.hasSecret ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className={cn(
+                          editor.clearApiKey
+                            ? 'text-ink-2 hover:text-ink'
+                            : 'text-destructive hover:bg-red-tint hover:text-destructive',
+                        )}
+                        data-testid="account-form-clear-apikey"
+                        onClick={() => {
+                          onClearError();
+                          onChange({
+                            ...editor,
+                            apiKey: '',
+                            clearApiKey: !editor.clearApiKey,
+                          });
+                        }}
+                      >
+                        {editor.clearApiKey
+                          ? t('settings.accounts.form.keepSecret')
+                          : t('settings.accounts.form.clearSecret')}
+                      </Button>
+                    ) : null}
+                  </div>
                   <Input
+                    id="account-form-apikey-input"
                     size="sm"
                     type="password"
+                    maxLength={4000}
+                    disabled={editor.clearApiKey}
                     data-testid="account-form-apikey"
                     value={editor.apiKey}
                     placeholder={
-                      editor.hasSecret
-                        ? t('settings.accounts.form.apiKeyKeep')
-                        : editorAccountCap?.supportsRegion
-                          ? t('settings.accounts.form.codebuddyApiKeyPlaceholder')
-                          : t('settings.accounts.form.apiKeyPlaceholder')
+                      editor.clearApiKey
+                        ? t('settings.accounts.form.apiKeyWillClear')
+                        : editor.hasSecret
+                          ? t('settings.accounts.form.apiKeyKeep')
+                          : editorAccountCap?.supportsRegion
+                            ? t('settings.accounts.form.codebuddyApiKeyPlaceholder')
+                            : t('settings.accounts.form.apiKeyPlaceholder')
                     }
-                    onChange={(e) => onChange({ ...editor, apiKey: e.target.value })}
+                    onChange={(e) => {
+                      onClearError();
+                      onChange({ ...editor, apiKey: e.target.value, clearApiKey: false });
+                    }}
                   />
-                </label>
+                </div>
               ) : null}
 
               {editorAccountCap?.supportsRegion ? (
-                <label className="flex flex-col gap-1">
-                  <span className="text-body-sm font-medium text-ink-2">
-                    {t('settings.accounts.form.usageCookie')}
-                  </span>
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="account-form-cookie-input"
+                      className="text-body-sm font-medium text-ink-2"
+                    >
+                      {t('settings.accounts.form.usageCookie')}
+                    </label>
+                    {!editor.isNew && editor.hasUsageCookie ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className={cn(
+                          editor.clearUsageCookie
+                            ? 'text-ink-2 hover:text-ink'
+                            : 'text-destructive hover:bg-red-tint hover:text-destructive',
+                        )}
+                        data-testid="account-form-clear-cookie"
+                        onClick={() => {
+                          onClearError();
+                          onChange({
+                            ...editor,
+                            usageCookie: '',
+                            clearUsageCookie: !editor.clearUsageCookie,
+                          });
+                        }}
+                      >
+                        {editor.clearUsageCookie
+                          ? t('settings.accounts.form.keepCookie')
+                          : t('settings.accounts.form.clearCookie')}
+                      </Button>
+                    ) : null}
+                  </div>
                   <Input
+                    id="account-form-cookie-input"
                     size="sm"
                     type="password"
+                    maxLength={8000}
+                    disabled={editor.clearUsageCookie}
                     data-testid="account-form-cookie"
                     value={editor.usageCookie}
                     placeholder={
-                      editor.hasUsageCookie
-                        ? t('settings.accounts.form.usageCookieKeep')
-                        : t('settings.accounts.form.usageCookiePlaceholder')
+                      editor.clearUsageCookie
+                        ? t('settings.accounts.form.usageCookieWillClear')
+                        : editor.hasUsageCookie
+                          ? t('settings.accounts.form.usageCookieKeep')
+                          : t('settings.accounts.form.usageCookiePlaceholder')
                     }
-                    onChange={(e) => onChange({ ...editor, usageCookie: e.target.value })}
+                    onChange={(e) => {
+                      onClearError();
+                      onChange({ ...editor, usageCookie: e.target.value, clearUsageCookie: false });
+                    }}
                   />
-                </label>
+                </div>
               ) : null}
 
               {editor.isNew || (editorAccountCap?.supportsSessionIsolation && !editor.isSystemDefault) ? (
@@ -456,7 +569,11 @@ export function AccountEditorDialog({
               ) : null}
 
               {formError ? (
-                <div className="flex items-center gap-1.5 text-body-sm text-red">
+                <div
+                  role="alert"
+                  data-testid="account-form-error"
+                  className="flex items-center gap-1.5 text-body-sm text-red"
+                >
                   <ErrorIcon className="size-3.5 shrink-0" />
                   <span>{formError}</span>
                 </div>
@@ -479,7 +596,7 @@ export function AccountEditorDialog({
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               {t('settings.accounts.form.cancel')}
             </Button>
-            {editor && isAddMode && editorAccountCap?.loginKind !== 'api-key' && !editor.apiKey.trim() ? (
+            {editor && isAddMode && editorAccountCap?.loginKind !== 'api-key' && !hasInlineApiKey ? (
               <>
                 <Button type="button" variant="secondary" size="sm" onClick={() => onSubmit(false)}>
                   {t('settings.accounts.picker.saveOnly')}

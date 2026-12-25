@@ -3,10 +3,19 @@ import type {
   DiffRef,
   PaneSessionSnapshot,
   SplitLayoutKind,
+  SplitPaneKind,
+  SplitSlotDescriptor,
   TabsState,
 } from '@harness-deck/shared';
 import { postToHost } from '../../vscode.ts';
-import { getState, nextToastId, set } from '../core.ts';
+import {
+  clearMarkdownImageRevalidation,
+  getState,
+  isMarkdownImageRevalidating,
+  markMarkdownImageRevalidating,
+  nextToastId,
+  set,
+} from '../core.ts';
 import type { MarkdownImageEntry } from '../types.ts';
 import { restoreBrowserAnnotations } from './browserAnnotations.ts';
 
@@ -42,12 +51,20 @@ export function trimMarkdownImageCache(
   return next;
 }
 
+/** 判断 Markdown 图片地址是否指向本地文件（非 data: / http(s):），仅本地文件需要磁盘更新重验。 */
+export function isLocalMarkdownImageSrc(src: string): boolean {
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  return !/^(?:data:|https?:\/\/)/iu.test(trimmed);
+}
+
 /** 向 Host 读取会话 Markdown 引用的图片；已在加载或已缓存时不重复请求，`force` 用于失败后手动重试。 */
 export function requestMarkdownImage(src: string, force = false): void {
   const state = getState();
   const key = src.trim();
   if (!key) return;
   if (!force && state.markdownImages[key] !== undefined) return;
+  clearMarkdownImageRevalidation(key);
   set({
     markdownImages: trimMarkdownImageCache({
       ...state.markdownImages,
@@ -55,6 +72,98 @@ export function requestMarkdownImage(src: string, force = false): void {
     }),
   });
   postToHost({ type: 'loadMarkdownImage', payload: { src: key } });
+}
+
+/**
+ * 对已缓存的本地 Markdown 图片做静默条件重验（stale-while-revalidate）：
+ * - 不将状态重置为 loading，避免闪烁；
+ * - 携带上次加载的版本指纹 `ifVersion`，磁盘未变更时 Host 跳过传输 base64；
+ * - 磁盘被覆盖修改时无缝刷新为最新图片。
+ */
+export function revalidateMarkdownImage(src: string): void {
+  const key = src.trim();
+  if (!key || !isLocalMarkdownImageSrc(key)) return;
+  const entry = getState().markdownImages[key];
+  if (entry === undefined) {
+    requestMarkdownImage(key);
+    return;
+  }
+  if (entry.status === 'loading' || isMarkdownImageRevalidating(key)) return;
+  markMarkdownImageRevalidating(key);
+  postToHost({
+    type: 'loadMarkdownImage',
+    payload: {
+      src: key,
+      ...(entry.status === 'loaded' && entry.version ? { ifVersion: entry.version } : {}),
+    },
+  });
+}
+
+function normalizePathSlashes(raw: string): string {
+  let value = raw.trim();
+  if (/^file:\/\//iu.test(value)) {
+    value = value.replace(/^file:\/\//iu, '');
+    if (/^\/[a-z]:\//iu.test(value)) value = value.slice(1);
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // keep raw
+    }
+  }
+  return value.replace(/\\/gu, '/').replace(/\/+$/u, '');
+}
+
+function matchesChangedWorkspaceDir(
+  candidatePath: string,
+  changedDirs: readonly string[],
+  workspacePath?: string,
+): boolean {
+  if (changedDirs.length === 0) return true;
+  const normalizedPath = normalizePathSlashes(candidatePath);
+  const lastSlash = normalizedPath.lastIndexOf('/');
+  const parentDir = lastSlash > 0 ? normalizedPath.slice(0, lastSlash) : '';
+  const workspaceRoot = workspacePath ? normalizePathSlashes(workspacePath) : '';
+
+  let relDir: string | undefined;
+  if (workspaceRoot) {
+    const lowerParent = parentDir.toLowerCase();
+    const lowerRoot = workspaceRoot.toLowerCase();
+    if (lowerParent === lowerRoot) {
+      relDir = '';
+    } else if (lowerParent.startsWith(`${lowerRoot}/`)) {
+      relDir = parentDir.slice(workspaceRoot.length + 1);
+    }
+  }
+  if (relDir === undefined && !parentDir.startsWith('/') && !/^[a-z]:\//iu.test(parentDir)) {
+    relDir = parentDir.replace(/^\.\//u, '');
+  }
+
+  for (const rawDir of changedDirs) {
+    const dir = rawDir.replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+    if (relDir !== undefined) {
+      if (dir === '' && relDir === '') return true;
+      if (dir !== '' && (relDir === dir || relDir.startsWith(`${dir}/`))) return true;
+      continue;
+    }
+    if (dir === '') return true;
+    if (parentDir === dir || parentDir.endsWith(`/${dir}`) || parentDir.includes(`/${dir}/`)) return true;
+  }
+  return false;
+}
+
+/** 当工作区文件变动时，自动重验受影响目录中已缓存的本地 Markdown 图片。 */
+export function revalidateMarkdownImagesForDirs(
+  dirs: readonly string[],
+  workspacePath?: string,
+): void {
+  const cached = getState().markdownImages;
+  for (const [src, entry] of Object.entries(cached)) {
+    if (!isLocalMarkdownImageSrc(src) || entry.status === 'loading') continue;
+    const candidate = entry.resolvedPath ?? src;
+    if (matchesChangedWorkspaceDir(candidate, dirs, workspacePath)) {
+      revalidateMarkdownImage(src);
+    }
+  }
 }
 
 export function dismissToast(id: number): void {
@@ -126,43 +235,155 @@ export function reconcileSplitState(
   return { splitSlotKeys: nextSlots, paneSnapshots: nextSnapshots };
 }
 
+function secondaryCountForLayout(layout: SplitLayoutKind): number {
+  return layout === 'single' ? 0 : layout === 'cols-2' || layout === 'rows-2' ? 1 : layout === 'grid-3' ? 2 : 3;
+}
+
+function layoutForSecondaryCount(count: number): SplitLayoutKind {
+  return count <= 0 ? 'single' : count === 1 ? 'cols-2' : count === 2 ? 'grid-3' : 'grid-4';
+}
+
+function normalizeSlotDescriptors(
+  prevSlots: readonly SplitSlotDescriptor[],
+  prevKeys: readonly string[],
+): SplitSlotDescriptor[] {
+  const len = Math.max(prevSlots.length, prevKeys.length);
+  const out: SplitSlotDescriptor[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const slot = prevSlots[i];
+    if (slot) {
+      out.push(slot);
+    } else if (prevKeys[i] !== undefined) {
+      out.push({ kind: 'chat', tabKey: prevKeys[i]! });
+    }
+  }
+  return out;
+}
+
+function extractChatSlotKeys(slots: readonly SplitSlotDescriptor[]): string[] {
+  return slots.map((slot) => (slot.kind === 'chat' ? slot.tabKey : ''));
+}
+
+function syncChatTabKeysForHost(layout: SplitLayoutKind, slots: readonly SplitSlotDescriptor[]): void {
+  const chatKeys =
+    layout === 'single'
+      ? []
+      : slots
+          .filter((s): s is Extract<SplitSlotDescriptor, { kind: 'chat' }> => s.kind === 'chat' && s.tabKey.length > 0)
+          .map((s) => s.tabKey);
+  postToHost({ type: 'setSplitTabs', payload: { tabKeys: chatKeys } });
+}
+
 export function setSplitLayout(layout: SplitLayoutKind): void {
   const state = getState();
-  const neededSecondary =
-    layout === 'single' ? 0 : layout === 'cols-2' || layout === 'rows-2' ? 1 : layout === 'grid-3' ? 2 : 3;
+  const neededSecondary = secondaryCountForLayout(layout);
+  if (neededSecondary === 0) {
+    set({ splitLayout: layout, splitSlotKeys: [], splitSlots: [] });
+    postToHost({ type: 'setSplitTabs', payload: { tabKeys: [] } });
+    return;
+  }
   const activeKey = state.tabs.active;
   const others = state.tabs.items.map((t) => t.key).filter((k) => k !== activeKey);
-  const nextSlots: string[] = [];
-  for (const prevKey of state.splitSlotKeys) {
-    if (prevKey !== activeKey && others.includes(prevKey) && !nextSlots.includes(prevKey)) {
-      nextSlots.push(prevKey);
-    }
+  const existingSlots = normalizeSlotDescriptors(state.splitSlots, state.splitSlotKeys);
+  const nextSlots: SplitSlotDescriptor[] = [];
+  const usedChatKeys = new Set<string>();
+
+  for (const prev of existingSlots) {
     if (nextSlots.length >= neededSecondary) break;
+    if (prev.kind !== 'chat') {
+      nextSlots.push(prev);
+    } else if (prev.tabKey !== activeKey && others.includes(prev.tabKey) && !usedChatKeys.has(prev.tabKey)) {
+      usedChatKeys.add(prev.tabKey);
+      nextSlots.push(prev);
+    }
   }
   for (const candidate of others) {
     if (nextSlots.length >= neededSecondary) break;
-    if (!nextSlots.includes(candidate)) nextSlots.push(candidate);
+    if (!usedChatKeys.has(candidate)) {
+      usedChatKeys.add(candidate);
+      nextSlots.push({ kind: 'chat', tabKey: candidate });
+    }
   }
-  set({ splitLayout: layout, splitSlotKeys: nextSlots });
-  postToHost({ type: 'setSplitTabs', payload: { tabKeys: layout === 'single' ? [] : nextSlots } });
+  const nextSlotKeys = extractChatSlotKeys(nextSlots);
+  set({ splitLayout: layout, splitSlotKeys: nextSlotKeys, splitSlots: nextSlots });
+  syncChatTabKeysForHost(layout, nextSlots);
 }
 
 export function setSplitSlotTab(slotIndex: number, tabKey: string): void {
   const state = getState();
-  const next = [...state.splitSlotKeys];
-  while (next.length <= slotIndex) next.push('');
-  next[slotIndex] = tabKey;
-  const cleaned = next.filter((k) => k.length > 0);
-  set({ splitSlotKeys: cleaned });
-  postToHost({ type: 'setSplitTabs', payload: { tabKeys: state.splitLayout === 'single' ? [] : cleaned } });
+  const slots = normalizeSlotDescriptors(state.splitSlots, state.splitSlotKeys);
+  while (slots.length <= slotIndex) slots.push({ kind: 'chat', tabKey: '' });
+  slots[slotIndex] = { kind: 'chat', tabKey };
+  const hasNonChat = slots.some((s) => s.kind !== 'chat');
+  const nextSlots = hasNonChat
+    ? slots
+    : slots.filter((s) => s.kind !== 'chat' || s.tabKey.length > 0);
+  const nextSlotKeys = extractChatSlotKeys(nextSlots);
+  set({ splitSlots: nextSlots, splitSlotKeys: nextSlotKeys });
+  syncChatTabKeysForHost(state.splitLayout, nextSlots);
+}
+
+export function setSplitSlotKind(slotIndex: number, kind: SplitPaneKind, target?: string): void {
+  const state = getState();
+  const slots = normalizeSlotDescriptors(state.splitSlots, state.splitSlotKeys);
+  while (slots.length <= slotIndex) slots.push({ kind: 'chat', tabKey: '' });
+  const prev = slots[slotIndex];
+
+  let nextSlot: SplitSlotDescriptor;
+  if (kind === 'chat') {
+    let tabKey = target;
+    if (tabKey === undefined) {
+      if (prev?.kind === 'chat' && prev.tabKey.length > 0) {
+        tabKey = prev.tabKey;
+      } else {
+        const usedKeys = new Set(
+          slots
+            .filter((s, i): s is Extract<SplitSlotDescriptor, { kind: 'chat' }> => i !== slotIndex && s.kind === 'chat' && s.tabKey.length > 0)
+            .map((s) => s.tabKey),
+        );
+        tabKey =
+          state.tabs.items.find((tab) => tab.key !== state.tabs.active && !usedKeys.has(tab.key))?.key ?? '';
+      }
+    }
+    nextSlot = { kind: 'chat', tabKey };
+  } else if (kind === 'diff') {
+    const path = target ?? state.diffContent?.path;
+    nextSlot = path ? { kind: 'diff', path } : { kind: 'diff' };
+  } else if (kind === 'terminal') {
+    const terminalId = target ?? state.terminal.activeId ?? state.terminal.sessions[0]?.id;
+    nextSlot = terminalId ? { kind: 'terminal', terminalId } : { kind: 'terminal' };
+  } else {
+    nextSlot = { kind: 'browser', tabId: target ?? 'browser' };
+  }
+
+  slots[slotIndex] = nextSlot;
+  const nextSlotKeys = extractChatSlotKeys(slots);
+  set({ splitSlots: slots, splitSlotKeys: nextSlotKeys });
+  syncChatTabKeysForHost(state.splitLayout, slots);
+}
+
+export function dockToSplitPane(slot: SplitSlotDescriptor): void {
+  const state = getState();
+  const nextLayout: SplitLayoutKind = state.splitLayout === 'single' ? 'cols-2' : state.splitLayout;
+  const slots = normalizeSlotDescriptors(state.splitSlots, state.splitSlotKeys);
+  if (slots.length === 0) {
+    slots.push(slot);
+  } else {
+    slots[0] = slot;
+  }
+  const nextSlotKeys = extractChatSlotKeys(slots);
+  set({ splitLayout: nextLayout, splitSlots: slots, splitSlotKeys: nextSlotKeys });
+  syncChatTabKeysForHost(nextLayout, slots);
 }
 
 export function closeSplitPane(slotIndex: number): void {
-  const next = getState().splitSlotKeys.filter((_, i) => i !== slotIndex);
-  const nextLayout: SplitLayoutKind =
-    next.length === 0 ? 'single' : next.length === 1 ? 'cols-2' : next.length === 2 ? 'grid-3' : 'grid-4';
-  set({ splitLayout: nextLayout, splitSlotKeys: next });
-  postToHost({ type: 'setSplitTabs', payload: { tabKeys: nextLayout === 'single' ? [] : next } });
+  const state = getState();
+  const currentSlots = normalizeSlotDescriptors(state.splitSlots, state.splitSlotKeys);
+  const nextSlots = currentSlots.filter((_, i) => i !== slotIndex);
+  const nextLayout = layoutForSecondaryCount(nextSlots.length);
+  const nextSlotKeys = extractChatSlotKeys(nextSlots);
+  set({ splitLayout: nextLayout, splitSlots: nextSlots, splitSlotKeys: nextSlotKeys });
+  syncChatTabKeysForHost(nextLayout, nextSlots);
 }
 
 export function requestPrefill(

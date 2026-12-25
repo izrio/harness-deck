@@ -335,6 +335,7 @@ impl MappingStore {
         self.placeholder_to_original.get(placeholder)
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> HashMap<String, String> {
         self.placeholder_to_original.clone()
     }
@@ -383,10 +384,6 @@ impl PrivacyMasker {
         self.config.enabled
     }
 
-    pub fn hmac_key(&self) -> &str {
-        &self.hmac_key
-    }
-
     pub fn placeholder_for(&self, kind: &str, value: &str) -> String {
         let mut msg = String::with_capacity(kind.len() + 1 + value.len());
         msg.push_str(kind);
@@ -397,6 +394,7 @@ impl PrivacyMasker {
         format!("{{{{{kind}_{short_hex}}}}}")
     }
 
+    #[cfg(test)]
     pub fn snapshot_mappings(&self) -> HashMap<String, String> {
         self.store
             .read()

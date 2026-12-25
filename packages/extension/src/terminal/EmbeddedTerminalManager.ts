@@ -24,11 +24,13 @@ import {
   TerminalOutputScanner,
   TerminalReplayBuffer,
 } from './terminalOutputScanner.ts';
+import { TerminalScrollbackStore, type ScrollbackIndexEntry } from './scrollbackStore.ts';
 
 const MAX_TERMINALS = 12;
 const OUTPUT_BATCH_MS = 5;
 const BUSY_CHECK_DEBOUNCE_MS = 160;
 const BUSY_POLL_INTERVAL_MS = 1_500;
+export const RESTORED_SCROLLBACK_BANNER = '\r\n\x1b[2m── Restored scrollback ──\x1b[0m\r\n';
 
 /** 清理宿主 Electron 环境变量，保持终端子进程环境干净。 */
 function buildCleanShellEnv(baseEnv: NodeJS.ProcessEnv, cols: number, rows: number): NodeJS.ProcessEnv {
@@ -140,11 +142,27 @@ interface ManagedTerminal {
   busyTimer?: ReturnType<typeof setTimeout>;
 }
 
+export interface TerminalPortContext {
+  readonly id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly pid?: number;
+  readonly detectedUrls: readonly string[];
+  readonly busy: boolean;
+  readonly autoTitle?: string;
+}
+
 export interface EmbeddedTerminalManagerOptions {
   readonly onStateChange: (state: TerminalState) => void;
   readonly onOutput: (event: { readonly id: string; readonly data: string; readonly reset?: boolean }) => void;
+  /** 当任意终端新探测到本地 URL 时触发，便于活跃端口聚合器即时刷新。 */
+  readonly onUrlsChanged?: (context: readonly TerminalPortContext[]) => void;
   readonly getEnv?: () => NodeJS.ProcessEnv;
+  /** 按工作目录注入额外环境变量（例如 worktree `HALO_PORT_OFFSET` / `HALO_ROOT_PATH`）。 */
+  readonly envProvider?: (cwd: string) => Record<string, string>;
   readonly storageRoot?: string;
+  /** 滚动缓冲持久化防抖时长（毫秒），默认 2000ms。 */
+  readonly scrollbackDebounceMs?: number;
   readonly appRoot?: string;
   readonly log?: (line: string) => void;
   /** 仅测试用：强制指定 PTY 传输层实现。 */
@@ -153,12 +171,23 @@ export interface EmbeddedTerminalManagerOptions {
 
 export class EmbeddedTerminalManager {
   private readonly sessions = new Map<string, ManagedTerminal>();
+  private readonly scrollbackStore?: TerminalScrollbackStore;
   private activeId?: string;
   private seq = 0;
   private disposed = false;
   private busyPollTimer?: ReturnType<typeof setInterval>;
 
   constructor(private readonly options: EmbeddedTerminalManagerOptions) {
+    if (options.storageRoot) {
+      this.scrollbackStore = new TerminalScrollbackStore({
+        storageRoot: options.storageRoot,
+        ...(options.scrollbackDebounceMs !== undefined ? { debounceMs: options.scrollbackDebounceMs } : {}),
+        ...(options.log ? { log: options.log } : {}),
+      });
+      void this.scrollbackStore.prune().catch((err) => {
+        this.options.log?.(`scrollback prune failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
     if (process.platform === 'linux') {
       this.busyPollTimer = setInterval(() => {
         if (this.disposed) return;
@@ -204,14 +233,41 @@ export class EmbeddedTerminalManager {
     return this.sessions.get(id)?.replay.snapshot() ?? '';
   }
 
-  create(params: { readonly cwd: string; readonly title?: string; readonly cols?: number; readonly rows?: number }): TerminalSessionView {
-    if (this.sessions.size >= MAX_TERMINALS) {
-      const oldest =
-        [...this.sessions.values()].find((s) => !s.running) ??
-        [...this.sessions.values()].find((s) => !s.busy) ??
-        [...this.sessions.values()][0];
-      if (oldest) this.close(oldest.id);
+  /** 为 `ActivePortsAggregator` 提供只读终端会话上下文。 */
+  getSessionPortContext(): readonly TerminalPortContext[] {
+    const result: TerminalPortContext[] = [];
+    for (const s of this.sessions.values()) {
+      result.push({
+        id: s.id,
+        title: s.customTitle || s.autoTitle || s.defaultTitle,
+        cwd: s.cwd,
+        ...(s.pty?.pid ? { pid: s.pty.pid } : {}),
+        detectedUrls: s.scanner.getDetectedUrls(),
+        busy: s.busy,
+        ...(s.autoTitle ? { autoTitle: s.autoTitle } : {}),
+      });
     }
+    return result;
+  }
+
+  /** 列出磁盘上已持久化的终端滚动缓冲元数据。 */
+  async listPersistedSessions(): Promise<readonly ScrollbackIndexEntry[]> {
+    return this.scrollbackStore?.listPersisted() ?? [];
+  }
+
+  /** 立即冲刷所有待落盘的滚动缓冲快照。 */
+  async flushScrollback(): Promise<void> {
+    await this.scrollbackStore?.flushAll();
+  }
+
+  create(params: {
+    readonly cwd: string;
+    readonly title?: string;
+    readonly cols?: number;
+    readonly rows?: number;
+    readonly restoreFromId?: string;
+  }): TerminalSessionView {
+    this.ensureCapacity();
     this.seq += 1;
     const id = `term-${this.seq}`;
     const cols = Math.max(20, Math.min(400, params.cols ?? 80));
@@ -238,9 +294,67 @@ export class EmbeddedTerminalManager {
     };
     this.sessions.set(id, session);
     this.activeId = id;
+    if (params.restoreFromId && this.scrollbackStore) {
+      void this.applyRestoredScrollback(session, params.restoreFromId);
+    }
     this.spawnProcess(session);
     this.emitState();
     return this.getState().sessions.find((s) => s.id === id)!;
+  }
+
+  /** 从磁盘滚动缓冲恢复会话（优先沿用原会话 ID，若已存在则创建新会话）。 */
+  async restorePersistedSession(id: string): Promise<TerminalSessionView | undefined> {
+    if (!this.scrollbackStore || this.disposed) return undefined;
+    const [entries, restored] = await Promise.all([
+      this.scrollbackStore.listPersisted(),
+      this.scrollbackStore.read(id),
+    ]);
+    const meta = entries.find((e) => e.id === id);
+    if (!meta && restored === undefined) return undefined;
+    if (this.disposed) return undefined;
+
+    this.ensureCapacity();
+    let targetId = id;
+    if (this.sessions.has(targetId)) {
+      this.seq += 1;
+      targetId = `term-${this.seq}`;
+    } else {
+      const m = /^term-(\d+)$/u.exec(targetId);
+      if (m) this.seq = Math.max(this.seq, Number(m[1]));
+    }
+
+    const cwd = meta?.cwd || process.cwd();
+    const title = meta?.title?.trim() || `${basename(cwd) || 'shell'} #${this.seq || 1}`;
+    const session: ManagedTerminal = {
+      id: targetId,
+      defaultTitle: title,
+      ...(meta?.title?.trim() ? { customTitle: meta.title.trim() } : {}),
+      cwd,
+      createdAt: Date.now(),
+      cols: 80,
+      rows: 24,
+      running: false,
+      busy: false,
+      generation: 0,
+      frontendAttached: false,
+      replay: new TerminalReplayBuffer(DEFAULT_REPLAY_MAX_BYTES),
+      scanner: new TerminalOutputScanner(),
+      dsr: new TerminalDsrResponder(),
+      pendingOutput: '',
+      lastFlushAt: 0,
+    };
+    this.sessions.set(targetId, session);
+    this.activeId = targetId;
+
+    if (restored && restored.length > 0) {
+      const bannered = `${RESTORED_SCROLLBACK_BANNER}${restored}`;
+      session.replay.append(bannered);
+      this.options.onOutput({ id: targetId, data: bannered, reset: true });
+    }
+
+    this.spawnProcess(session);
+    this.emitState();
+    return this.getState().sessions.find((s) => s.id === targetId);
   }
 
   select(id: string): void {
@@ -287,6 +401,9 @@ export class EmbeddedTerminalManager {
     this.clearTimers(session);
     session.pendingOutput = '';
     session.replay.clear();
+    void this.scrollbackStore?.clear(id).catch((err) => {
+      this.options.log?.(`scrollback clear failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     this.options.onOutput({ id, data: '', reset: true });
   }
 
@@ -302,6 +419,9 @@ export class EmbeddedTerminalManager {
     session.busy = false;
     session.autoTitle = undefined;
     session.exitCode = undefined;
+    void this.scrollbackStore?.clear(id).catch((err) => {
+      this.options.log?.(`scrollback clear failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     this.options.onOutput({ id, data: '', reset: true });
     this.spawnProcess(session);
     this.emitState();
@@ -313,6 +433,9 @@ export class EmbeddedTerminalManager {
     this.clearTimers(session);
     this.killPty(session);
     this.sessions.delete(id);
+    void this.scrollbackStore?.delete(id).catch((err) => {
+      this.options.log?.(`scrollback delete failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     if (this.activeId === id) {
       const remaining = [...this.sessions.keys()];
       this.activeId = remaining.at(-1);
@@ -325,6 +448,9 @@ export class EmbeddedTerminalManager {
     for (const session of this.sessions.values()) {
       this.clearTimers(session);
       this.killPty(session);
+      void this.scrollbackStore?.delete(session.id).catch((err) => {
+        this.options.log?.(`scrollback delete failed for ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
+      });
     }
     this.sessions.clear();
     this.activeId = undefined;
@@ -341,8 +467,38 @@ export class EmbeddedTerminalManager {
       this.clearTimers(session);
       this.killPty(session);
     }
+    if (this.scrollbackStore) {
+      void this.scrollbackStore.flushAll().finally(() => {
+        this.scrollbackStore?.dispose();
+      });
+    }
     this.sessions.clear();
     this.activeId = undefined;
+  }
+
+  private ensureCapacity(): void {
+    if (this.sessions.size < MAX_TERMINALS) return;
+    const oldest =
+      [...this.sessions.values()].find((s) => !s.running) ??
+      [...this.sessions.values()].find((s) => !s.busy) ??
+      [...this.sessions.values()][0];
+    if (oldest) this.close(oldest.id);
+  }
+
+  private async applyRestoredScrollback(session: ManagedTerminal, restoreFromId: string): Promise<void> {
+    if (!this.scrollbackStore || this.disposed) return;
+    try {
+      const restored = await this.scrollbackStore.read(restoreFromId);
+      if (!restored || this.disposed || !this.sessions.has(session.id)) return;
+      const current = session.replay.snapshot();
+      const separator = current && !restored.endsWith('\n') && !restored.endsWith('\r') ? '\r\n' : '';
+      const combined = `${RESTORED_SCROLLBACK_BANNER}${restored}${separator}${current}`;
+      session.replay.clear();
+      session.replay.append(combined);
+      this.options.onOutput({ id: session.id, data: combined, reset: true });
+    } catch (err) {
+      this.options.log?.(`terminal scrollback restore failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private spawnProcess(session: ManagedTerminal): void {
@@ -353,7 +509,9 @@ export class EmbeddedTerminalManager {
     session.dsr.reset();
 
     const baseEnv = this.options.getEnv?.() ?? process.env;
-    const env = buildCleanShellEnv(baseEnv, session.cols, session.rows);
+    const extraEnv = this.options.envProvider?.(session.cwd);
+    const mergedEnv = extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv;
+    const env = buildCleanShellEnv(mergedEnv, session.cols, session.rows);
 
     try {
       const pty = spawnPtyProcess({
@@ -383,6 +541,7 @@ export class EmbeddedTerminalManager {
         session.running = false;
         session.busy = false;
         session.exitCode = 1;
+        this.scheduleAndFlushScrollback(session);
         this.emitState();
       });
       pty.onExit((code) => {
@@ -393,6 +552,7 @@ export class EmbeddedTerminalManager {
         session.pty = undefined;
         this.appendOutput(session, `\r\n[process exited with code ${String(code ?? 0)}]\r\n`);
         this.flushOutput(session);
+        this.scheduleAndFlushScrollback(session);
         this.emitState();
       });
     } catch (error) {
@@ -443,6 +603,17 @@ export class EmbeddedTerminalManager {
     }
     if (stateChanged) {
       this.emitState();
+    }
+    if (scanChanges.detectedUrlChanged && this.options.onUrlsChanged) {
+      this.options.onUrlsChanged(this.getSessionPortContext());
+    }
+
+    if (this.scrollbackStore) {
+      this.scrollbackStore.schedule(
+        session.id,
+        { title: session.customTitle || session.autoTitle || session.defaultTitle, cwd: session.cwd },
+        () => session.replay.snapshot(),
+      );
     }
 
     this.scheduleBusyCheck(session);
@@ -499,6 +670,18 @@ export class EmbeddedTerminalManager {
     if (changed) {
       this.emitState();
     }
+  }
+
+  private scheduleAndFlushScrollback(session: ManagedTerminal): void {
+    if (!this.scrollbackStore) return;
+    this.scrollbackStore.schedule(
+      session.id,
+      { title: session.customTitle || session.autoTitle || session.defaultTitle, cwd: session.cwd },
+      () => session.replay.snapshot(),
+    );
+    void this.scrollbackStore.flush(session.id).catch((err) => {
+      this.options.log?.(`scrollback flush failed for ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
   }
 
   private emitState(): void {

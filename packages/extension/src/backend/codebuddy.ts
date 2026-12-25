@@ -19,7 +19,7 @@ import { resolveCodebuddyConfigDir } from '../codebuddy/sessions.ts';
 import { t } from '../i18n.ts';
 import { prepareCodebuddyProviderRuntime } from '../providers/ProviderRuntime.ts';
 import { commandSpecForProfile } from './envCache.ts';
-import type { BackendHost } from './host.ts';
+import { isCustomIsolatedAccountTarget, type BackendHost } from './host.ts';
 import {
   createBackendStateBindings,
   createBackendTraceLogger,
@@ -129,11 +129,20 @@ export function createCodebuddyBackend(
     let probeEnv: Record<string, string | undefined> = baseEnv;
     currentCodebuddyConfigDir = undefined;
     if (!host.boundProvider?.(profile.id) && host.prepareAccountLaunch) {
-      const prePatch = await host.prepareAccountLaunch(profile.id, baseEnv).catch(() => undefined);
-      if (current !== generation) return;
-      if (prePatch) {
-        probeEnv = prePatch.env;
-        currentCodebuddyConfigDir = prePatch.configDir;
+      try {
+        const prePatch = await host.prepareAccountLaunch(profile.id, baseEnv);
+        if (current !== generation) return;
+        if (prePatch) {
+          probeEnv = prePatch.env;
+          currentCodebuddyConfigDir = prePatch.configDir;
+        }
+      } catch (error) {
+        const message = `准备 CodeBuddy 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`;
+        host.log(message);
+        if (isCustomIsolatedAccountTarget(host, profile.id)) {
+          if (current === generation) setStatus({ kind: 'failed', message });
+          return;
+        }
       }
     }
 
@@ -181,6 +190,9 @@ export function createCodebuddyBackend(
           }
         } catch (error) {
           host.log(`准备 CodeBuddy 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+          if (isCustomIsolatedAccountTarget(host, profile.id, sessionId)) {
+            throw error;
+          }
         }
       }
 

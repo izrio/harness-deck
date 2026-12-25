@@ -78,6 +78,7 @@ const ACCOUNT_CODEBUDDY: BackendAccountCapability = {
   loginKind: 'terminal',
   supportsRegion: true,
   supportsQuota: true,
+  supportsCheckin: true,
   supportsSessionIsolation: true,
 };
 

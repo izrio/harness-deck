@@ -634,14 +634,23 @@ export class CodexSessionProjection {
         const prev = this.tools.get(itemId);
         const rawOut = aggregated !== undefined ? aggregated : prev?.output;
         const output = formatCommandOutput(rawOut, exitCode);
+        const isExplore = exploreInfo !== undefined || Boolean(prev?.explore);
+        const resolvedToolName = exploreInfo?.toolName ?? (prev?.explore ? prev.toolName : 'Shell');
+        const resolvedPath = exploreInfo?.path ?? (isExplore ? prev?.path : undefined);
+        const resolvedLabel =
+          exploreInfo && (exploreInfo.path || !prev?.path)
+            ? exploreInfo.label
+            : prev?.explore && prev.label
+              ? prev.label
+              : joinLabel('Shell', command.split('\n', 1)[0] ?? command);
         this.upsertTool({
           itemId,
           kind: 'command',
-          toolName: exploreInfo ? exploreInfo.toolName : 'Shell',
+          toolName: resolvedToolName,
           status,
-          label: exploreInfo ? exploreInfo.label : joinLabel('Shell', command.split('\n', 1)[0] ?? command),
-          explore: exploreInfo !== undefined,
-          ...(exploreInfo?.path ? { path: exploreInfo.path } : {}),
+          label: resolvedLabel,
+          explore: isExplore,
+          ...(resolvedPath ? { path: resolvedPath } : {}),
           command,
           ...(output ? { output } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
@@ -942,7 +951,16 @@ function describeExploreCommand(
   const allExplore = actions.every((a) => a.type === 'read' || a.type === 'listFiles' || a.type === 'search');
   if (!allExplore) return undefined;
   if (first.type === 'read') {
-    const rawPath = typeof first.path === 'string' ? first.path : typeof first.name === 'string' ? first.name : '';
+    const rawPath =
+      typeof first.path === 'string' && first.path.trim()
+        ? first.path.trim()
+        : typeof first.file_path === 'string' && first.file_path.trim()
+          ? first.file_path.trim()
+          : typeof first.filePath === 'string' && first.filePath.trim()
+            ? first.filePath.trim()
+            : typeof first.name === 'string' && first.name.trim()
+              ? first.name.trim()
+              : '';
     const disp = rawPath ? displayPath(rawPath, workspacePath) : '';
     return { toolName: 'Read', label: joinLabel('Read', disp), ...(disp ? { path: disp } : {}) };
   }

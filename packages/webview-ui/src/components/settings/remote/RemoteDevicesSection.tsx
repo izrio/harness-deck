@@ -21,6 +21,7 @@ import { useT } from '../../../i18n.ts';
 import { relativeTime } from '../../../lib/time.ts';
 import { cn } from '../../../lib/utils.ts';
 import { postToHost } from '../../../vscode.ts';
+import { ValuePill } from '../../beautifului/index.ts';
 import { MoreIcon, PencilIcon, ShieldIcon, TrashIcon } from '../../icons.tsx';
 import { SettingsSection } from '../SettingsSection.tsx';
 import { formatScopeLabel } from './remoteUtils.ts';
@@ -41,7 +42,7 @@ export function RemoteDevicesSection({ devices }: { readonly devices: readonly R
 
   return (
     <>
-      <SettingsSection title={t('remote.step.devices', devices.length)} testId="remote-devices-section">
+      <SettingsSection title={t('remote.devicesTitle', devices.length)} testId="remote-devices-section">
         {devices.length === 0 ? (
           <div className="px-4 py-8 text-center text-body-sm text-ink-3">{t('remote.devicesEmpty')}</div>
         ) : (
@@ -54,17 +55,19 @@ export function RemoteDevicesSection({ devices }: { readonly devices: readonly R
                   data-testid={`remote-device-${dev.id}`}
                   className="flex items-center justify-between gap-3 py-3.5"
                 >
-                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span
                         className={cn('size-2 shrink-0 rounded-full', dev.connected ? 'bg-green' : 'bg-ink-4')}
                       />
                       <span className="truncate text-body leading-5 font-medium text-ink">{dev.name}</span>
-                      <span className={cn('text-caption', dev.scope === 'operate' ? 'text-accent-ink' : 'text-ink-3')}>
+                      <ValuePill tone={dev.scope === 'operate' ? 'accent' : 'neutral'} className="px-1.5 py-0 text-micro">
                         {formatScopeLabel(dev.scope, t)}
-                      </span>
+                      </ValuePill>
                       {dev.pushSubscribed ? (
-                        <span className="text-caption text-green">{t('remote.devicePushOn')}</span>
+                        <ValuePill tone="green" className="px-1.5 py-0 text-micro">
+                          {t('remote.devicePushOn')}
+                        </ValuePill>
                       ) : null}
                     </div>
                     <span className="pl-4 text-caption text-ink-3">

@@ -13,12 +13,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
+  CircleBotRunTriggerKind,
   CircleBotView,
   CircleHardeningKind,
   CircleLinkedMr,
   CircleMemberView,
   CircleRadarAlertPayload,
   CircleRepoRoute,
+  CircleTaskStage,
   CircleTaskStatus,
   CircleTaskView,
   CircleVerificationProof,
@@ -30,6 +32,7 @@ import {
   type CircleBotRunEnvelope,
 } from './botExecutor.ts';
 import type { CandidateLessonInput, GitlabReviewNoteInput } from './evolution.ts';
+import { matchesCronAt } from './cron.ts';
 import { GitlabApiClient } from './gitlab.ts';
 import { CircleHubRegistry, type CreateCircleInput } from './registry.ts';
 import type { CircleHubSnapshot, CircleHubStore } from './store.ts';
@@ -50,6 +53,12 @@ export interface CircleHubServerOptions {
   readonly hideDirectory?: boolean;
   /** 可选：宿主注入的 Bot 执行回调（如内嵌模式复用 Halo 本机全底层 `UnattendedRunner`）。 */
   readonly onExecuteBot?: (envelope: CircleBotRunEnvelope) => Promise<CircleRadarAlertPayload | string | undefined>;
+  /** 可选：夜间复盘官收集本机 Git 返工提交候选的回调（按圈子配置的仓库路径扫描）。 */
+  readonly onCollectLocalReworks?: () => Promise<readonly CandidateLessonInput[]>;
+  /** 是否启用内置 Cron Bot 定时调度器（默认 true）。 */
+  readonly enableScheduler?: boolean;
+  /** 定时调度器轮询间隔（毫秒，默认 30_000）。 */
+  readonly schedulerTickMs?: number;
   readonly fetchImpl?: FetchLike;
   readonly log?: (line: string) => void;
 }
@@ -98,8 +107,18 @@ export type HubClientFrame =
       readonly traceId?: string;
       readonly hopCount?: number;
       readonly senderKind?: 'human' | 'local_ai' | 'cloud_bot';
+      readonly clientRequestId?: string;
     }
-  | { readonly type: 'thread.reply'; readonly messageId: string; readonly content: string }
+  | {
+      readonly type: 'thread.reply';
+      readonly messageId: string;
+      readonly content: string;
+      readonly clientRequestId?: string;
+      readonly senderKind?: 'human' | 'local_ai' | 'cloud_bot';
+      readonly repoKey?: string;
+      readonly traceId?: string;
+      readonly hopCount?: number;
+    }
   | {
       readonly type: 'task.update';
       readonly taskId: string;
@@ -113,6 +132,8 @@ export type HubClientFrame =
       readonly diffPreview?: string;
       readonly proof?: CircleVerificationProof;
       readonly linkedMrs?: readonly CircleLinkedMr[];
+      readonly stage?: CircleTaskStage;
+      readonly stageUpdatedAt?: number;
     }
   | {
       readonly type: 'task.approve';
@@ -128,6 +149,16 @@ export type HubClientFrame =
       readonly scope?: string;
       readonly dateKey?: string;
     }
+  | { readonly type: 'task.cancel'; readonly taskId: string }
+  | { readonly type: 'task.retry'; readonly taskId: string }
+  | { readonly type: 'channel.markRead'; readonly channelId: string }
+  | {
+      readonly type: 'channel.create';
+      readonly name: string;
+      readonly slug?: string;
+      readonly description?: string;
+    }
+  | { readonly type: 'channel.delete'; readonly channelId: string }
   | { readonly type: 'alert.ignore'; readonly alertId: string; readonly days?: number }
   | { readonly type: 'alert.publish'; readonly alert: CircleRadarAlertPayload }
   | { readonly type: 'route.upsert'; readonly route: CircleRepoRoute }
@@ -138,6 +169,7 @@ export type HubClientFrame =
     }
   | { readonly type: 'bot.delete'; readonly botId: string }
   | { readonly type: 'bot.trigger'; readonly botId: string }
+  | { readonly type: 'bot.toggle'; readonly botId: string; readonly enabled: boolean }
   | {
       readonly type: 'skill.upsert';
       readonly skill: {
@@ -176,6 +208,7 @@ export type HubClientFrame =
       readonly lessonId: string;
       readonly hardeningKind?: CircleHardeningKind;
       readonly promotedMrUrl?: string;
+      readonly dispatchGuardTask?: boolean;
     }
   | { readonly type: 'lesson.archive'; readonly lessonId: string }
   | { readonly type: 'gc.run' };
@@ -183,7 +216,15 @@ export type HubClientFrame =
 export type HubServerFrame =
   | { readonly type: 'pong'; readonly ts: number }
   | { readonly type: 'snapshot'; readonly payload: CircleHubSnapshot }
+  | {
+      readonly type: 'message.ack';
+      readonly clientRequestId: string;
+      readonly messageId: string;
+      readonly taskIds: readonly string[];
+      readonly traceId: string;
+    }
   | { readonly type: 'task.dispatch'; readonly channelId: string; readonly messageId: string; readonly task: CircleTaskView }
+  | { readonly type: 'task.cancel'; readonly taskId: string; readonly cancelledBy: string }
   | { readonly type: 'bot.run'; readonly bot: CircleBotView; readonly envelope?: CircleBotRunEnvelope }
   | { readonly type: 'bot.tokenGenerated'; readonly botId: string; readonly handle: string; readonly token: string }
   | { readonly type: 'error'; readonly message: string };
@@ -269,24 +310,54 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
     }
   };
 
-  const executeManagedBot = async (store: CircleHubStore, bot: CircleBotView) => {
+  const runningBotKeys = new Set<string>();
+  const lastTriggeredMinute = new Map<string, number>();
+
+  const executeManagedBot = async (
+    store: CircleHubStore,
+    bot: CircleBotView,
+    triggerKind: CircleBotRunTriggerKind = 'manual',
+  ) => {
     const circleId = store.circleId;
-    store.setBotStatus(bot.id, 'running');
-    broadcastSnapshot(circleId);
-
-    const envelope = store.buildBotRunEnvelope(bot);
-
-    // 1. 若有已连入的外部 BYO-Docker Bot 容器，下发含三层 Rules 与解密 MCP 的完整运行包
-    let delegatedToExternal = false;
-    for (const peer of peers) {
-      if (peer.circleId === circleId && peer.kind === 'bot' && peer.botId === bot.id) {
-        sendWs(peer.ws, { type: 'bot.run', bot, envelope });
-        delegatedToExternal = true;
-      }
-    }
-    if (delegatedToExternal) return;
-
+    const botKey = `${circleId}:${bot.id}`;
+    if (runningBotKeys.has(botKey)) return;
+    runningBotKeys.add(botKey);
+    let run: ReturnType<CircleHubStore['recordBotRunStart']> | undefined;
+    let outcome: {
+      readonly status: 'succeeded' | 'failed';
+      readonly executedBackend?: string;
+      readonly model?: string;
+      readonly appliedRuleSources?: readonly string[];
+      readonly appliedMcpNames?: readonly string[];
+      readonly summary?: string;
+      readonly error?: string;
+    } = {
+      status: 'succeeded',
+      ...(bot.model ? { model: bot.model } : {}),
+    };
     try {
+      run = store.recordBotRunStart(bot.id, triggerKind);
+      broadcastSnapshot(circleId);
+      const envelope = store.buildBotRunEnvelope(bot);
+      const composed = composeBotPrompt(envelope);
+      outcome = {
+        ...outcome,
+        appliedRuleSources: composed.appliedRuleSources,
+        appliedMcpNames: composed.appliedMcpNames,
+      };
+      // 1. 若有已连入的外部 BYO-Docker Bot 容器，下发含三层 Rules 与解密 MCP 的完整运行包
+      let delegatedToExternal = false;
+      for (const peer of peers) {
+        if (peer.circleId === circleId && peer.kind === 'bot' && peer.botId === bot.id) {
+          sendWs(peer.ws, { type: 'bot.run', bot, envelope });
+          delegatedToExternal = true;
+        }
+      }
+      if (delegatedToExternal) {
+        outcome = { ...outcome, summary: '已下发运行包至外部 BYO-Docker 容器执行' };
+        return;
+      }
+
       if (bot.templateId === 'nightly-retro') {
         const gitlabNotes: GitlabReviewNoteInput[] = [];
         const circleGl = store.getRuntimeGitlabConfig();
@@ -313,13 +384,19 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
             }
           }
         }
-        store.runNightlyRetrospective({ gitlabReviewNotes: gitlabNotes });
+        const gitReworkCandidates = options.onCollectLocalReworks
+          ? await options.onCollectLocalReworks().catch(() => [])
+          : [];
+        const report = store.runNightlyRetrospective({ gitlabReviewNotes: gitlabNotes, gitReworkCandidates });
+        outcome = { ...outcome, summary: report.summary };
         broadcastSnapshot(circleId);
         return;
       }
 
       if (bot.templateId === 'constraint-gc') {
-        store.runGc();
+        const gc = store.runGc();
+        const summary = `约束 GC 体检完成：归档沉睡错题 ${gc.archivedIds.length} 条，已硬化摘除软提示 ${gc.promotedRetiredIds.length} 条，当前保持规则库轻量无膨胀。`;
+        outcome = { ...outcome, summary };
         broadcastSnapshot(circleId);
         return;
       }
@@ -345,7 +422,13 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
             const res = store.publishRadarAlert(hostOutcome, bot.handle, bot.name);
             dispatchTasksToOnlinePeers(circleId, res.dispatchedTasks);
           }
-          store.setBotStatus(bot.id, 'online', `已完成执行（${bot.backendKind ?? 'auto'}${bot.model ? ` / ${bot.model}` : ''}）`);
+          const summary = `已完成执行（${bot.backendKind ?? 'auto'}${bot.model ? ` / ${bot.model}` : ''}）`;
+          store.setBotStatus(bot.id, 'online', summary);
+          outcome = {
+            ...outcome,
+            ...(bot.backendKind && bot.backendKind !== 'auto' ? { executedBackend: bot.backendKind } : {}),
+            summary,
+          };
           broadcastSnapshot(circleId);
           return;
         }
@@ -374,11 +457,15 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
             ...(envelope.repoRoutes[0]?.repoKey ? { repoKey: envelope.repoRoutes[0].repoKey } : {}),
           });
           dispatchTasksToOnlinePeers(circleId, post.dispatchedTasks);
-          store.setBotStatus(
-            bot.id,
-            'online',
-            `已完成云端执行（${containerResult.executedBackend}${bot.model ? ` / ${bot.model}` : ''}）`,
-          );
+          const summary = `已完成云端执行（${containerResult.executedBackend}${bot.model ? ` / ${bot.model}` : ''}）`;
+          store.setBotStatus(bot.id, 'online', summary);
+          outcome = {
+            ...outcome,
+            executedBackend: containerResult.executedBackend,
+            appliedRuleSources: containerResult.appliedRuleSources,
+            appliedMcpNames: containerResult.appliedMcpNames,
+            summary,
+          };
           broadcastSnapshot(circleId);
           return;
         }
@@ -387,7 +474,7 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
       // 4. 零外部密钥/离线兜底：合成规则与 MCP 上下文并产出结构化巡检报告
       const targetRoutes = envelope.repoRoutes;
       const fallbackOwners = envelope.ownerHandles;
-      const { appliedRuleSources, appliedMcpNames } = composeBotPrompt(envelope);
+      const { appliedRuleSources, appliedMcpNames } = composed;
 
       if (bot.templateId === 'api-contract-guard' && targetRoutes.length >= 2) {
         const alert: CircleRadarAlertPayload = {
@@ -424,11 +511,23 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
         dispatchTasksToOnlinePeers(circleId, post.dispatchedTasks);
       }
 
-      store.setBotStatus(bot.id, 'online', `已完成一次云端执行（${new Date().toISOString().slice(11, 16)} UTC）`);
+      const summary = `已完成一次云端执行（${new Date().toISOString().slice(11, 16)} UTC）`;
+      store.setBotStatus(bot.id, 'online', summary);
+      outcome = { ...outcome, summary };
       broadcastSnapshot(circleId);
     } catch (err) {
-      store.setBotStatus(bot.id, 'online', `执行异常：${err instanceof Error ? err.message : String(err)}`);
+      const error = err instanceof Error ? err.message : String(err);
+      store.setBotStatus(bot.id, 'online', `执行异常：${error}`);
+      outcome = { ...outcome, status: 'failed', error };
       broadcastSnapshot(circleId);
+    } finally {
+      runningBotKeys.delete(botKey);
+      try {
+        if (run) store.recordBotRunFinish(bot.id, run.id, outcome);
+        broadcastSnapshot(circleId);
+      } catch (err) {
+        log(`[circle-hub] finalize bot run failed for @${bot.handle}: ${String(err)}`);
+      }
     }
   };
 
@@ -579,6 +678,12 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
             ws.close(4001, 'Invalid BOT_TOKEN');
             return;
           }
+          if (authedPeer) {
+            // 同 socket 重复 hello 时先移除旧 peer 记录，防止 peers 泄漏重复条目。
+            for (const existing of peers) {
+              if (existing.ws === ws) peers.delete(existing);
+            }
+          }
           authedPeer = {
             ws,
             circleId: verified.store.circleId,
@@ -606,11 +711,24 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
         }
 
         const { member, drainedOfflineTasks } = targetStore.upsertMember(frame.member);
+        if (authedPeer) {
+          // 同 socket 重复 hello 时先移除旧 peer 记录，防止 peers 泄漏重复条目。
+          for (const existing of peers) {
+            if (existing.ws === ws) peers.delete(existing);
+          }
+        }
         authedPeer = { ws, circleId: targetStore.circleId, kind: 'member', handle: member.handle };
         peers.add(authedPeer);
         broadcastSnapshot(targetStore.circleId);
         if (drainedOfflineTasks.length > 0) {
           log(`[circle-hub] @${member.handle} joined ${targetStore.circleId} with ${drainedOfflineTasks.length} queued tasks`);
+          const toDispatch = drainedOfflineTasks
+            .map((task) => targetStore.findTask(task.id))
+            .filter(
+              (found): found is NonNullable<typeof found> =>
+                Boolean(found && found.task.status === 'running'),
+            );
+          dispatchTasksToOnlinePeers(targetStore.circleId, toDispatch);
         }
         return;
       }
@@ -658,10 +776,19 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
             ...(frame.traceId ? { traceId: frame.traceId } : {}),
             ...(frame.hopCount !== undefined ? { hopCount: frame.hopCount } : {}),
           });
+          if (frame.clientRequestId) {
+            sendWs(ws, {
+              type: 'message.ack',
+              clientRequestId: frame.clientRequestId,
+              messageId: result.message.id,
+              taskIds: result.createdTasks.map((d) => d.task.id),
+              traceId: result.traceId,
+            });
+          }
           dispatchTasksToOnlinePeers(store.circleId, result.dispatchedTasks);
           broadcastSnapshot(store.circleId);
           for (const bot of result.triggeredBots) {
-            void executeManagedBot(store, bot);
+            void executeManagedBot(store, bot, 'mention');
           }
           break;
         }
@@ -669,18 +796,40 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           const snap = store.getSnapshot();
           const senderMember = snap.members.find((m) => m.handle === authedPeer!.handle);
           const senderBot = snap.bots.find((b) => b.handle === authedPeer!.handle);
-          store.replyThread({
+          const result = store.replyThread({
             messageId: frame.messageId,
             senderHandle: authedPeer.handle,
             senderName: senderMember?.displayName ?? senderBot?.name ?? authedPeer.handle,
             ...(senderMember?.avatar ? { senderAvatar: senderMember.avatar } : {}),
-            senderKind: authedPeer.kind === 'bot' ? 'cloud_bot' : 'human',
+            senderKind: frame.senderKind ?? (authedPeer.kind === 'bot' ? 'cloud_bot' : 'human'),
             content: frame.content,
+            ...(frame.repoKey ? { repoKey: frame.repoKey } : {}),
+            ...(frame.traceId ? { traceId: frame.traceId } : {}),
+            ...(frame.hopCount !== undefined ? { hopCount: frame.hopCount } : {}),
           });
+          if (frame.clientRequestId) {
+            sendWs(ws, {
+              type: 'message.ack',
+              clientRequestId: frame.clientRequestId,
+              messageId: result.message?.id ?? frame.messageId,
+              taskIds: result.createdTasks.map((d) => d.task.id),
+              traceId: result.traceId,
+            });
+          }
+          dispatchTasksToOnlinePeers(store.circleId, result.dispatchedTasks);
           broadcastSnapshot(store.circleId);
+          for (const bot of result.triggeredBots) {
+            void executeManagedBot(store, bot, 'mention');
+          }
           break;
         }
         case 'task.update': {
+          const found = store.findTask(frame.taskId);
+          if (!found) break;
+          if (authedPeer.kind !== 'member' || authedPeer.handle !== found.task.targetHandle) {
+            sendWs(ws, { type: 'error', message: '只有任务目标负责人才能更新该任务状态' });
+            break;
+          }
           store.updateTask(frame.taskId, {
             ...(frame.status ? { status: frame.status } : {}),
             ...(frame.summary !== undefined ? { summary: frame.summary } : {}),
@@ -692,6 +841,8 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
             ...(frame.diffPreview !== undefined ? { diffPreview: frame.diffPreview } : {}),
             ...(frame.proof !== undefined ? { proof: frame.proof } : {}),
             ...(frame.linkedMrs !== undefined ? { linkedMrs: frame.linkedMrs } : {}),
+            ...(frame.stage !== undefined ? { stage: frame.stage } : {}),
+            ...(frame.stageUpdatedAt !== undefined ? { stageUpdatedAt: frame.stageUpdatedAt } : {}),
           });
           broadcastSnapshot(store.circleId);
           break;
@@ -736,6 +887,58 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           broadcastSnapshot(store.circleId);
           break;
         }
+        case 'task.cancel': {
+          const cancelled = store.cancelTask(frame.taskId, authedPeer.handle);
+          if (cancelled) {
+            for (const peer of peers) {
+              if (
+                peer.circleId === store.circleId &&
+                peer.kind === 'member' &&
+                peer.handle === cancelled.targetHandle
+              ) {
+                sendWs(peer.ws, {
+                  type: 'task.cancel',
+                  taskId: cancelled.id,
+                  cancelledBy: authedPeer.handle,
+                });
+              }
+            }
+            broadcastSnapshot(store.circleId);
+          }
+          break;
+        }
+        case 'task.retry': {
+          const retried = store.retryTask(frame.taskId, authedPeer.handle);
+          if (retried?.shouldDispatch) {
+            dispatchTasksToOnlinePeers(store.circleId, [{ message: retried.message, task: retried.task }]);
+          }
+          broadcastSnapshot(store.circleId);
+          break;
+        }
+        case 'channel.markRead': {
+          store.markChannelRead(authedPeer.handle, frame.channelId);
+          broadcastSnapshot(store.circleId);
+          break;
+        }
+        case 'channel.create': {
+          try {
+            store.createChannel({
+              name: frame.name,
+              ...(frame.slug ? { slug: frame.slug } : {}),
+              ...(frame.description ? { description: frame.description } : {}),
+            });
+          } catch (err) {
+            sendWs(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
+            break;
+          }
+          broadcastSnapshot(store.circleId);
+          break;
+        }
+        case 'channel.delete': {
+          store.deleteChannel(frame.channelId);
+          broadcastSnapshot(store.circleId);
+          break;
+        }
         case 'alert.ignore': {
           store.ignoreAlert(frame.alertId, frame.days ?? 30);
           broadcastSnapshot(store.circleId);
@@ -775,8 +978,13 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
         case 'bot.trigger': {
           const bot = store.getSnapshot().bots.find((b) => b.id === frame.botId);
           if (bot) {
-            void executeManagedBot(store, bot);
+            void executeManagedBot(store, bot, 'manual');
           }
+          break;
+        }
+        case 'bot.toggle': {
+          store.toggleBot(frame.botId, frame.enabled);
+          broadcastSnapshot(store.circleId);
           break;
         }
         case 'skill.upsert': {
@@ -805,12 +1013,20 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           break;
         }
         case 'lesson.approvePromotion': {
+          const existingLesson = store.getSnapshot().lessons.find((lesson) => lesson.id === frame.lessonId);
+          const wasAlreadyPromotedOrArchived =
+            existingLesson?.status === 'promoted' || existingLesson?.status === 'archived';
           store.approvePromotion({
             lessonId: frame.lessonId,
             actorHandle: authedPeer.handle,
             ...(frame.hardeningKind ? { hardeningKind: frame.hardeningKind } : {}),
             ...(frame.promotedMrUrl ? { promotedMrUrl: frame.promotedMrUrl } : {}),
+            ...(frame.dispatchGuardTask !== undefined ? { dispatchGuardTask: frame.dispatchGuardTask } : {}),
           });
+          if (frame.dispatchGuardTask && !wasAlreadyPromotedOrArchived) {
+            const guardTasks = store.dispatchPromotionGuardTask(frame.lessonId, authedPeer.handle);
+            dispatchTasksToOnlinePeers(store.circleId, guardTasks);
+          }
           broadcastSnapshot(store.circleId);
           break;
         }
@@ -846,6 +1062,27 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
     });
   });
 
+  const schedulerTickMs = Math.max(1_000, options.schedulerTickMs ?? 30_000);
+  const schedulerTimer =
+    options.enableScheduler === false
+      ? undefined
+      : setInterval(() => {
+          const now = Date.now();
+          const nowDate = new Date(now);
+          const minuteKey = Math.floor(now / 60_000);
+          for (const store of registry.listStores()) {
+            for (const bot of store.getSnapshot().bots) {
+              if (!bot.enabled || !bot.triggers.includes('cron') || !bot.cronExpression) continue;
+              if (!matchesCronAt(bot.cronExpression, nowDate)) continue;
+              const botKey = `${store.circleId}:${bot.id}`;
+              if (lastTriggeredMinute.get(botKey) === minuteKey || runningBotKeys.has(botKey)) continue;
+              lastTriggeredMinute.set(botKey, minuteKey);
+              void executeManagedBot(store, bot, 'cron');
+            }
+          }
+        }, schedulerTickMs);
+  schedulerTimer?.unref?.();
+
   await new Promise<void>((resolveReady, rejectReady) => {
     httpServer.once('error', rejectReady);
     httpServer.listen(port, host, () => {
@@ -870,6 +1107,7 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
     },
     broadcastSnapshot,
     close: async () => {
+      if (schedulerTimer) clearInterval(schedulerTimer);
       for (const peer of peers) {
         peer.ws.close(1001, 'Hub shutting down');
       }

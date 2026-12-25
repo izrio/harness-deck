@@ -18,15 +18,29 @@ function ChromeBoxModel({
   margin,
   border,
   padding,
+  rowGap,
+  columnGap,
   width,
   height,
 }: {
   readonly margin: readonly [number, number, number, number];
   readonly border: readonly [number, number, number, number];
   readonly padding: readonly [number, number, number, number];
+  readonly rowGap?: number;
+  readonly columnGap?: number;
   readonly width: number;
   readonly height: number;
 }) {
+  const hasGap = (rowGap ?? 0) > 0 || (columnGap ?? 0) > 0;
+  const gapLabel =
+    (rowGap ?? 0) > 0 && (columnGap ?? 0) > 0
+      ? rowGap === columnGap
+        ? `${rowGap}px`
+        : `${rowGap}px ${columnGap}px`
+      : (rowGap ?? 0) > 0
+        ? `row ${rowGap}px`
+        : `col ${columnGap}px`;
+
   return (
     <div
       data-testid="devtools-box-model"
@@ -69,6 +83,13 @@ function ChromeBoxModel({
         <span>{boxNum(margin[1])}</span>
       </div>
       <div>{boxNum(margin[2])}</div>
+      {hasGap ? (
+        <div className="mt-1 flex items-center justify-center gap-1.5 rounded border border-dashed border-dom-box-gap/55 bg-dom-box-gap-tint px-2 py-0.5 text-label text-dom-box-gap">
+          <span className="size-1.5 rounded-[2px] bg-dom-box-gap" />
+          <span>gap</span>
+          <span className="font-medium text-ink">{gapLabel}</span>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -107,6 +128,8 @@ export function ComputedStylesPane({
             margin={element.boxModel.margin}
             border={element.boxModel.border}
             padding={element.boxModel.padding}
+            rowGap={element.boxModel.rowGap}
+            columnGap={element.boxModel.columnGap}
             width={element.rect.width}
             height={element.rect.height}
           />

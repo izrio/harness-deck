@@ -55,8 +55,10 @@ describe('beautifului-foundation 设计令牌', () => {
     expect(css).toMatch(/@layer base\s*\{\s*:focus-visible\s*\{/u);
   });
 
-  it('prefers-reduced-motion 覆盖所有入场与额度跳动动画类名', () => {
+  it('prefers-reduced-motion 覆盖所有入场与额度跳动动画类名，并支持 data-motion 覆盖', () => {
     const reduced = block('@media (prefers-reduced-motion: reduce)');
+    const forcedReduced = block(":root[data-motion='reduced']");
+    expect(reduced).toContain(":root:not([data-motion='on'])");
     for (const cls of [
       '.animate-fade-up',
       '.animate-fade-up-lg',
@@ -70,6 +72,7 @@ describe('beautifului-foundation 设计令牌', () => {
       '.animate-quota-tick-up',
     ]) {
       expect(reduced).toContain(cls);
+      expect(forcedReduced).toContain(cls);
     }
   });
 

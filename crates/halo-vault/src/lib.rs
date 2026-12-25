@@ -147,6 +147,18 @@ impl SecretVault {
     }
 }
 
+/// Generate a cryptographically random hex token for IPC loopback authentication.
+pub fn generate_auth_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
 fn generate_ephemeral_token() -> String {
     let mut bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -159,7 +171,7 @@ fn generate_ephemeral_token() -> String {
     hex
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -208,5 +220,89 @@ mod tests {
 
         assert_eq!(vault.revoke_session("sess-1"), 1);
         assert!(vault.resolve_route(&token).is_none());
+    }
+
+    #[test]
+    fn validates_secret_id_and_upstream_url() {
+        let vault = SecretVault::new();
+        assert!(matches!(
+            vault.put_secret("", "value".into()),
+            Err(VaultError::InvalidSecretId)
+        ));
+        assert!(matches!(
+            vault.put_secret("   ", "value".into()),
+            Err(VaultError::InvalidSecretId)
+        ));
+        assert!(matches!(
+            vault.put_secret("a".repeat(257), "value".into()),
+            Err(VaultError::InvalidSecretId)
+        ));
+
+        vault
+            .put_secret("ok", "sk-valid-secret-123".into())
+            .unwrap();
+        assert!(matches!(
+            vault.mint_session_route("s1", "missing", "https://api.example.com", "x-api-key", ""),
+            Err(VaultError::SecretNotFound(_))
+        ));
+        for bad_url in ["ftp://example.com", "file:///etc/passwd", "javascript:alert(1)", "example.com"] {
+            assert!(matches!(
+                vault.mint_session_route("s1", "ok", bad_url, "x-api-key", ""),
+                Err(VaultError::InvalidUpstreamUrl(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn handles_overwrite_delete_list_and_per_session_revocation() {
+        let vault = SecretVault::new();
+        vault.put_secret("b", "secret-bbbbbb".into()).unwrap();
+        vault.put_secret("a", "secret-aaaaaa".into()).unwrap();
+        assert_eq!(vault.list_secret_ids(), vec!["a", "b"]);
+
+        let tok_a = vault
+            .mint_session_route("sess-a", "a", "https://api.a.test", "authorization", "Bearer ")
+            .unwrap();
+        let tok_b = vault
+            .mint_session_route("sess-b", "b", "https://api.b.test", "x-api-key", "")
+            .unwrap();
+
+        // Overwriting secret updates resolved header value immediately.
+        vault.put_secret("a", "secret-aaaaaa-v2".into()).unwrap();
+        assert_eq!(
+            vault.resolve_route(&tok_a).unwrap().header_value.as_str(),
+            "Bearer secret-aaaaaa-v2"
+        );
+
+        // Revoking one session leaves the other session's route intact.
+        assert_eq!(vault.revoke_session("sess-a"), 1);
+        assert!(vault.resolve_route(&tok_a).is_none());
+        assert!(vault.resolve_route(&tok_b).is_some());
+
+        // Deleting a secret invalidates routes bound to it.
+        assert!(vault.delete_secret("b"));
+        assert!(!vault.delete_secret("b"));
+        assert!(vault.resolve_route(&tok_b).is_none());
+        assert_eq!(vault.list_secret_ids(), vec!["a"]);
+    }
+
+    #[test]
+    fn redact_skips_short_secrets_and_auth_token_helpers_work() {
+        let vault = SecretVault::new();
+        vault.put_secret("short", "12345".into()).unwrap();
+        vault.put_secret("long", "secret-token-xyz".into()).unwrap();
+        assert_eq!(
+            vault.redact("keep 12345 hide secret-token-xyz and secret-token-xyz"),
+            "keep 12345 hide [REDACTED] and [REDACTED]"
+        );
+
+        let t1 = generate_auth_token();
+        let t2 = generate_auth_token();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }

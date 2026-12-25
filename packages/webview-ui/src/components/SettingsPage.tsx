@@ -18,6 +18,8 @@ import {
   SidebarProvider,
 } from '@/components/ui/sidebar';
 import { useT } from '../i18n.ts';
+import { getDesktopPlatform, getDesktopWindowApi, isDesktopImmersiveWindow } from '../lib/desktopShell.ts';
+import { cn } from '../lib/utils.ts';
 import { closeSettingsPage, setSettingsTab, useView, type SettingsTab } from '../store.ts';
 import {
   AgentIcon,
@@ -56,6 +58,8 @@ interface SettingsNavGroup {
 export function SettingsPage() {
   const t = useT();
   const isMobile = useIsMobile();
+  const desktopImmersive = isDesktopImmersiveWindow() && !isMobile;
+  const isMacDesktop = desktopImmersive && getDesktopPlatform() === 'darwin';
   const activeTab = useView((s) => s.settingsTab);
   const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -133,7 +137,13 @@ export function SettingsPage() {
   let itemCursor = 0;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-canvas" data-testid="settings-page">
+    <div
+      className={cn(
+        'flex min-h-0 flex-1 flex-col',
+        desktopImmersive ? 'bg-inset dark:bg-page' : 'bg-canvas',
+      )}
+      data-testid="settings-page"
+    >
       {isMobile ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div className="flex shrink-0 items-center gap-2 px-3 pt-3 pb-1">
@@ -202,9 +212,27 @@ export function SettingsPage() {
           <Sidebar
             collapsible="none"
             aria-label={t('settings.title')}
-            className="w-44 shrink-0 overflow-y-auto bg-inset/85 sm:w-52 dark:bg-page/75"
+            className={cn(
+              'w-44 shrink-0 overflow-y-auto sm:w-52',
+              desktopImmersive ? 'bg-transparent' : 'bg-inset/85 dark:bg-page/75',
+            )}
           >
-            <SidebarHeader className="px-3 pt-4 pb-2">
+            <SidebarHeader
+              onDoubleClick={
+                desktopImmersive
+                  ? (event) => {
+                      const target = event.target as HTMLElement | null;
+                      if (target?.closest('button')) return;
+                      getDesktopWindowApi()?.toggleMaximize();
+                    }
+                  : undefined
+              }
+              className={cn(
+                'px-3 pt-4 pb-2',
+                desktopImmersive && 'desktop-drag-region pt-2.5',
+                isMacDesktop && 'pt-9',
+              )}
+            >
               <Button
                 type="button"
                 variant="ghost"
@@ -267,25 +295,43 @@ export function SettingsPage() {
             </SidebarContent>
           </Sidebar>
 
-          <ScrollArea
-            role="tabpanel"
-            id={`settings-panel-${activeTab}`}
-            aria-labelledby={`settings-tab-${activeTab}`}
-            data-testid="settings-content"
-            className="topbar-scroll-fade min-h-0 min-w-0 flex-1"
+          <div
+            className={cn(
+              'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden',
+              desktopImmersive &&
+                'my-1.5 mr-1.5 rounded-2xl border border-line/75 bg-canvas shadow-xs dark:border-white/[0.08]',
+            )}
           >
-            <div
-              className={
-                activeTab === 'accounts' || activeTab === 'providers'
-                  ? 'mx-auto flex w-full max-w-[920px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
-                  : activeTab === 'agents'
-                    ? 'mx-auto flex w-full max-w-[820px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
-                    : 'mx-auto flex w-full max-w-[680px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
-              }
+            {desktopImmersive ? (
+              <div
+                data-testid="desktop-settings-dragbar"
+                onDoubleClick={() => getDesktopWindowApi()?.toggleMaximize()}
+                className="desktop-drag-region h-[34px] w-full shrink-0"
+              />
+            ) : null}
+            <ScrollArea
+              role="tabpanel"
+              id={`settings-panel-${activeTab}`}
+              aria-labelledby={`settings-tab-${activeTab}`}
+              data-testid="settings-content"
+              className="topbar-scroll-fade min-h-0 min-w-0 flex-1"
             >
-              {renderActiveTab(activeTab)}
-            </div>
-          </ScrollArea>
+              <div
+                className={cn(
+                  activeTab === 'accounts' || activeTab === 'providers'
+                    ? 'mx-auto flex w-full max-w-[920px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
+                    : activeTab === 'remote'
+                      ? 'mx-auto flex w-full max-w-[880px] flex-col gap-6 px-6 py-7 pb-10 sm:px-10 sm:py-9'
+                      : activeTab === 'agents'
+                        ? 'mx-auto flex w-full max-w-[820px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9'
+                        : 'mx-auto flex w-full max-w-[680px] flex-col gap-8 px-6 py-7 pb-10 sm:px-10 sm:py-9',
+                  desktopImmersive && 'pt-2 sm:pt-3',
+                )}
+              >
+                {renderActiveTab(activeTab)}
+              </div>
+            </ScrollArea>
+          </div>
         </SidebarProvider>
       )}
     </div>

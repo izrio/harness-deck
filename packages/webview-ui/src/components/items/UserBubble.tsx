@@ -16,7 +16,7 @@ import { SentBrowserAnnotationChips } from '../BrowserAnnotationChips.tsx';
 import { attachmentLabel, openAttachment } from '../ContextChips.tsx';
 import { isMarkdownPath } from '../MarkdownPreviewModal.tsx';
 import { IconAction } from '../RunStatus.tsx';
-import { ImageThumb } from '../Images.tsx';
+import { ImageThumbGroup } from '../Images.tsx';
 import { CheckIcon, ChevronDownIcon, CloseIcon, CopyIcon, EyeIcon, FastForwardIcon, FileIcon, GitForkIcon, PencilIcon, RefreshIcon, SelectionIcon, SendIcon, SpinnerIcon, TrashIcon } from '../icons.tsx';
 import { useT } from '../../i18n.ts';
 import type { Of } from './types.ts';
@@ -127,11 +127,10 @@ export function UserBubble({ item, turnSeq }: { item: Of<'user'>; turnSeq?: numb
       ) : null}
       {browserAnnotations.length > 0 ? <SentBrowserAnnotationChips annotations={browserAnnotations} /> : null}
       {item.images?.length ? (
-        <div className="user__images mt-1.5 flex max-w-full flex-wrap justify-end gap-1.5">
-          {item.images.map((image, index) => (
-            <ImageThumb key={image.attachmentId ?? image.localId ?? index} image={image} />
-          ))}
-        </div>
+        <ImageThumbGroup
+          images={item.images}
+          className="user__images mt-1.5 flex max-w-full flex-wrap justify-end gap-1.5"
+        />
       ) : null}
       {item.attachments?.length ? (
         <div className="user__attachments mt-1.5 flex max-w-full flex-wrap justify-end gap-1">

@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
+import { clampScale, touchDistance, wheelScaleFactor } from '../lib/imageZoom.ts';
 import { cn } from '../lib/utils.ts';
 import { useT } from '../i18n.ts';
 import { CodeBlock } from './CodeBlock.tsx';
@@ -33,7 +34,7 @@ import {
 
 const RENDER_DEBOUNCE_MS = 220;
 const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 3;
+const MAX_ZOOM = 4;
 const ZOOM_STEP = 0.25;
 /** 超宽图（如三区横向 flowchart LR）在窄面板里不压扁到看不清字：保底最小显示高度并允许横向滚动。 */
 const WIDE_DIAGRAM_ASPECT = 2.4;
@@ -95,10 +96,87 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
+  const zoomRef = useRef(1);
+  zoomRef.current = zoom;
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
+
+  // Mermaid 放大弹窗：支持桌面端滚轮缩放与移动端双指捏合缩放
+  useEffect(() => {
+    if (!expanded || !viewportEl) return;
+
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
+
+    const handleWheel = (event: WheelEvent) => {
+      if (event.deltaY === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const factor = wheelScaleFactor(event.deltaY, event.deltaMode, event.ctrlKey);
+      const next = clampScale(zoomRef.current * factor, MIN_ZOOM, MAX_ZOOM);
+      zoomRef.current = next;
+      setZoom(next);
+    };
+
+    const handleTouchStart = (event: TouchEvent) => {
+      if (event.touches.length < 2) return;
+      event.preventDefault();
+      pinchStartDist = Math.max(
+        touchDistance(
+          { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY },
+          { x: event.touches[1]!.clientX, y: event.touches[1]!.clientY },
+        ),
+        1,
+      );
+      pinchStartZoom = zoomRef.current;
+    };
+
+    const handleTouchMove = (event: TouchEvent) => {
+      if (event.touches.length < 2) return;
+      event.preventDefault();
+      const dist = touchDistance(
+        { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY },
+        { x: event.touches[1]!.clientX, y: event.touches[1]!.clientY },
+      );
+      if (pinchStartDist <= 0) {
+        pinchStartDist = Math.max(dist, 1);
+        pinchStartZoom = zoomRef.current;
+        return;
+      }
+      const next = clampScale(pinchStartZoom * (dist / pinchStartDist), MIN_ZOOM, MAX_ZOOM);
+      zoomRef.current = next;
+      setZoom(next);
+    };
+
+    const handleTouchEnd = (event: TouchEvent) => {
+      if (event.touches.length < 2) {
+        pinchStartDist = 0;
+      }
+    };
+
+    const preventGesture = (event: Event) => event.preventDefault();
+
+    viewportEl.addEventListener('wheel', handleWheel, { passive: false });
+    viewportEl.addEventListener('touchstart', handleTouchStart, { passive: false });
+    viewportEl.addEventListener('touchmove', handleTouchMove, { passive: false });
+    viewportEl.addEventListener('touchend', handleTouchEnd, { passive: false });
+    viewportEl.addEventListener('touchcancel', handleTouchEnd, { passive: false });
+    viewportEl.addEventListener('gesturestart', preventGesture, { passive: false });
+    viewportEl.addEventListener('gesturechange', preventGesture, { passive: false });
+
+    return () => {
+      viewportEl.removeEventListener('wheel', handleWheel);
+      viewportEl.removeEventListener('touchstart', handleTouchStart);
+      viewportEl.removeEventListener('touchmove', handleTouchMove);
+      viewportEl.removeEventListener('touchend', handleTouchEnd);
+      viewportEl.removeEventListener('touchcancel', handleTouchEnd);
+      viewportEl.removeEventListener('gesturestart', preventGesture);
+      viewportEl.removeEventListener('gesturechange', preventGesture);
+    };
+  }, [expanded, viewportEl]);
 
   useEffect(() => {
     if (!trimmed) {
@@ -360,7 +438,12 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
               </div>
             </DialogHeader>
 
-            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-canvas p-5">
+            <div
+              ref={setViewportEl}
+              data-testid="mermaid-preview-viewport"
+              className="min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-canvas p-5 touch-pan-x touch-pan-y"
+              onDoubleClick={() => setZoom((z) => (Math.abs(z - 1) > 0.05 ? 1 : 2))}
+            >
               <div className="flex min-h-full w-max min-w-full items-center">
                 <img
                   src={rendered.dataUrl}

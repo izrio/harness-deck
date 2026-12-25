@@ -1,8 +1,7 @@
 /**
- * 设置 -> 远程互通 -> IM 机器人双向聊天（企微 / 飞书 / 钉钉 / Telegram）：
- * 严格按线性使用顺序组织为两张卡片：
- * 1. 配置机器人通道：零公网 IP 长连接 / 长轮询，4 平台独立配置、测试连接与启停
- * 2. 授权配对与已绑定用户：生成一次性 6 位 `/pair <码>` 配对指令并管理已授权的 IM 用户
+ * 设置 -> 手机互通 -> IM 机器人双向聊天（企微 / 飞书 / 钉钉 / Telegram）：
+ * - 2×2 平台 Bento 网格：状态与开关一目了然，点击「配置」在下方展开单平台内联配置抽屉
+ * - 授权配对与已绑定用户：生成一次性 6 位 `/pair <码>` 配对指令并管理已授权的 IM 用户
  */
 import { useEffect, useState } from 'react';
 import { copyTextToClipboard } from '../../lib/clipboard.ts';
@@ -13,6 +12,7 @@ import type {
   ImBotsState,
 } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -24,8 +24,6 @@ import { showToast } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import {
   CheckIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   CloseIcon,
   CopyIcon,
   ErrorIcon,
@@ -74,7 +72,7 @@ function statusMeta(
   enabled: boolean,
 ): { readonly dotClass: string; readonly textClass: string; readonly labelKey: MessageKey } {
   if (!enabled && status === 'stopped') {
-    return { dotClass: 'bg-ink-3/50', textClass: 'text-ink-3', labelKey: 'remote.imBot.status.stopped' };
+    return { dotClass: 'bg-ink-4', textClass: 'text-ink-3', labelKey: 'remote.imBot.status.stopped' };
   }
   switch (status) {
     case 'connected':
@@ -86,7 +84,7 @@ function statusMeta(
     case 'error':
       return { dotClass: 'bg-red', textClass: 'text-red', labelKey: 'remote.imBot.status.error' };
     default:
-      return { dotClass: 'bg-ink-3/50', textClass: 'text-ink-3', labelKey: 'remote.imBot.status.stopped' };
+      return { dotClass: 'bg-ink-4', textClass: 'text-ink-3', labelKey: 'remote.imBot.status.stopped' };
   }
 }
 
@@ -97,6 +95,7 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
   const [copiedPair, setCopiedPair] = useState(false);
 
   const hasEnabledChannel = IM_BOT_PLATFORMS.some((p) => state.channels[p].enabled);
+  const connectedCount = IM_BOT_PLATFORMS.filter((p) => state.channels[p].status === 'connected').length;
 
   const copyPairCommand = async (code: string) => {
     const ok = await copyTextToClipboard(`/pair ${code}`);
@@ -107,71 +106,86 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
   };
 
   return (
-    <div className="flex flex-col gap-8">
-      {/* 步骤 1：配置并启用机器人通道 */}
-      <SettingsSection
-        title={t('remote.imBot.stepChannels')}
-        testId="remote-imbot-section"
-        actions={
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={t('remote.imBot.commandsHelpTitle')}
-                title={t('remote.imBot.commandsHelpTitle')}
-                data-testid="remote-imbot-commands-help"
-                className="shrink-0 text-ink-3 hover:text-ink"
-              >
-                <QuestionIcon className="size-3.5" />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent
-              align="end"
-              sideOffset={6}
-              className="w-80 p-3.5"
-              data-testid="remote-imbot-commands-help-popover"
-            >
-              <div className="flex flex-col gap-2">
-                <div className="text-body-sm leading-4 font-semibold text-ink">
-                  {t('remote.imBot.commandsHelpTitle')}
-                </div>
-                <p className="m-0 text-body-sm leading-relaxed text-ink-2">
-                  {t('remote.imBot.commandsHelpDetail')}
-                </p>
-                <p className="m-0 rounded-lg bg-field/70 px-2.5 py-2 font-mono text-caption leading-relaxed text-ink-2">
-                  {t('remote.imBot.commandsHelpList')}
-                </p>
-              </div>
-            </PopoverContent>
-          </Popover>
-        }
+    <div className="flex flex-col gap-6">
+      {/* 机器人通道（2×2 Bento 平台网格 + 单平台内联配置抽屉） */}
+      <Card
+        data-testid="remote-imbot-section"
+        className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface p-4 shadow-none dark:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
       >
-        <div className="flex flex-col divide-y divide-line/55 px-4">
-          {IM_BOT_PLATFORMS.map((platform) => {
-            const channel = state.channels[platform];
-            const isOpen = expanded === platform;
-            return (
-              <ImBotChannelRow
-                key={platform}
-                channel={channel}
-                expanded={isOpen}
-                onToggleExpand={() => setExpanded(isOpen ? undefined : platform)}
-              />
-            );
-          })}
-        </div>
-      </SettingsSection>
+        <div className="flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <h3 className="m-0 text-body font-semibold tracking-tight text-ink">
+                {t('remote.imBot.channelsTitle', connectedCount, IM_BOT_PLATFORMS.length)}
+              </h3>
+              <span className="text-caption text-ink-3">{t('remote.imBot.sectionSubtitle')}</span>
+            </div>
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  aria-label={t('remote.imBot.commandsHelpTitle')}
+                  title={t('remote.imBot.commandsHelpTitle')}
+                  data-testid="remote-imbot-commands-help"
+                  className="shrink-0 text-ink-2 hover:text-ink"
+                >
+                  <QuestionIcon className="size-3.5" />
+                  <span>{t('remote.imBot.commandsHelpTitle')}</span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="end"
+                sideOffset={6}
+                className="w-80 p-3.5"
+                data-testid="remote-imbot-commands-help-popover"
+              >
+                <div className="flex flex-col gap-2">
+                  <div className="text-body-sm leading-4 font-semibold text-ink">
+                    {t('remote.imBot.commandsHelpTitle')}
+                  </div>
+                  <p className="m-0 text-body-sm leading-relaxed text-ink-2">
+                    {t('remote.imBot.commandsHelpDetail')}
+                  </p>
+                  <p className="m-0 rounded-lg bg-field/70 px-2.5 py-2 font-mono text-caption leading-relaxed text-ink-2">
+                    {t('remote.imBot.commandsHelpList')}
+                  </p>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
 
-      {/* 步骤 2：授权配对与已绑定用户 */}
+          {/* 2×2 平台 Bento 卡片 */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {IM_BOT_PLATFORMS.map((platform) => {
+              const channel = state.channels[platform];
+              const isOpen = expanded === platform;
+              return (
+                <ImBotPlatformCard
+                  key={platform}
+                  channel={channel}
+                  expanded={isOpen}
+                  onToggleExpand={() => setExpanded(isOpen ? undefined : platform)}
+                  onOpenExpand={() => setExpanded(platform)}
+                />
+              );
+            })}
+          </div>
+
+          {/* 选中平台的内联配置抽屉 */}
+          {expanded ? <ImBotConfigPanel key={expanded} channel={state.channels[expanded]} /> : null}
+        </div>
+      </Card>
+
+      {/* 授权配对与已绑定用户 */}
       <SettingsSection
         title={t('remote.imBot.stepAuth', state.boundUsers.length)}
         testId="remote-imbot-auth-section"
         actions={
           <Button
             type="button"
-            variant="ghost"
+            variant="outline"
             size="xs"
             className="text-ink-2 hover:text-ink"
             data-testid="remote-imbot-generate-pairing-btn"
@@ -187,16 +201,16 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
             <div className="py-4">
               <div
                 data-testid="remote-imbot-pairing-card"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-canvas/70 px-3.5 py-3 dark:bg-page/50"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-canvas/85 px-3.5 py-3 dark:bg-page/55"
               >
                 <div className="flex min-w-0 flex-col gap-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-caption leading-4 font-medium text-ink-2">
                       {t('remote.imBot.pairingCodeLabel')}
                     </span>
                     <code
                       data-testid="remote-imbot-pairing-code"
-                      className="rounded-md bg-field px-2 py-0.5 font-mono text-body font-semibold tracking-wider text-ink"
+                      className="rounded-md bg-field px-2 py-0.5 font-mono text-body font-semibold tracking-wider text-ink dark:bg-surface"
                     >
                       /pair {state.pairing.code}
                     </code>
@@ -208,7 +222,7 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
                 <div className="flex items-center gap-1.5">
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     size="xs"
                     data-testid="remote-imbot-copy-pairing-btn"
                     onClick={() => void copyPairCommand(state.pairing!.code)}
@@ -289,19 +303,97 @@ export function ImBotSettingsSection({ bots }: { readonly bots?: ImBotsState }) 
   );
 }
 
-function ImBotChannelRow({
+function ImBotPlatformCard({
   channel,
   expanded,
   onToggleExpand,
+  onOpenExpand,
 }: {
   readonly channel: ImBotChannelView;
   readonly expanded: boolean;
   readonly onToggleExpand: () => void;
+  readonly onOpenExpand: () => void;
 }) {
   const t = useT();
   const { platform } = channel;
   const meta = statusMeta(channel.status, channel.enabled);
   const isBusy = channel.status === 'connecting' || channel.status === 'reconnecting';
+  const hasSavedCredentials =
+    platform === 'telegram' ? channel.hasSecret : Boolean(channel.appId && channel.hasSecret);
+
+  const handleToggleEnabled = (checked: boolean) => {
+    if (checked && !hasSavedCredentials) {
+      onOpenExpand();
+    }
+    postToHost({
+      type: 'updateImBotChannel',
+      payload: { platform, enabled: checked },
+    });
+  };
+
+  return (
+    <div
+      data-testid={`remote-imbot-row-${platform}`}
+      className={cn(
+        'flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition-colors',
+        expanded
+          ? 'border-brand/60 bg-accent-tint/15 ring-1 ring-brand/25 dark:bg-accent-tint/15'
+          : 'border-line/70 bg-field/35 hover:bg-field/65 dark:bg-page/35 dark:hover:bg-page/55',
+      )}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <WebhookChannelLogo preset={platform} className="size-5 shrink-0" />
+          <span className="truncate text-body-sm leading-5 font-medium text-ink">
+            {t(`remote.imBot.platform.${platform}` as MessageKey)}
+          </span>
+        </div>
+        <Switch
+          data-testid={`remote-imbot-switch-${platform}`}
+          aria-label={t(`remote.imBot.platform.${platform}` as MessageKey)}
+          checked={channel.enabled}
+          onCheckedChange={handleToggleEnabled}
+        />
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span
+            data-testid={`remote-imbot-status-${platform}`}
+            className={cn('inline-flex items-center gap-1.5 text-caption leading-4', meta.textClass)}
+          >
+            {isBusy ? (
+              <SpinnerIcon className="size-3 shrink-0" />
+            ) : (
+              <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', meta.dotClass)} />
+            )}
+            <span>{t(meta.labelKey)}</span>
+            {channel.botName ? <span className="truncate font-mono text-ink-3">· {channel.botName}</span> : null}
+          </span>
+          {!channel.enabled && hasSavedCredentials ? (
+            <span className="text-caption leading-4 text-ink-3">· {t('remote.imBot.configuredTag')}</span>
+          ) : null}
+        </div>
+
+        <Button
+          type="button"
+          variant={expanded ? 'secondary' : 'outline'}
+          size="xs"
+          data-testid={`remote-imbot-expand-${platform}`}
+          onClick={onToggleExpand}
+          className="shrink-0"
+        >
+          <span>{expanded ? t('remote.imBot.collapse') : t('remote.imBot.configure')}</span>
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function ImBotConfigPanel({ channel }: { readonly channel: ImBotChannelView }) {
+  const t = useT();
+  const { platform } = channel;
+  const platformName = t(`remote.imBot.platform.${platform}` as MessageKey);
 
   const [appIdDraft, setAppIdDraft] = useState(channel.appId ?? '');
   const [secretDraft, setSecretDraft] = useState('');
@@ -338,9 +430,6 @@ function ImBotChannelRow({
     (platform === 'telegram' && apiBaseDraft.trim() !== (channel.apiBase ?? '')) ||
     parsedAllowlist.join(',') !== channel.allowlist.join(',');
 
-  const hasSavedCredentials =
-    platform === 'telegram' ? channel.hasSecret : Boolean(channel.appId && channel.hasSecret);
-
   const hasCredentials =
     platform === 'telegram'
       ? channel.hasSecret || secretDraft.trim().length > 0
@@ -370,289 +459,224 @@ function ImBotChannelRow({
     setSecretDraft('');
   };
 
-  const handleToggleEnabled = (checked: boolean) => {
-    if (checked && !hasCredentials) {
-      if (!expanded) onToggleExpand();
-    }
-    postToHost({
-      type: 'updateImBotChannel',
-      payload: {
-        platform,
-        enabled: checked,
-        ...(isDirty && platform !== 'telegram' ? { appId: appIdDraft.trim() } : {}),
-        ...(secretDraft.trim() ? { secret: secretDraft.trim() } : {}),
-        ...(platform === 'feishu' ? { domain: domainDraft } : {}),
-        ...(platform === 'telegram' && apiBaseDraft.trim() !== (channel.apiBase ?? '')
-          ? { apiBase: apiBaseDraft.trim() }
-          : {}),
-        ...(parsedAllowlist.join(',') !== channel.allowlist.join(',') ? { allowlist: parsedAllowlist } : {}),
-      },
-    });
-    if (secretDraft.trim()) setSecretDraft('');
-  };
-
   return (
-    <div className="flex flex-col py-3.5" data-testid={`remote-imbot-row-${platform}`}>
-      <div className="flex items-center justify-between gap-4">
-        <button
-          type="button"
-          onClick={onToggleExpand}
-          data-testid={`remote-imbot-expand-${platform}`}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left"
-        >
-          <span className="inline-flex shrink-0 items-center text-ink-3">
-            {expanded ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
-          </span>
-          <WebhookChannelLogo preset={platform} className="size-4 shrink-0" />
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="truncate text-body leading-5 font-medium text-ink">
-              {t(`remote.imBot.platform.${platform}` as MessageKey)}
+    <div
+      data-testid={`remote-imbot-panel-${platform}`}
+      className="flex flex-col gap-3.5 rounded-xl bg-field/55 p-4 dark:bg-page/55"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <div className="flex items-center gap-2">
+            <WebhookChannelLogo preset={platform} className="size-4 shrink-0" />
+            <span className="truncate text-body-sm font-semibold text-ink">
+              {t('remote.imBot.configPanelTitle', platformName)}
             </span>
-            <span
-              data-testid={`remote-imbot-status-${platform}`}
-              className={cn('inline-flex items-center gap-1 text-caption leading-4', meta.textClass)}
-            >
-              {isBusy ? (
-                <SpinnerIcon className="size-3" />
-              ) : (
-                <span aria-hidden="true" className={cn('size-1.5 rounded-full', meta.dotClass)} />
-              )}
-              <span>{t(meta.labelKey)}</span>
-              {channel.botName ? <span className="font-mono text-ink-3">({channel.botName})</span> : null}
-            </span>
-            {!channel.enabled && hasSavedCredentials ? (
-              <span className="text-caption leading-4 text-ink-3">· {t('remote.imBot.configuredTag')}</span>
-            ) : null}
           </div>
-        </button>
-
-        <Switch
-          data-testid={`remote-imbot-switch-${platform}`}
-          aria-label={t(`remote.imBot.platform.${platform}` as MessageKey)}
-          checked={channel.enabled}
-          onCheckedChange={handleToggleEnabled}
-        />
+          <span className="text-caption leading-4 text-ink-3">
+            {t(`remote.imBot.modeHint.${platform}` as MessageKey)}
+          </span>
+        </div>
+        <ImBotGuidePopover platform={platform} />
       </div>
 
-      {expanded ? (
-        <div
-          data-testid={`remote-imbot-panel-${platform}`}
-          className="mt-3 flex flex-col gap-3 rounded-xl bg-canvas/70 p-3.5 dark:bg-page/50"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-caption leading-4 text-ink-2">
-              {t(`remote.imBot.modeHint.${platform}` as MessageKey)}
-            </span>
-            <ImBotGuidePopover platform={platform} />
-          </div>
-
-          {platform !== 'telegram' ? (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="flex flex-col gap-1.5">
-                <span className="text-caption leading-4 font-medium text-ink-2">
-                  {t(`remote.imBot.field.${platform}.appId` as MessageKey)}
-                </span>
-                <Input
-                  size="sm"
-                  className="font-mono"
-                  data-testid={`remote-imbot-appid-${platform}`}
-                  aria-label={t(`remote.imBot.field.${platform}.appId` as MessageKey)}
-                  value={appIdDraft}
-                  placeholder={t(`remote.imBot.field.${platform}.appIdPlaceholder` as MessageKey)}
-                  onChange={(e) => setAppIdDraft(e.target.value)}
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-caption leading-4 font-medium text-ink-2">
-                    {t(`remote.imBot.field.${platform}.secret` as MessageKey)}
-                  </span>
-                  {channel.hasSecret ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      data-testid={`remote-imbot-clear-secret-${platform}`}
-                      className="text-ink-3 hover:text-red"
-                      onClick={clearSecret}
-                    >
-                      {t('remote.imBot.clearSecret')}
-                    </Button>
-                  ) : null}
-                </div>
-                <Input
-                  size="sm"
-                  type="password"
-                  className="font-mono"
-                  data-testid={`remote-imbot-secret-${platform}`}
-                  aria-label={t(`remote.imBot.field.${platform}.secret` as MessageKey)}
-                  value={secretDraft}
-                  placeholder={
-                    channel.hasSecret
-                      ? t('remote.imBot.secretSavedPlaceholder')
-                      : t(`remote.imBot.field.${platform}.secretPlaceholder` as MessageKey)
-                  }
-                  onChange={(e) => setSecretDraft(e.target.value)}
-                />
-              </div>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-caption leading-4 font-medium text-ink-2">
-                    {t('remote.imBot.field.telegram.secret')}
-                  </span>
-                  {channel.hasSecret ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      data-testid="remote-imbot-clear-secret-telegram"
-                      className="text-ink-3 hover:text-red"
-                      onClick={clearSecret}
-                    >
-                      {t('remote.imBot.clearSecret')}
-                    </Button>
-                  ) : null}
-                </div>
-                <Input
-                  size="sm"
-                  type="password"
-                  className="font-mono"
-                  data-testid="remote-imbot-secret-telegram"
-                  aria-label={t('remote.imBot.field.telegram.secret')}
-                  value={secretDraft}
-                  placeholder={
-                    channel.hasSecret
-                      ? t('remote.imBot.secretSavedPlaceholder')
-                      : t('remote.imBot.field.telegram.secretPlaceholder')
-                  }
-                  onChange={(e) => setSecretDraft(e.target.value)}
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <span className="text-caption leading-4 font-medium text-ink-2">
-                  {t('remote.webhookField.telegramApiBase')}
-                </span>
-                <Input
-                  size="sm"
-                  className="font-mono"
-                  data-testid="remote-imbot-apibase-telegram"
-                  aria-label={t('remote.webhookField.telegramApiBase')}
-                  value={apiBaseDraft}
-                  placeholder={t('remote.webhookField.telegramApiBasePlaceholder')}
-                  onChange={(e) => setApiBaseDraft(e.target.value)}
-                />
-              </div>
-            </div>
-          )}
-
-          {platform === 'feishu' ? (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-caption leading-4 font-medium text-ink-2">
-                {t('remote.imBot.field.feishu.domain')}
-              </span>
-              <Select
-                value={domainDraft}
-                onValueChange={(value) => setDomainDraft(value as ImBotFeishuDomain)}
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="w-full max-w-[260px]"
-                  data-testid="remote-imbot-feishu-domain"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="feishu">{t('remote.imBot.feishuDomain.feishu')}</SelectItem>
-                  <SelectItem value="lark">{t('remote.imBot.feishuDomain.lark')}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          ) : null}
-
+      {platform !== 'telegram' ? (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <span className="text-caption leading-4 font-medium text-ink-2">
-              {t('remote.imBot.allowlistLabel')}
+              {t(`remote.imBot.field.${platform}.appId` as MessageKey)}
             </span>
             <Input
               size="sm"
               className="font-mono"
-              data-testid={`remote-imbot-allowlist-${platform}`}
-              aria-label={t('remote.imBot.allowlistLabel')}
-              value={allowlistDraft}
-              placeholder={t('remote.imBot.allowlistPlaceholder')}
-              onChange={(e) => setAllowlistDraft(e.target.value)}
+              data-testid={`remote-imbot-appid-${platform}`}
+              aria-label={t(`remote.imBot.field.${platform}.appId` as MessageKey)}
+              value={appIdDraft}
+              placeholder={t(`remote.imBot.field.${platform}.appIdPlaceholder` as MessageKey)}
+              onChange={(e) => setAppIdDraft(e.target.value)}
             />
           </div>
-
-          <div className="flex items-center justify-between gap-4 pt-0.5">
-            <span className="text-body-sm leading-5 text-ink">{t('remote.imBot.requireMention')}</span>
-            <Switch
-              data-testid={`remote-imbot-mention-${platform}`}
-              aria-label={t('remote.imBot.requireMention')}
-              checked={channel.requireMentionInGroup}
-              onCheckedChange={(checked) =>
-                postToHost({
-                  type: 'updateImBotChannel',
-                  payload: { platform, requireMentionInGroup: checked },
-                })
-              }
-            />
-          </div>
-
-          {channel.error ? (
-            <div
-              role="status"
-              data-testid={`remote-imbot-error-${platform}`}
-              className="flex items-start gap-1.5 rounded-lg bg-red-tint/70 px-2.5 py-2 text-caption leading-4 text-red"
-            >
-              <ErrorIcon className="mt-0.5 size-3.5 shrink-0" />
-              <span className="break-all">{channel.error}</span>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-caption leading-4 font-medium text-ink-2">
+                {t(`remote.imBot.field.${platform}.secret` as MessageKey)}
+              </span>
+              {channel.hasSecret ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid={`remote-imbot-clear-secret-${platform}`}
+                  className="text-ink-3 hover:text-red"
+                  onClick={clearSecret}
+                >
+                  {t('remote.imBot.clearSecret')}
+                </Button>
+              ) : null}
             </div>
-          ) : null}
-
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
-            <Button
-              type="button"
-              variant="outline"
+            <Input
               size="sm"
-              data-testid={`remote-imbot-test-${platform}`}
-              disabled={!hasCredentials}
-              onClick={() => {
-                if (isDirty) {
-                  postToHost({
-                    type: 'updateImBotChannel',
-                    payload: {
-                      platform,
-                      ...(platform !== 'telegram' ? { appId: appIdDraft.trim() } : {}),
-                      ...(secretDraft.trim() ? { secret: secretDraft.trim() } : {}),
-                      ...(platform === 'feishu' ? { domain: domainDraft } : {}),
-                      ...(platform === 'telegram' ? { apiBase: apiBaseDraft.trim() } : {}),
-                      allowlist: parsedAllowlist,
-                    },
-                  });
-                  if (secretDraft.trim()) setSecretDraft('');
-                }
-                postToHost({ type: 'testImBotChannel', payload: { platform } });
-              }}
-            >
-              <RefreshIcon className="size-3.5" />
-              <span>{t('remote.imBot.testConnection')}</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              data-testid={`remote-imbot-save-${platform}`}
-              disabled={!isDirty}
-              onClick={saveConfig}
-            >
-              <span>{t('common.save')}</span>
-            </Button>
+              type="password"
+              className="font-mono"
+              data-testid={`remote-imbot-secret-${platform}`}
+              aria-label={t(`remote.imBot.field.${platform}.secret` as MessageKey)}
+              value={secretDraft}
+              placeholder={
+                channel.hasSecret
+                  ? t('remote.imBot.secretSavedPlaceholder')
+                  : t(`remote.imBot.field.${platform}.secretPlaceholder` as MessageKey)
+              }
+              onChange={(e) => setSecretDraft(e.target.value)}
+            />
           </div>
         </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-caption leading-4 font-medium text-ink-2">
+                {t('remote.imBot.field.telegram.secret')}
+              </span>
+              {channel.hasSecret ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="remote-imbot-clear-secret-telegram"
+                  className="text-ink-3 hover:text-red"
+                  onClick={clearSecret}
+                >
+                  {t('remote.imBot.clearSecret')}
+                </Button>
+              ) : null}
+            </div>
+            <Input
+              size="sm"
+              type="password"
+              className="font-mono"
+              data-testid="remote-imbot-secret-telegram"
+              aria-label={t('remote.imBot.field.telegram.secret')}
+              value={secretDraft}
+              placeholder={
+                channel.hasSecret
+                  ? t('remote.imBot.secretSavedPlaceholder')
+                  : t('remote.imBot.field.telegram.secretPlaceholder')
+              }
+              onChange={(e) => setSecretDraft(e.target.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-caption leading-4 font-medium text-ink-2">
+              {t('remote.webhookField.telegramApiBase')}
+            </span>
+            <Input
+              size="sm"
+              className="font-mono"
+              data-testid="remote-imbot-apibase-telegram"
+              aria-label={t('remote.webhookField.telegramApiBase')}
+              value={apiBaseDraft}
+              placeholder={t('remote.webhookField.telegramApiBasePlaceholder')}
+              onChange={(e) => setApiBaseDraft(e.target.value)}
+            />
+          </div>
+        </div>
+      )}
+
+      {platform === 'feishu' ? (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-caption leading-4 font-medium text-ink-2">
+            {t('remote.imBot.field.feishu.domain')}
+          </span>
+          <Select value={domainDraft} onValueChange={(value) => setDomainDraft(value as ImBotFeishuDomain)}>
+            <SelectTrigger size="sm" className="w-full max-w-[260px]" data-testid="remote-imbot-feishu-domain">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="feishu">{t('remote.imBot.feishuDomain.feishu')}</SelectItem>
+              <SelectItem value="lark">{t('remote.imBot.feishuDomain.lark')}</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
       ) : null}
+
+      <div className="flex flex-col gap-1.5">
+        <span className="text-caption leading-4 font-medium text-ink-2">{t('remote.imBot.allowlistLabel')}</span>
+        <Input
+          size="sm"
+          className="font-mono"
+          data-testid={`remote-imbot-allowlist-${platform}`}
+          aria-label={t('remote.imBot.allowlistLabel')}
+          value={allowlistDraft}
+          placeholder={t('remote.imBot.allowlistPlaceholder')}
+          onChange={(e) => setAllowlistDraft(e.target.value)}
+        />
+      </div>
+
+      {channel.error ? (
+        <div
+          role="status"
+          data-testid={`remote-imbot-error-${platform}`}
+          className="flex items-start gap-1.5 rounded-lg bg-red-tint/70 px-2.5 py-2 text-caption leading-4 text-red"
+        >
+          <ErrorIcon className="mt-0.5 size-3.5 shrink-0" />
+          <span className="break-all">{channel.error}</span>
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+        <div className="flex items-center gap-2.5">
+          <Switch
+            data-testid={`remote-imbot-mention-${platform}`}
+            aria-label={t('remote.imBot.requireMention')}
+            checked={channel.requireMentionInGroup}
+            onCheckedChange={(checked) =>
+              postToHost({
+                type: 'updateImBotChannel',
+                payload: { platform, requireMentionInGroup: checked },
+              })
+            }
+          />
+          <span className="text-body-sm leading-5 text-ink">{t('remote.imBot.requireMention')}</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid={`remote-imbot-test-${platform}`}
+            disabled={!hasCredentials}
+            onClick={() => {
+              if (isDirty) {
+                postToHost({
+                  type: 'updateImBotChannel',
+                  payload: {
+                    platform,
+                    ...(platform !== 'telegram' ? { appId: appIdDraft.trim() } : {}),
+                    ...(secretDraft.trim() ? { secret: secretDraft.trim() } : {}),
+                    ...(platform === 'feishu' ? { domain: domainDraft } : {}),
+                    ...(platform === 'telegram' ? { apiBase: apiBaseDraft.trim() } : {}),
+                    allowlist: parsedAllowlist,
+                  },
+                });
+                if (secretDraft.trim()) setSecretDraft('');
+              }
+              postToHost({ type: 'testImBotChannel', payload: { platform } });
+            }}
+          >
+            <RefreshIcon className="size-3.5" />
+            <span>{t('remote.imBot.testConnection')}</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            data-testid={`remote-imbot-save-${platform}`}
+            disabled={!isDirty}
+            onClick={saveConfig}
+          >
+            <span>{t('common.save')}</span>
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -134,6 +134,13 @@ describe('GitWorkbench（IDEA 风格 Git 工作台）', () => {
     expect(screen.getByTestId('git-ahead-behind').textContent).toContain('↑2');
     expect(screen.getByTestId('git-ahead-behind').textContent).toContain('↓1');
 
+    // 平铺模式下，分组（更改 / 未跟踪）下的文件行同样保持树形缩进与参考线，勾选框位于分组勾选框（26px..42px）之后
+    const flatChangesFileRow = screen.getByTestId('changes-file-src/a.ts');
+    const flatUntrackedFileRow = screen.getByTestId('changes-file-src/b.ts');
+    expect(Number.parseInt(flatChangesFileRow.style.paddingLeft, 10)).toBeGreaterThanOrEqual(44);
+    expect(Number.parseInt(flatUntrackedFileRow.style.paddingLeft, 10)).toBeGreaterThanOrEqual(44);
+    expect(flatChangesFileRow.querySelector('[aria-hidden="true"]')).toBeTruthy();
+
     // 切换到目录树模式，验证子文件行的缩进（勾选框位置）明显大于父目录图标起点，清晰体现父子层级
     fireEvent.click(screen.getByTestId('changes-group-toggle'));
     const srcDirRow = screen.getByTestId('changes-dir-changes-src');

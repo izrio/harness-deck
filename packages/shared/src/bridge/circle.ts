@@ -20,13 +20,65 @@ const repoProbesSchema = z.object({
 });
 
 export const circleMessages = [
-  /** 市场 -> 插件：启用或停用官方预置模块化插件。 */
+  /** 市场 -> 插件：启用或停用官方及第三方声明式插件（F9）。 */
   z.object({
     type: z.literal('togglePlugin'),
     payload: z.object({
-      id: z.literal('halo.circle'),
+      id: z.string().min(1).max(120),
       enabled: z.boolean(),
     }),
+  }),
+  /** 安装本地插件目录、清单 JSON 或内置连接器模板（F9）。 */
+  z.object({
+    type: z.literal('installLocalPlugin'),
+    payload: z.object({
+      dirPath: z.string().min(1).max(4_096).optional(),
+      manifestJson: z.string().min(1).max(200_000).optional(),
+      templateId: z.enum(['linear', 'github-issues']).optional(),
+    }),
+  }),
+  /** 卸载第三方插件并清理其关联密钥（F9）。 */
+  z.object({
+    type: z.literal('uninstallPlugin'),
+    payload: z.object({
+      id: z.string().min(1).max(120),
+    }),
+  }),
+  /** 保存或删除插件密钥（仅写入宿主机密存储，不回显明文，F9）。 */
+  z.object({
+    type: z.literal('savePluginSecret'),
+    payload: z.object({
+      pluginId: z.string().min(1).max(120),
+      key: z.string().min(1).max(120),
+      value: z.string().min(1).max(8_000),
+    }),
+  }),
+  z.object({
+    type: z.literal('deletePluginSecret'),
+    payload: z.object({
+      pluginId: z.string().min(1).max(120),
+      key: z.string().min(1).max(120),
+    }),
+  }),
+  /** 打开系统目录选择器以选取本地插件目录（F9）。 */
+  z.object({
+    type: z.literal('pickPluginDir'),
+    payload: empty,
+  }),
+  /** 执行声明式插件面板卡片动作（F9）。 */
+  z.object({
+    type: z.literal('invokePluginAction'),
+    payload: z.object({
+      pluginId: z.string().min(1).max(120),
+      actionId: z.string().min(1).max(120),
+      kind: z.enum(['prompt', 'openUrl', 'command']),
+      value: z.string().min(1).max(20_000),
+    }),
+  }),
+  /** 重新扫描用户与工作区插件目录（F9）。 */
+  z.object({
+    type: z.literal('refreshPlugins'),
+    payload: empty,
   }),
   /** 保存本地协作圈连接与接待配置。 */
   z.object({
@@ -53,6 +105,20 @@ export const circleMessages = [
       boundRepos: z.array(boundRepoSchema).max(50).optional(),
       circleIgnorePatterns: z.array(z.string().min(1).max(200)).max(100).optional(),
     }),
+  }),
+  /** 探测 Hub 或 GitLab 连通性（不落盘明文凭据）。 */
+  z.object({
+    type: z.literal('circleTestConnection'),
+    payload: z.object({
+      hubUrl: z.string().max(1_000).optional(),
+      gitlabBaseUrl: z.string().max(1_000).optional(),
+      gitlabToken: z.string().max(1_000).optional(),
+    }),
+  }),
+  /** 导出当前圈子配置与数据备份到本地文件。 */
+  z.object({
+    type: z.literal('circleExportBackup'),
+    payload: empty,
   }),
   /** 连接远程内网 circle-hub 或一键启动本机内嵌 Hub。 */
   z.object({
@@ -97,8 +163,27 @@ export const circleMessages = [
   }),
   z.object({ type: z.literal('circleDisconnect'), payload: empty }),
   z.object({ type: z.literal('circleSyncNow'), payload: empty }),
+  /** 新建圈子频道。 */
+  z.object({
+    type: z.literal('circleCreateChannel'),
+    payload: z.object({
+      name: z.string().min(1).max(60),
+      slug: z.string().min(1).max(40).optional(),
+      description: z.string().max(300).optional(),
+    }),
+  }),
+  /** 删除圈子频道。 */
+  z.object({
+    type: z.literal('circleDeleteChannel'),
+    payload: z.object({ channelId: z.string().min(1).max(120) }),
+  }),
   z.object({
     type: z.literal('circleSelectChannel'),
+    payload: z.object({ channelId: z.string().min(1).max(120) }),
+  }),
+  /** 标记频道消息已读并同步未读数。 */
+  z.object({
+    type: z.literal('circleMarkChannelRead'),
     payload: z.object({ channelId: z.string().min(1).max(120) }),
   }),
   /** 在频道内发言（自动解析 `@handle` 触发对应队友 AI 或云端 Bot）。 */
@@ -142,6 +227,21 @@ export const circleMessages = [
     payload: z.object({
       taskId: z.string().min(1).max(120),
     }),
+  }),
+  /** 取消正在排队或运行中的协作任务。 */
+  z.object({
+    type: z.literal('circleCancelTask'),
+    payload: z.object({ taskId: z.string().min(1).max(120) }),
+  }),
+  /** 重新执行已取消或失败的任务。 */
+  z.object({
+    type: z.literal('circleRetryTask'),
+    payload: z.object({ taskId: z.string().min(1).max(120) }),
+  }),
+  /** 清理任务遗留的本地 git worktree。 */
+  z.object({
+    type: z.literal('circleCleanupWorktree'),
+    payload: z.object({ taskId: z.string().min(1).max(120) }),
   }),
   /** 标记跨仓巡检/雷达告警为已知并忽略 N 天。 */
   z.object({
@@ -273,6 +373,14 @@ export const circleMessages = [
     type: z.literal('circleTriggerBot'),
     payload: z.object({ botId: z.string().min(1).max(120) }),
   }),
+  /** 启停单个云端 Bot。 */
+  z.object({
+    type: z.literal('circleToggleBot'),
+    payload: z.object({
+      botId: z.string().min(1).max(120),
+      enabled: z.boolean(),
+    }),
+  }),
   /** 手动录错题或记录一次复发（支持指定 dateKey 用于验证/补录）。 */
   z.object({
     type: z.literal('circleRecordLesson'),
@@ -296,6 +404,7 @@ export const circleMessages = [
     payload: z.object({
       lessonId: z.string().min(1).max(120),
       hardeningKind: z.enum(['lint_ast', 'regression_test', 'code_standard']).optional(),
+      dispatchGuardTask: z.boolean().optional(),
     }),
   }),
   z.object({

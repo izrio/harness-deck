@@ -36,18 +36,22 @@ import {
   PanelRightIcon,
   PlusIcon,
   TerminalIcon,
+  WorkflowIcon,
   type IconProps,
 } from '../icons.tsx';
 import { ChangesView } from './ChangesView.tsx';
 import { FilesView } from './FilesView.tsx';
+import { matchParentSubSessions } from '../SubSessionBoard.tsx';
 
 const LazyTerminalView = lazy(() => import('./TerminalView.tsx'));
 const LazyBrowserView = lazy(() => import('./BrowserView.tsx'));
+const LazyAgentCanvasView = lazy(() => import('./AgentCanvasView.tsx'));
 
 const MIN_RIGHT_PANEL_WIDTH = 280;
 const DEFAULT_RIGHT_PANEL_WIDTH = 360;
 const DEFAULT_BROWSER_PANEL_WIDTH = 520;
 const DEFAULT_FILES_VIEWER_PANEL_WIDTH = 560;
+const DEFAULT_CANVAS_PANEL_WIDTH = 580;
 
 function clampRightPanelWidth(raw: number): number {
   const viewportMax =
@@ -88,6 +92,10 @@ export function WorkbenchRightPanel() {
   const browser = useView((s) => s.browser);
   const browsersByTab = useView((s) => s.browsersByTab);
   const openFileTabsCount = useView((s) => s.openFileTabs.length);
+  const allSubSessions = useView((s) => s.subSessions.items);
+  const activeBackendId = useView((s) => s.backends.active);
+  const activeSessionId = useView((s) => s.session.id);
+  const activeTabKey = useView((s) => s.tabs.active);
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -121,11 +129,13 @@ export function WorkbenchRightPanel() {
   }, [openTabItems]);
 
   const defaultWidth =
-    activeTabKind === 'browser'
-      ? DEFAULT_BROWSER_PANEL_WIDTH
-      : activeTabKind === 'files' && openFileTabsCount > 0
-        ? DEFAULT_FILES_VIEWER_PANEL_WIDTH
-        : DEFAULT_RIGHT_PANEL_WIDTH;
+    activeTabKind === 'canvas'
+      ? DEFAULT_CANVAS_PANEL_WIDTH
+      : activeTabKind === 'browser'
+        ? DEFAULT_BROWSER_PANEL_WIDTH
+        : activeTabKind === 'files' && openFileTabsCount > 0
+          ? DEFAULT_FILES_VIEWER_PANEL_WIDTH
+          : DEFAULT_RIGHT_PANEL_WIDTH;
   const effectiveWidth = clampRightPanelWidth(dragWidth ?? storedWidth ?? defaultWidth);
   const isResizing = dragWidth !== null;
   const expandedTargetWidth = clampRightPanelWidth(
@@ -176,6 +186,16 @@ export function WorkbenchRightPanel() {
   const changesCount = sourceControl?.available ? sourceControl.files.length : dirtyFiles;
   const runningTerminals = terminalSessions.filter((s) => s.running).length;
   const browserRunning = browser.status === 'running';
+  const sessionSubSessions = useMemo(
+    () =>
+      matchParentSubSessions(allSubSessions, {
+        backendId: activeBackendId,
+        sessionId: activeSessionId,
+        tabKey: activeTabKey,
+      }),
+    [allSubSessions, activeBackendId, activeSessionId, activeTabKey],
+  );
+  const activeCanvasRuns = sessionSubSessions.filter((s) => s.status === 'running' || s.status === 'queued').length;
 
   const tabCatalog = useMemo<readonly RightPanelTabDescriptor[]>(
     () => [
@@ -224,8 +244,20 @@ export function WorkbenchRightPanel() {
             </span>
           ) : undefined,
       },
+      {
+        id: 'canvas',
+        label: t('wb.rightPanel.canvas'),
+        shortcut: 'C',
+        group: 'workspace',
+        tabIcon: WorkflowIcon,
+        launcherIcon: WorkflowIcon,
+        badge:
+          activeCanvasRuns > 0 ? (
+            <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-brand" />
+          ) : undefined,
+      },
     ],
-    [t, runningTerminals, browserRunning, changesCount],
+    [t, runningTerminals, browserRunning, changesCount, activeCanvasRuns],
   );
 
   const tabById = useMemo(
@@ -424,6 +456,11 @@ export function WorkbenchRightPanel() {
           {item.kind === 'browser' && activeTabId === item.id ? (
             <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
               <LazyBrowserView panelTabId={item.id} />
+            </Suspense>
+          ) : null}
+          {item.kind === 'canvas' && activeTabId === item.id ? (
+            <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
+              <LazyAgentCanvasView />
             </Suspense>
           ) : null}
         </TabsContent>

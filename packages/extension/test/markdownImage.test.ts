@@ -58,6 +58,27 @@ describe('markdownImage host loader', () => {
     const byRelative = await loadMarkdownImage('./sub-pic.png', { workspacePath: workDir });
     expect(byRelative.error).toBeUndefined();
     expect(byRelative.dataUrl).toBe(`data:image/png;base64,${PNG_BYTES.toString('base64')}`);
+    expect(byRelative.version).toBeTruthy();
+
+    // 文件未变更时携带 ifVersion 命中未变更快速返回（跳过重复传 dataUrl）
+    const unchangedRes = await loadMarkdownImage('./sub-pic.png', {
+      workspacePath: workDir,
+      ifVersion: byRelative.version,
+    });
+    expect(unchangedRes.unchanged).toBe(true);
+    expect(unchangedRes.dataUrl).toBeUndefined();
+    expect(unchangedRes.version).toBe(byRelative.version);
+
+    // 同名图片被覆盖修改后，旧 ifVersion 自动失效并返回最新图片数据与新版本号
+    const updatedPng = Buffer.concat([PNG_BYTES, Buffer.from([1, 2, 3, 4])]);
+    await writeFile(pngPath, updatedPng);
+    const updatedRes = await loadMarkdownImage('./sub-pic.png', {
+      workspacePath: workDir,
+      ifVersion: byRelative.version,
+    });
+    expect(updatedRes.unchanged).toBeUndefined();
+    expect(updatedRes.dataUrl).toBe(`data:image/png;base64,${updatedPng.toString('base64')}`);
+    expect(updatedRes.version).not.toBe(byRelative.version);
   });
 
   it('拒绝非图片扩展名、伪装扩展名的文本文件与超限图片', async () => {

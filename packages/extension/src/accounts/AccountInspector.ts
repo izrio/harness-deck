@@ -35,6 +35,7 @@ import {
   readCodebuddyDiskAuthSnapshot,
   resolveUserHome,
   resolveZcodeCredentialsPath,
+  SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY,
 } from './AccountIsolation.ts';
 
 export interface AccountInspectionResult {
@@ -93,12 +94,13 @@ function formatPlanLabel(raw: string | undefined): string | undefined {
 
 async function inspectClaude(params: {
   readonly configDir: string;
+  readonly isSystem: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly now: number;
   readonly includeQuota?: boolean;
   readonly getHttpProxy?: () => string | undefined;
 }): Promise<AccountInspectionResult> {
-  const { configDir, env, now, includeQuota, getHttpProxy } = params;
+  const { configDir, isSystem, env, now, includeQuota, getHttpProxy } = params;
   const creds = await readJsonFile(join(configDir, '.credentials.json'));
   const claudeJson = await readJsonFile(join(configDir, '.claude.json'));
   const oauthAccount = rec(claudeJson?.oauthAccount);
@@ -136,13 +138,15 @@ async function inspectClaude(params: {
     };
   }
 
-  const envApiKey = env.ANTHROPIC_API_KEY?.trim();
-  if (envApiKey) {
-    return {
-      status: 'authenticated',
-      identity: maskSecretValue(envApiKey),
-      plan: 'API Key',
-    };
+  if (isSystem) {
+    const envApiKey = env.ANTHROPIC_API_KEY?.trim();
+    if (envApiKey) {
+      return {
+        status: 'authenticated',
+        identity: maskSecretValue(envApiKey),
+        plan: 'API Key',
+      };
+    }
   }
 
   return {
@@ -153,10 +157,11 @@ async function inspectClaude(params: {
 
 async function inspectCodex(params: {
   readonly codexHome: string;
+  readonly isSystem: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly now: number;
 }): Promise<AccountInspectionResult> {
-  const { codexHome, env, now } = params;
+  const { codexHome, isSystem, env, now } = params;
   const auth = await readJsonFile(join(codexHome, 'auth.json'));
   const tokens = rec(auth?.tokens);
   const accessToken = typeof tokens?.access_token === 'string' ? tokens.access_token.trim() : '';
@@ -185,7 +190,7 @@ async function inspectCodex(params: {
   }
 
   const storedApiKey = typeof auth?.OPENAI_API_KEY === 'string' ? auth.OPENAI_API_KEY.trim() : '';
-  const envApiKey = env.OPENAI_API_KEY?.trim();
+  const envApiKey = isSystem ? env.OPENAI_API_KEY?.trim() : undefined;
   const key = storedApiKey || envApiKey;
   if (key) {
     return {
@@ -266,12 +271,13 @@ async function inspectCodebuddy(params: {
   readonly accountId: string;
   readonly account?: AccountConfig;
   readonly isActiveSlot?: boolean;
+  readonly captureCodebuddyDiskAuth?: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly secrets: SecretStore;
   readonly includeQuota?: boolean;
   readonly getHttpProxy?: () => string | undefined;
 }): Promise<AccountInspectionResult> {
-  const { configDir, accountId, account, isActiveSlot, env, secrets, includeQuota, getHttpProxy } = params;
+  const { configDir, accountId, account, isActiveSlot, captureCodebuddyDiskAuth, env, secrets, includeQuota, getHttpProxy } = params;
   const savedCookie = (await secrets.get(accountCookieSecretKey(accountId)))?.trim();
   const hasUsageCookie = Boolean(savedCookie);
   const regionPlan = account?.region === 'ai' ? 'Global' : account?.region === 'internal' ? 'iOA' : account?.region === 'cn' ? 'CN' : undefined;
@@ -298,15 +304,16 @@ async function inspectCodebuddy(params: {
     const slotKey = accountSlotSecretKey(accountId);
     const storedSlot = (await secrets.get(slotKey))?.trim();
     slotRaw = storedSlot;
-    // 只有当前激活槽位才允许读取磁盘最新凭据；非激活槽位（含非激活时的本机默认账号）与尚未登录的新增账号绝不读取磁盘，避免串号
+    // 只有当前激活槽位（或显式登录捕获阶段）才允许读取磁盘最新凭据；
+    // 非激活槽位（含非激活时的本机默认账号）与尚未登录的新增账号在常规探测中绝不读取磁盘，避免串号
     const canReadDisk = isSystemAccountId(accountId)
-      ? isActiveSlot !== false
-      : isActiveSlot === true && Boolean(storedSlot);
+      ? isActiveSlot !== false || captureCodebuddyDiskAuth === true
+      : captureCodebuddyDiskAuth === true || (isActiveSlot === true && Boolean(storedSlot));
     if (canReadDisk) {
       const diskRaw = (await readCodebuddyDiskAuthSnapshot(env))?.trim();
       if (diskRaw) {
         slotRaw = diskRaw;
-        if (isActiveSlot === true && diskRaw !== storedSlot) {
+        if ((isActiveSlot === true || captureCodebuddyDiskAuth === true) && diskRaw !== storedSlot) {
           await secrets.store(slotKey, diskRaw).catch(() => undefined);
         }
       }
@@ -324,10 +331,16 @@ async function inspectCodebuddy(params: {
     }
   }
 
-  // 3. 兼容检查 configDir 内的旧/自定义 JSON 凭据文件
+  // 3. 兼容检查 configDir 内的旧/自定义 JSON 凭据文件（settings.json 仅认可明确非空 token 字段，不把任意 name 当成已登录）
   for (const name of ['auth.json', 'user.json', '.credentials.json', 'token.json', 'settings.json']) {
     const data = await readJsonFile(join(configDir, name));
     if (!data) continue;
+    const isSettingsFile = name === 'settings.json';
+    const hasToken =
+      (typeof data.accessToken === 'string' && data.accessToken.trim().length > 0) ||
+      (typeof data.access_token === 'string' && data.access_token.trim().length > 0) ||
+      (typeof data.token === 'string' && data.token.trim().length > 0);
+    if (isSettingsFile && !hasToken) continue;
     const userObj = rec(data.user) ?? rec(data.account) ?? data;
     const emailOrName =
       (typeof userObj.email === 'string' && userObj.email.trim()) ||
@@ -336,12 +349,7 @@ async function inspectCodebuddy(params: {
       (typeof userObj.nickName === 'string' && userObj.nickName.trim()) ||
       undefined;
     if (emailOrName && !identity) identity = emailOrName;
-    if (
-      typeof data.accessToken === 'string' ||
-      typeof data.access_token === 'string' ||
-      typeof data.token === 'string' ||
-      Boolean(emailOrName)
-    ) {
+    if (hasToken || (!isSettingsFile && Boolean(emailOrName))) {
       authenticated = true;
     }
   }
@@ -402,7 +410,9 @@ async function queryAntigravitySlotQuota(params: {
 
 const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo';
 const GOOGLE_USERINFO_TIMEOUT_MS = 6_000;
-const googleUserInfoCache = new Map<string, string | null>();
+const GOOGLE_USERINFO_NULL_TTL_MS = 60_000;
+const GOOGLE_USERINFO_MAX_CACHE = 64;
+const googleUserInfoCache = new Map<string, { readonly value: string | null; readonly expiresAt: number }>();
 
 async function fetchGoogleUserEmail(params: {
   readonly accessToken: string;
@@ -410,8 +420,15 @@ async function fetchGoogleUserEmail(params: {
   readonly fetchImpl?: FetchLike;
 }): Promise<string | undefined> {
   const { accessToken, getHttpProxy, fetchImpl } = params;
-  if (!fetchImpl && googleUserInfoCache.has(accessToken)) {
-    return googleUserInfoCache.get(accessToken) ?? undefined;
+  const now = Date.now();
+  if (!fetchImpl) {
+    const cached = googleUserInfoCache.get(accessToken);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        return cached.value ?? undefined;
+      }
+      googleUserInfoCache.delete(accessToken);
+    }
   }
   const fetchFn = fetchImpl ?? createProxyAwareFetch(getHttpProxy);
   try {
@@ -433,11 +450,20 @@ async function fetchGoogleUserEmail(params: {
       (typeof json?.name === 'string' && json.name.trim()) ||
       undefined;
     if (!fetchImpl) {
-      if (googleUserInfoCache.size >= 64) {
-        const oldest = googleUserInfoCache.keys().next().value;
-        if (oldest !== undefined) googleUserInfoCache.delete(oldest);
+      const writeAt = Date.now();
+      for (const [key, entry] of googleUserInfoCache) {
+        if (entry.expiresAt <= writeAt) googleUserInfoCache.delete(key);
       }
-      googleUserInfoCache.set(accessToken, identity ?? null);
+      googleUserInfoCache.delete(accessToken);
+      while (googleUserInfoCache.size >= GOOGLE_USERINFO_MAX_CACHE) {
+        const oldest = googleUserInfoCache.keys().next().value;
+        if (oldest === undefined) break;
+        googleUserInfoCache.delete(oldest);
+      }
+      googleUserInfoCache.set(accessToken, {
+        value: identity ?? null,
+        expiresAt: identity ? Number.POSITIVE_INFINITY : writeAt + GOOGLE_USERINFO_NULL_TTL_MS,
+      });
     }
     return identity;
   } catch {
@@ -462,6 +488,19 @@ async function inspectAntigravity(params: {
   const isSystem = isSystemAccountId(accountId);
   const accountEnv = isSystem ? env : antigravityQuotaEnvForAccount(env, storageRoot, backendId, accountId);
   const slotKey = accountSlotSecretKey(accountId);
+  const primaryDiskRaw = isSystem ? (await readAntigravityPrimaryTokenRaw(accountEnv))?.trim() : undefined;
+  let systemLoggedOut = isSystem
+    ? Boolean((await secrets.get(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY))?.trim())
+    : false;
+  if (isSystem && systemLoggedOut) {
+    if (primaryDiskRaw) {
+      await secrets.delete(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY).catch(() => undefined);
+      systemLoggedOut = false;
+    } else {
+      // 用户已显式退出本机 CLI，不回退读取 IDE 备用凭据，也不回写槽位
+      return { status: 'unauthenticated' };
+    }
+  }
   const hydratedRaw = isSystem
     ? undefined
     : await ensureAntigravityIsolatedTokenHydrated({ storageRoot, backendId, accountId, secrets });
@@ -630,46 +669,63 @@ async function inspectDsh(params: {
   };
 }
 
-async function inspectZcode(env: Readonly<Record<string, string | undefined>>): Promise<AccountInspectionResult> {
+async function inspectZcodeCredentialsFile(credentialsPath: string): Promise<AccountInspectionResult | undefined> {
+  const credentials = await readJsonFile(credentialsPath);
+  if (!credentials) return undefined;
+  const present = (key: string): boolean => {
+    const val = credentials[key];
+    return typeof val === 'string' && val.trim().length > 0;
+  };
+  const keys = Object.keys(credentials).filter((k) => present(k));
+  const hasBigModelOAuth = present('oauth:bigmodel:access_token');
+  const hasZaiOAuth = present('oauth:zai:access_token') || present('oauth:zai_cn:access_token');
+  const hasJwt = present('zcodejwttoken');
+  const codingPlanKeys = keys.filter(
+    (k) => k.startsWith('account-provider:coding-plan:') && k.endsWith(':api-key'),
+  );
+  const hasBigModelKey = codingPlanKeys.some((k) => k.includes('bigmodel'));
+  const hasZaiKey = codingPlanKeys.some((k) => k.includes('zai'));
+  if (hasBigModelOAuth || hasZaiOAuth || hasJwt || codingPlanKeys.length > 0) {
+    const plan =
+      hasBigModelOAuth && hasZaiOAuth
+        ? 'BigModel / Z.AI'
+        : hasBigModelOAuth
+          ? 'BigModel'
+          : hasZaiOAuth
+            ? 'Z.AI'
+            : hasBigModelKey
+              ? 'BigModel · API Key'
+              : hasZaiKey
+                ? 'Z.AI · API Key'
+                : codingPlanKeys.length > 0
+                  ? 'Coding Plan · API Key'
+                  : 'ZCode';
+    return {
+      status: 'authenticated',
+      plan,
+      hasSecret: true,
+    };
+  }
+  return undefined;
+}
+
+async function inspectZcode(params: {
+  readonly accountId: string;
+  readonly backendId: string;
+  readonly storageRoot: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): Promise<AccountInspectionResult> {
+  const { accountId, backendId, storageRoot, env } = params;
+  // 非系统隔离账号仅探测专属隔离目录内的 credentials.json，绝不回读宿主机 ~/.zcode
+  if (!isSystemAccountId(accountId)) {
+    const isolatedCredentialsPath = join(accountIsolationDir(storageRoot, backendId, accountId), 'credentials.json');
+    return (await inspectZcodeCredentialsFile(isolatedCredentialsPath)) ?? { status: 'unauthenticated' };
+  }
+
   const credentialsPath = await resolveZcodeCredentialsPath(env);
   const v2Dir = dirname(credentialsPath);
-  const credentials = await readJsonFile(credentialsPath);
-  if (credentials) {
-    const present = (key: string): boolean => {
-      const val = credentials[key];
-      return typeof val === 'string' && val.trim().length > 0;
-    };
-    const keys = Object.keys(credentials).filter((k) => present(k));
-    const hasBigModelOAuth = present('oauth:bigmodel:access_token');
-    const hasZaiOAuth = present('oauth:zai:access_token') || present('oauth:zai_cn:access_token');
-    const hasJwt = present('zcodejwttoken');
-    const codingPlanKeys = keys.filter(
-      (k) => k.startsWith('account-provider:coding-plan:') && k.endsWith(':api-key'),
-    );
-    const hasBigModelKey = codingPlanKeys.some((k) => k.includes('bigmodel'));
-    const hasZaiKey = codingPlanKeys.some((k) => k.includes('zai'));
-    if (hasBigModelOAuth || hasZaiOAuth || hasJwt || codingPlanKeys.length > 0) {
-      const plan =
-        hasBigModelOAuth && hasZaiOAuth
-          ? 'BigModel / Z.AI'
-          : hasBigModelOAuth
-            ? 'BigModel'
-            : hasZaiOAuth
-              ? 'Z.AI'
-              : hasBigModelKey
-                ? 'BigModel · API Key'
-                : hasZaiKey
-                  ? 'Z.AI · API Key'
-                  : codingPlanKeys.length > 0
-                    ? 'Coding Plan · API Key'
-                    : 'ZCode';
-      return {
-        status: 'authenticated',
-        plan,
-        hasSecret: true,
-      };
-    }
-  }
+  const credResult = await inspectZcodeCredentialsFile(credentialsPath);
+  if (credResult) return credResult;
 
   const providerConfigPath =
     env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE?.trim()
@@ -721,6 +777,7 @@ export async function inspectOfficialAccount(params: {
   readonly accountId: string;
   readonly account?: AccountConfig;
   readonly isActiveSlot?: boolean;
+  readonly captureCodebuddyDiskAuth?: boolean;
   readonly storageRoot: string;
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly secrets: SecretStore;
@@ -736,6 +793,7 @@ export async function inspectOfficialAccount(params: {
     accountId,
     account,
     isActiveSlot,
+    captureCodebuddyDiskAuth,
     storageRoot,
     baseEnv,
     secrets,
@@ -758,6 +816,7 @@ export async function inspectOfficialAccount(params: {
       : accountIsolationDir(storageRoot, backendId, accountId);
     return inspectClaude({
       configDir,
+      isSystem,
       env: baseEnv,
       now,
       ...(includeQuota !== undefined ? { includeQuota } : {}),
@@ -771,7 +830,7 @@ export async function inspectOfficialAccount(params: {
         ? resolve(baseEnv.CODEX_HOME.trim())
         : join(userHome, '.codex')
       : accountIsolationDir(storageRoot, backendId, accountId);
-    return inspectCodex({ codexHome, env: baseEnv, now });
+    return inspectCodex({ codexHome, isSystem, env: baseEnv, now });
   }
 
   if (normalized === 'pi' || normalized === 'oh-my-pi') {
@@ -803,6 +862,7 @@ export async function inspectOfficialAccount(params: {
       accountId,
       ...(account ? { account } : {}),
       ...(isActiveSlot !== undefined ? { isActiveSlot } : {}),
+      ...(captureCodebuddyDiskAuth !== undefined ? { captureCodebuddyDiskAuth } : {}),
       env: baseEnv,
       secrets,
       ...(includeQuota !== undefined ? { includeQuota } : {}),
@@ -831,7 +891,7 @@ export async function inspectOfficialAccount(params: {
   }
 
   if (normalized === 'zcode') {
-    return inspectZcode(baseEnv);
+    return inspectZcode({ accountId, backendId, storageRoot, env: baseEnv });
   }
 
   return { status: 'unknown' };

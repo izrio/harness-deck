@@ -12,6 +12,7 @@
  *    每个官方账号的 API Key 存在 SecretStorage 中，通过环境变量 `DEEPSEEK_API_KEY` 注入。
  */
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -28,7 +29,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type { AccountConfig, AccountRegion } from '@harness-deck/shared';
 import type {
   BindMountSpec,
@@ -55,10 +56,72 @@ export interface AccountLaunchPatch {
   readonly extraArgs?: readonly string[];
   /** 声明式 Rust 隔离策略（供 `halo-daemon` 实施 mount-ns、Landlock 与零明文凭据代理）。 */
   readonly isolation?: SessionIsolationSpec;
+  /** 已被剥离且未由当前账号重新设置的宿主冲突环境变量名（供子进程启动器/Rust 隔离层移除继承值）。 */
+  readonly stripEnvKeys?: readonly string[];
+  /** 当 `codebuddy` 账号在本次启动中实际写入/占用了本机磁盘 OAuth 槽位时为 `true`。 */
+  readonly usedCodebuddyDiskSlot?: boolean;
+}
+
+const STRIP_ENV_KEYS_BY_BACKEND: Readonly<Record<string, readonly string[]>> = {
+  claude: [
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'ANTHROPIC_BASE_URL',
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_USE_FOUNDRY',
+  ],
+  codex: [
+    'OPENAI_API_KEY',
+    'OPENAI_BASE_URL',
+    'OPENAI_ORG_ID',
+    'OPENAI_ORGANIZATION',
+    'CODEX_API_KEY',
+  ],
+  pi: [
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'OPENAI_API_KEY',
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'DEEPSEEK_API_KEY',
+  ],
+  'oh-my-pi': [
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'OPENAI_API_KEY',
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'DEEPSEEK_API_KEY',
+  ],
+  opencode: [
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'OPENAI_API_KEY',
+    'GEMINI_API_KEY',
+    'DEEPSEEK_API_KEY',
+  ],
+  codebuddy: ['CODEBUDDY_COOKIE', 'CODEBUDDY_API_KEY'],
+  antigravity: [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'GEMINI_CLI_HOME',
+  ],
+  dsh: ['DEEPSEEK_API_KEY'],
+};
+
+/** 返回非系统独立账号启动时需要从宿主环境剥离的冲突凭据/端点环境变量名。 */
+export function accountStripEnvKeys(backendId: string, accountId: string): string[] {
+  if (isSystemAccountId(accountId)) return [];
+  const keys = STRIP_ENV_KEYS_BY_BACKEND[backendId.trim().toLowerCase()];
+  return keys ? [...keys] : [];
 }
 
 const ANTIGRAVITY_PRIMARY_REL = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token');
 const ANTIGRAVITY_FALLBACK_REL = join('.gemini', 'jetski-standalone-oauth-token');
+export const SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY = 'harnessDeck.account.loggedOut.system:antigravity';
 const ZCODE_SECRET_MIN_BYTES = 32;
 const ZCODE_SECRET_MAX_BYTES = 4096;
 
@@ -193,12 +256,54 @@ export function resolveUserHome(env?: Readonly<Record<string, string | undefined
 }
 
 export function safeSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9._-]+/gu, '_') || 'default';
+  const cleaned = value
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/gu, '_')
+    .replace(/^_+|_+$/gu, '')
+    .slice(0, 120);
+  if (!cleaned || /^\.+$/u.test(cleaned)) return 'default';
+  return cleaned;
 }
 
 /** 独立账号的受控本地隔离根目录：`<storageRoot>/accounts/<backendId>/<accountId>`。 */
 export function accountIsolationDir(storageRoot: string, backendId: string, accountId: string): string {
-  return join(storageRoot, 'accounts', safeSegment(backendId), safeSegment(accountId));
+  return join(storageRoot, 'accounts', safeSegment(backendId.toLowerCase()), safeSegment(accountId));
+}
+
+function isStrictTwoLevelAccountDir(storageRoot: string, targetDir: string): boolean {
+  const accountsRoot = resolve(storageRoot, 'accounts');
+  const resolvedTarget = resolve(targetDir);
+  const rel = relative(accountsRoot, resolvedTarget);
+  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`)) return false;
+  const parts = rel.split(sep).filter(Boolean);
+  return parts.length === 2 && parts.every((p) => p !== '.' && p !== '..');
+}
+
+async function unlinkIfSymlink(targetPath: string): Promise<void> {
+  const info = await lstat(targetPath).catch(() => undefined);
+  if (info?.isSymbolicLink()) {
+    await unlink(targetPath).catch(() => undefined);
+  }
+}
+
+async function stripOauthAccountFromClaudeJson(claudeJsonPath: string): Promise<void> {
+  let raw: string;
+  try {
+    raw = await readFile(claudeJsonPath, 'utf8');
+  } catch {
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const obj = parsed as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(obj, 'oauthAccount')) return;
+  delete obj.oauthAccount;
+  await writeFileAtomicPrivate(claudeJsonPath, `${JSON.stringify(obj, null, 2)}\n`).catch(() => undefined);
 }
 
 export function antigravityPrimaryTokenPath(env?: Readonly<Record<string, string | undefined>>): string {
@@ -503,22 +608,36 @@ export async function readCodebuddyDiskAuthSnapshot(
   return JSON.stringify({ files });
 }
 
+function codebuddyAuthDirs(
+  env?: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const primary = codebuddyAuthDir(env, platform);
+  if (platform !== 'linux') return [primary];
+  const linuxConfig = join(resolveUserHome(env), '.config', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+  return linuxConfig === primary ? [primary] : [primary, linuxConfig];
+}
+
 /** 清理本机 CodeBuddy OAuth 凭据目录中的 `.info` 与 `.logged-out` 文件（用于切换槽位或重新登录）。 */
 export async function clearCodebuddyDiskAuth(
   env?: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-  const authDir = codebuddyAuthDir(env, platform);
-  let entries: string[];
-  try {
-    entries = await readdir(authDir);
-  } catch {
-    return;
-  }
+  const dirs = codebuddyAuthDirs(env, platform);
   await Promise.all(
-    entries
-      .filter((name) => name.endsWith('.info') || name.endsWith('.info.logged-out'))
-      .map((name) => unlink(join(authDir, name)).catch(() => undefined)),
+    dirs.map(async (authDir) => {
+      let entries: string[];
+      try {
+        entries = await readdir(authDir);
+      } catch {
+        return;
+      }
+      await Promise.all(
+        entries
+          .filter((name) => name.endsWith('.info') || name.endsWith('.info.logged-out'))
+          .map((name) => unlink(join(authDir, name)).catch(() => undefined)),
+      );
+    }),
   );
 }
 
@@ -556,28 +675,44 @@ export async function writeCodebuddyDiskAuthSnapshot(
 export async function switchCodebuddyCredentialSlot(params: {
   readonly targetAccountId: string;
   readonly previousAccountId?: string;
+  readonly validAccountIds?: ReadonlySet<string>;
   readonly secrets: SecretStore;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly platform?: NodeJS.Platform;
-}): Promise<{ readonly activated: boolean; readonly hasStoredSlot: boolean }> {
-  const { targetAccountId, previousAccountId, secrets, env, platform = process.platform } = params;
+}): Promise<{ readonly activated: boolean; readonly hasStoredSlot: boolean; readonly usedApiKey?: boolean }> {
+  const { targetAccountId, previousAccountId, validAccountIds, secrets, env, platform = process.platform } = params;
   const sysId = systemAccountId('codebuddy');
 
-  // 若目标账号配置了独立官方 API Key，无需改写磁盘 OAuth 槽位
+  // 若目标账号配置了独立官方 API Key，无需改写磁盘 OAuth 槽位；但若前一个账号不同且有效，仍先备份当前磁盘 OAuth 快照
   if (!isSystemAccountId(targetAccountId)) {
     const targetApiKey = (await secrets.get(accountApiKeySecretKey(targetAccountId)))?.trim();
-    if (targetApiKey) return { activated: true, hasStoredSlot: true };
+    if (targetApiKey) {
+      if (previousAccountId && previousAccountId !== targetAccountId) {
+        const canPersistOwner =
+          isSystemAccountId(previousAccountId) || !validAccountIds || validAccountIds.has(previousAccountId);
+        if (canPersistOwner) {
+          const currentDisk = await readCodebuddyDiskAuthSnapshot(env, platform);
+          if (currentDisk) {
+            await secrets.store(accountSlotSecretKey(previousAccountId), currentDisk);
+          }
+        }
+      }
+      return { activated: false, hasStoredSlot: true, usedApiKey: true };
+    }
   }
 
   const currentDisk = await readCodebuddyDiskAuthSnapshot(env, platform);
   if (currentDisk) {
     const ownerId = previousAccountId || sysId;
-    if (ownerId !== targetAccountId) {
-      await secrets.store(accountSlotSecretKey(ownerId), currentDisk);
-    } else if (ownerId === sysId) {
-      const existingSys = await secrets.get(accountSlotSecretKey(sysId));
-      if (!existingSys) {
-        await secrets.store(accountSlotSecretKey(sysId), currentDisk);
+    const canPersistOwner = isSystemAccountId(ownerId) || !validAccountIds || validAccountIds.has(ownerId);
+    if (canPersistOwner) {
+      if (ownerId !== targetAccountId) {
+        await secrets.store(accountSlotSecretKey(ownerId), currentDisk);
+      } else if (ownerId === sysId) {
+        const existingSys = await secrets.get(accountSlotSecretKey(sysId));
+        if (!existingSys) {
+          await secrets.store(accountSlotSecretKey(sysId), currentDisk);
+        }
       }
     }
   }
@@ -769,15 +904,40 @@ export async function prepareAccountLaunchPatch(params: {
   /** 若为 true，且底层为 antigravity，执行凭据槽位激活。 */
   readonly activateSlot?: boolean;
   readonly previousAccountId?: string;
+  readonly validAccountIds?: ReadonlySet<string>;
   readonly platform?: NodeJS.Platform;
   readonly procVersion?: string;
 }): Promise<AccountLaunchPatch> {
-  const { backendId, accountId, account, storageRoot, baseEnv, secrets, activateSlot, previousAccountId, platform, procVersion } = params;
+  const {
+    backendId,
+    accountId,
+    account,
+    storageRoot,
+    baseEnv,
+    secrets,
+    activateSlot,
+    previousAccountId,
+    validAccountIds,
+    platform,
+    procVersion,
+  } = params;
   const nextEnv: Record<string, string | undefined> = { ...baseEnv };
   const userHome = resolveUserHome(baseEnv);
   const isSystem = isSystemAccountId(accountId);
   const isolateSessions = account?.isolateSessions === true;
   const normalizedBackend = backendId.toLowerCase();
+  const baseStripKeys = accountStripEnvKeys(normalizedBackend, accountId);
+
+  if (!isSystem) {
+    for (const key of baseStripKeys) {
+      delete nextEnv[key];
+    }
+  }
+
+  const finalizePatch = (patch: Omit<AccountLaunchPatch, 'stripEnvKeys'>): AccountLaunchPatch => {
+    const remainingStrip = baseStripKeys.filter((k) => patch.env[k] === undefined);
+    return remainingStrip.length > 0 ? { ...patch, stripEnvKeys: remainingStrip } : patch;
+  };
 
   // 1. Claude Code: CLAUDE_CONFIG_DIR
   if (normalizedBackend === 'claude') {
@@ -786,7 +946,9 @@ export async function prepareAccountLaunchPatch(params: {
     }
     const dir = accountIsolationDir(storageRoot, backendId, accountId);
     await ensureDirPrivate(dir);
-    if (!isolateSessions) {
+    if (isolateSessions) {
+      await unlinkIfSymlink(join(dir, 'projects'));
+    } else {
       const userClaudeDir = baseEnv.CLAUDE_CONFIG_DIR?.trim()
         ? resolve(baseEnv.CLAUDE_CONFIG_DIR.trim())
         : join(userHome, '.claude');
@@ -796,7 +958,7 @@ export async function prepareAccountLaunchPatch(params: {
       ]);
     }
     nextEnv.CLAUDE_CONFIG_DIR = dir;
-    return { env: nextEnv, configDir: dir };
+    return finalizePatch({ env: nextEnv, configDir: dir });
   }
 
   // 2. OpenAI Codex: CODEX_HOME
@@ -806,7 +968,9 @@ export async function prepareAccountLaunchPatch(params: {
     }
     const dir = accountIsolationDir(storageRoot, backendId, accountId);
     await ensureDirPrivate(dir);
-    if (!isolateSessions) {
+    if (isolateSessions) {
+      await unlinkIfSymlink(join(dir, 'sessions'));
+    } else {
       const userCodexDir = baseEnv.CODEX_HOME?.trim()
         ? resolve(baseEnv.CODEX_HOME.trim())
         : join(userHome, '.codex');
@@ -816,7 +980,7 @@ export async function prepareAccountLaunchPatch(params: {
       ]);
     }
     nextEnv.CODEX_HOME = dir;
-    return { env: nextEnv, configDir: dir };
+    return finalizePatch({ env: nextEnv, configDir: dir });
   }
 
   // 3. Pi: PI_CODING_AGENT_DIR
@@ -826,7 +990,9 @@ export async function prepareAccountLaunchPatch(params: {
     }
     const dir = accountIsolationDir(storageRoot, backendId, accountId);
     await ensureDirPrivate(dir);
-    if (!isolateSessions) {
+    if (isolateSessions) {
+      await unlinkIfSymlink(join(dir, 'sessions'));
+    } else {
       const userPiDir = baseEnv.PI_CODING_AGENT_DIR?.trim()
         ? resolve(baseEnv.PI_CODING_AGENT_DIR.trim())
         : join(userHome, '.pi', 'agent');
@@ -837,7 +1003,7 @@ export async function prepareAccountLaunchPatch(params: {
       ]);
     }
     nextEnv.PI_CODING_AGENT_DIR = dir;
-    return { env: nextEnv, configDir: dir };
+    return finalizePatch({ env: nextEnv, configDir: dir });
   }
 
   // 4. CodeBuddy: CODEBUDDY_CONFIG_DIR + 真实 CODEBUDDY_INTERNET_ENVIRONMENT + 官方 API Key / OAuth 槽位 + 可选 usage-cookie
@@ -845,11 +1011,6 @@ export async function prepareAccountLaunchPatch(params: {
     const internetEnv = codebuddyInternetEnvForRegion(account?.region);
     if (internetEnv) {
       nextEnv.CODEBUDDY_INTERNET_ENVIRONMENT = internetEnv;
-    }
-    if (!isSystem) {
-      // 独立账号绝不继承宿主环境变量里其他账号的 CODEBUDDY_COOKIE / CODEBUDDY_API_KEY
-      delete nextEnv.CODEBUDDY_COOKIE;
-      delete nextEnv.CODEBUDDY_API_KEY;
     }
     const cookie = (await secrets.get(accountCookieSecretKey(accountId)))?.trim();
     if (cookie) {
@@ -863,27 +1024,41 @@ export async function prepareAccountLaunchPatch(params: {
         hasApiKey = true;
       }
     }
+    let usedCodebuddyDiskSlot = false;
     if (!hasApiKey && activateSlot) {
-      await switchCodebuddyCredentialSlot({
+      const sw = await switchCodebuddyCredentialSlot({
         targetAccountId: accountId,
         ...(previousAccountId ? { previousAccountId } : {}),
+        ...(validAccountIds ? { validAccountIds } : {}),
         secrets,
         env: baseEnv,
       });
+      if (sw.activated) {
+        usedCodebuddyDiskSlot = true;
+      }
     }
     if (isSystem) {
-      return { env: nextEnv };
+      return {
+        env: nextEnv,
+        ...(usedCodebuddyDiskSlot ? { usedCodebuddyDiskSlot: true } : {}),
+      };
     }
     const dir = accountIsolationDir(storageRoot, backendId, accountId);
     await ensureDirPrivate(dir);
-    if (!isolateSessions) {
+    if (isolateSessions) {
+      await unlinkIfSymlink(join(dir, 'projects'));
+    } else {
       const userCbDir = baseEnv.CODEBUDDY_CONFIG_DIR?.trim()
         ? resolve(baseEnv.CODEBUDDY_CONFIG_DIR.trim())
         : join(userHome, '.codebuddy');
       await ensureSharedSessionDir(join(userCbDir, 'projects'), join(dir, 'projects'));
     }
     nextEnv.CODEBUDDY_CONFIG_DIR = dir;
-    return { env: nextEnv, configDir: dir };
+    return finalizePatch({
+      env: nextEnv,
+      configDir: dir,
+      ...(usedCodebuddyDiskSlot ? { usedCodebuddyDiskSlot: true } : {}),
+    });
   }
 
   // 5. OpenCode: XDG_CONFIG_HOME / XDG_DATA_HOME
@@ -895,7 +1070,9 @@ export async function prepareAccountLaunchPatch(params: {
     const xdgConfig = join(dir, 'config');
     const xdgData = join(dir, 'data');
     await Promise.all([ensureDirPrivate(dir), ensureDirPrivate(xdgConfig), ensureDirPrivate(xdgData)]);
-    if (!isolateSessions) {
+    if (isolateSessions) {
+      await unlinkIfSymlink(join(xdgData, 'opencode', 'storage'));
+    } else {
       const userData = baseEnv.XDG_DATA_HOME?.trim()
         ? resolve(baseEnv.XDG_DATA_HOME.trim())
         : join(userHome, '.local', 'share');
@@ -906,10 +1083,10 @@ export async function prepareAccountLaunchPatch(params: {
     }
     nextEnv.XDG_CONFIG_HOME = xdgConfig;
     nextEnv.XDG_DATA_HOME = xdgData;
-    return { env: nextEnv, configDir: dir };
+    return finalizePatch({ env: nextEnv, configDir: dir });
   }
 
-  // 6. DeepSeek (dsh): 官方 API Key 账号
+  // 6. DeepSeek (dsh): 官方 API Key 账号（独立账号无 key 时绝不继承宿主 DEEPSEEK_API_KEY）
   if (normalizedBackend === 'dsh') {
     if (!isSystem) {
       const apiKey = (await secrets.get(accountApiKeySecretKey(accountId)))?.trim();
@@ -917,7 +1094,7 @@ export async function prepareAccountLaunchPatch(params: {
         nextEnv.DEEPSEEK_API_KEY = apiKey;
       }
     }
-    return { env: nextEnv };
+    return finalizePatch({ env: nextEnv });
   }
 
   // 7. Antigravity: L1 原生目录隔离（--gemini-dir / --app-data-dir），绝不覆盖 HOME 也不改写系统全局凭据槽位
@@ -938,8 +1115,15 @@ export async function prepareAccountLaunchPatch(params: {
       ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'settings.json'), join(appDataDir, 'settings.json'), false),
       ensureSymlinkIfExists(join(userGeminiDir, 'antigravity-cli', 'skills'), join(appDataDir, 'skills'), true),
       ensureSymlinkIfExists(join(userGeminiDir, 'antigravity', 'skills'), join(geminiDir, 'antigravity', 'skills'), true),
-      ...(!isolateSessions
+      ...(isolateSessions
         ? [
+            unlinkIfSymlink(join(appDataDir, 'conversations')),
+            unlinkIfSymlink(join(appDataDir, 'brain')),
+            unlinkIfSymlink(join(appDataDir, 'annotations')),
+            unlinkIfSymlink(join(appDataDir, 'media_cas')),
+            unlinkIfSymlink(join(geminiDir, 'antigravity', 'conversations')),
+          ]
+        : [
             ensureSharedSessionDir(
               join(userGeminiDir, 'antigravity-cli', 'conversations'),
               join(appDataDir, 'conversations'),
@@ -958,19 +1142,32 @@ export async function prepareAccountLaunchPatch(params: {
               join(geminiDir, 'antigravity', 'conversations'),
               true,
             ),
-          ]
-        : []),
+          ]),
     ]);
 
-    return {
+    return finalizePatch({
       env: nextEnv,
       configDir: geminiDir,
       extraArgs: ['--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
-    };
+    });
   }
 
-  // 8. ZCode: 无头 Linux 自动准备受管凭据密钥文件（ZCODE_CREDENTIAL_SECRET_FILE）
+  // 8. ZCode: 独立账号使用专属 ZCODE_CLI_CREDENTIALS_FILE；无头 Linux 自动准备受管凭据密钥文件
   if (normalizedBackend === 'zcode') {
+    if (!isSystem) {
+      const dir = accountIsolationDir(storageRoot, backendId, accountId);
+      await ensureDirPrivate(dir);
+      nextEnv.ZCODE_CLI_CREDENTIALS_FILE = join(dir, 'credentials.json');
+      const secretFile = await ensureZcodeManagedSecretFile({
+        env: nextEnv,
+        ...(platform ? { platform } : {}),
+        ...(procVersion !== undefined ? { procVersion } : {}),
+      });
+      if (secretFile) {
+        nextEnv.ZCODE_CREDENTIAL_SECRET_FILE = secretFile;
+      }
+      return finalizePatch({ env: nextEnv, configDir: dir });
+    }
     const secretFile = await ensureZcodeManagedSecretFile({
       env: nextEnv,
       ...(platform ? { platform } : {}),
@@ -979,10 +1176,10 @@ export async function prepareAccountLaunchPatch(params: {
     if (secretFile) {
       nextEnv.ZCODE_CREDENTIAL_SECRET_FILE = secretFile;
     }
-    return { env: nextEnv };
+    return finalizePatch({ env: nextEnv });
   }
 
-  return { env: nextEnv };
+  return finalizePatch({ env: nextEnv });
 }
 
 /** 退出指定账号登录：只清理凭据文件与 SecretStorage 中的凭据，保留账号配置与项目历史会话。 */
@@ -992,8 +1189,10 @@ export async function clearAccountCredentials(params: {
   readonly storageRoot: string;
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly secrets: SecretStore;
+  /** CodeBuddy 退出时是否同时清理宿主机磁盘 OAuth 凭据目录（默认仅 system 账号为 true）。 */
+  readonly clearDiskAuth?: boolean;
 }): Promise<void> {
-  const { backendId, accountId, storageRoot, baseEnv, secrets } = params;
+  const { backendId, accountId, storageRoot, baseEnv, secrets, clearDiskAuth } = params;
   const normalizedBackend = backendId.toLowerCase();
   const isSystem = isSystemAccountId(accountId);
   const userHome = resolveUserHome(baseEnv);
@@ -1008,7 +1207,10 @@ export async function clearAccountCredentials(params: {
         ? resolve(baseEnv.CLAUDE_CONFIG_DIR.trim())
         : join(userHome, '.claude')
       : accountIsolationDir(storageRoot, backendId, accountId);
-    await tryUnlink(join(dir, '.credentials.json'));
+    await Promise.all([
+      tryUnlink(join(dir, '.credentials.json')),
+      stripOauthAccountFromClaudeJson(join(dir, '.claude.json')),
+    ]);
     return;
   }
 
@@ -1048,7 +1250,7 @@ export async function clearAccountCredentials(params: {
       secrets.delete(accountCookieSecretKey(accountId)),
       secrets.delete(accountSlotSecretKey(accountId)),
     ]);
-    if (isSystem) {
+    if (clearDiskAuth ?? isSystem) {
       await clearCodebuddyDiskAuth(baseEnv);
     }
     const dir = isSystem
@@ -1068,6 +1270,7 @@ export async function clearAccountCredentials(params: {
     await secrets.delete(accountSlotSecretKey(accountId));
     if (isSystem) {
       await tryUnlink(antigravityPrimaryTokenPath(baseEnv));
+      await secrets.store(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY, '1').catch(() => undefined);
     } else {
       await tryUnlink(antigravityAccountIsolationPaths(storageRoot, backendId, accountId).tokenPath);
     }
@@ -1080,15 +1283,23 @@ export async function clearAccountCredentials(params: {
   }
 
   if (normalizedBackend === 'zcode') {
-    const credentialsPath = await resolveZcodeCredentialsPath(baseEnv);
+    if (isSystem) {
+      const credentialsPath = await resolveZcodeCredentialsPath(baseEnv);
+      await Promise.all([
+        tryUnlink(credentialsPath),
+        tryUnlink(join(userHome, '.zcode', 'auth.json')),
+      ]);
+      return;
+    }
+    const dir = accountIsolationDir(storageRoot, backendId, accountId);
     await Promise.all([
-      tryUnlink(credentialsPath),
-      tryUnlink(join(userHome, '.zcode', 'auth.json')),
+      tryUnlink(join(dir, 'credentials.json')),
+      tryUnlink(join(dir, 'auth.json')),
     ]);
   }
 }
 
-/** 彻底删除一个独立官方账号的本地隔离目录与全部 SecretStorage 凭据（严禁对系统默认账号调用）。 */
+/** 彻底删除一个独立官方账号的本地隔离目录与全部 SecretStorage 凭据（严禁对系统默认账号或非法路径调用）。 */
 export async function removeIsolatedAccountData(params: {
   readonly backendId: string;
   readonly accountId: string;
@@ -1096,12 +1307,32 @@ export async function removeIsolatedAccountData(params: {
   readonly secrets: SecretStore;
 }): Promise<void> {
   const { backendId, accountId, storageRoot, secrets } = params;
-  if (isSystemAccountId(accountId)) return;
+  const trimmedBackend = backendId.trim();
+  const trimmedAccount = accountId.trim();
+  if (
+    !trimmedBackend ||
+    !trimmedAccount ||
+    /^\.+$/u.test(trimmedBackend) ||
+    /^\.+$/u.test(trimmedAccount) ||
+    isSystemAccountId(trimmedAccount)
+  ) {
+    return;
+  }
+
+  const targetDir = accountIsolationDir(storageRoot, trimmedBackend, trimmedAccount);
+  const accountsRoot = resolve(storageRoot, 'accounts');
+  const backendDir = dirname(resolve(targetDir));
+  const safeToRemove =
+    isStrictTwoLevelAccountDir(storageRoot, targetDir) &&
+    !(await lstat(accountsRoot).then((s) => s.isSymbolicLink(), () => false)) &&
+    !(await lstat(backendDir).then((s) => s.isSymbolicLink(), () => false)) &&
+    (await lstat(targetDir).then((s) => !s.isSymbolicLink(), () => false));
+
   await Promise.all([
-    secrets.delete(accountApiKeySecretKey(accountId)),
-    secrets.delete(accountCookieSecretKey(accountId)),
-    secrets.delete(accountSlotSecretKey(accountId)),
-    rm(accountIsolationDir(storageRoot, backendId, accountId), { recursive: true, force: true }).catch(() => undefined),
+    secrets.delete(accountApiKeySecretKey(trimmedAccount)),
+    secrets.delete(accountCookieSecretKey(trimmedAccount)),
+    secrets.delete(accountSlotSecretKey(trimmedAccount)),
+    safeToRemove ? rm(targetDir, { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
   ]);
 }
 
@@ -1110,6 +1341,8 @@ export interface BuildAccountIsolationSpecParams {
   readonly accountId: string;
   /** 同底层（或全宿主）所有其他已知账号 ID，用于在 mount-ns 中屏蔽跨账号凭据目录读取。 */
   readonly siblingAccountIds?: readonly string[];
+  /** 跨底层其他已知账号隔离目录，合并去重写入 `denyReadPaths`。 */
+  readonly otherAccountDirs?: readonly string[];
   readonly storageRoot: string;
   readonly workspaceDir: string;
   readonly configDir?: string;
@@ -1119,6 +1352,8 @@ export interface BuildAccountIsolationSpecParams {
   readonly level?: IsolationLevel;
   readonly gatewayBindings?: readonly SessionGatewayBinding[];
   readonly stripEnvKeys?: readonly string[];
+  /** 显式声明 Antigravity 隔离账号的 token 文件是否已就绪；缺省时在真实 `storageRoot` 存在的情况下按磁盘 `existsSync(tokenPath)` 探测。 */
+  readonly hasAntigravityToken?: boolean;
   readonly platform?: NodeJS.Platform;
 }
 
@@ -1144,6 +1379,7 @@ export function buildAccountIsolationSpec(
     backendId,
     accountId,
     siblingAccountIds = [],
+    otherAccountDirs = [],
     storageRoot,
     workspaceDir,
     configDir,
@@ -1151,7 +1387,8 @@ export function buildAccountIsolationSpec(
     baseEnv,
     level,
     gatewayBindings = [],
-    stripEnvKeys = [],
+    stripEnvKeys,
+    hasAntigravityToken,
     platform = process.platform,
   } = params;
 
@@ -1160,16 +1397,28 @@ export function buildAccountIsolationSpec(
     level ?? (SELF_SANDBOXING_BACKENDS.has(normalizedBackend) ? 'off' : 'workspace');
   const isSystem = isSystemAccountId(accountId);
   const denyReadPaths: string[] = [];
+  const seenDeny = new Set<string>();
   const bindMounts: BindMountSpec[] = [];
-
-  for (const otherId of siblingAccountIds) {
-    if (!otherId || otherId === accountId || isSystemAccountId(otherId)) continue;
-    denyReadPaths.push(accountIsolationDir(storageRoot, backendId, otherId));
-  }
 
   let resolvedConfigDir = configDir;
   if (!resolvedConfigDir && !isSystem) {
     resolvedConfigDir = accountIsolationDir(storageRoot, backendId, accountId);
+  }
+  const resolvedSelfDir = isSystem ? undefined : resolve(resolvedConfigDir ?? accountIsolationDir(storageRoot, backendId, accountId));
+  const pushDeny = (rawPath: string | undefined): void => {
+    const trimmed = rawPath?.trim();
+    if (!trimmed || seenDeny.has(trimmed)) return;
+    if (resolvedSelfDir && resolve(trimmed) === resolvedSelfDir) return;
+    seenDeny.add(trimmed);
+    denyReadPaths.push(trimmed);
+  };
+
+  for (const otherId of siblingAccountIds) {
+    if (!otherId || otherId === accountId || isSystemAccountId(otherId)) continue;
+    pushDeny(accountIsolationDir(storageRoot, backendId, otherId));
+  }
+  for (const otherDir of otherAccountDirs) {
+    pushDeny(otherDir);
   }
 
   // Linux/WSL2 下通过私有 mount namespace 为 Antigravity 独立账号并发挂载专属 OAuth token，
@@ -1186,13 +1435,19 @@ export function buildAccountIsolationSpec(
       if (platform === 'linux') {
         const hostTokenPath = antigravityPrimaryTokenPath(baseEnv);
         const hostFallbackTokenPath = antigravityFallbackTokenPath(baseEnv);
-        bindMounts.push({
-          source: tokenPath,
-          target: hostTokenPath,
-          readOnly: false,
-        });
+        const hasToken = hasAntigravityToken ?? (existsSync(tokenPath) || !existsSync(storageRoot));
+        if (hasToken) {
+          bindMounts.push({
+            source: tokenPath,
+            target: hostTokenPath,
+            readOnly: false,
+          });
+        } else {
+          // 尚未登录的自定义账号不挂载不存在的源文件（避免 ENOENT），改用 denyReadPaths 防止串读宿主主凭据
+          pushDeny(hostTokenPath);
+        }
         // 屏蔽宿主机 IDE 备用 token，避免独立账号回落串读到系统账号凭据
-        denyReadPaths.push(hostFallbackTokenPath);
+        pushDeny(hostFallbackTokenPath);
       }
     }
   } else if (normalizedBackend === 'claude') {
@@ -1222,7 +1477,9 @@ export function buildAccountIsolationSpec(
     } else if (!isolateSessions) {
       writablePaths.push(join(userCbDir, 'projects'));
     }
-    writablePaths.push(codebuddyAuthDir(baseEnv, platform));
+    if (isSystem || !baseEnv?.CODEBUDDY_API_KEY?.trim()) {
+      writablePaths.push(codebuddyAuthDir(baseEnv, platform));
+    }
   } else if (normalizedBackend === 'pi' || normalizedBackend === 'oh-my-pi') {
     const userPiDir = baseEnv?.PI_CODING_AGENT_DIR?.trim()
       ? resolve(baseEnv.PI_CODING_AGENT_DIR.trim())
@@ -1233,15 +1490,36 @@ export function buildAccountIsolationSpec(
       writablePaths.push(join(userPiDir, 'sessions'));
     }
   } else if (normalizedBackend === 'opencode') {
-    if (!isSystem && !isolateSessions) {
-      const userData = baseEnv?.XDG_DATA_HOME?.trim()
-        ? resolve(baseEnv.XDG_DATA_HOME.trim())
-        : join(resolveUserHome(baseEnv), '.local', 'share');
+    const userData = baseEnv?.XDG_DATA_HOME?.trim()
+      ? resolve(baseEnv.XDG_DATA_HOME.trim())
+      : join(resolveUserHome(baseEnv), '.local', 'share');
+    if (isSystem) {
+      const userConfig = baseEnv?.XDG_CONFIG_HOME?.trim()
+        ? resolve(baseEnv.XDG_CONFIG_HOME.trim())
+        : join(resolveUserHome(baseEnv), '.config');
+      writablePaths.push(join(userData, 'opencode'), join(userConfig, 'opencode'));
+    } else if (!isolateSessions) {
       writablePaths.push(join(userData, 'opencode', 'storage'));
     }
   } else if (normalizedBackend === 'zcode') {
-    writablePaths.push(join(resolveUserHome(baseEnv), '.zcode'));
+    if (isSystem) {
+      writablePaths.push(join(resolveUserHome(baseEnv), '.zcode'));
+      const dataBaseDir = baseEnv?.ZCODE_DATA_BASE_DIR?.trim();
+      if (dataBaseDir) {
+        writablePaths.push(resolve(dataBaseDir));
+      }
+      const credsFile = baseEnv?.ZCODE_CLI_CREDENTIALS_FILE?.trim();
+      if (credsFile) {
+        writablePaths.push(dirname(resolve(credsFile)));
+      }
+    }
   }
+
+  const dedupedWritablePaths = Array.from(new Set(writablePaths));
+  const mergedStripEnvKeys =
+    stripEnvKeys !== undefined
+      ? Array.from(new Set(stripEnvKeys))
+      : Array.from(new Set(accountStripEnvKeys(normalizedBackend, accountId).filter((k) => !baseEnv?.[k])));
 
   return {
     level: effectiveLevel,
@@ -1249,10 +1527,10 @@ export function buildAccountIsolationSpec(
     accountId,
     workspaceDir,
     ...(resolvedConfigDir ? { configDir: resolvedConfigDir } : {}),
-    ...(writablePaths.length > 0 ? { writablePaths } : {}),
+    ...(dedupedWritablePaths.length > 0 ? { writablePaths: dedupedWritablePaths } : {}),
     ...(denyReadPaths.length > 0 ? { denyReadPaths } : {}),
     ...(bindMounts.length > 0 ? { bindMounts } : {}),
-    ...(stripEnvKeys.length > 0 ? { stripEnvKeys } : {}),
+    ...(mergedStripEnvKeys.length > 0 ? { stripEnvKeys: mergedStripEnvKeys } : {}),
     ...(gatewayBindings.length > 0 ? { gatewayBindings } : {}),
   };
 }

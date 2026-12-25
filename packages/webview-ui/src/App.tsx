@@ -4,15 +4,17 @@ import {
   closeWorkbenchTabsByModule,
   requestPrefill,
   setActiveModule,
+  setActivePluginPanel,
   setRightPanelOpen,
   setRightPanelTab,
   useView,
   type WorkbenchTabModule,
 } from './store.ts';
 import { cn } from './lib/utils.ts';
+import { isDesktopImmersiveWindow } from './lib/desktopShell.ts';
 import { installEmptyAreaContextMenuGuard } from './lib/contextMenuGuard.ts';
 import { installSelectionCopyHandler } from './lib/selectionCopy.ts';
-import { applyHighContrast, applyThemeMode, applyThemePreset } from './theme.ts';
+import { applyHighContrast, applyMotionMode, applyThemeMode, applyThemePreset } from './theme.ts';
 import {
   consumePendingDeepLinkSession,
   loadState,
@@ -55,6 +57,7 @@ import { ArtifactsView } from './components/workbench/ArtifactsView.tsx';
 import { CircleView } from './components/workbench/CircleView.tsx';
 import { MarketplaceView } from './components/workbench/MarketplaceView.tsx';
 import { OverviewView } from './components/workbench/OverviewView.tsx';
+import { PluginPanelView } from './components/workbench/PluginPanelView.tsx';
 import { SchedulesView } from './components/workbench/SchedulesView.tsx';
 import { SessionsView } from './components/workbench/SessionsView.tsx';
 import { WorkbenchRightPanel } from './components/workbench/WorkbenchRightPanel.tsx';
@@ -85,10 +88,26 @@ export function App() {
   const settingsOpen = useView((s) => s.settingsOpen);
   const hasPreview = useView((s) => s.markdownPreview !== undefined);
   // 文件查看统一收敛到右侧「文件」模块内展示，不再覆盖主会话区；主区域 DiffViewerModal 仅承接 Git Diff 对比
+  // 若 Diff 已停靠至异构分屏（SplitPaneWorkspace），则不再叠加全局模态层，避免遮挡对话主区
+  const diffDockedInSplit = useView(
+    (s) => s.splitLayout !== 'single' && s.splitSlots.some((slot) => slot.kind === 'diff'),
+  );
   const hasDiff = useView(
     (s) => s.diffContent !== undefined && (s.diffContent.kind === 'pair' || s.diffContent.kind === 'unified'),
   );
+  const hasOverlayDiff = hasDiff && !diffDockedInSplit;
   const activeModule = useView((s) => s.activeModule);
+  const activePluginPanelId = useView((s) => s.activePluginPanelId);
+  const activePluginEnabled = useView((s) =>
+    s.activePluginPanelId
+      ? Boolean(s.extensions.plugins?.items.some((p) => p.id === s.activePluginPanelId && p.enabled && p.panel))
+      : false,
+  );
+  useEffect(() => {
+    if (activePluginPanelId && !activePluginEnabled) {
+      setActivePluginPanel(undefined);
+    }
+  }, [activePluginPanelId, activePluginEnabled]);
   const workbenchTabs = useView((s) => s.workbenchTabs);
   const activeWorkbenchTabId = useView((s) => s.activeWorkbenchTabId);
   const circleEnabled = useView(
@@ -109,6 +128,7 @@ export function App() {
   const sessionGroups = useView((s) => s.workbench.sessionGroups);
   const deepLinkedRef = useRef(false);
   const isMobileRemote = clientSurface === 'mobile-web';
+  const desktopImmersive = isDesktopImmersiveWindow() && !isMobileRemote;
 
   // 仅桌面 IDE 端抑制空白区右键菜单；移动端 Web 保留系统原生选字复制长按菜单
   useEffect(() => {
@@ -244,10 +264,11 @@ export function App() {
     apply('--terminal-font-size', appearance.terminalFontSize ? `${appearance.terminalFontSize}px` : undefined);
     apply('--terminal-line-height', appearance.terminalLineHeight ? String(appearance.terminalLineHeight) : undefined);
 
-    // 主题模式、OKLCH 预设与高对比度（无闪烁切换，不影响阅读排版参数）
+    // 主题模式、OKLCH 预设、高对比度与动效模式（无闪烁切换，不影响阅读排版参数）
     applyThemeMode(appearance.theme ?? 'dark');
     applyThemePreset(appearance.preset ?? 'default');
     applyHighContrast(Boolean(appearance.highContrast));
+    applyMotionMode(appearance.motion ?? 'system');
   }, [appearance]);
 
   if (transport.mode === 'mobile-web') {
@@ -270,8 +291,9 @@ export function App() {
     }
   }
 
-  const viewerOpen = !settingsOpen && (hasPreview || hasDiff);
-  const hideChat = settingsOpen || viewerOpen || activeModule !== 'sessions';
+  const viewerOpen = !settingsOpen && (hasPreview || hasOverlayDiff);
+  const pluginPanelOpen = !settingsOpen && !viewerOpen && Boolean(activePluginPanelId && activePluginEnabled);
+  const hideChat = settingsOpen || viewerOpen || pluginPanelOpen || activeModule !== 'sessions';
   const currentBackend = backends.items.find((b) => b.id === backends.active);
   const runtimeHealthyOrStarting =
     runtime.kind === 'connected' ||
@@ -315,14 +337,92 @@ export function App() {
     }
   };
 
+  const workspaceMainAndRight = (
+    <>
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {!settingsOpen && !viewerOpen && !(activeModule === 'sessions' && needsRuntimeSetup && !pluginPanelOpen) ? (
+          <TabBar />
+        ) : null}
+        {!settingsOpen && hasOverlayDiff ? (
+          <DiffViewerModal />
+        ) : !settingsOpen && hasPreview ? (
+          <MarkdownPreviewModal />
+        ) : null}
+        {pluginPanelOpen && activePluginPanelId ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="active-plugin-panel-stage">
+            <PluginPanelView pluginId={activePluginPanelId} onClose={() => setActivePluginPanel(undefined)} />
+          </div>
+        ) : null}
+        {!settingsOpen && !viewerOpen && !pluginPanelOpen && activeModule !== 'sessions' && activeWorkbenchTab ? (
+          <div
+            key={activeWorkbenchTab.id}
+            id={`workbench-panel-${activeWorkbenchTab.module}`}
+            role="tabpanel"
+            aria-labelledby={`workbench-tab-${activeWorkbenchTab.module}`}
+            data-workbench-tab-id={activeWorkbenchTab.id}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            {renderWorkbenchModuleView(activeWorkbenchTab.module)}
+          </div>
+        ) : null}
+        <SessionsView hidden={hideChat}>
+          {ready && !needsRuntimeSetup ? <RuntimeBanner status={runtime} connection={connection} /> : null}
+          <SplitPaneWorkspace>
+            {needsRuntimeSetup ? (
+              <RuntimeSetupView />
+            ) : (
+              <div
+                data-testid={isHomeHero ? 'home-hero-layout' : 'chat-layout'}
+                className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+              >
+                {isHomeHero ? (
+                  <div className="home-backdrop pointer-events-none absolute inset-0" aria-hidden="true" />
+                ) : null}
+                {failure ? (
+                  <div className="content-column relative z-10 mt-2">
+                    <div className="banner flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-body-sm text-ink-2 shadow-card">
+                      <span className="size-2 shrink-0 rounded-full bg-orange" />
+                      <span>{t('session.failed', failure)}</span>
+                    </div>
+                  </div>
+                ) : null}
+                {opening ? (
+                  <SessionLoading title={sessionTitle} />
+                ) : empty && needsApiKey ? (
+                  <ApiKeySetup />
+                ) : isHomeHero ? (
+                  <HomeHero />
+                ) : (
+                  <Thread />
+                )}
+                <Composer
+                  variant={isHomeHero ? 'hero' : 'dock'}
+                  onNewWorktree={openNewWorktree}
+                  afterComposer={isHomeHero ? <HomeSuggestions /> : undefined}
+                />
+              </div>
+            )}
+          </SplitPaneWorkspace>
+        </SessionsView>
+      </main>
+      {!settingsOpen ? <WorkbenchRightPanel /> : null}
+    </>
+  );
+
   return (
-    <div className="app" style={{ paddingBottom: 'var(--hd-keyboard-inset, 0px)' }}>
+    <div
+      className={cn('app', desktopImmersive && 'bg-inset dark:bg-page')}
+      data-desktop-shell={desktopImmersive ? 'arc' : undefined}
+      style={{ paddingBottom: 'var(--hd-keyboard-inset, 0px)' }}
+    >
       <MobileSelectionBar />
-      <Header
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={toggleSidebar}
-        onOpenMobileDrawer={() => setMobileDrawerOpen(true)}
-      />
+      {!desktopImmersive ? (
+        <Header
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={toggleSidebar}
+          onOpenMobileDrawer={() => setMobileDrawerOpen(true)}
+        />
+      ) : null}
       {transport.mode === 'mobile-web' && transport.status !== 'connected' && transport.suggestedRoute ? (
         <button
           type="button"
@@ -346,72 +446,41 @@ export function App() {
       <SidebarProvider
         keyboardShortcut={false}
         persistCookie={false}
-        className={cn('min-h-0 flex-1 flex-row overflow-hidden', settingsOpen && 'hidden')}
+        className={cn(
+          'min-h-0 flex-1 flex-row overflow-hidden',
+          desktopImmersive && 'bg-inset dark:bg-page',
+          settingsOpen && 'hidden',
+        )}
         aria-hidden={settingsOpen || undefined}
         data-testid="workbench-shell"
       >
         <WorkbenchSidebar
           open={sidebarOpen}
           mobileOpen={mobileDrawerOpen}
+          desktopImmersive={desktopImmersive}
           onMobileOpenChange={setMobileDrawerOpen}
           onNewWorktree={openNewWorktree}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         />
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {!settingsOpen && !viewerOpen && !(activeModule === 'sessions' && needsRuntimeSetup) ? <TabBar /> : null}
-          {!settingsOpen && hasDiff ? <DiffViewerModal /> : !settingsOpen && hasPreview ? <MarkdownPreviewModal /> : null}
-          {!settingsOpen && !viewerOpen && activeModule !== 'sessions' && activeWorkbenchTab ? (
-            <div
-              key={activeWorkbenchTab.id}
-              id={`workbench-panel-${activeWorkbenchTab.module}`}
-              role="tabpanel"
-              aria-labelledby={`workbench-tab-${activeWorkbenchTab.module}`}
-              data-workbench-tab-id={activeWorkbenchTab.id}
-              className="flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
-              {renderWorkbenchModuleView(activeWorkbenchTab.module)}
-            </div>
-          ) : null}
-          <SessionsView hidden={hideChat}>
-            {ready && !needsRuntimeSetup ? <RuntimeBanner status={runtime} connection={connection} /> : null}
-            <SplitPaneWorkspace>
-              {needsRuntimeSetup ? (
-                <RuntimeSetupView />
-              ) : (
-                <div
-                  data-testid={isHomeHero ? 'home-hero-layout' : 'chat-layout'}
-                  className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
-                >
-                  {isHomeHero ? (
-                    <div className="home-backdrop pointer-events-none absolute inset-0" aria-hidden="true" />
-                  ) : null}
-                  {failure ? (
-                    <div className="content-column relative z-10 mt-2">
-                      <div className="banner flex items-center gap-2 rounded-card bg-surface px-3 py-2 text-body-sm text-ink-2 shadow-card">
-                        <span className="size-2 shrink-0 rounded-full bg-orange" />
-                        <span>{t('session.failed', failure)}</span>
-                      </div>
-                    </div>
-                  ) : null}
-                  {opening ? (
-                    <SessionLoading title={sessionTitle} />
-                  ) : empty && needsApiKey ? (
-                    <ApiKeySetup />
-                  ) : isHomeHero ? (
-                    <HomeHero />
-                  ) : (
-                    <Thread />
-                  )}
-                  <Composer
-                    variant={isHomeHero ? 'hero' : 'dock'}
-                    onNewWorktree={openNewWorktree}
-                    afterComposer={isHomeHero ? <HomeSuggestions /> : undefined}
-                  />
-                </div>
-              )}
-            </SplitPaneWorkspace>
-          </SessionsView>
-        </main>
-        {!settingsOpen ? <WorkbenchRightPanel /> : null}
+        {desktopImmersive ? (
+          <div
+            data-testid="desktop-floating-canvas"
+            className={cn(
+              'my-1.5 mr-1.5 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line/75 bg-canvas shadow-xs dark:border-white/[0.08]',
+              !sidebarOpen && 'ml-1.5',
+            )}
+          >
+            <Header
+              desktopImmersive
+              sidebarOpen={sidebarOpen}
+              onToggleSidebar={toggleSidebar}
+              onOpenMobileDrawer={() => setMobileDrawerOpen(true)}
+            />
+            <div className="flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden">{workspaceMainAndRight}</div>
+          </div>
+        ) : (
+          workspaceMainAndRight
+        )}
       </SidebarProvider>
 
       <CommandPalette

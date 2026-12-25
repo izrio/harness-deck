@@ -9,7 +9,13 @@ import { postToHost } from '../../../vscode.ts';
 import { CheckIcon, CopyIcon, QuestionIcon, SpinnerIcon } from '../../icons.tsx';
 import { RELAY_DEPLOY_SNIPPET, useCopyFeedback } from './remoteUtils.ts';
 
-export function RemoteRelayPanel({ relay }: { readonly relay: RemoteRelayView | undefined }) {
+export function RemoteRelayPanel({
+  relay,
+  embedded = false,
+}: {
+  readonly relay: RemoteRelayView | undefined;
+  readonly embedded?: boolean;
+}) {
   const t = useT();
   const [relayUrlDraft, setRelayUrlDraft] = useState(relay?.serverUrl ?? '');
   const [relayTunnelIdDraft, setRelayTunnelIdDraft] = useState(relay?.tunnelId ?? '');
@@ -65,10 +71,10 @@ export function RemoteRelayPanel({ relay }: { readonly relay: RemoteRelayView | 
   };
 
   return (
-    <div className="flex flex-col gap-3 py-4" data-testid="remote-route-panel-relay">
+    <div className={embedded ? 'flex flex-col gap-3' : 'flex flex-col gap-3 py-4'} data-testid="remote-route-panel-relay">
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-          <span className="text-body leading-5 font-medium text-ink">{t('remote.relayTitle')}</span>
+          <span className="text-body-sm leading-5 font-medium text-ink">{t('remote.relayTitle')}</span>
           {relay?.status === 'connecting' ? (
             <span className="inline-flex items-center gap-1 text-caption font-normal text-accent-ink">
               <SpinnerIcon className="size-3" />

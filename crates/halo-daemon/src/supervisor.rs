@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 const BROADCAST_CAPACITY: usize = 512;
 const IO_CHUNK_BYTES: usize = 8192;
+const MAX_EXITED_SESSIONS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -104,7 +105,7 @@ pub struct ManagedSession {
 pub struct SessionSupervisor {
     vault: Arc<SecretVault>,
     gateway_origin: String,
-    sessions: RwLock<HashMap<String, Arc<ManagedSession>>>,
+    sessions: Arc<RwLock<HashMap<String, Arc<ManagedSession>>>>,
 }
 
 impl SessionSupervisor {
@@ -112,7 +113,7 @@ impl SessionSupervisor {
         Self {
             vault,
             gateway_origin,
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -194,6 +195,7 @@ impl SessionSupervisor {
         {
             let mut guard = self.sessions.write().expect("sessions lock poisoned");
             guard.insert(params.session_id.clone(), Arc::clone(&session));
+            evict_exited_sessions_locked(&mut guard, MAX_EXITED_SESSIONS);
         }
 
         // Pump stdout and stderr concurrently into the replay ring buffer + live broadcast.
@@ -209,6 +211,7 @@ impl SessionSupervisor {
         // Supervise child lifecycle, revoke vault tokens on exit, and hold cleanup_dirs until exit.
         let vault = Arc::clone(&self.vault);
         let sess_wait = Arc::clone(&session);
+        let sessions_ref = Arc::clone(&self.sessions);
         tokio::spawn(async move {
             let status_res = spawned.child.wait().await;
             if let Some(t) = stdout_task {
@@ -241,6 +244,9 @@ impl SessionSupervisor {
                 exit_code,
                 exited_at_ms,
             }));
+
+            let mut guard = sessions_ref.write().expect("sessions lock poisoned");
+            evict_exited_sessions_locked(&mut guard, MAX_EXITED_SESSIONS);
         });
 
         Ok(info)
@@ -376,9 +382,87 @@ async fn pump_stream<R: AsyncRead + Unpin>(
     }
 }
 
+fn evict_exited_sessions_locked(
+    sessions: &mut HashMap<String, Arc<ManagedSession>>,
+    max_exited: usize,
+) {
+    let mut exited: Vec<(String, u64)> = sessions
+        .iter()
+        .filter_map(|(id, sess)| {
+            let st = sess.state.lock().expect("session state lock poisoned");
+            if st.status == SessionStatus::Running {
+                None
+            } else {
+                Some((id.clone(), st.exited_at_ms.unwrap_or(st.started_at_ms)))
+            }
+        })
+        .collect();
+    if exited.len() <= max_exited {
+        return;
+    }
+    exited.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let to_remove = exited.len() - max_exited;
+    for (id, _) in exited.into_iter().take(to_remove) {
+        sessions.remove(&id);
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_session(id: &str, status: SessionStatus, exited_at_ms: Option<u64>) -> Arc<ManagedSession> {
+        let (tx, _) = broadcast::channel(4);
+        Arc::new(ManagedSession {
+            session_id: id.to_string(),
+            state: Mutex::new(SessionState {
+                pid: 1,
+                status,
+                exit_code: Some(0),
+                started_at_ms: 100,
+                exited_at_ms,
+                backend_id: None,
+                account_id: None,
+                isolation: IsolationReport {
+                    level: halo_protocol::IsolationLevel::Off,
+                    mount_ns_applied: false,
+                    landlock_applied: false,
+                    seatbelt_applied: false,
+                    job_object_applied: false,
+                    bind_mount_count: 0,
+                    masked_path_count: 0,
+                    gateway_route_count: 0,
+                },
+                next_seq: 1,
+                replay_capacity_bytes: 1024,
+                replay_bytes: 0,
+                replay: VecDeque::new(),
+            }),
+            stdin: AsyncMutex::new(None),
+            events: tx,
+        })
+    }
+
+    #[test]
+    fn evicts_oldest_exited_sessions_and_preserves_running_sessions() {
+        let mut map = HashMap::new();
+        map.insert("running-1".into(), dummy_session("running-1", SessionStatus::Running, None));
+        map.insert("exit-old".into(), dummy_session("exit-old", SessionStatus::Exited, Some(10)));
+        map.insert("exit-mid".into(), dummy_session("exit-mid", SessionStatus::Killed, Some(20)));
+        map.insert("exit-new".into(), dummy_session("exit-new", SessionStatus::Exited, Some(30)));
+
+        evict_exited_sessions_locked(&mut map, 2);
+
+        assert!(map.contains_key("running-1"));
+        assert!(!map.contains_key("exit-old"));
+        assert!(map.contains_key("exit-mid"));
+        assert!(map.contains_key("exit-new"));
+    }
 }

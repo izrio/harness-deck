@@ -115,11 +115,35 @@ function tryConnectUnixSocket(socketPath: string): Promise<Socket> {
   });
 }
 
+interface DaemonReadyInfo {
+  readonly tcp?: string;
+  readonly authToken?: string;
+}
+
+function tryConnectTcp(hostPort: string): Promise<Socket> {
+  const idx = hostPort.lastIndexOf(':');
+  const host = idx > 0 ? hostPort.slice(0, idx) : '127.0.0.1';
+  const port = Number(idx > 0 ? hostPort.slice(idx + 1) : hostPort);
+  return new Promise((resolveSocket, rejectSocket) => {
+    const sock = createConnection({ host, port });
+    const onError = (err: Error) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      rejectSocket(err);
+    };
+    sock.once('error', onError);
+    sock.once('connect', () => {
+      sock.off('error', onError);
+      resolveSocket(sock);
+    });
+  });
+}
+
 function spawnDetachedDaemon(
   binaryPath: string,
   socketPath: string,
   timeoutMs: number,
-): Promise<void> {
+): Promise<DaemonReadyInfo> {
   return new Promise((resolveReady, rejectReady) => {
     const child = spawn(binaryPath, ['serve', '--socket', socketPath], {
       detached: true,
@@ -130,7 +154,7 @@ function spawnDetachedDaemon(
     let stdoutBuf = '';
     let stderrTail = '';
 
-    const finish = (err?: Error) => {
+    const finish = (err?: Error, info: DaemonReadyInfo = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -144,7 +168,7 @@ function spawnDetachedDaemon(
       if (err) {
         rejectReady(err);
       } else {
-        resolveReady();
+        resolveReady(info);
       }
     };
 
@@ -168,9 +192,12 @@ function spawnDetachedDaemon(
       if (nl < 0) return;
       const firstLine = stdoutBuf.slice(0, nl).trim();
       try {
-        const parsed = JSON.parse(firstLine) as { ready?: boolean };
+        const parsed = JSON.parse(firstLine) as { ready?: boolean; tcp?: string; authToken?: string };
         if (parsed.ready === true) {
-          finish();
+          finish(undefined, {
+            ...(typeof parsed.tcp === 'string' ? { tcp: parsed.tcp } : {}),
+            ...(typeof parsed.authToken === 'string' ? { authToken: parsed.authToken } : {}),
+          });
           return;
         }
       } catch {
@@ -220,7 +247,20 @@ export class HaloDaemonClient {
       throw new Error('halo-daemon binary not found');
     }
 
-    await spawnDetachedDaemon(binaryPath, socketPath, options.startupTimeoutMs ?? 5_000);
+    const readyInfo = await spawnDetachedDaemon(binaryPath, socketPath, options.startupTimeoutMs ?? 5_000);
+    if (readyInfo.tcp && process.platform === 'win32') {
+      const sock = await tryConnectTcp(readyInfo.tcp);
+      const client = new HaloDaemonClient(sock);
+      if (readyInfo.authToken) {
+        try {
+          await client.authenticate(readyInfo.authToken);
+        } catch (error) {
+          client.disconnect();
+          throw error;
+        }
+      }
+      return client;
+    }
     const sock = await tryConnectUnixSocket(socketPath);
     return new HaloDaemonClient(sock);
   }
@@ -308,6 +348,10 @@ export class HaloDaemonClient {
         }
       });
     });
+  }
+
+  async authenticate(token: string): Promise<void> {
+    await this.call('daemon.auth', { token });
   }
 
   ping(): Promise<PingResult> {

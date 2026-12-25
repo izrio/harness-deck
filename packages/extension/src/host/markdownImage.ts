@@ -31,6 +31,8 @@ const SAFE_DATA_IMAGE_RE =
 export interface MarkdownImageResult {
   readonly dataUrl?: string;
   readonly resolvedPath?: string;
+  readonly version?: string;
+  readonly unchanged?: boolean;
   readonly error?: string;
 }
 
@@ -38,6 +40,7 @@ export interface LoadMarkdownImageOptions {
   readonly workspacePath: string;
   readonly fetchImpl?: FetchLike;
   readonly maxBytes?: number;
+  readonly ifVersion?: string;
 }
 
 function safeDecodeURIComponent(value: string): string {
@@ -238,12 +241,21 @@ export async function loadMarkdownImage(src: string, options: LoadMarkdownImageO
     if (!info.isFile()) return { resolvedPath, error: 'not_a_file' };
     if (info.size === 0) return { resolvedPath, error: 'empty' };
     if (info.size > maxBytes) return { resolvedPath, error: 'too_large' };
+    const version = `${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+    if (options.ifVersion && options.ifVersion === version) {
+      return {
+        resolvedPath,
+        version,
+        unchanged: true,
+      };
+    }
     const buf = await readFile(resolvedPath);
     const mime = detectImageMimeType(buf, ext);
     if (!mime) return { resolvedPath, error: 'unsupported_type' };
     return {
       dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
       resolvedPath,
+      version,
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;

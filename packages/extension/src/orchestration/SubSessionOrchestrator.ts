@@ -7,6 +7,8 @@
  * - 严格按设置里的 `OrchestrationPreferences.permissionPolicy` 执行 Kettu 式权限上限保护，防止子代理提权。
  */
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type {
   AgentProfile,
   OrchestrationPreferences,
@@ -16,6 +18,7 @@ import type {
   SubSessionsState,
   SubSessionStatus,
   SubSessionView,
+  WorkflowStepSpec,
 } from '@harness-deck/shared';
 import type { BackendProfile } from '../backend/types.ts';
 import { composeAgentPrompt } from '../hub/AgentStore.ts';
@@ -23,6 +26,9 @@ import type { UnattendedRunner } from '../hub/UnattendedRunner.ts';
 
 const MAX_RECORDS = 120;
 const MAX_UPSTREAM_OUTPUT_CHARS = 8_000;
+const MAX_PERSISTED_OUTPUT_CHARS = 64_000;
+const PERSIST_VERSION = 1;
+const PERSIST_INTERVAL_MS = 400;
 const DEFAULT_WAIT_TIMEOUT_MS = 5 * 60_000;
 
 export const DEFAULT_ORCHESTRATION_PREFERENCES: OrchestrationPreferences = {
@@ -140,6 +146,94 @@ export function buildUpstreamContextPrompt(upstreams: readonly SubSessionView[],
   return `<upstream_sub_sessions>\n${sections.join('\n')}\n</upstream_sub_sessions>\n\n${rawPrompt}`;
 }
 
+export function topologicalSortWorkflowSteps(steps: readonly WorkflowStepSpec[]): WorkflowStepSpec[] {
+  if (steps.length === 0) {
+    throw new Error('Workflow must contain at least one step');
+  }
+  const byId = new Map<string, WorkflowStepSpec>();
+  for (const step of steps) {
+    const id = step.id.trim();
+    if (!id) {
+      throw new Error('Workflow step id cannot be empty');
+    }
+    if (byId.has(id)) {
+      throw new Error(`Duplicate workflow step id: ${id}`);
+    }
+    byId.set(id, step);
+  }
+
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const id of byId.keys()) {
+    inDegree.set(id, 0);
+    dependents.set(id, []);
+  }
+
+  for (const [id, step] of byId.entries()) {
+    const seenDeps = new Set<string>();
+    for (const rawDep of step.after ?? []) {
+      const depId = rawDep.trim();
+      if (!depId || seenDeps.has(depId)) continue;
+      if (depId === id) {
+        throw new Error(`Workflow step "${id}" cannot depend on itself`);
+      }
+      if (!byId.has(depId)) {
+        throw new Error(`Workflow step "${id}" references unknown dependency "${depId}"`);
+      }
+      seenDeps.add(depId);
+      inDegree.set(id, (inDegree.get(id) ?? 0) + 1);
+      dependents.get(depId)!.push(id);
+    }
+  }
+
+  const queue: string[] = [];
+  for (const id of byId.keys()) {
+    if ((inDegree.get(id) ?? 0) === 0) {
+      queue.push(id);
+    }
+  }
+
+  const sorted: WorkflowStepSpec[] = [];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    sorted.push(byId.get(currentId)!);
+    for (const nextId of dependents.get(currentId) ?? []) {
+      const nextDegree = (inDegree.get(nextId) ?? 0) - 1;
+      inDegree.set(nextId, nextDegree);
+      if (nextDegree === 0) {
+        queue.push(nextId);
+      }
+    }
+  }
+
+  if (sorted.length !== byId.size) {
+    throw new Error('Cyclic dependency detected in workflow steps');
+  }
+
+  return sorted;
+}
+
+export function buildWorkflowStepPrompt(step: WorkflowStepSpec, goal: string): string {
+  const cleanGoal = goal.trim();
+  const cleanRole = step.rolePrompt?.trim();
+  if (cleanRole) {
+    return `[Step Role: ${step.label}]\n${cleanRole}\n\n[Overall Task]\n${cleanGoal}`;
+  }
+  return `[Step: ${step.label}]\n\n${cleanGoal}`;
+}
+
+export interface StartSubSessionWorkflowInput {
+  readonly parentKey: string;
+  readonly parentBackendId: string;
+  readonly parentSessionId?: string;
+  readonly parentTabKey?: string;
+  readonly parentPermission?: string;
+  readonly projectPath: string;
+  readonly goal: string;
+  readonly steps: readonly WorkflowStepSpec[];
+  readonly origin: SubSessionOrigin;
+}
+
 export interface StartSubSessionInput {
   readonly parentKey: string;
   readonly parentBackendId: string;
@@ -177,6 +271,8 @@ export interface SubSessionOrchestratorDeps {
   readonly onChange: (state: SubSessionsState) => void;
   readonly onChildSessionCreated?: (backendId: string, sessionId: string) => void;
   readonly onAutoReport?: (subSession: SubSessionView) => Promise<boolean>;
+  /** 持久化存储路径（例如 `join(storageRoot, 'sub-sessions.json')`）；缺省仅保留在内存。 */
+  readonly storagePath?: string;
   readonly log: (line: string) => void;
   readonly now?: () => number;
 }
@@ -185,6 +281,37 @@ interface SubSessionRecord {
   view: SubSessionView;
   readonly rawPrompt: string;
   readonly timeoutMs?: number;
+}
+
+interface PersistedSubSessionEntry {
+  readonly view: SubSessionView;
+  readonly rawPrompt: string;
+  readonly timeoutMs?: number;
+}
+
+interface PersistedSubSessionsFile {
+  readonly version: typeof PERSIST_VERSION;
+  readonly items: readonly PersistedSubSessionEntry[];
+}
+
+function isValidSubSessionView(raw: unknown): raw is SubSessionView {
+  if (!raw || typeof raw !== 'object') return false;
+  const v = raw as Record<string, unknown>;
+  return (
+    typeof v.id === 'string' &&
+    v.id.length > 0 &&
+    typeof v.parentKey === 'string' &&
+    typeof v.parentBackendId === 'string' &&
+    typeof v.backendId === 'string' &&
+    typeof v.backendName === 'string' &&
+    typeof v.title === 'string' &&
+    typeof v.prompt === 'string' &&
+    typeof v.projectPath === 'string' &&
+    typeof v.permission === 'string' &&
+    typeof v.origin === 'string' &&
+    typeof v.status === 'string' &&
+    typeof v.createdAt === 'number'
+  );
 }
 
 interface Waiter {
@@ -197,9 +324,14 @@ export class SubSessionOrchestrator {
   private readonly records = new Map<string, SubSessionRecord>();
   private readonly aborts = new Map<string, AbortController>();
   private readonly waiters = new Set<Waiter>();
+  private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
 
-  constructor(private readonly deps: SubSessionOrchestratorDeps) {}
+  constructor(private readonly deps: SubSessionOrchestratorDeps) {
+    if (deps.storagePath) {
+      this.loadFromDisk(deps.storagePath);
+    }
+  }
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
@@ -341,6 +473,66 @@ export class SubSessionOrchestrator {
     }
 
     return this.records.get(id)?.view ?? view;
+  }
+
+  async startWorkflow(input: StartSubSessionWorkflowInput): Promise<readonly SubSessionView[]> {
+    if (this.disposed) {
+      throw new Error('Orchestrator is disposed');
+    }
+    if (!this.deps.isWorkspaceTrusted()) {
+      throw new Error('Workspace is untrusted; cannot start sub-sessions');
+    }
+    const cleanGoal = input.goal.trim();
+    if (!cleanGoal) {
+      throw new Error('Workflow goal cannot be empty');
+    }
+
+    const sortedSteps = topologicalSortWorkflowSteps(input.steps);
+    const referencedIds = new Set<string>();
+    for (const step of sortedSteps) {
+      for (const rawDep of step.after ?? []) {
+        const depId = rawDep.trim();
+        if (depId) referencedIds.add(depId);
+      }
+    }
+
+    const localToRealId = new Map<string, string>();
+    const created: SubSessionView[] = [];
+    for (const step of sortedSteps) {
+      const localId = step.id.trim();
+      const mappedAfter: string[] = [];
+      const seenMapped = new Set<string>();
+      for (const rawDep of step.after ?? []) {
+        const realId = localToRealId.get(rawDep.trim());
+        if (realId && !seenMapped.has(realId)) {
+          seenMapped.add(realId);
+          mappedAfter.push(realId);
+        }
+      }
+      const isLeaf = !referencedIds.has(localId);
+      const view = await this.start({
+        parentKey: input.parentKey,
+        parentBackendId: input.parentBackendId,
+        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+        ...(input.parentTabKey ? { parentTabKey: input.parentTabKey } : {}),
+        ...(input.parentPermission ? { parentPermission: input.parentPermission } : {}),
+        projectPath: input.projectPath,
+        backendId: step.backendId,
+        ...(step.agentId ? { agentId: step.agentId } : {}),
+        ...(step.model ? { model: step.model } : {}),
+        ...(step.reasoningEffort ? { reasoningEffort: step.reasoningEffort } : {}),
+        title: step.label,
+        prompt: buildWorkflowStepPrompt(step, cleanGoal),
+        ...(step.permission ? { permission: step.permission } : {}),
+        ...(mappedAfter.length > 0 ? { after: mappedAfter } : {}),
+        origin: input.origin,
+        autoReport: isLeaf,
+      });
+      localToRealId.set(localId, view.id);
+      created.push(view);
+    }
+
+    return created;
   }
 
   stop(id: string, cascade = true): readonly string[] {
@@ -540,19 +732,22 @@ export class SubSessionOrchestrator {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const [id, controller] of this.aborts.entries()) {
-      const rec = this.records.get(id);
-      if (rec && !isTerminalStatus(rec.view.status)) {
+    for (const controller of this.aborts.values()) {
+      controller.abort(new Error('Host disposed'));
+    }
+    this.aborts.clear();
+    for (const rec of this.records.values()) {
+      if (!isTerminalStatus(rec.view.status)) {
+        const { currentActivity: _cleared, ...base } = rec.view;
         rec.view = {
-          ...rec.view,
+          ...base,
           status: 'cancelled',
           endedAt: this.now(),
           error: 'Host disposed',
         };
       }
-      controller.abort(new Error('Host disposed'));
     }
-    this.aborts.clear();
+    this.flushPersistNow();
     this.notifyWaiters();
   }
 
@@ -673,6 +868,19 @@ export class SubSessionOrchestrator {
               this.emitChange();
             }
           },
+          onProgress: (progress) => {
+            const current = this.records.get(id);
+            if (!current || current.view.status !== 'running') return;
+            const nextOutput = progress.output ?? current.view.output;
+            const nextActivity = progress.currentActivity ?? current.view.currentActivity;
+            if (nextOutput === current.view.output && nextActivity === current.view.currentActivity) return;
+            current.view = {
+              ...current.view,
+              ...(nextOutput !== undefined ? { output: nextOutput } : {}),
+              ...(nextActivity !== undefined ? { currentActivity: nextActivity } : {}),
+            };
+            this.emitChange();
+          },
         });
       } catch (error) {
         outcome = {
@@ -690,9 +898,10 @@ export class SubSessionOrchestrator {
 
       const wasCancelled = current.view.status === 'cancelled' || (controller.signal.aborted && !this.disposed);
       const endedAt = this.now();
+      const { currentActivity: _clearedActivity, ...baseView } = current.view;
       if (wasCancelled) {
         current.view = {
-          ...current.view,
+          ...baseView,
           status: 'cancelled',
           endedAt: current.view.endedAt ?? endedAt,
           ...(outcome.sessionId && !current.view.childSessionId ? { childSessionId: outcome.sessionId } : {}),
@@ -701,7 +910,7 @@ export class SubSessionOrchestrator {
         };
       } else {
         current.view = {
-          ...current.view,
+          ...baseView,
           status: outcome.status,
           endedAt,
           ...(outcome.sessionId && !current.view.childSessionId ? { childSessionId: outcome.sessionId } : {}),
@@ -742,7 +951,116 @@ export class SubSessionOrchestrator {
     }
   }
 
+  private loadFromDisk(storagePath: string): void {
+    let rawText: string;
+    try {
+      rawText = readFileSync(storagePath, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        this.deps.log(`读取子会话持久化文件失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      this.deps.log(`解析子会话持久化文件失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+
+    const items =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
+        ? (parsed as { items: unknown[] }).items
+        : [];
+    let dirty = false;
+
+    for (const entry of items) {
+      if (!entry || typeof entry !== 'object') continue;
+      const candidate = entry as { view?: unknown; rawPrompt?: unknown; timeoutMs?: unknown };
+      if (!isValidSubSessionView(candidate.view)) continue;
+
+      let view = candidate.view;
+      if (!isTerminalStatus(view.status)) {
+        const { currentActivity: _cleared, ...rest } = view;
+        view = {
+          ...rest,
+          status: 'cancelled',
+          endedAt: view.endedAt ?? this.now(),
+          error: view.error ?? 'Interrupted by host reload',
+        };
+        dirty = true;
+      }
+
+      const rawPrompt = typeof candidate.rawPrompt === 'string' ? candidate.rawPrompt : view.prompt;
+      const timeoutMs = typeof candidate.timeoutMs === 'number' ? candidate.timeoutMs : undefined;
+      this.records.set(view.id, {
+        view,
+        rawPrompt,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
+      if (view.childSessionId) {
+        this.deps.onChildSessionCreated?.(view.backendId, view.childSessionId);
+      }
+    }
+
+    this.pruneOldTerminalRecords();
+    if (dirty) {
+      this.schedulePersist();
+    }
+  }
+
+  private schedulePersist(): void {
+    if (!this.deps.storagePath || this.disposed) return;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      this.flushPersistNow();
+    }, PERSIST_INTERVAL_MS);
+    this.persistTimer.unref?.();
+  }
+
+  private flushPersistNow(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    const storagePath = this.deps.storagePath;
+    if (!storagePath) return;
+
+    const payload: PersistedSubSessionsFile = {
+      version: PERSIST_VERSION,
+      items: [...this.records.values()].map((rec) => {
+        const output =
+          rec.view.output && rec.view.output.length > MAX_PERSISTED_OUTPUT_CHARS
+            ? rec.view.output.slice(0, MAX_PERSISTED_OUTPUT_CHARS)
+            : rec.view.output;
+        const view: SubSessionView =
+          output !== rec.view.output
+            ? { ...rec.view, ...(output !== undefined ? { output } : {}) }
+            : rec.view;
+        return {
+          view,
+          rawPrompt: rec.rawPrompt,
+          ...(rec.timeoutMs !== undefined ? { timeoutMs: rec.timeoutMs } : {}),
+        };
+      }),
+    };
+
+    try {
+      mkdirSync(dirname(storagePath), { recursive: true });
+      const tmpPath = `${storagePath}.tmp.${process.pid}`;
+      writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      renameSync(tmpPath, storagePath);
+    } catch (error) {
+      this.deps.log(`保存子会话持久化文件失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private emitChange(): void {
+    this.schedulePersist();
     this.deps.onChange(this.getState());
   }
 }

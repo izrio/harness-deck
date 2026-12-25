@@ -1,20 +1,35 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { AccountConfig, AccountView } from '@harness-deck/shared';
+import type { AccountConfig, AccountView, HostToWebview } from '@harness-deck/shared';
 import {
   accountMinRemainingPercent,
   DEFAULT_ACCOUNT_AUTOMATION,
   parseAccountAutomationConfig,
   pickBestAutoSwitchTarget,
 } from '../src/accounts/AccountAutomation.ts';
+import { inspectOfficialAccount } from '../src/accounts/AccountInspector.ts';
+import {
+  accountIsolationDir,
+  antigravityFallbackTokenPath,
+  codebuddyAuthDir,
+  SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY,
+} from '../src/accounts/AccountIsolation.ts';
 import {
   buildAccountsExportJson,
   parseImportedAccountsJson,
 } from '../src/accounts/AccountPortability.ts';
 import {
+  accountSlotSecretKey,
   parseAccountsSetting,
   toggleAccountDisabledSetting,
   upsertAccountSetting,
 } from '../src/accounts/AccountStore.ts';
+import type { HostPlatform, SecretStore } from '../src/host/HostPlatform.ts';
+import { createQuotaHandler } from '../src/host/modules/quotaModule.ts';
+import { clearAntigravityQuotaCache, queryAntigravityQuota } from '../src/quota/antigravity.ts';
+import { clearCodebuddyQuotaCache } from '../src/quota/codebuddy.ts';
 import { authorizeRemoteMessage } from '../src/remote/ScopeGuard.ts';
 
 function makeAccount(id: string, overrides: Partial<AccountView> = {}): AccountView {
@@ -242,5 +257,511 @@ describe('AccountPortability (Halo JSON & cockpit-tools compatible import/export
         payload: { autoSwitchEnabled: true },
       }).ok,
     ).toBe(false);
+  });
+});
+
+function createMemorySecrets(): SecretStore & { readonly map: Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    map,
+    get: async (key) => map.get(key),
+    store: async (key, value) => {
+      map.set(key, value);
+    },
+    delete: async (key) => {
+      map.delete(key);
+    },
+    onDidChange: () => () => undefined,
+  };
+}
+
+describe('AccountInspector isolation & CodeBuddy false-positive guards', () => {
+  it('never falls back to host API key env vars or host ~/.zcode for non-system accounts', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-insp-iso-'));
+    try {
+      const storageRoot = join(root, 'storage');
+      const secrets = createMemorySecrets();
+      const baseEnv = {
+        HOME: root,
+        ANTHROPIC_API_KEY: 'sk-ant-host-secret',
+        OPENAI_API_KEY: 'sk-openai-host-secret',
+      };
+
+      // Write host ~/.zcode credentials & legacy auth.json
+      await mkdir(join(root, '.zcode', 'v2'), { recursive: true });
+      await writeFile(
+        join(root, '.zcode', 'v2', 'credentials.json'),
+        JSON.stringify({ 'oauth:zai:access_token': 'host-zcode-token' }),
+        'utf8',
+      );
+      await writeFile(
+        join(root, '.zcode', 'auth.json'),
+        JSON.stringify({ email: 'host@zcode.test' }),
+        'utf8',
+      );
+
+      // Non-system accounts must stay unauthenticated
+      const claudeIso = await inspectOfficialAccount({
+        backendId: 'claude',
+        accountId: 'claude-2',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(claudeIso.status).toBe('unauthenticated');
+
+      const codexIso = await inspectOfficialAccount({
+        backendId: 'codex',
+        accountId: 'codex-2',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(codexIso.status).toBe('unauthenticated');
+
+      const zcodeIso = await inspectOfficialAccount({
+        backendId: 'zcode',
+        accountId: 'zcode-2',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(zcodeIso.status).toBe('unauthenticated');
+
+      // Writing isolated credentials.json makes isolated zcode authenticated
+      const isoZcodeDir = accountIsolationDir(storageRoot, 'zcode', 'zcode-2');
+      await mkdir(isoZcodeDir, { recursive: true });
+      await writeFile(
+        join(isoZcodeDir, 'credentials.json'),
+        JSON.stringify({ 'oauth:bigmodel:access_token': 'iso-zcode-token' }),
+        'utf8',
+      );
+      const zcodeIsoAuth = await inspectOfficialAccount({
+        backendId: 'zcode',
+        accountId: 'zcode-2',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(zcodeIsoAuth.status).toBe('authenticated');
+      expect(zcodeIsoAuth.plan).toBe('BigModel');
+
+      // System accounts still recognize host env/files
+      const claudeSys = await inspectOfficialAccount({
+        backendId: 'claude',
+        accountId: 'system:claude',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(claudeSys.status).toBe('authenticated');
+      const codexSys = await inspectOfficialAccount({
+        backendId: 'codex',
+        accountId: 'system:codex',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(codexSys.status).toBe('authenticated');
+      const zcodeSys = await inspectOfficialAccount({
+        backendId: 'zcode',
+        accountId: 'system:zcode',
+        storageRoot,
+        baseEnv,
+        secrets,
+      });
+      expect(zcodeSys.status).toBe('authenticated');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not treat arbitrary name field in CodeBuddy settings.json as authenticated', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-insp-cb-settings-'));
+    try {
+      const storageRoot = join(root, 'storage');
+      const secrets = createMemorySecrets();
+      const isoDir = accountIsolationDir(storageRoot, 'codebuddy', 'cb-2');
+      await mkdir(isoDir, { recursive: true });
+      await writeFile(join(isoDir, 'settings.json'), JSON.stringify({ name: 'workspace-profile' }), 'utf8');
+
+      const res = await inspectOfficialAccount({
+        backendId: 'codebuddy',
+        accountId: 'cb-2',
+        storageRoot,
+        baseEnv: { HOME: root },
+        secrets,
+      });
+      expect(res.status).toBe('unauthenticated');
+      expect(res.identity).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('quotaModule CodeBuddy login guard, revision guard, and Antigravity force refresh', () => {
+  it('skips CodeBuddy disk auth read/write while a CodeBuddy login is active', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-quota-cb-login-'));
+    try {
+      clearCodebuddyQuotaCache();
+      const env = { HOME: root };
+      const authDir = codebuddyAuthDir(env);
+      await mkdir(authDir, { recursive: true });
+      await writeFile(
+        join(authDir, 'Tencent-Cloud.coding-copilot.info'),
+        JSON.stringify({ auth: { accessToken: 'tok-new-login' }, account: { email: 'new@example.com' } }),
+        'utf8',
+      );
+
+      const secrets = createMemorySecrets();
+      const posted: HostToWebview[] = [];
+      let resolvePosted!: () => void;
+      const postedDone = new Promise<void>((resolve) => {
+        resolvePosted = resolve;
+      });
+      const inspections = new Map();
+      const handler = createQuotaHandler({
+        platform: {
+          secrets,
+          settings: {
+            get: <T>(_key: string, def: T) => def,
+            getHttpProxy: () => undefined,
+          },
+        } as unknown as HostPlatform,
+        storageRoot: join(root, 'storage'),
+        post: (msg) => {
+          posted.push(msg);
+          if (msg.type === 'quotaFetched') resolvePosted();
+        },
+        log: () => undefined,
+        isQuotaFetchEnabled: () => true,
+        getActiveProfile: () => ({ id: 'codebuddy', kind: 'acp', name: 'CodeBuddy' }) as never,
+        getTargetBackendId: () => 'codebuddy',
+        getProfiles: () => [{ id: 'codebuddy', kind: 'acp', name: 'CodeBuddy' }] as never,
+        effectiveProviderFor: () => undefined,
+        waitForSwitching: async () => undefined,
+        activeOfficialAccountIdForSession: () => 'system:codebuddy',
+        readBackendChannels: () => ({}),
+        readProviders: () => [],
+        readAccounts: () => [],
+        processEnv: () => env,
+        getLastActiveAntigravityAccountId: () => undefined,
+        getLastActiveCodebuddyAccountId: () => 'system:codebuddy',
+        getActiveCodebuddyLoginAccountId: () => 'cb-new-2',
+        resolveAntigravityCliCommand: async () => undefined,
+        accountInspections: inspections,
+        lastQuotaFailureLog: new Map(),
+        pushAccounts: () => undefined,
+        getAccountAutomation: () => DEFAULT_ACCOUNT_AUTOMATION,
+        evaluateAutoSwitch: async () => undefined,
+      });
+
+      handler({ type: 'fetchQuota', payload: { requestId: 1, backendId: 'codebuddy', accountId: 'system:codebuddy' } });
+      await postedDone;
+
+      expect(secrets.map.get(accountSlotSecretKey('system:codebuddy'))).toBeUndefined();
+      expect(posted[0]?.type).toBe('quotaFetched');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resurrect deleted or superseded account inspections when quota query finishes late', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-quota-rev-'));
+    try {
+      clearAntigravityQuotaCache();
+      await mkdir(join(root, '.gemini'), { recursive: true });
+      const secrets = createMemorySecrets();
+      const inspections = new Map();
+      let revision = 1;
+      let known = true;
+      let releaseQuery!: () => void;
+      const queryGate = new Promise<void>((resolve) => {
+        releaseQuery = resolve;
+      });
+      let notifyQueryStarted!: () => void;
+      const queryStarted = new Promise<void>((resolve) => {
+        notifyQueryStarted = resolve;
+      });
+      let resolvePosted!: () => void;
+      const postedDone = new Promise<void>((resolve) => {
+        resolvePosted = resolve;
+      });
+      const posted: HostToWebview[] = [];
+      let pushed = 0;
+
+      const handler = createQuotaHandler({
+        platform: {
+          secrets,
+          settings: {
+            get: <T>(_key: string, def: T) => def,
+            getHttpProxy: () => undefined,
+          },
+        } as unknown as HostPlatform,
+        storageRoot: join(root, 'storage'),
+        post: (msg) => {
+          posted.push(msg);
+          if (msg.type === 'quotaFetched') resolvePosted();
+        },
+        log: () => undefined,
+        isQuotaFetchEnabled: () => true,
+        getActiveProfile: () => ({ id: 'antigravity', kind: 'acp', name: 'Antigravity' }) as never,
+        getTargetBackendId: () => 'antigravity',
+        getProfiles: () => [{ id: 'antigravity', kind: 'acp', name: 'Antigravity' }] as never,
+        effectiveProviderFor: () => undefined,
+        waitForSwitching: async () => undefined,
+        activeOfficialAccountIdForSession: () => 'system:antigravity',
+        readBackendChannels: () => ({}),
+        readProviders: () => [],
+        readAccounts: () => [],
+        processEnv: () => ({ HOME: root }),
+        getLastActiveAntigravityAccountId: () => 'system:antigravity',
+        getLastActiveCodebuddyAccountId: () => undefined,
+        getAccountRevision: () => revision,
+        isAccountActiveOrKnown: () => known,
+        resolveAntigravityCliCommand: async () => '/fake/agy',
+        accountInspections: inspections,
+        lastQuotaFailureLog: new Map(),
+        pushAccounts: () => {
+          pushed += 1;
+        },
+        getAccountAutomation: () => DEFAULT_ACCOUNT_AUTOMATION,
+        evaluateAutoSwitch: async () => undefined,
+        runAntigravityUsageCli: async () => {
+          notifyQueryStarted();
+          await queryGate;
+          return JSON.stringify({
+            groups: [
+              {
+                name: 'Gemini',
+                buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.7 }],
+              },
+            ],
+          });
+        },
+      });
+
+      handler({ type: 'fetchQuota', payload: { requestId: 9, backendId: 'antigravity', accountId: 'system:antigravity' } });
+      await queryStarted;
+      // Simulate account switch / delete while query is in flight
+      revision = 2;
+      known = false;
+      releaseQuery();
+      await postedDone;
+      // 让 post() 后的微任务完成以确认未写入 inspection
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(inspections.has('system:antigravity')).toBe(false);
+      expect(pushed).toBe(0);
+      expect(posted[0]?.type).toBe('quotaFetched');
+    } finally {
+      clearAntigravityQuotaCache();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('bypasses stale in-flight request when queryAntigravityQuota is called with force: true', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-quota-agy-force-'));
+    try {
+      clearAntigravityQuotaCache();
+      await mkdir(join(root, '.gemini'), { recursive: true });
+      let call = 0;
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let notifyFirstStarted!: () => void;
+      const firstStarted = new Promise<void>((resolve) => {
+        notifyFirstStarted = resolve;
+      });
+
+      const runCliUsage = async () => {
+        call += 1;
+        const currentCall = call;
+        if (currentCall === 1) {
+          notifyFirstStarted();
+          await firstGate;
+          return JSON.stringify({
+            groups: [{ name: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.1 }] }],
+          });
+        }
+        return JSON.stringify({
+          groups: [{ name: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9 }] }],
+        });
+      };
+
+      const p1 = queryAntigravityQuota({ env: { HOME: root }, cliCommand: '/fake/agy', runCliUsage });
+      await firstStarted;
+      const p2 = queryAntigravityQuota({ env: { HOME: root }, cliCommand: '/fake/agy', runCliUsage, force: true });
+      const r2 = await p2;
+      releaseFirst();
+      const r1 = await p1;
+
+      expect(call).toBe(2);
+      expect(r1?.windows[0]?.remainingPercent).toBe(10);
+      expect(r2?.windows[0]?.remainingPercent).toBe(90);
+
+      // Subsequent cached read must retain the forced 90% result, not the late 10% result
+      const r3 = await queryAntigravityQuota({ env: { HOME: root }, cliCommand: '/fake/agy', runCliUsage });
+      expect(call).toBe(2);
+      expect(r3?.windows[0]?.remainingPercent).toBe(90);
+    } finally {
+      clearAntigravityQuotaCache();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips CodeBuddy disk slot write-back when account revision changes or account is no longer valid', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-quota-cb-rev-'));
+    try {
+      clearCodebuddyQuotaCache();
+      const env = { HOME: root };
+      const authDir = codebuddyAuthDir(env);
+      await mkdir(authDir, { recursive: true });
+      await writeFile(
+        join(authDir, 'Tencent-Cloud.coding-copilot.info'),
+        JSON.stringify({ auth: { accessToken: 'tok-stale' }, account: { email: 'stale@example.com' } }),
+        'utf8',
+      );
+
+      const secrets = createMemorySecrets();
+      let rev = 1;
+      let calls = 0;
+      const posted: HostToWebview[] = [];
+      let resolvePosted!: () => void;
+      const postedDone = new Promise<void>((resolve) => {
+        resolvePosted = resolve;
+      });
+
+      const handler = createQuotaHandler({
+        platform: {
+          secrets,
+          settings: {
+            get: <T>(_key: string, def: T) => def,
+            getHttpProxy: () => undefined,
+          },
+        } as unknown as HostPlatform,
+        storageRoot: join(root, 'storage'),
+        post: (msg) => {
+          posted.push(msg);
+          if (msg.type === 'quotaFetched') resolvePosted();
+        },
+        log: () => undefined,
+        isQuotaFetchEnabled: () => true,
+        getActiveProfile: () => ({ id: 'codebuddy', kind: 'acp', name: 'CodeBuddy' }) as never,
+        getTargetBackendId: () => 'codebuddy',
+        getProfiles: () => [{ id: 'codebuddy', kind: 'acp', name: 'CodeBuddy' }] as never,
+        effectiveProviderFor: () => undefined,
+        waitForSwitching: async () => undefined,
+        activeOfficialAccountIdForSession: () => 'system:codebuddy',
+        readBackendChannels: () => ({}),
+        readProviders: () => [],
+        readAccounts: () => [],
+        processEnv: () => env,
+        getLastActiveAntigravityAccountId: () => undefined,
+        getLastActiveCodebuddyAccountId: () => 'system:codebuddy',
+        getAccountRevision: () => {
+          calls += 1;
+          // 第一次取 revisionBefore 返回 1；之后模拟并发登出/删号变成 2
+          if (calls >= 2) rev = 2;
+          return rev;
+        },
+        isAccountActiveOrKnown: () => false,
+        resolveAntigravityCliCommand: async () => undefined,
+        accountInspections: new Map(),
+        lastQuotaFailureLog: new Map(),
+        pushAccounts: () => undefined,
+        getAccountAutomation: () => DEFAULT_ACCOUNT_AUTOMATION,
+        evaluateAutoSwitch: async () => undefined,
+      });
+
+      handler({ type: 'fetchQuota', payload: { requestId: 2, backendId: 'codebuddy', accountId: 'system:codebuddy' } });
+      await postedDone;
+
+      expect(secrets.map.get(accountSlotSecretKey('system:codebuddy'))).toBeUndefined();
+      expect(posted[0]?.type).toBe('quotaFetched');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not fall back to IDE Antigravity token in quotaModule while system:antigravity is logged out', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hd-quota-agy-logout-'));
+    try {
+      clearAntigravityQuotaCache();
+      const env = { HOME: root };
+      const fallbackPath = antigravityFallbackTokenPath(env);
+      await mkdir(join(root, '.gemini'), { recursive: true });
+      await writeFile(
+        fallbackPath,
+        JSON.stringify({
+          email: 'ide@gmail.com',
+          token: { access_token: 'ide-tok', refresh_token: 'ide-ref', expiry: new Date(Date.now() + 3600_000).toISOString() },
+        }),
+        'utf8',
+      );
+      const secrets = createMemorySecrets();
+      await secrets.store(SYSTEM_ANTIGRAVITY_LOGGED_OUT_SECRET_KEY, '1');
+      let cliCalled = false;
+      const posted: HostToWebview[] = [];
+      let resolvePosted!: () => void;
+      const postedDone = new Promise<void>((resolve) => {
+        resolvePosted = resolve;
+      });
+
+      const handler = createQuotaHandler({
+        platform: {
+          secrets,
+          settings: {
+            get: <T>(_key: string, def: T) => def,
+            getHttpProxy: () => undefined,
+          },
+        } as unknown as HostPlatform,
+        storageRoot: join(root, 'storage'),
+        post: (msg) => {
+          posted.push(msg);
+          if (msg.type === 'quotaFetched') resolvePosted();
+        },
+        log: () => undefined,
+        isQuotaFetchEnabled: () => true,
+        getActiveProfile: () => ({ id: 'antigravity', kind: 'acp', name: 'Antigravity' }) as never,
+        getTargetBackendId: () => 'antigravity',
+        getProfiles: () => [{ id: 'antigravity', kind: 'acp', name: 'Antigravity' }] as never,
+        effectiveProviderFor: () => undefined,
+        waitForSwitching: async () => undefined,
+        activeOfficialAccountIdForSession: () => 'system:antigravity',
+        readBackendChannels: () => ({}),
+        readProviders: () => [],
+        readAccounts: () => [],
+        processEnv: () => env,
+        getLastActiveAntigravityAccountId: () => 'system:antigravity',
+        getLastActiveCodebuddyAccountId: () => undefined,
+        resolveAntigravityCliCommand: async () => '/fake/agy',
+        accountInspections: new Map(),
+        lastQuotaFailureLog: new Map(),
+        pushAccounts: () => undefined,
+        getAccountAutomation: () => DEFAULT_ACCOUNT_AUTOMATION,
+        evaluateAutoSwitch: async () => undefined,
+        runAntigravityUsageCli: async () => {
+          cliCalled = true;
+          return '{}';
+        },
+      });
+
+      handler({ type: 'fetchQuota', payload: { requestId: 3, backendId: 'antigravity', accountId: 'system:antigravity' } });
+      await postedDone;
+
+      expect(cliCalled).toBe(false);
+      expect(secrets.map.get(accountSlotSecretKey('system:antigravity'))).toBeUndefined();
+      expect(posted[0]?.type).toBe('quotaFetched');
+      if (posted[0]?.type === 'quotaFetched') {
+        expect(posted[0].payload.quota).toBeUndefined();
+      }
+    } finally {
+      clearAntigravityQuotaCache();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

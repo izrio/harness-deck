@@ -6,10 +6,54 @@ import { empty } from './primitives.ts';
 export const sourceControlMessages = [
   /** 重新读取工作区的 Git 状态（工作台「改动」模块打开时调用）。 */
   z.object({ type: z.literal('refreshSourceControl'), payload: empty }),
-  /** 打开工作台「改动」里指定文件的 Diff（未跟踪文件直接打开文件）。 */
+  /** 打开工作台「改动」里指定文件的 Diff（支持工作区改动或分支 merge-base 汇总改动）。 */
   z.object({
     type: z.literal('openSourceControlDiff'),
-    payload: z.object({ path: z.string().min(1).max(4_096), staged: z.boolean().optional() }),
+    payload: z.object({
+      path: z.string().min(1).max(4_096),
+      staged: z.boolean().optional(),
+      mode: z.enum(['working', 'branch']).optional(),
+      baseRef: z.string().max(200).optional(),
+    }),
+  }),
+  /** 切换 Git Diff 视图模式（working / branch）或变更分支合并对比基线（F5）。 */
+  z.object({
+    type: z.literal('sourceControlSetDiffMode'),
+    payload: z.object({
+      mode: z.enum(['working', 'branch']),
+      baseRef: z.string().max(200).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('sourceControlSetDiffBaseRef'),
+    payload: z.object({
+      baseRef: z.string().min(1).max(200),
+    }),
+  }),
+  /** 拉取当前分支失败 CI 日志与 PR/MR 评审评论（F3）。 */
+  z.object({
+    type: z.literal('sourceControlFetchCiLogs'),
+    payload: z.object({
+      requestId: z.number().int(),
+      branch: z.string().max(200).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('sourceControlFetchPrReviews'),
+    payload: z.object({
+      requestId: z.number().int(),
+      prNumber: z.number().int().positive().optional(),
+    }),
+  }),
+  /** 从 Issue 或 PR/MR 引用（#123 或 URL）创建独立 worktree 并可选自动启动代理（F3）。 */
+  z.object({
+    type: z.literal('createWorktreeFromIssueOrPr'),
+    payload: z.object({
+      reference: z.string().min(1).max(2_000),
+      path: z.string().max(4_096).optional(),
+      branch: z.string().max(200).optional(),
+      autoStartAgent: z.boolean().optional(),
+    }),
   }),
   /** 新建一个在独立 worktree 中运行的会话；会串行切换到该 worktree（同一时间只有一个工作区活动）。 */
   z.object({
@@ -19,10 +63,14 @@ export const sourceControlMessages = [
       branch: z.string().max(200).optional(),
     }),
   }),
-  /** 清理一个已创建的 git worktree（非 force，有未提交改动时拒绝）。 */
+  /** 清理一个已创建的 git worktree（默认非 force，有未提交改动或未合并提交时返回阻止原因，确认后可 force）。 */
   z.object({
     type: z.literal('removeWorktree'),
-    payload: z.object({ path: z.string().min(1).max(4_096), confirmed: z.boolean().optional() }),
+    payload: z.object({
+      path: z.string().min(1).max(4_096),
+      confirmed: z.boolean().optional(),
+      force: z.boolean().optional(),
+    }),
   }),
   /** 提交改动（支持 IDEA 风格按勾选文件提交、Amend 修改上次提交与提交并推送）。 */
   z.object({

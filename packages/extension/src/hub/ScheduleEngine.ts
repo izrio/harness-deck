@@ -5,11 +5,44 @@
  * 确保不会进入左侧会话列表或按项目分组的会话列表。
  */
 import { randomUUID } from 'node:crypto';
-import type { ScheduleFrequency, ScheduleRule, ScheduleRunRecord, ScheduleScope } from '@harness-deck/shared';
+import type {
+  AutomationEventSource,
+  ScheduleFrequency,
+  ScheduleNotifyPolicy,
+  ScheduleRule,
+  ScheduleRunRecord,
+  ScheduleScope,
+  ScheduleTrigger,
+} from '@harness-deck/shared';
 import { normalizeProjectPath } from '../projects/ProjectService.ts';
 
 export const MAX_RUNS_PER_RULE = 30;
 export const MAX_HIDDEN_SESSIONS = 1_000;
+
+const EVENT_SOURCES = new Set<AutomationEventSource>([
+  'github-pr-comment',
+  'ci-failure',
+  'git-hook',
+  'webhook',
+]);
+
+const HOOK_EVENTS = new Set<'post-commit' | 'post-checkout' | 'pre-push' | 'post-merge'>([
+  'post-commit',
+  'post-checkout',
+  'pre-push',
+  'post-merge',
+]);
+
+const NO_FINDINGS_EN_RE =
+  /(?:^|[\s:：,，。.;；!！[\]`*#])(?:NO_FINDINGS|no\s+issues\s+found)(?:$|[\s:：,，。.;；!！[\]`*#])/iu;
+const NO_FINDINGS_ZH_RE = /无发现/u;
+
+export interface AutomationEventMatchInput {
+  readonly source: AutomationEventSource;
+  readonly repoPath?: string;
+  readonly branch?: string;
+  readonly hookEvent?: string;
+}
 
 export interface StoredScheduleData {
   readonly rules: readonly ScheduleRule[];
@@ -24,9 +57,121 @@ export interface UpsertScheduleInput {
   readonly backendId: string;
   readonly projectPath: string;
   readonly enabled?: boolean;
+  readonly trigger?: ScheduleTrigger;
+  readonly notifyPolicy?: ScheduleNotifyPolicy;
+  readonly webhookSecret?: string;
   readonly scope?: ScheduleScope;
   readonly permissionPreset?: 'read-only' | 'workspace-write' | 'danger-full-access';
   readonly timeLimitMinutes?: number;
+}
+
+function normalizeScheduleTrigger(raw: unknown): ScheduleTrigger {
+  if (!raw || typeof raw !== 'object') return { kind: 'schedule' };
+  const t = raw as Partial<Extract<ScheduleTrigger, { kind: 'event' }>> & { kind?: unknown };
+  if (t.kind !== 'event') return { kind: 'schedule' };
+  if (typeof t.source !== 'string' || !EVENT_SOURCES.has(t.source as AutomationEventSource)) {
+    return { kind: 'schedule' };
+  }
+  const source = t.source as AutomationEventSource;
+  const repoFilter = typeof t.repoFilter === 'string' && t.repoFilter.trim() ? t.repoFilter.trim() : undefined;
+  const branchFilter = typeof t.branchFilter === 'string' && t.branchFilter.trim() ? t.branchFilter.trim() : undefined;
+  const hookEvent =
+    typeof t.hookEvent === 'string' && HOOK_EVENTS.has(t.hookEvent as 'post-commit' | 'post-checkout' | 'pre-push' | 'post-merge')
+      ? t.hookEvent
+      : undefined;
+  const pollIntervalMinutes =
+    typeof t.pollIntervalMinutes === 'number' && Number.isFinite(t.pollIntervalMinutes) && t.pollIntervalMinutes >= 1
+      ? Math.min(1_440, Math.round(t.pollIntervalMinutes))
+      : undefined;
+  const webhookPath = typeof t.webhookPath === 'string' && t.webhookPath.trim() ? t.webhookPath.trim() : undefined;
+  return {
+    kind: 'event',
+    source,
+    ...(repoFilter ? { repoFilter } : {}),
+    ...(branchFilter ? { branchFilter } : {}),
+    ...(hookEvent ? { hookEvent } : {}),
+    ...(pollIntervalMinutes !== undefined ? { pollIntervalMinutes } : {}),
+    ...(webhookPath ? { webhookPath } : {}),
+  };
+}
+
+function normalizeNotifyPolicy(raw: unknown): ScheduleNotifyPolicy {
+  if (raw === 'always' || raw === 'on-findings' || raw === 'silent') return raw;
+  return 'always';
+}
+
+function matchesGlobOrExact(pattern: string, value: string): boolean {
+  const cleanPattern = pattern.trim();
+  if (!cleanPattern || cleanPattern === '*') return true;
+  if (!cleanPattern.includes('*')) return value === cleanPattern;
+  const escaped = cleanPattern
+    .split('*')
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${escaped}$`, 'u').test(value);
+}
+
+/** 按事件源、仓库、分支与 Git Hook 类型筛选匹配的启用规则。 */
+export function findMatchingEventRules(
+  rules: readonly ScheduleRule[],
+  event: AutomationEventMatchInput,
+): readonly ScheduleRule[] {
+  const normalizedEventRepo = event.repoPath ? normalizeProjectPath(event.repoPath) : undefined;
+  return rules.filter((rule) => {
+    if (!rule.enabled) return false;
+    const trigger = normalizeScheduleTrigger(rule.trigger);
+    if (trigger.kind !== 'event') return false;
+    if (trigger.source !== event.source) return false;
+
+    if (trigger.repoFilter) {
+      if (!normalizedEventRepo) return false;
+      const rawFilter = trigger.repoFilter.replace(/\\/gu, '/');
+      const normalizedFilter = normalizeProjectPath(trigger.repoFilter);
+      const repoPosix = normalizedEventRepo.replace(/\\/gu, '/');
+      const suffix = rawFilter.replace(/^\/+|\/+$/gu, '').toLowerCase();
+      const repoMatches =
+        normalizedEventRepo === normalizedFilter ||
+        (suffix.length > 0 && repoPosix.toLowerCase().endsWith(`/${suffix}`)) ||
+        matchesGlobOrExact(rawFilter, repoPosix);
+      if (!repoMatches) return false;
+    }
+
+    if (trigger.branchFilter) {
+      if (!event.branch?.trim()) return false;
+      if (!matchesGlobOrExact(trigger.branchFilter, event.branch.trim())) return false;
+    }
+
+    if (event.source === 'git-hook' && trigger.hookEvent) {
+      if (event.hookEvent !== trigger.hookEvent) return false;
+    }
+
+    return true;
+  });
+}
+
+/** 判断一次运行输出是否包含需要用户关注的可行动发现。 */
+export function hasActionableFindings(
+  output: string,
+  status: 'done' | 'error' | 'cancelled',
+): boolean {
+  if (status === 'error') return true;
+  if (status === 'cancelled') return false;
+  const trimmed = output.trim();
+  if (!trimmed) return false;
+  if (NO_FINDINGS_EN_RE.test(trimmed) || NO_FINDINGS_ZH_RE.test(trimmed)) return false;
+  return true;
+}
+
+/** 按规则的 `notifyPolicy` 决定本次运行是否应标记未读 / 推送通知。 */
+export function shouldNotifyForRule(
+  rule: ScheduleRule,
+  status: 'done' | 'error' | 'cancelled',
+  hasFindings: boolean,
+): boolean {
+  const policy = normalizeNotifyPolicy(rule.notifyPolicy);
+  if (policy === 'silent') return false;
+  if (policy === 'on-findings') return status === 'error' || hasFindings;
+  return true;
 }
 
 function parseTimeHm(time: string): { hours: number; minutes: number } {
@@ -243,13 +388,18 @@ export function parseStoredScheduleData(raw: unknown, nowMs: number, interrupted
         .slice(0, MAX_RUNS_PER_RULE);
 
       const enabled = Boolean(r.enabled);
+      const trigger = normalizeScheduleTrigger(r.trigger);
+      const notifyPolicy = normalizeNotifyPolicy(r.notifyPolicy);
+      const isEventRule = trigger.kind === 'event';
       const lastStatus = r.lastStatus === 'running' ? 'failed' : r.lastStatus;
-      // 若规则仍启用但没有有效的 nextRunAt（或为过期单次任务），保留到期时间戳以便启动后补触发一次，若原本缺失则重算
-      const nextRunAt = enabled
-        ? typeof r.nextRunAt === 'number' && Number.isFinite(r.nextRunAt)
-          ? r.nextRunAt
-          : computeNextRunAt(r.frequency, nowMs)
-        : undefined;
+      // 事件规则不参与定时调度，nextRunAt 保持 undefined；定时规则沿用既有重算逻辑
+      const nextRunAt =
+        enabled && !isEventRule
+          ? typeof r.nextRunAt === 'number' && Number.isFinite(r.nextRunAt)
+            ? r.nextRunAt
+            : computeNextRunAt(r.frequency, nowMs)
+          : undefined;
+      const webhookUrl = typeof r.webhookUrl === 'string' && r.webhookUrl.trim() ? r.webhookUrl.trim() : undefined;
 
       const scope =
         r.scope &&
@@ -276,7 +426,10 @@ export function parseStoredScheduleData(raw: unknown, nowMs: number, interrupted
         frequency: r.frequency,
         backendId: r.backendId,
         projectPath,
-        enabled: enabled && (r.frequency.kind !== 'once' || nextRunAt !== undefined),
+        enabled: isEventRule ? enabled : enabled && (r.frequency.kind !== 'once' || nextRunAt !== undefined),
+        trigger,
+        notifyPolicy,
+        ...(webhookUrl ? { webhookUrl } : {}),
         ...(scope ? { scope } : {}),
         ...(permissionPreset ? { permissionPreset } : {}),
         ...(timeLimitMinutes !== undefined ? { timeLimitMinutes } : {}),
@@ -298,8 +451,13 @@ export function upsertScheduleRule(
 ): { readonly rules: ScheduleRule[]; readonly rule: ScheduleRule } {
   const existing = input.id ? rules.find((r) => r.id === input.id) : undefined;
   const enabled = input.enabled ?? existing?.enabled ?? true;
-  const nextRunAt = enabled ? computeNextRunAt(input.frequency, nowMs) : undefined;
-  const effectiveEnabled = enabled && (input.frequency.kind !== 'once' || nextRunAt !== undefined);
+  const trigger = normalizeScheduleTrigger(input.trigger ?? existing?.trigger);
+  const notifyPolicy = normalizeNotifyPolicy(input.notifyPolicy ?? existing?.notifyPolicy);
+  const isEventRule = trigger.kind === 'event';
+  const nextRunAt = enabled && !isEventRule ? computeNextRunAt(input.frequency, nowMs) : undefined;
+  const effectiveEnabled = isEventRule
+    ? enabled
+    : enabled && (input.frequency.kind !== 'once' || nextRunAt !== undefined);
   const projectPath = normalizeProjectPath(input.projectPath) || input.projectPath;
 
   const scope = input.scope ?? existing?.scope;
@@ -314,6 +472,9 @@ export function upsertScheduleRule(
     backendId: input.backendId,
     projectPath,
     enabled: effectiveEnabled,
+    trigger,
+    notifyPolicy,
+    ...(existing?.webhookUrl ? { webhookUrl: existing.webhookUrl } : {}),
     ...(scope ? { scope } : {}),
     ...(permissionPreset ? { permissionPreset } : {}),
     ...(timeLimitMinutes !== undefined ? { timeLimitMinutes } : {}),
@@ -338,6 +499,14 @@ export function toggleScheduleRule(
 ): ScheduleRule[] {
   return rules.map((r) => {
     if (r.id !== id) return r;
+    const isEventRule = normalizeScheduleTrigger(r.trigger).kind === 'event';
+    const { nextRunAt: _omit, ...rest } = r;
+    if (isEventRule) {
+      return {
+        ...rest,
+        enabled,
+      };
+    }
     const nextRunAt = enabled
       ? computeNextRunAt(
           r.frequency.kind === 'once' && r.frequency.runAt <= nowMs
@@ -346,7 +515,6 @@ export function toggleScheduleRule(
           nowMs,
         )
       : undefined;
-    const { nextRunAt: _omit, ...rest } = r;
     return {
       ...rest,
       enabled: enabled && nextRunAt !== undefined,
@@ -359,11 +527,12 @@ export function deleteScheduleRule(rules: readonly ScheduleRule[], id: string): 
   return rules.filter((r) => r.id !== id);
 }
 
-/** 找出当前到点且不在运行中的规则。 */
+/** 找出当前到点且不在运行中的定时规则（自动跳过事件驱动规则）。 */
 export function findDueRules(rules: readonly ScheduleRule[], nowMs: number, runningRuleIds: ReadonlySet<string>): ScheduleRule[] {
   return rules.filter(
     (r) =>
       r.enabled &&
+      normalizeScheduleTrigger(r.trigger).kind === 'schedule' &&
       r.lastStatus !== 'running' &&
       !runningRuleIds.has(r.id) &&
       r.nextRunAt !== undefined &&
@@ -375,24 +544,28 @@ export function beginScheduleRun(
   rules: readonly ScheduleRule[],
   ruleId: string,
   nowMs: number,
-  trigger: 'schedule' | 'manual' = 'schedule',
+  trigger: 'schedule' | 'manual' | 'event' = 'schedule',
+  eventSummary?: string,
 ): { readonly rules: ScheduleRule[]; readonly run: ScheduleRunRecord | undefined } {
   const target = rules.find((r) => r.id === ruleId);
   if (!target) return { rules: [...rules], run: undefined };
+  const cleanSummary = eventSummary?.trim();
   const run: ScheduleRunRecord = {
     id: `run-${randomUUID().slice(0, 8)}`,
     ruleId: target.id,
     startedAt: nowMs,
     status: 'running',
     trigger,
+    ...(cleanSummary ? { eventSummary: cleanSummary } : {}),
     backendId: target.backendId,
     projectPath: target.projectPath,
   };
   const nextRules = rules.map((r) => {
     if (r.id !== ruleId) return r;
-    // 单次规则一旦触发立即关闭后续自动触发；周期规则先推进 nextRunAt，避免重复触发
-    const nextEnabled = r.frequency.kind === 'once' ? false : r.enabled;
-    const nextRunAt = nextEnabled ? computeNextRunAt(r.frequency, nowMs) : undefined;
+    const isEventRule = normalizeScheduleTrigger(r.trigger).kind === 'event';
+    // 事件规则不推进 nextRunAt 且不因 frequency.kind === 'once' 关闭；定时规则沿用既有逻辑
+    const nextEnabled = isEventRule ? r.enabled : r.frequency.kind === 'once' ? false : r.enabled;
+    const nextRunAt = !isEventRule && nextEnabled ? computeNextRunAt(r.frequency, nowMs) : undefined;
     const { nextRunAt: _omit, ...rest } = r;
     return {
       ...rest,
@@ -432,29 +605,42 @@ export function finishScheduleRun(
     readonly sessionId?: string;
     readonly output?: string;
     readonly error?: string;
+    readonly eventSummary?: string;
+    readonly hasFindings?: boolean;
   },
 ): ScheduleRule[] {
   return rules.map((r) => {
     if (r.id !== ruleId) return r;
-    const nextRunAt = r.enabled ? computeNextRunAt(r.frequency, outcome.endedAt) : undefined;
+    const isEventRule = normalizeScheduleTrigger(r.trigger).kind === 'event';
+    const nextRunAt = !isEventRule && r.enabled ? computeNextRunAt(r.frequency, outcome.endedAt) : undefined;
+    const mappedStatus: 'done' | 'error' | 'cancelled' =
+      outcome.status === 'failed' ? 'error' : outcome.status === 'cancelled' ? 'cancelled' : 'done';
+    const effectiveHasFindings =
+      outcome.hasFindings !== undefined
+        ? outcome.hasFindings
+        : hasActionableFindings(outcome.output ?? '', mappedStatus);
+    const shouldMarkUnread = shouldNotifyForRule(r, mappedStatus, effectiveHasFindings);
+    const cleanSummary = outcome.eventSummary?.trim();
     const { nextRunAt: _omit, ...rest } = r;
     return {
       ...rest,
       ...(nextRunAt !== undefined ? { nextRunAt } : {}),
       lastStatus: outcome.status,
-      runs: r.runs.map((run) =>
-        run.id === runId
-          ? {
-              ...run,
-              status: outcome.status,
-              endedAt: outcome.endedAt,
-              ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
-              ...(outcome.output ? { output: outcome.output } : {}),
-              ...(outcome.error ? { error: outcome.error } : {}),
-              unread: true,
-            }
-          : run,
-      ),
+      runs: r.runs.map((run) => {
+        if (run.id !== runId) return run;
+        const { unread: _prevUnread, ...runRest } = run;
+        return {
+          ...runRest,
+          status: outcome.status,
+          endedAt: outcome.endedAt,
+          ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
+          ...(outcome.output ? { output: outcome.output } : {}),
+          ...(outcome.error ? { error: outcome.error } : {}),
+          ...(cleanSummary ? { eventSummary: cleanSummary } : {}),
+          hasFindings: effectiveHasFindings,
+          ...(shouldMarkUnread ? { unread: true } : {}),
+        };
+      }),
     };
   });
 }

@@ -95,10 +95,23 @@ function normalizePlatform(
   return undefined;
 }
 
+function cleanJsonObjectString(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return raw;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 根据 cockpit-tools 常见字段组装标准 Antigravity OAuth 凭据 JSON。 */
 function buildAntigravitySlotFromRecord(obj: Record<string, unknown>): string | undefined {
   const explicitSlot = readString(obj, 'slotRaw', 'slot_raw', 'oauthJson', 'oauth_json');
-  if (explicitSlot) return explicitSlot;
+  if (explicitSlot) return cleanJsonObjectString(explicitSlot);
 
   const nestedToken = obj.token && typeof obj.token === 'object' ? (obj.token as Record<string, unknown>) : undefined;
   const refreshToken =
@@ -200,10 +213,23 @@ export function parseImportedAccountsJson(
 
     const apiKey = readString(obj, 'apiKey', 'api_key');
     const usageCookie = readString(obj, 'usageCookie', 'usage_cookie', 'cookie');
+    const rawExplicitSlot =
+      resolvedPlatform.backendId === 'antigravity'
+        ? readString(obj, 'slotRaw', 'slot_raw', 'oauthJson', 'oauth_json')
+        : resolvedPlatform.backendId === 'codebuddy'
+          ? readString(obj, 'slotRaw', 'slot_raw')
+          : undefined;
+    if (rawExplicitSlot && !cleanJsonObjectString(rawExplicitSlot)) {
+      warnings.push(`#${index + 1}: ignored invalid slotRaw JSON`);
+    }
     const antigravitySlotRaw =
-      resolvedPlatform.backendId === 'antigravity' ? buildAntigravitySlotFromRecord(obj) : undefined;
+      resolvedPlatform.backendId === 'antigravity'
+        ? cleanJsonObjectString(buildAntigravitySlotFromRecord(obj))
+        : undefined;
     const codebuddySlotRaw =
-      resolvedPlatform.backendId === 'codebuddy' ? readString(obj, 'slotRaw', 'slot_raw') : undefined;
+      resolvedPlatform.backendId === 'codebuddy'
+        ? cleanJsonObjectString(rawExplicitSlot)
+        : undefined;
 
     entries.push({
       backendId: resolvedPlatform.backendId,

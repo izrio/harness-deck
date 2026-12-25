@@ -95,6 +95,32 @@ export interface BackendHost {
   ) => void;
 }
 
+/** 判断目标会话/底层当前是否绑定了非 `system:` 的自定义隔离账号（无法判定时返回 false）。 */
+export function isCustomIsolatedAccountTarget(
+  host: Pick<BackendHost, 'resolveAccountConfigDir' | 'providerSignature'>,
+  backendId: string,
+  sessionId?: string,
+): boolean {
+  if (host.resolveAccountConfigDir?.(backendId, sessionId)) return true;
+  const sig = host.providerSignature?.(backendId, sessionId);
+  if (!sig) return false;
+  try {
+    const parsed = JSON.parse(sig) as {
+      readonly channel?: { readonly mode?: unknown; readonly accountId?: unknown };
+      readonly account?: unknown;
+    };
+    if (parsed?.account && typeof parsed.account === 'object') return true;
+    const ch = parsed?.channel;
+    if (ch?.mode === 'official' && typeof ch.accountId === 'string') {
+      const aid = ch.accountId.trim();
+      return Boolean(aid) && !aid.startsWith('system:');
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /** 进程环境变量，加上 npm 全局可执行目录及宿主 IDE 的代理设置（模型请求由底层自己发出）。 */
 export function processEnvWithProxy(
   extra: Readonly<Record<string, string | undefined>> = {},
@@ -108,8 +134,12 @@ export function processEnvWithProxy(
   const proxy = httpProxy?.trim();
   // npm 等 CLI 只认 HTTP(S) 代理；socks:// 会让请求一直挂到超时，这里直接跳过。
   if (proxy && /^https?:\/\//iu.test(proxy)) {
-    env.HTTPS_PROXY ??= proxy;
-    env.HTTP_PROXY ??= proxy;
+    const httpsVal = env.HTTPS_PROXY?.trim() || env.https_proxy?.trim() || proxy;
+    const httpVal = env.HTTP_PROXY?.trim() || env.http_proxy?.trim() || proxy;
+    env.HTTPS_PROXY = httpsVal;
+    env.https_proxy = httpsVal;
+    env.HTTP_PROXY = httpVal;
+    env.http_proxy = httpVal;
   }
   return env;
 }

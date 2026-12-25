@@ -49,7 +49,25 @@ const pendingTerminalTabQueue: string[] = [];
 let toastId = 0;
 let nextPanelSearchId = 1_000_000;
 let minValidPanelRequestId = 0;
+let minValidAccountsExportRequestId = 0;
 const latestPanelDirRequestIds = new Map<string, number>();
+const revalidatingMarkdownImages = new Set<string>();
+
+export function isMarkdownImageRevalidating(key: string): boolean {
+  return revalidatingMarkdownImages.has(key);
+}
+
+export function markMarkdownImageRevalidating(key: string): void {
+  revalidatingMarkdownImages.add(key);
+}
+
+export function clearMarkdownImageRevalidation(key?: string): void {
+  if (key === undefined) {
+    revalidatingMarkdownImages.clear();
+  } else {
+    revalidatingMarkdownImages.delete(key);
+  }
+}
 
 export function normalizePanelDirKey(dirPath: string): string {
   return dirPath.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
@@ -65,6 +83,14 @@ export function allocatePanelRequestId(): number {
 
 export function getMinValidPanelRequestId(): number {
   return minValidPanelRequestId;
+}
+
+export function getMinValidAccountsExportRequestId(): number {
+  return minValidAccountsExportRequestId;
+}
+
+export function setMinValidAccountsExportRequestId(requestId: number): void {
+  minValidAccountsExportRequestId = Math.max(minValidAccountsExportRequestId, requestId);
 }
 
 export function invalidatePanelRequests(): void {
@@ -116,6 +142,7 @@ export function computeWorkspaceBucketSwap(
   activeWorkspaceBucketKey = nextKey;
   minValidPanelRequestId = Math.max(minValidPanelRequestId, nextPanelSearchId);
   latestPanelDirRequestIds.clear();
+  revalidatingMarkdownImages.clear();
   const restored = workspaceBuckets.get(nextKey) ?? createEmptyWorkspaceBucket();
   return {
     openFileTabs: restored.openFileTabs,
@@ -176,6 +203,8 @@ export function resetStoreForTests(): void {
   workspaceBuckets.clear();
   state = initialState;
   minValidPanelRequestId = 0;
+  minValidAccountsExportRequestId = 0;
   latestPanelDirRequestIds.clear();
+  revalidatingMarkdownImages.clear();
   resetChannelsForTests();
 }

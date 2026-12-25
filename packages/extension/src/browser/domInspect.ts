@@ -5,7 +5,7 @@
  * - 将 CDP `CSS.getMatchedStylesForNode` 原始数据转换为 Chrome DevTools 风格的规则列表
  *   （含 `element.style`、匹配规则、继承规则、来源文件名:行号与被覆盖删除线计算）。
  */
-import type { BrowserCssDeclaration, BrowserCssRule } from '@harness-deck/shared';
+import type { BrowserCssDeclaration, BrowserCssRule, BrowserDomGapRect } from '@harness-deck/shared';
 
 const BLOCKED_INPUT_TYPES = new Set(['password', 'hidden', 'file']);
 
@@ -761,6 +761,255 @@ const DOM_HELPERS_SNIPPET = `
   };
 `;
 
+export interface LayoutBoxEdges {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+export interface LayoutGapGeometryInput {
+  readonly display: string;
+  readonly flexDirection?: string;
+  readonly direction?: string;
+  readonly justifyContent?: string;
+  readonly alignContent?: string;
+  readonly rowGap: number;
+  readonly columnGap: number;
+  readonly gridTemplateColumns?: string;
+  readonly gridTemplateRows?: string;
+  readonly contentBox: LayoutBoxEdges;
+  readonly children: readonly LayoutBoxEdges[];
+}
+
+const MAX_GAP_RECTS = 40;
+
+function parseGridPxTracks(raw: string | undefined): number[] {
+  if (!raw) return [];
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'none') return [];
+  const tokens = trimmed.split(/\s+/u).filter((t) => !t.startsWith('[') && !t.endsWith(']'));
+  const tracks: number[] = [];
+  for (const token of tokens) {
+    if (!/^-?\d+(?:\.\d+)?px$/iu.test(token)) return [];
+    const n = parseFloat(token);
+    if (!Number.isFinite(n) || n < 0) return [];
+    tracks.push(n);
+  }
+  return tracks;
+}
+
+function computeGridAxisGapBands(
+  tracks: readonly number[],
+  gap: number,
+  start: number,
+  totalSize: number,
+  alignMode: string | undefined,
+  rtl: boolean,
+): readonly (readonly [number, number])[] {
+  if (tracks.length < 2 || gap <= 0) return [];
+  const ordered = rtl ? [...tracks].reverse() : tracks;
+  let trackSum = 0;
+  for (const t of ordered) trackSum += t;
+  const used = trackSum + gap * (ordered.length - 1);
+  const extra = Math.max(0, totalSize - used);
+  const mode = (alignMode ?? '').trim().toLowerCase();
+  let pos = start;
+  let effectiveGap = gap;
+  if (mode === 'center' || mode === 'safe center' || mode === 'unsafe center') {
+    pos = start + extra / 2;
+  } else if (
+    mode === 'end' ||
+    mode === 'flex-end' ||
+    mode === 'right' ||
+    mode === 'safe end' ||
+    mode === 'unsafe end'
+  ) {
+    pos = start + extra;
+  } else if (mode === 'space-between') {
+    effectiveGap = gap + extra / (ordered.length - 1);
+  } else if (mode === 'space-around') {
+    const step = extra / ordered.length;
+    pos = start + step / 2;
+    effectiveGap = gap + step;
+  } else if (mode === 'space-evenly') {
+    const step = extra / (ordered.length + 1);
+    pos = start + step;
+    effectiveGap = gap + step;
+  }
+  const bands: (readonly [number, number])[] = [];
+  for (let i = 0; i < ordered.length - 1; i++) {
+    pos += ordered[i]!;
+    bands.push([pos + (effectiveGap - gap) / 2, gap]);
+    pos += effectiveGap;
+  }
+  return bands;
+}
+
+/** 计算 Flex / Grid 容器内各子项之间的 gap 区域（视口坐标系），供浏览器选区叠层渲染。 */
+export function computeLayoutGapRects(input: LayoutGapGeometryInput): readonly BrowserDomGapRect[] {
+  const display = input.display.trim().toLowerCase();
+  const isFlex = display === 'flex' || display === 'inline-flex';
+  const isGrid = display === 'grid' || display === 'inline-grid';
+  const rowGap = Number.isFinite(input.rowGap) && input.rowGap > 0 ? input.rowGap : 0;
+  const columnGap = Number.isFinite(input.columnGap) && input.columnGap > 0 ? input.columnGap : 0;
+  if ((!isFlex && !isGrid) || (rowGap <= 0 && columnGap <= 0)) return [];
+
+  const out: BrowserDomGapRect[] = [];
+  const pushGap = (x: number, y: number, width: number, height: number, axis: 'row' | 'column') => {
+    if (out.length >= MAX_GAP_RECTS) return;
+    const clippedLeft = Math.max(input.contentBox.left, x);
+    const clippedTop = Math.max(input.contentBox.top, y);
+    const clippedRight = Math.min(input.contentBox.right, x + width);
+    const clippedBottom = Math.min(input.contentBox.bottom, y + height);
+    const cw = clippedRight - clippedLeft;
+    const ch = clippedBottom - clippedTop;
+    if (cw < 0.5 || ch < 0.5) return;
+    out.push({
+      x: Math.round(clippedLeft),
+      y: Math.round(clippedTop),
+      width: Math.max(1, Math.round(cw)),
+      height: Math.max(1, Math.round(ch)),
+      axis,
+    });
+  };
+
+  const contentWidth = Math.max(0, input.contentBox.right - input.contentBox.left);
+  const contentHeight = Math.max(0, input.contentBox.bottom - input.contentBox.top);
+
+  if (isGrid) {
+    const cols = parseGridPxTracks(input.gridTemplateColumns);
+    const rows = parseGridPxTracks(input.gridTemplateRows);
+    const rtl = (input.direction ?? '').trim().toLowerCase() === 'rtl';
+    if (cols.length >= 2 && columnGap > 0 && contentHeight > 0) {
+      for (const [gx, gw] of computeGridAxisGapBands(
+        cols,
+        columnGap,
+        input.contentBox.left,
+        contentWidth,
+        input.justifyContent,
+        rtl,
+      )) {
+        pushGap(gx, input.contentBox.top, gw, contentHeight, 'column');
+      }
+    }
+    if (rows.length >= 2 && rowGap > 0 && contentWidth > 0) {
+      for (const [gy, gh] of computeGridAxisGapBands(
+        rows,
+        rowGap,
+        input.contentBox.top,
+        contentHeight,
+        input.alignContent,
+        false,
+      )) {
+        pushGap(input.contentBox.left, gy, contentWidth, gh, 'row');
+      }
+    }
+    if (out.length > 0 || input.children.length < 2) return out;
+  }
+
+  const children = input.children;
+  if (children.length < 2) return out;
+  const flexDir = (input.flexDirection ?? 'row').trim().toLowerCase();
+  const isColumn = isFlex && (flexDir === 'column' || flexDir === 'column-reverse');
+
+  if (!isColumn) {
+    const sorted = [...children].sort((a, b) => a.top - b.top || a.left - b.left);
+    const lines: { top: number; bottom: number; left: number; right: number; items: LayoutBoxEdges[] }[] = [];
+    for (const item of sorted) {
+      let target = lines.find((line) => item.top < line.bottom - 1 && item.bottom > line.top + 1);
+      if (!target) {
+        target = { top: item.top, bottom: item.bottom, left: item.left, right: item.right, items: [] };
+        lines.push(target);
+      } else {
+        target.top = Math.min(target.top, item.top);
+        target.bottom = Math.max(target.bottom, item.bottom);
+        target.left = Math.min(target.left, item.left);
+        target.right = Math.max(target.right, item.right);
+      }
+      target.items.push(item);
+    }
+    lines.sort((a, b) => a.top - b.top);
+    if (columnGap > 0) {
+      for (const line of lines) {
+        line.items.sort((a, b) => a.left - b.left);
+        for (let i = 0; i < line.items.length - 1; i++) {
+          const prev = line.items[i]!;
+          const next = line.items[i + 1]!;
+          const space = next.left - prev.right;
+          if (space >= 0.5) {
+            const gw = Math.min(space, columnGap);
+            const gx = prev.right + (space - gw) / 2;
+            pushGap(gx, line.top, gw, line.bottom - line.top, 'column');
+          }
+        }
+      }
+    }
+    if (rowGap > 0) {
+      for (let i = 0; i < lines.length - 1; i++) {
+        const prev = lines[i]!;
+        const next = lines[i + 1]!;
+        const space = next.top - prev.bottom;
+        if (space >= 0.5) {
+          const gh = Math.min(space, rowGap);
+          const gy = prev.bottom + (space - gh) / 2;
+          const spanLeft = Math.min(prev.left, next.left);
+          const spanRight = Math.max(prev.right, next.right);
+          pushGap(spanLeft, gy, spanRight - spanLeft, gh, 'row');
+        }
+      }
+    }
+  } else {
+    const sorted = [...children].sort((a, b) => a.left - b.left || a.top - b.top);
+    const cols: { top: number; bottom: number; left: number; right: number; items: LayoutBoxEdges[] }[] = [];
+    for (const item of sorted) {
+      let target = cols.find((col) => item.left < col.right - 1 && item.right > col.left + 1);
+      if (!target) {
+        target = { top: item.top, bottom: item.bottom, left: item.left, right: item.right, items: [] };
+        cols.push(target);
+      } else {
+        target.top = Math.min(target.top, item.top);
+        target.bottom = Math.max(target.bottom, item.bottom);
+        target.left = Math.min(target.left, item.left);
+        target.right = Math.max(target.right, item.right);
+      }
+      target.items.push(item);
+    }
+    cols.sort((a, b) => a.left - b.left);
+    if (rowGap > 0) {
+      for (const col of cols) {
+        col.items.sort((a, b) => a.top - b.top);
+        for (let i = 0; i < col.items.length - 1; i++) {
+          const prev = col.items[i]!;
+          const next = col.items[i + 1]!;
+          const space = next.top - prev.bottom;
+          if (space >= 0.5) {
+            const gh = Math.min(space, rowGap);
+            const gy = prev.bottom + (space - gh) / 2;
+            pushGap(col.left, gy, col.right - col.left, gh, 'row');
+          }
+        }
+      }
+    }
+    if (columnGap > 0) {
+      for (let i = 0; i < cols.length - 1; i++) {
+        const prev = cols[i]!;
+        const next = cols[i + 1]!;
+        const space = next.left - prev.right;
+        if (space >= 0.5) {
+          const gw = Math.min(space, columnGap);
+          const gx = prev.right + (space - gw) / 2;
+          const spanTop = Math.min(prev.top, next.top);
+          const spanBottom = Math.max(prev.bottom, next.bottom);
+          pushGap(gx, spanTop, gw, spanBottom - spanTop, 'column');
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
 /** 序列化选中元素（含稳定选择器、脱敏可见文本、ARIA 角色、DOM 树路径、盒模型、属性与计算样式）。 */
 export const DOM_INSPECT_SERIALIZER = `function serializeElement(el, options) {
   if (!el || el.nodeType !== 1) return null;
@@ -773,6 +1022,212 @@ export const DOM_INSPECT_SERIALIZER = `function serializeElement(el, options) {
   const rect = el.getBoundingClientRect();
   const cs = win.getComputedStyle(el);
   const px = (v) => Math.round(parseFloat(v) || 0);
+  const posPx = (v) => {
+    const n = parseFloat(v);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  };
+  const displayLower = String(cs.display || '').trim().toLowerCase();
+  const isFlex = displayLower === 'flex' || displayLower === 'inline-flex';
+  const isGrid = displayLower === 'grid' || displayLower === 'inline-grid';
+  const rawRowGap = (isFlex || isGrid) ? (parseFloat(cs.rowGap) || 0) : 0;
+  const rawColGap = (isFlex || isGrid) ? (parseFloat(cs.columnGap) || 0) : 0;
+  const rowGapVal = rawRowGap > 0 ? posPx(cs.rowGap) : 0;
+  const colGapVal = rawColGap > 0 ? posPx(cs.columnGap) : 0;
+  const computeGapRects = () => {
+    if ((!isFlex && !isGrid) || (rawRowGap <= 0 && rawColGap <= 0)) return [];
+    const out = [];
+    const bTop = parseFloat(cs.borderTopWidth) || 0;
+    const bRight = parseFloat(cs.borderRightWidth) || 0;
+    const bBottom = parseFloat(cs.borderBottomWidth) || 0;
+    const bLeft = parseFloat(cs.borderLeftWidth) || 0;
+    const pTop = parseFloat(cs.paddingTop) || 0;
+    const pRight = parseFloat(cs.paddingRight) || 0;
+    const pBottom = parseFloat(cs.paddingBottom) || 0;
+    const pLeft = parseFloat(cs.paddingLeft) || 0;
+    const contentLeft = rect.left + offsetX + bLeft + pLeft;
+    const contentTop = rect.top + offsetY + bTop + pTop;
+    const contentRight = rect.right + offsetX - bRight - pRight;
+    const contentBottom = rect.bottom + offsetY - bBottom - pBottom;
+    const contentWidth = Math.max(0, contentRight - contentLeft);
+    const contentHeight = Math.max(0, contentBottom - contentTop);
+    const pushGap = (x, y, width, height, axis) => {
+      if (out.length >= 40) return;
+      const cl = Math.max(contentLeft, x);
+      const ct = Math.max(contentTop, y);
+      const cr = Math.min(contentRight, x + width);
+      const cb = Math.min(contentBottom, y + height);
+      const cw = cr - cl;
+      const ch = cb - ct;
+      if (cw < 0.5 || ch < 0.5) return;
+      out.push({
+        x: Math.round(cl),
+        y: Math.round(ct),
+        width: Math.max(1, Math.round(cw)),
+        height: Math.max(1, Math.round(ch)),
+        axis,
+      });
+    };
+
+    const parseTracks = (raw) => {
+      if (!raw || raw === 'none') return [];
+      const toks = String(raw).trim().split(/\\s+/).filter((t) => !t.startsWith('[') && !t.endsWith(']'));
+      const res = [];
+      for (const tok of toks) {
+        if (!/^-?\\d+(?:\\.\\d+)?px$/i.test(tok)) return [];
+        const n = parseFloat(tok);
+        if (!Number.isFinite(n) || n < 0) return [];
+        res.push(n);
+      }
+      return res;
+    };
+    const gridBands = (tracks, gap, start, totalSize, alignMode, rtl) => {
+      if (tracks.length < 2 || gap <= 0) return [];
+      const ordered = rtl ? tracks.slice().reverse() : tracks;
+      let sum = 0;
+      for (let i = 0; i < ordered.length; i++) sum += ordered[i];
+      const extra = Math.max(0, totalSize - (sum + gap * (ordered.length - 1)));
+      const mode = String(alignMode || '').trim().toLowerCase();
+      let pos = start;
+      let eff = gap;
+      if (mode === 'center' || mode === 'safe center' || mode === 'unsafe center') pos = start + extra / 2;
+      else if (mode === 'end' || mode === 'flex-end' || mode === 'right' || mode === 'safe end' || mode === 'unsafe end') pos = start + extra;
+      else if (mode === 'space-between') eff = gap + extra / (ordered.length - 1);
+      else if (mode === 'space-around') { const s = extra / ordered.length; pos = start + s / 2; eff = gap + s; }
+      else if (mode === 'space-evenly') { const s = extra / (ordered.length + 1); pos = start + s; eff = gap + s; }
+      const bands = [];
+      for (let i = 0; i < ordered.length - 1; i++) {
+        pos += ordered[i];
+        bands.push([pos + (eff - gap) / 2, gap]);
+        pos += eff;
+      }
+      return bands;
+    };
+
+    if (isGrid) {
+      const cols = parseTracks(cs.gridTemplateColumns);
+      const rows = parseTracks(cs.gridTemplateRows);
+      const rtl = String(cs.direction || '').toLowerCase() === 'rtl';
+      if (cols.length >= 2 && rawColGap > 0 && contentHeight > 0) {
+        for (const b of gridBands(cols, rawColGap, contentLeft, contentWidth, cs.justifyContent, rtl)) {
+          pushGap(b[0], contentTop, b[1], contentHeight, 'column');
+        }
+      }
+      if (rows.length >= 2 && rawRowGap > 0 && contentWidth > 0) {
+        for (const b of gridBands(rows, rawRowGap, contentTop, contentHeight, cs.alignContent, false)) {
+          pushGap(contentLeft, b[0], contentWidth, b[1], 'row');
+        }
+      }
+      if (out.length > 0) return out;
+    }
+
+    const flowChildren = [];
+    const queue = Array.from(el.children || []);
+    for (let i = 0; i < queue.length && flowChildren.length < 120; i++) {
+      const ch = queue[i];
+      if (!ch || ch.nodeType !== 1) continue;
+      const ccs = win.getComputedStyle(ch);
+      if (ccs.display === 'none' || ccs.position === 'absolute' || ccs.position === 'fixed') continue;
+      if (ccs.display === 'contents') {
+        const sub = Array.from(ch.children || []);
+        for (let j = sub.length - 1; j >= 0 && queue.length < 240; j--) queue.splice(i + 1, 0, sub[j]);
+        continue;
+      }
+      const cr = ch.getBoundingClientRect();
+      if (cr.width <= 0 && cr.height <= 0) continue;
+      flowChildren.push({
+        left: cr.left + offsetX - (parseFloat(ccs.marginLeft) || 0),
+        right: cr.right + offsetX + (parseFloat(ccs.marginRight) || 0),
+        top: cr.top + offsetY - (parseFloat(ccs.marginTop) || 0),
+        bottom: cr.bottom + offsetY + (parseFloat(ccs.marginBottom) || 0),
+      });
+    }
+    if (flowChildren.length < 2) return out;
+    const flexDir = String(cs.flexDirection || 'row').toLowerCase();
+    const isCol = isFlex && (flexDir === 'column' || flexDir === 'column-reverse');
+    if (!isCol) {
+      flowChildren.sort((a, b) => a.top - b.top || a.left - b.left);
+      const lines = [];
+      for (const item of flowChildren) {
+        let target = lines.find((l) => item.top < l.bottom - 1 && item.bottom > l.top + 1);
+        if (!target) {
+          target = { top: item.top, bottom: item.bottom, left: item.left, right: item.right, items: [] };
+          lines.push(target);
+        } else {
+          target.top = Math.min(target.top, item.top);
+          target.bottom = Math.max(target.bottom, item.bottom);
+          target.left = Math.min(target.left, item.left);
+          target.right = Math.max(target.right, item.right);
+        }
+        target.items.push(item);
+      }
+      lines.sort((a, b) => a.top - b.top);
+      if (rawColGap > 0) {
+        for (const line of lines) {
+          line.items.sort((a, b) => a.left - b.left);
+          for (let i = 0; i < line.items.length - 1; i++) {
+            const space = line.items[i + 1].left - line.items[i].right;
+            if (space >= 0.5) {
+              const gw = Math.min(space, rawColGap);
+              pushGap(line.items[i].right + (space - gw) / 2, line.top, gw, line.bottom - line.top, 'column');
+            }
+          }
+        }
+      }
+      if (rawRowGap > 0) {
+        for (let i = 0; i < lines.length - 1; i++) {
+          const space = lines[i + 1].top - lines[i].bottom;
+          if (space >= 0.5) {
+            const gh = Math.min(space, rawRowGap);
+            const spanLeft = Math.min(lines[i].left, lines[i + 1].left);
+            const spanRight = Math.max(lines[i].right, lines[i + 1].right);
+            pushGap(spanLeft, lines[i].bottom + (space - gh) / 2, spanRight - spanLeft, gh, 'row');
+          }
+        }
+      }
+    } else {
+      flowChildren.sort((a, b) => a.left - b.left || a.top - b.top);
+      const cols = [];
+      for (const item of flowChildren) {
+        let target = cols.find((c) => item.left < c.right - 1 && item.right > c.left + 1);
+        if (!target) {
+          target = { top: item.top, bottom: item.bottom, left: item.left, right: item.right, items: [] };
+          cols.push(target);
+        } else {
+          target.top = Math.min(target.top, item.top);
+          target.bottom = Math.max(target.bottom, item.bottom);
+          target.left = Math.min(target.left, item.left);
+          target.right = Math.max(target.right, item.right);
+        }
+        target.items.push(item);
+      }
+      cols.sort((a, b) => a.left - b.left);
+      if (rawRowGap > 0) {
+        for (const col of cols) {
+          col.items.sort((a, b) => a.top - b.top);
+          for (let i = 0; i < col.items.length - 1; i++) {
+            const space = col.items[i + 1].top - col.items[i].bottom;
+            if (space >= 0.5) {
+              const gh = Math.min(space, rawRowGap);
+              pushGap(col.left, col.items[i].bottom + (space - gh) / 2, col.right - col.left, gh, 'row');
+            }
+          }
+        }
+      }
+      if (rawColGap > 0) {
+        for (let i = 0; i < cols.length - 1; i++) {
+          const space = cols[i + 1].left - cols[i].right;
+          if (space >= 0.5) {
+            const gw = Math.min(space, rawColGap);
+            const spanTop = Math.min(cols[i].top, cols[i + 1].top);
+            const spanBottom = Math.max(cols[i].bottom, cols[i + 1].bottom);
+            pushGap(cols[i].right + (space - gw) / 2, spanTop, gw, spanBottom - spanTop, 'column');
+          }
+        }
+      }
+    }
+    return out;
+  };
+  const gapRects = computeGapRects();
   const styleKeys = [
     'display', 'position', 'width', 'height', 'color', 'background-color',
     'font-family', 'font-size', 'font-weight', 'line-height',
@@ -858,7 +1313,10 @@ export const DOM_INSPECT_SERIALIZER = `function serializeElement(el, options) {
     boxModel: {
       margin: [px(cs.marginTop), px(cs.marginRight), px(cs.marginBottom), px(cs.marginLeft)],
       border: [px(cs.borderTopWidth), px(cs.borderRightWidth), px(cs.borderBottomWidth), px(cs.borderLeftWidth)],
-      padding: [px(cs.paddingTop), px(cs.paddingRight), px(cs.paddingBottom), px(cs.paddingLeft)]
+      padding: [px(cs.paddingTop), px(cs.paddingRight), px(cs.paddingBottom), px(cs.paddingLeft)],
+      ...(rowGapVal > 0 ? { rowGap: rowGapVal } : {}),
+      ...(colGapVal > 0 ? { columnGap: colGapVal } : {}),
+      ...(gapRects.length > 0 ? { gapRects } : {}),
     },
     attributes,
     ...(safeAttributes ? { safeAttributes } : {}),

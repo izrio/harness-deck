@@ -23,6 +23,7 @@ import type { HandoffManager, PairingManager } from './PairingManager.ts';
 import type { PushService } from './PushService.ts';
 
 const MAX_PAIR_BODY_BYTES = 16 * 1024;
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 
 const FALLBACK_MANIFEST = JSON.stringify({
   name: 'Halo',
@@ -79,10 +80,7 @@ export function sendJson(
   res.end(payload);
 }
 
-export async function readJsonBody(
-  req: IncomingMessage,
-  maxBytes = MAX_PAIR_BODY_BYTES,
-): Promise<Record<string, unknown> | undefined> {
+export async function readRawBody(req: IncomingMessage, maxBytes = MAX_WEBHOOK_BODY_BYTES): Promise<string> {
   return await new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -96,20 +94,25 @@ export async function readJsonBody(
       chunks.push(chunk);
     });
     req.on('end', () => {
-      try {
-        const text = Buffer.concat(chunks).toString('utf8');
-        const parsed: unknown = text ? JSON.parse(text) : {};
-        resolveBody(
-          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : undefined,
-        );
-      } catch {
-        resolveBody(undefined);
-      }
+      resolveBody(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', (err) => rejectBody(err));
   });
+}
+
+export async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_PAIR_BODY_BYTES,
+): Promise<Record<string, unknown> | undefined> {
+  const text = await readRawBody(req, maxBytes);
+  try {
+    const parsed: unknown = text ? JSON.parse(text) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function renderMobileHtml(hostKind: HostIdeKind, locale: 'zh' | 'en'): string {
@@ -211,6 +214,24 @@ export async function serveStaticAsset(
   res.end();
 }
 
+export interface RemoteWebhookParams {
+  readonly ruleId: string;
+  readonly rawBody: string;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly authenticatedByBearer?: boolean;
+}
+
+export interface RemoteWebhookResult {
+  readonly ok: boolean;
+  readonly statusCode: number;
+  readonly triggered?: boolean;
+  readonly reason?: string;
+  readonly eventSummary?: string;
+  readonly error?: string;
+}
+
+export type RemoteWebhookHandler = (params: RemoteWebhookParams) => Promise<RemoteWebhookResult>;
+
 export interface RemoteHttpContext {
   readonly hostKind: HostIdeKind;
   readonly webviewDistRoot?: string;
@@ -223,6 +244,20 @@ export interface RemoteHttpContext {
   readonly getRoutes: () => readonly { readonly kind: RemoteRouteKind; readonly url: string }[];
   readonly revokeDevice: (deviceId: string) => Promise<unknown>;
   readonly onStateChange: () => void;
+  readonly onWebhook?: RemoteWebhookHandler;
+  readonly verifyStaticBearer?: (req: IncomingMessage) => { readonly scope: import('@harness-deck/shared').RemoteScope } | undefined;
+}
+
+function flattenRequestHeaders(headers: IncomingMessage['headers']): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === 'string') {
+      out[key.toLowerCase()] = value;
+    } else if (Array.isArray(value)) {
+      out[key.toLowerCase()] = value.join(', ');
+    }
+  }
+  return out;
 }
 
 export async function handleRemoteHttpRequest(
@@ -230,14 +265,60 @@ export async function handleRemoteHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const pathname = url.pathname;
+  const method = (req.method ?? 'GET').toUpperCase();
+
+  // Webhook route authenticates via HMAC/secret inside AutomationEventBus.dispatchWebhook (or valid bearer token)
+  const webhookMatch = /^\/api\/webhooks\/([^/]+)$/u.exec(pathname);
+  if (webhookMatch && method === 'POST') {
+    if (!ctx.onWebhook) {
+      sendJson(res, 404, { ok: false, error: 'Webhook handler not configured' });
+      return;
+    }
+    let ruleId: string;
+    try {
+      ruleId = decodeURIComponent(webhookMatch[1]!);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Invalid webhook rule id encoding' });
+      return;
+    }
+    let rawBody: string;
+    try {
+      rawBody = await readRawBody(req, MAX_WEBHOOK_BODY_BYTES);
+    } catch {
+      sendJson(res, 413, { ok: false, error: 'Payload too large' });
+      return;
+    }
+    const headers = flattenRequestHeaders(req.headers);
+    const bearerAuth = Boolean(ctx.verifyStaticBearer?.(req));
+    try {
+      const result = await ctx.onWebhook({
+        ruleId,
+        rawBody,
+        headers,
+        ...(bearerAuth ? { authenticatedByBearer: true } : {}),
+      });
+      const status =
+        typeof result.statusCode === 'number' && result.statusCode >= 100 && result.statusCode <= 599
+          ? result.statusCode
+          : result.ok
+            ? 200
+            : 400;
+      sendJson(res, status, result);
+    } catch (err) {
+      sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
   if (!ctx.isRequestAuthorizedHost(req)) {
     sendJson(res, 403, { ok: false, error: 'Forbidden Host or Origin' });
     return;
   }
-
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  const pathname = url.pathname;
-  const method = (req.method ?? 'GET').toUpperCase();
 
   if (method === 'GET' && pathname === '/api/health') {
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
@@ -252,6 +333,17 @@ export async function handleRemoteHttpRequest(
     const cookies = parseCookieHeader(req.headers.cookie);
     const device = ctx.deviceAuth.verifyCookie(cookies[REMOTE_COOKIE_NAME]);
     if (!device) {
+      const bearer = ctx.verifyStaticBearer?.(req);
+      if (bearer) {
+        sendJson(res, 200, {
+          authenticated: true,
+          deviceId: 'static-token',
+          deviceName: 'Static Token',
+          scope: bearer.scope,
+          routes: ctx.getRoutes(),
+        });
+        return;
+      }
       sendJson(res, 200, { authenticated: false, routes: ctx.getRoutes() });
       return;
     }

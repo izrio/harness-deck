@@ -1,26 +1,41 @@
 /**
  * 内置团队协作圈 MCP 服务（`CircleMcpServer` / `halo-circle`）与零依赖 Stdio 桥接脚本：
  * - 当用户在市场启用「Halo 团队协作圈」插件后自动启动并注入所有支持的底层运行时；
- * - 监听 `127.0.0.1:0`（随机端口 + Bearer Token），暴露 4 个核心 AI 协同工具：
+ * - 监听 `127.0.0.1:0`（随机端口 + Bearer Token），暴露 8 个核心 AI 协同工具：
  *   1. `circle_list_peers`：查看在线队友 AI 名片与云端 Bot
  *   2. `circle_ask_peer`：在圈子里 @队友 AI 或云端 Bot 发起跨仓协作（自动携带 traceId 与 hopCount 护栏）
  *   3. `circle_query_lessons`：按仓库与文件路径渐进式查询本地缓存的团队错题本
  *   4. `circle_post_finding`：向圈子频道发布结构化结论或跨仓同步信息
+ *   5. `circle_get_task`：按 taskId 查询单个任务与 Thread 回复，或列出最近任务
+ *   6. `circle_wait_task`：事件驱动等待任务进入终态（approved / awaiting_decision / rejected / failed / cancelled / circuit_broken）
+ *   7. `circle_list_routes`：查询跨仓模块路由表与验证探针
+ *   8. `circle_record_lesson`：向团队错题本记录一条复发或新错题
  */
 import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
-import type { CircleBotView, CircleLessonView, CircleMemberView, McpServerConfig } from '@harness-deck/shared';
+import type {
+  CircleBotView,
+  CircleLessonView,
+  CircleMemberView,
+  CircleRepoRoute,
+  CircleTaskView,
+  CircleThreadReply,
+  McpServerConfig,
+} from '@harness-deck/shared';
 
 export const BUILTIN_CIRCLE_MCP_ID = '__halo_circle__';
 export const BUILTIN_CIRCLE_MCP_NAME = 'halo-circle';
 export const BUILTIN_CIRCLE_MCP_INSTRUCTIONS =
-  'Connects your local coding agent with your team Halo Circle (human peers, teammate AIs across multi-repo codebases, cloud bots, and shared lessons). ' +
+  'Connects your local coding agent with your team Halo Circle (human peers, teammate AIs across multi-repo codebases, cloud bots, shared lessons, and cross-repo routes). ' +
   'Use circle_list_peers to discover teammate AIs and bound repositories; ' +
-  'use circle_ask_peer to delegate or query another repository AI with automatic loop-guard hops; ' +
+  'use circle_list_routes to inspect which repository owns a module and which verification probes it requires; ' +
   'use circle_query_lessons before modifying sensitive modules to respect team LESSONS; ' +
-  'use circle_post_finding to share conclusions back to a circle channel.';
+  'use circle_ask_peer to delegate or query another repository AI with automatic loop-guard hops (optionally pass wait=true / timeoutSeconds to wait for a taskId, or threadMessageId to reply in a thread); ' +
+  'for multi-repo workflows, follow circle_ask_peer with circle_wait_task (event-driven wait until approved | awaiting_decision | rejected | failed | cancelled | circuit_broken) or circle_get_task (inspect task status, thread replies, or list recent tasks); ' +
+  'use circle_post_finding to share conclusions back to a circle channel (optionally with threadMessageId); ' +
+  'use circle_record_lesson to record a recurring mistake into the team LESSONS book.';
 
 interface JsonRpcRequest {
   readonly jsonrpc?: string;
@@ -48,6 +63,9 @@ const CIRCLE_MCP_TOOLS = [
         repoKey: { type: 'string', description: 'Optional target repository key.' },
         traceId: { type: 'string', description: 'Optional parent traceId for multi-hop correlation.' },
         hopCount: { type: 'number', description: 'Current hop count (enforced against maxHops loop guard).' },
+        threadMessageId: { type: 'string', description: 'Optional parent message id to continue an existing thread.' },
+        wait: { type: 'boolean', description: 'Optionally wait for the peer task to finish before returning.' },
+        timeoutSeconds: { type: 'number', description: 'Optional wait timeout in seconds when wait=true.' },
       },
     },
   },
@@ -76,6 +94,57 @@ const CIRCLE_MCP_TOOLS = [
       properties: {
         channelId: { type: 'string', description: 'Target channel id (defaults to ch-lobby).' },
         content: { type: 'string', description: 'Message content to post.' },
+        threadMessageId: { type: 'string', description: 'Optional parent message id to reply inside a thread.' },
+      },
+    },
+  },
+  {
+    name: 'circle_get_task',
+    description:
+      'Inspect one Halo Circle task (with thread replies) by taskId, or list recent tasks when taskId is omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Optional task id to inspect; omit to list recent tasks.' },
+        limit: { type: 'number', description: 'Maximum number of tasks to return when listing (default 10).' },
+      },
+    },
+  },
+  {
+    name: 'circle_wait_task',
+    description:
+      'Event-driven wait for a Halo Circle task to reach a terminal state (approved | awaiting_decision | rejected | failed | cancelled | circuit_broken). Returns { timedOut, task }.',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId'],
+      properties: {
+        taskId: { type: 'string', description: 'Task id to wait for.' },
+        timeoutSeconds: { type: 'number', description: 'Optional maximum wait time in seconds.' },
+      },
+    },
+  },
+  {
+    name: 'circle_list_routes',
+    description: 'List cross-repo module routes (repository ownership, protected paths, and verification probes).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoKey: { type: 'string', description: 'Optional repository key to filter routes.' },
+      },
+    },
+  },
+  {
+    name: 'circle_record_lesson',
+    description: 'Record a recurring mistake or new pattern into the team LESSONS book.',
+    inputSchema: {
+      type: 'object',
+      required: ['scope', 'pattern', 'triggerCondition'],
+      properties: {
+        scope: { type: 'string', description: 'Lesson scope: cross-repo, a repoKey, or repoKey:dirGlob.' },
+        pattern: { type: 'string', description: 'Concise description of the mistake or required pattern.' },
+        triggerCondition: { type: 'string', description: 'When this lesson applies.' },
+        summary: { type: 'string', description: 'Optional context or occurrence summary.' },
+        repoKey: { type: 'string', description: 'Optional repository key where the occurrence happened.' },
       },
     },
   },
@@ -139,15 +208,29 @@ function forward(line) {
   });
 }
 
-let queue = Promise.resolve();
+let inFlight = 0;
+let closing = false;
+let closed = false;
+function maybeExit() {
+  if (closing && inFlight === 0 && !closed) {
+    closed = true;
+    process.exit(0);
+  }
+}
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-  queue = queue.then(() => forward(trimmed));
+  inFlight += 1;
+  forward(trimmed).finally(() => {
+    inFlight -= 1;
+    maybeExit();
+  });
 });
 rl.on('close', () => {
-  queue.finally(() => process.exit(0));
+  closing = true;
+  maybeExit();
 });
 `;
 
@@ -205,7 +288,17 @@ export interface CircleMcpServerDeps {
     readonly repoKey?: string;
     readonly traceId?: string;
     readonly hopCount?: number;
-  }) => Promise<{ readonly ok: boolean; readonly message: string }>;
+    readonly threadMessageId?: string;
+    readonly wait?: boolean;
+    readonly timeoutSeconds?: number;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly message: string;
+    readonly taskId?: string;
+    readonly traceId?: string;
+    readonly status?: string;
+    readonly task?: CircleTaskView;
+  }>;
   readonly queryLessons: (params: {
     readonly repoKey?: string;
     readonly filePaths?: readonly string[];
@@ -214,6 +307,29 @@ export interface CircleMcpServerDeps {
   readonly postFinding: (params: {
     readonly channelId?: string;
     readonly content: string;
+    readonly threadMessageId?: string;
+  }) => Promise<{ readonly ok: boolean; readonly message: string }>;
+  readonly getTask?: (params: {
+    readonly taskId?: string;
+    readonly limit?: number;
+  }) => Promise<
+    | { readonly task?: CircleTaskView; readonly replies?: readonly CircleThreadReply[] }
+    | { readonly tasks: readonly CircleTaskView[] }
+  >;
+  readonly waitTask?: (params: {
+    readonly taskId: string;
+    readonly timeoutSeconds?: number;
+  }) => Promise<{ readonly timedOut: boolean; readonly task?: CircleTaskView }>;
+  readonly listRoutes?: (params: { readonly repoKey?: string }) =>
+    | readonly CircleRepoRoute[]
+    | { readonly routes: readonly CircleRepoRoute[]; readonly count?: number }
+    | Promise<readonly CircleRepoRoute[] | { readonly routes: readonly CircleRepoRoute[]; readonly count?: number }>;
+  readonly recordLesson?: (params: {
+    readonly scope: string;
+    readonly pattern: string;
+    readonly triggerCondition: string;
+    readonly summary?: string;
+    readonly repoKey?: string;
   }) => Promise<{ readonly ok: boolean; readonly message: string }>;
 }
 
@@ -249,6 +365,11 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
     'Content-Length': Buffer.byteLength(text),
   });
   res.end(text);
+}
+
+function writeNoContent(res: ServerResponse): void {
+  res.writeHead(204);
+  res.end();
 }
 
 export class CircleMcpServer {
@@ -290,7 +411,11 @@ export class CircleMcpServer {
     const closing = this.server;
     this.server = undefined;
     this._url = undefined;
-    await new Promise<void>((resolve) => closing.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      closing.close(() => resolve());
+      closing.closeIdleConnections?.();
+      closing.closeAllConnections?.();
+    });
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -312,9 +437,8 @@ export class CircleMcpServer {
     }
 
     const id = payload.id ?? null;
-    if (payload.method === 'notifications/initialized') {
-      res.writeHead(204);
-      res.end();
+    if (payload.method?.startsWith('notifications/') || payload.id === undefined || payload.id === null) {
+      writeNoContent(res);
       return;
     }
 
@@ -360,6 +484,21 @@ export class CircleMcpServer {
     });
   }
 
+  private circleToolUnavailable(tool: string, dep: string): {
+    readonly isError: boolean;
+    readonly content: readonly { readonly type: 'text'; readonly text: string }[];
+  } {
+    return {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: `${tool} is not available: the Halo Circle host has not configured the ${dep} callback.`,
+        },
+      ],
+    };
+  }
+
   private async callTool(
     name: string,
     args: Record<string, unknown>,
@@ -383,10 +522,13 @@ export class CircleMcpServer {
             ...(typeof args.repoKey === 'string' ? { repoKey: args.repoKey } : {}),
             ...(typeof args.traceId === 'string' ? { traceId: args.traceId } : {}),
             ...(typeof args.hopCount === 'number' ? { hopCount: args.hopCount } : {}),
+            ...(typeof args.threadMessageId === 'string' ? { threadMessageId: args.threadMessageId } : {}),
+            ...(typeof args.wait === 'boolean' ? { wait: args.wait } : {}),
+            ...(typeof args.timeoutSeconds === 'number' ? { timeoutSeconds: args.timeoutSeconds } : {}),
           });
           return {
             ...(res.ok ? {} : { isError: true }),
-            content: [{ type: 'text', text: res.message }],
+            content: [{ type: 'text', text: res.taskId ? JSON.stringify(res, null, 2) : res.message }],
           };
         }
         case 'circle_query_lessons': {
@@ -408,10 +550,66 @@ export class CircleMcpServer {
           const res = await this.deps.postFinding({
             ...(typeof args.channelId === 'string' ? { channelId: args.channelId } : {}),
             content,
+            ...(typeof args.threadMessageId === 'string' ? { threadMessageId: args.threadMessageId } : {}),
           });
           return {
             ...(res.ok ? {} : { isError: true }),
             content: [{ type: 'text', text: res.message }],
+          };
+        }
+        case 'circle_get_task': {
+          if (!this.deps.getTask) return this.circleToolUnavailable('circle_get_task', 'getTask');
+          const res = await this.deps.getTask({
+            ...(typeof args.taskId === 'string' && args.taskId.trim() ? { taskId: args.taskId.trim() } : {}),
+            ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+          });
+          const payload =
+            'tasks' in res ? { tasks: res.tasks } : { task: res.task ?? null, replies: res.replies ?? [] };
+          return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+        }
+        case 'circle_wait_task': {
+          if (!this.deps.waitTask) return this.circleToolUnavailable('circle_wait_task', 'waitTask');
+          const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
+          if (!taskId) {
+            return { isError: true, content: [{ type: 'text', text: 'Missing required argument: taskId' }] };
+          }
+          const res = await this.deps.waitTask({
+            taskId,
+            ...(typeof args.timeoutSeconds === 'number' ? { timeoutSeconds: args.timeoutSeconds } : {}),
+          });
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ timedOut: res.timedOut, task: res.task ?? null }, null, 2) }],
+          };
+        }
+        case 'circle_list_routes': {
+          if (!this.deps.listRoutes) return this.circleToolUnavailable('circle_list_routes', 'listRoutes');
+          const res = await this.deps.listRoutes({
+            ...(typeof args.repoKey === 'string' ? { repoKey: args.repoKey } : {}),
+          });
+          const routes = 'routes' in res ? res.routes : res;
+          return { content: [{ type: 'text', text: JSON.stringify({ count: routes.length, routes }, null, 2) }] };
+        }
+        case 'circle_record_lesson': {
+          if (!this.deps.recordLesson) return this.circleToolUnavailable('circle_record_lesson', 'recordLesson');
+          const scope = typeof args.scope === 'string' ? args.scope.trim() : '';
+          const pattern = typeof args.pattern === 'string' ? args.pattern.trim() : '';
+          const triggerCondition = typeof args.triggerCondition === 'string' ? args.triggerCondition.trim() : '';
+          if (!scope || !pattern || !triggerCondition) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: 'Missing required arguments: scope, pattern and triggerCondition' }],
+            };
+          }
+          const res = await this.deps.recordLesson({
+            scope,
+            pattern,
+            triggerCondition,
+            ...(typeof args.summary === 'string' ? { summary: args.summary } : {}),
+            ...(typeof args.repoKey === 'string' ? { repoKey: args.repoKey } : {}),
+          });
+          return {
+            ...(res.ok ? {} : { isError: true }),
+            content: [{ type: 'text', text: JSON.stringify({ ok: res.ok, message: res.message }, null, 2) }],
           };
         }
         default:

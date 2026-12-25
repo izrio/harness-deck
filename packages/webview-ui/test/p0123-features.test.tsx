@@ -9,7 +9,7 @@ import {
   extractHunkPatch,
 } from '../src/lib/lineDiff.ts';
 import { applyHostMessage, resetStoreForTests, setRightPanelOpen, setRightPanelTab } from '../src/store.ts';
-import { applyHighContrast, applyThemePreset } from '../src/theme.ts';
+import { applyHighContrast, applyMotionMode, applyThemePreset, isReducedMotionActive } from '../src/theme.ts';
 import { CommandPalette } from '../src/components/CommandPalette.tsx';
 import { DiffViewerModal } from '../src/components/DiffViewerModal.tsx';
 import { AppearanceSettings } from '../src/components/settings/AppearanceSettings.tsx';
@@ -21,6 +21,7 @@ describe('P0 / P1 / P2 UI Enhancements', () => {
     resetStoreForTests();
     document.documentElement.removeAttribute('data-theme-preset');
     document.documentElement.removeAttribute('data-high-contrast');
+    document.documentElement.removeAttribute('data-motion');
   });
 
   afterEach(() => {
@@ -113,14 +114,26 @@ describe('P0 / P1 / P2 UI Enhancements', () => {
     expect(screen.getByTestId('command-palette-input')).toBeTruthy();
   });
 
-  it('applies OKLCH theme presets and high contrast mode cleanly (P2-9)', () => {
+  it('applies OKLCH theme presets, high contrast mode, and motion mode cleanly (P2-9)', () => {
     applyThemePreset('ocean');
     expect(document.documentElement.getAttribute('data-theme-preset')).toBe('ocean');
     applyHighContrast(true);
     expect(document.documentElement.getAttribute('data-high-contrast')).toBe('true');
 
+    applyMotionMode('on');
+    expect(document.documentElement.getAttribute('data-motion')).toBe('on');
+    expect(isReducedMotionActive()).toBe(false);
+
+    applyMotionMode('reduced');
+    expect(document.documentElement.getAttribute('data-motion')).toBe('reduced');
+    expect(isReducedMotionActive()).toBe(true);
+
+    applyMotionMode('system');
+    expect(document.documentElement.getAttribute('data-motion')).toBeNull();
+
     render(<AppearanceSettings />);
     expect(screen.getByTestId('theme-preset-grove')).toBeTruthy();
     expect(screen.getByTestId('theme-high-contrast-switch')).toBeTruthy();
+    expect(screen.getByTestId('theme-motion-select')).toBeTruthy();
   });
 });

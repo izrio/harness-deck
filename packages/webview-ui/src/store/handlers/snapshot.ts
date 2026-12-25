@@ -13,6 +13,7 @@ import {
   mergeTabOrder,
   normalizeWorkbenchTabs,
 } from '../actions/workbench.ts';
+import { computeWorkflowDraftScopePatch } from '../actions/workflowDraft.ts';
 import { computeWorkspaceBucketSwap, getState, set } from '../core.ts';
 import { persistActiveBackend } from '../initialState.ts';
 import type { WorkbenchTabItem } from '../types.ts';
@@ -141,6 +142,11 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
       );
       const reconciledSplit = reconcileSplitState(nextTabs, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
       const workspaceSwap = computeWorkspaceBucketSwap(p.projects ?? state.projects, nextTabs, p.session);
+      const draftScopePatch = computeWorkflowDraftScopePatch(state, {
+        backendId: resolvedBackends.active,
+        sessionId: p.session.id,
+        tabKey: nextTabs.active,
+      });
       set({
         ...(p.hostKind ? { hostKind: p.hostKind } : {}),
         ...(p.clientSurface ? { clientSurface: p.clientSurface } : {}),
@@ -181,9 +187,12 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         ...(p.projects ? { projects: p.projects } : {}),
         ...(p.workbench ? { workbench: p.workbench } : {}),
         ...(p.subSessions ? { subSessions: p.subSessions } : {}),
+        ...draftScopePatch,
         ...(p.remote !== undefined ? { remote: p.remote } : {}),
         ...(p.remoteStorages ? { remoteStorages: p.remoteStorages } : {}),
         ...(p.terminal ? { terminal: p.terminal } : {}),
+        ...(p.ports ? { ports: p.ports } : {}),
+        ...(p.cliStatus ? { cliStatus: p.cliStatus } : {}),
         ...(p.circle ? { circle: p.circle } : {}),
         ...(p.browser
           ? {
@@ -212,6 +221,12 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
     case 'tabs': {
       const reconciled = reconcileSplitState(message.payload, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
       const workspaceSwap = computeWorkspaceBucketSwap(state.projects, message.payload, state.session);
+      const activeTabItem = message.payload.items.find((item) => item.key === message.payload.active);
+      const draftScopePatch = computeWorkflowDraftScopePatch(state, {
+        backendId: activeTabItem?.backendId ?? state.backends.active,
+        sessionId: activeTabItem ? activeTabItem.sessionId : state.session.id,
+        tabKey: message.payload.active,
+      });
       const nextOrder = mergeTabOrder(
         message.payload.items.map((t) => t.key),
         state.workbenchTabs.map((t) => t.id),
@@ -222,14 +237,21 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         tabOrder: nextOrder,
         splitSlotKeys: reconciled.splitSlotKeys,
         paneSnapshots: reconciled.paneSnapshots,
+        ...draftScopePatch,
         ...(workspaceSwap ?? {}),
       });
       return;
     }
-    case 'backends':
+    case 'backends': {
       persistActiveBackend(message.payload);
-      set({ backends: message.payload });
+      const draftScopePatch = computeWorkflowDraftScopePatch(state, {
+        backendId: message.payload.active,
+        sessionId: state.session.id,
+        tabKey: state.tabs.active,
+      });
+      set({ backends: message.payload, ...draftScopePatch });
       return;
+    }
     case 'locale':
       set({ locale: message.payload });
       return;

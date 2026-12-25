@@ -570,7 +570,12 @@ export function FileStageView({ tab }: { readonly tab: OpenFileTab }) {
       ) : null}
 
       {/* 主内容舞台 */}
-      <div className="min-h-0 flex-1 overflow-y-auto bg-canvas">
+      <div
+        className={cn(
+          'min-h-0 flex-1 bg-canvas',
+          file.kind !== 'cannotPreview' && !isMediaPreview && !showMarkdownPreview ? 'overflow-hidden' : 'overflow-y-auto',
+        )}
+      >
         {file.kind === 'cannotPreview' ? (
           <div className="p-4 text-body-sm text-ink-2" data-testid="diff-cannot-preview">
             {file.message ?? t('diff.modal.empty')}
@@ -598,14 +603,16 @@ export function FileStageView({ tab }: { readonly tab: OpenFileTab }) {
             <Markdown text={draftContent} />
           </div>
         ) : (
-          <div className="h-full min-h-full w-full" data-testid="diff-file-preview">
+          <div className="h-full min-h-0 w-full overflow-hidden" data-testid="diff-file-preview">
             <Suspense
               fallback={
-                <CodeBlock
-                  variant="plain"
-                  code={draftContent}
-                  {...(file.language ? { lang: file.language } : {})}
-                />
+                <div className="h-full overflow-auto">
+                  <CodeBlock
+                    variant="plain"
+                    code={draftContent}
+                    {...(file.language ? { lang: file.language } : {})}
+                  />
+                </div>
               }
             >
               <LazyCodeMirrorEditor

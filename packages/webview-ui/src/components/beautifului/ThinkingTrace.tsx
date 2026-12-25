@@ -54,14 +54,14 @@ export function ThinkingTrace({
           style={{ transform: open ? 'rotate(180deg)' : 'rotate(0)' }}
         />
       </button>
-      <CollapsibleDrawer open={open}>
+      <CollapsibleDrawer open={open} className="-mx-3">
         {open ? (
           <div
             id={bodyId}
             role="group"
             aria-label={label}
             data-testid="thinking-timeline"
-            className="thinking__body relative mt-0.5 -mx-2 flex min-w-0 flex-col py-0.5"
+            className="thinking__body relative mt-0.5 flex min-w-0 flex-col px-1 py-0.5"
           >
             {children}
           </div>

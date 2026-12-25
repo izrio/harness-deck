@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { useView } from '../store.ts';
+import { setRightPanelOpen, useView } from '../store.ts';
 import { loadState, postToHost, saveState } from '../vscode.ts';
 import {
   canBackendCompact,
@@ -24,8 +24,10 @@ import {
   DiffIcon,
   SaveIcon,
   TargetIcon,
+  WorkflowIcon,
 } from './icons.tsx';
 import { matchParentSubSessions, SubSessionBoard } from './SubSessionBoard.tsx';
+import { PortsPopover } from './PortsPopover.tsx';
 import { useT } from '../i18n.ts';
 
 type Panel = 'todos' | 'changes' | 'subSessions';
@@ -50,6 +52,7 @@ export function StatusDock() {
   const allSubSessions = useView((s) => s.subSessions.items);
   const focusedSubSessionId = useView((s) => s.focusedSubSessionId);
   const dirtyFiles = useView((s) => s.workspace.dirtyFiles);
+  const hasPorts = useView((s) => s.ports.items.length > 0);
   const [open, setOpen] = useState<Panel | undefined>(() => loadState().dockOpen ?? (loadState().changesOpen ? 'changes' : undefined));
   const [dismissed, setDismissed] = useState(() => loadState().changesDismissed);
   const [compactDismissedKey, setCompactDismissedKey] = useState<string | undefined>(undefined);
@@ -142,7 +145,10 @@ export function StatusDock() {
     };
   }, [panel, close]);
 
-  if (!hasTodos && !goal && !shownChanges && !hasSubSessions && dirtyFiles === 0 && !showHighContextBanner && !compacting) return null;
+  const hasDockBody =
+    hasTodos || Boolean(shownChanges) || hasSubSessions || dirtyFiles > 0 || showHighContextBanner || compacting;
+  const hasAnySection = hasDockBody || Boolean(goal);
+  if (!hasAnySection && !hasPorts) return null;
 
   const toggle = (target: Panel) => {
     const next = open === target ? undefined : target;
@@ -158,7 +164,10 @@ export function StatusDock() {
   return (
     <section
       ref={dockRef}
-      className="dock relative mb-1.5 w-full text-body-sm max-md:mb-1"
+      className={cn(
+        'dock relative mb-1.5 w-full text-body-sm max-md:mb-1',
+        !hasAnySection && hasPorts && 'sm:hidden',
+      )}
       aria-label={t('dock.label')}
       data-testid="dock"
     >
@@ -240,7 +249,7 @@ export function StatusDock() {
           </div>
         ) : null}
 
-        {hasTodos || shownChanges || hasSubSessions || dirtyFiles > 0 || showHighContextBanner || compacting ? (
+        {hasDockBody ? (
           <div className="dock__bar flex flex-col items-stretch divide-y divide-line">
             {compacting ? (
               <div className="p-1" data-testid="context-compacting-strip">
@@ -297,46 +306,61 @@ export function StatusDock() {
             ) : null}
             {hasSubSessions ? (
               <div className="p-1">
-                <button
-                  type="button"
-                  className="dock__seg dock__seg--subsessions flex h-row w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-left leading-4 text-ink transition-colors duration-100 hover:bg-hover"
-                  aria-expanded={panel === 'subSessions'}
-                  {...(panel === 'subSessions' ? { 'aria-controls': 'dock-panel' } : {})}
-                  onClick={() => toggle('subSessions')}
-                  data-testid="subsession-dock-toggle"
-                >
-                  <ChevronRightIcon
-                    className={cn(
-                      'chevron size-3.5 shrink-0 text-ink-3 transition-transform duration-200',
-                      panel === 'subSessions' && 'chevron--open rotate-90',
-                    )}
-                  />
-                  {activeSubSessions.length > 0 ? (
-                    <LoaderGrid size="sm" className="shrink-0 text-accent-ink" />
-                  ) : (
-                    <AgentIcon className="size-3.5 shrink-0 text-ink-2" />
-                  )}
-                  <span className="status-strip__label shrink-0 leading-4 font-medium text-ink">
-                    {t('subsession.dockTitle')}
-                  </span>
-                  {activeSubSessions.length > 0 ? (
-                    <span className="dock__seg-text min-w-0 flex-1 truncate leading-4 text-ink-2">
-                      <Shimmer className="max-w-full truncate align-bottom">
-                        {activeSubSessions[0]!.title}
-                      </Shimmer>
-                    </span>
-                  ) : (
-                    <span className="dock__spacer flex-1" />
-                  )}
-                  <ValuePill
-                    tone={activeSubSessions.length > 0 ? 'accent' : 'neutral'}
-                    className="text-caption tabular-nums"
+                <div className="dock__group flex h-row w-full min-w-0 items-center gap-0.5 rounded-control pr-0.5 transition-colors duration-100 hover:bg-hover">
+                  <button
+                    type="button"
+                    className="dock__seg dock__seg--subsessions flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-left leading-4 text-ink"
+                    aria-expanded={panel === 'subSessions'}
+                    {...(panel === 'subSessions' ? { 'aria-controls': 'dock-panel' } : {})}
+                    onClick={() => toggle('subSessions')}
+                    data-testid="subsession-dock-toggle"
                   >
-                    {activeSubSessions.length > 0
-                      ? t('subsession.dockRunning', activeSubSessions.length)
-                      : sessionSubSessions.length}
-                  </ValuePill>
-                </button>
+                    <ChevronRightIcon
+                      className={cn(
+                        'chevron size-3.5 shrink-0 text-ink-3 transition-transform duration-200',
+                        panel === 'subSessions' && 'chevron--open rotate-90',
+                      )}
+                    />
+                    {activeSubSessions.length > 0 ? (
+                      <LoaderGrid size="sm" className="shrink-0 text-accent-ink" />
+                    ) : (
+                      <AgentIcon className="size-3.5 shrink-0 text-ink-2" />
+                    )}
+                    <span className="status-strip__label shrink-0 leading-4 font-medium text-ink">
+                      {t('subsession.dockTitle')}
+                    </span>
+                    {activeSubSessions.length > 0 ? (
+                      <span className="dock__seg-text min-w-0 flex-1 truncate leading-4 text-ink-2">
+                        <Shimmer className="max-w-full truncate align-bottom">
+                          {activeSubSessions[0]!.title}
+                        </Shimmer>
+                      </span>
+                    ) : (
+                      <span className="dock__spacer flex-1" />
+                    )}
+                    <ValuePill
+                      tone={activeSubSessions.length > 0 ? 'accent' : 'neutral'}
+                      className="text-caption tabular-nums"
+                    >
+                      {activeSubSessions.length > 0
+                        ? t('subsession.dockRunning', activeSubSessions.length)
+                        : sessionSubSessions.length}
+                    </ValuePill>
+                  </button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    data-testid="subsession-dock-open-canvas"
+                    title={t('subsession.openCanvas')}
+                    aria-label={t('subsession.openCanvas')}
+                    className="shrink-0 gap-1 px-1.5 text-ink-2 hover:text-ink"
+                    onClick={() => setRightPanelOpen(true, 'canvas')}
+                  >
+                    <WorkflowIcon className="size-3 text-accent-ink" />
+                    <span>{t('subsession.openCanvasShort')}</span>
+                  </Button>
+                </div>
               </div>
             ) : null}
             {shownTodos ? (
@@ -414,6 +438,18 @@ export function StatusDock() {
                 </span>
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {hasPorts ? (
+          <div
+            className={cn(
+              'flex items-center justify-between gap-2 p-1 sm:hidden',
+              hasAnySection && 'border-t border-line',
+            )}
+            data-testid="dock-ports-row"
+          >
+            <PortsPopover compact />
           </div>
         ) : null}
       </div>

@@ -7,18 +7,22 @@
  * - 支持一键接管圈子任务至本地主对话。
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   CircleConnectionStatus,
+  CircleConnectionTestResult,
   CircleDirectoryItem,
   CircleLessonView,
   CircleLinkedMr,
   CircleLocalConfig,
   CircleRepoRoute,
   CircleState,
+  CircleTaskStage,
+  CircleTaskStatus,
   CircleTaskView,
   CircleTrustLevel,
   HostToWebview,
@@ -27,6 +31,7 @@ import type {
   WebviewToHost,
 } from '@harness-deck/shared';
 import type { BackendProfile } from '../../backend/types.ts';
+import { processEnvWithProxy } from '../../backend/host.ts';
 import { CircleMcpServer, ensureCircleMcpBridgeScript } from '../../circle/CircleMcpServer.ts';
 import {
   composeBotPrompt,
@@ -35,7 +40,12 @@ import {
   toHaloMcpConfigs,
   type CircleBotRunEnvelope,
 } from '../../circle/hub/botExecutor.ts';
-import { queryRelevantLessons } from '../../circle/hub/evolution.ts';
+import {
+  queryRelevantLessons,
+  renderLessonsMarkdown,
+  scanLocalGitReworks,
+  type CandidateLessonInput,
+} from '../../circle/hub/evolution.ts';
 import { GitlabApiClient } from '../../circle/hub/gitlab.ts';
 import {
   startCircleHubServer,
@@ -46,10 +56,12 @@ import {
 import type { CircleHubSnapshot } from '../../circle/hub/store.ts';
 import {
   canAutoCreateMr,
+  collectWorktreeGitDiff,
   DEFAULT_CIRCLE_IGNORE_PATTERNS,
+  isSensitivePathIgnored,
   runDeterministicVerification,
 } from '../../circle/verificationProof.ts';
-import type { OfficialPluginRegistry } from '../../extensions/pluginRegistry.ts';
+import type { PluginRegistry } from '../../extensions/pluginRegistry.ts';
 import type { UnattendedRunner } from '../../hub/UnattendedRunner.ts';
 import { t } from '../../i18n.ts';
 import { createProxyAwareFetch, createProxyAwareWebSocket, describeFetchError } from '../../providers/proxyFetch.ts';
@@ -69,7 +81,7 @@ interface OfflineCacheData {
 export interface CircleModuleDeps {
   readonly platform: HostPlatform;
   readonly storageRoot: string;
-  readonly pluginRegistry: OfficialPluginRegistry;
+  readonly pluginRegistry: PluginRegistry;
   readonly post: (message: HostToWebview) => void;
   readonly log: (line: string) => void;
   readonly getWorkspacePath: () => string;
@@ -149,6 +161,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
   const { platform, storageRoot, pluginRegistry, post, log } = deps;
   const cacheFilePath = join(storageRoot, 'circle', 'offline-cache.json');
   const embeddedDbPath = join(storageRoot, 'circle', 'embedded-hub.sqlite');
+  const worktreesBaseDir = resolve(join(storageRoot, 'circle', 'worktrees'));
 
   const savedConfig = platform.globalState.get<Partial<CircleLocalConfig>>(CIRCLE_CONFIG_STORAGE_KEY);
   let config: CircleLocalConfig = {
@@ -170,8 +183,39 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
 
   let embeddedHub: CircleHubServerHandle | undefined;
   let ws: ReturnType<ReturnType<typeof createProxyAwareWebSocket>> | undefined;
+  let intentionalDisconnect = false;
+  let reconnecting = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let lastPongAt = 0;
+  const activeTaskAborts = new Map<
+    string,
+    { abort: () => void; repoPath?: string; worktreePath?: string; branch?: string; cleanedUp?: boolean }
+  >();
   let mcpBridgeScriptPath: string | undefined;
   let offlineCache: OfflineCacheData = loadOfflineCache();
+  let lastExportPath: string | undefined;
+  let connectionTest: CircleConnectionTestResult | undefined;
+
+  const pendingMessageAcks = new Map<
+    string,
+    {
+      resolve: (ack: { messageId: string; taskIds: readonly string[]; traceId: string }) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const taskWaiters = new Map<string, Set<(task: CircleTaskView) => void>>();
+  const pendingWaiterCancels = new Set<() => void>();
+
+  const TERMINAL_TASK_STATUSES = new Set<CircleTaskStatus>([
+    'approved',
+    'awaiting_decision',
+    'rejected',
+    'failed',
+    'cancelled',
+    'circuit_broken',
+  ]);
 
   function loadOfflineCache(): OfflineCacheData {
     try {
@@ -218,6 +262,8 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       status: pluginEnabled ? status : 'disconnected',
       ...(embeddedHub ? { embeddedHubUrl: embeddedHub.url } : {}),
       ...(errorText ? { error: errorText } : {}),
+      reconnecting,
+      reconnectAttempt,
       ...(hubSnapshot ? { circleId: hubSnapshot.circleId, circleName: hubSnapshot.circleName } : { circleName: config.circleName }),
       activeChannelId,
       ...(webhookUrl ? { webhookUrl } : {}),
@@ -235,6 +281,8 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       evalSamples: hubSnapshot?.evalSamples ?? [],
       inbox: hubSnapshot?.inbox ?? [],
       ...(hubSnapshot?.updatedAt ? { lastSyncedAt: hubSnapshot.updatedAt } : offlineCache.syncedAt ? { lastSyncedAt: offlineCache.syncedAt } : {}),
+      ...(lastExportPath ? { lastExportPath } : {}),
+      ...(connectionTest ? { connectionTest } : {}),
       ...(lastGeneratedBotToken ? { lastGeneratedBotToken } : {}),
     };
   };
@@ -248,6 +296,101 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     if (!ws || ws.readyState !== ws.OPEN) return false;
     ws.send(JSON.stringify(frame));
     return true;
+  };
+
+  const clearPendingHubWaits = (): void => {
+    for (const entry of pendingMessageAcks.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve({ messageId: '', taskIds: [], traceId: '' });
+    }
+    pendingMessageAcks.clear();
+    for (const cancel of pendingWaiterCancels) cancel();
+    pendingWaiterCancels.clear();
+    taskWaiters.clear();
+  };
+
+  const waitForTaskCompletion = (
+    taskId: string,
+    timeoutSeconds = 120,
+  ): Promise<{ readonly timedOut: boolean; readonly task?: CircleTaskView }> => {
+    const current = hubSnapshot?.messages.find((m) => m.task?.id === taskId)?.task;
+    if (current && TERMINAL_TASK_STATUSES.has(current.status)) {
+      return Promise.resolve({ timedOut: false, task: current });
+    }
+    const timeoutMs = Math.min(600, Math.max(1, timeoutSeconds)) * 1000;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onTask = (task: CircleTaskView): void => finish(false, task);
+      const cancel = (): void => finish(true, currentTask());
+      const currentTask = (): CircleTaskView | undefined =>
+        hubSnapshot?.messages.find((m) => m.task?.id === taskId)?.task;
+      const finish = (timedOut: boolean, task?: CircleTaskView): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        pendingWaiterCancels.delete(cancel);
+        const waiters = taskWaiters.get(taskId);
+        if (waiters) {
+          waiters.delete(onTask);
+          if (waiters.size === 0) taskWaiters.delete(taskId);
+        }
+        resolve({ timedOut, task });
+      };
+      let waiters = taskWaiters.get(taskId);
+      if (!waiters) {
+        waiters = new Set();
+        taskWaiters.set(taskId, waiters);
+      }
+      waiters.add(onTask);
+      pendingWaiterCancels.add(cancel);
+      timer = setTimeout(() => finish(true, currentTask()), timeoutMs);
+      timer.unref?.();
+    });
+  };
+
+  type TrackedHubMessageFrame = Extract<HubClientFrame, { readonly type: 'message.send' | 'thread.reply' }>;
+  const sendTrackedHubMessage = async (
+    frame: TrackedHubMessageFrame,
+  ): Promise<{ readonly messageId: string; readonly taskIds: readonly string[]; readonly traceId: string } | undefined> => {
+    if (!ws || ws.readyState !== ws.OPEN) return undefined;
+    const clientRequestId = `req-${randomUUID().slice(0, 8)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingMessageAcks.delete(clientRequestId);
+        resolve(undefined);
+      }, 5_000);
+      timer.unref?.();
+      pendingMessageAcks.set(clientRequestId, {
+        resolve: (ack) => {
+          clearTimeout(timer);
+          resolve(ack);
+        },
+        timer,
+      });
+      sendHubFrame({ ...frame, clientRequestId });
+    });
+  };
+
+  const collectLocalReworks = async (): Promise<readonly CandidateLessonInput[]> => {
+    const workspacePath = deps.getWorkspacePath();
+    const repos = config.boundRepos.length > 0
+      ? config.boundRepos
+      : [{ repoKey: workspacePath ? basename(workspacePath) : 'workspace', localPath: workspacePath }];
+    const candidates: CandidateLessonInput[] = [];
+    for (const repo of repos) {
+      if (candidates.length >= 15) break;
+      try {
+        const found = await scanLocalGitReworks(repo.localPath, repo.repoKey);
+        for (const candidate of found) {
+          if (candidates.length >= 15) break;
+          candidates.push(candidate);
+        }
+      } catch (err) {
+        log(`[circle] scanLocalGitReworks failed for ${repo.repoKey}: ${String(err)}`);
+      }
+    }
+    return candidates;
   };
 
   const queryLocalLessons = (params: {
@@ -275,17 +418,47 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
           message: `Loop guard tripped: hopCount ${nextHop} exceeds maxHops ${config.maxHops}.`,
         };
       }
-      sendHubFrame({
-        type: 'message.send',
-        channelId: params.channelId ?? 'ch-lobby',
-        content: `@${params.targetHandle} ${params.question}`,
-        ...(params.repoKey ? { repoKey: params.repoKey } : {}),
-        ...(params.traceId ? { traceId: params.traceId } : {}),
-        hopCount: params.hopCount ?? 0,
-        senderKind: 'local_ai',
-      });
+      const ack = await sendTrackedHubMessage(
+        params.threadMessageId
+          ? {
+              type: 'thread.reply',
+              messageId: params.threadMessageId,
+              content: `@${params.targetHandle} ${params.question}`,
+              senderKind: 'local_ai',
+              ...(params.repoKey ? { repoKey: params.repoKey } : {}),
+              ...(params.traceId ? { traceId: params.traceId } : {}),
+              ...(params.hopCount !== undefined ? { hopCount: params.hopCount } : {}),
+            }
+          : {
+              type: 'message.send',
+              channelId: params.channelId ?? 'ch-lobby',
+              content: `@${params.targetHandle} ${params.question}`,
+              ...(params.repoKey ? { repoKey: params.repoKey } : {}),
+              ...(params.traceId ? { traceId: params.traceId } : {}),
+              hopCount: params.hopCount ?? 0,
+              senderKind: 'local_ai',
+            },
+      );
+      const taskId = ack?.taskIds[0];
+      const traceId = ack?.traceId ?? params.traceId;
+      if (params.wait && taskId) {
+        const waited = await waitForTaskCompletion(taskId, params.timeoutSeconds ?? 120);
+        const status = waited.task?.status ?? 'running';
+        return {
+          ok: true,
+          taskId,
+          ...(traceId ? { traceId } : {}),
+          status,
+          ...(waited.task ? { task: waited.task } : {}),
+          message: waited.timedOut
+            ? `Timed out waiting for task ${taskId} (status: ${status}).`
+            : `Task ${taskId} reached status ${status}.`,
+        };
+      }
       return {
         ok: true,
+        ...(taskId ? { taskId } : {}),
+        ...(traceId ? { traceId } : {}),
         message: `Dispatched request to @${params.targetHandle} in Halo Circle (hop ${nextHop}/${config.maxHops}).`,
       };
     },
@@ -294,13 +467,59 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       if (!ws || ws.readyState !== ws.OPEN) {
         return { ok: false, message: 'Halo Circle is not connected.' };
       }
-      sendHubFrame({
-        type: 'message.send',
-        channelId: params.channelId ?? 'ch-lobby',
-        content: params.content,
-        senderKind: 'local_ai',
-      });
+      if (params.threadMessageId) {
+        sendHubFrame({
+          type: 'thread.reply',
+          messageId: params.threadMessageId,
+          content: params.content,
+          senderKind: 'local_ai',
+        });
+      } else {
+        sendHubFrame({
+          type: 'message.send',
+          channelId: params.channelId ?? 'ch-lobby',
+          content: params.content,
+          senderKind: 'local_ai',
+        });
+      }
       return { ok: true, message: 'Posted finding to Halo Circle.' };
+    },
+    getTask: async (params) => {
+      if (params.taskId) {
+        const msg = hubSnapshot?.messages.find((m) => m.task?.id === params.taskId);
+        return { task: msg?.task, replies: msg?.replies ?? [] };
+      }
+      const allTasks = (hubSnapshot?.messages ?? [])
+        .map((m) => m.task)
+        .filter((task): task is CircleTaskView => Boolean(task));
+      const limit = Math.max(1, params.limit ?? 15);
+      return { tasks: allTasks.slice(-limit).reverse() };
+    },
+    waitTask: async (params) => waitForTaskCompletion(params.taskId, params.timeoutSeconds ?? 120),
+    listRoutes: (params) => {
+      const routes = (hubSnapshot?.repoRoutes ?? offlineCache.repoRoutes).filter(
+        (route) => !params.repoKey || route.repoKey === params.repoKey,
+      );
+      return { count: routes.length, routes };
+    },
+    recordLesson: async (params) => {
+      if (!ws || ws.readyState !== ws.OPEN) {
+        return { ok: false, message: 'Halo Circle is not connected.' };
+      }
+      sendHubFrame({
+        type: 'lesson.record',
+        lesson: {
+          scope: params.scope,
+          pattern: params.pattern,
+          triggerCondition: params.triggerCondition,
+          summary: params.summary ?? params.pattern,
+          source: 'manual',
+          ...(params.repoKey ? { repoKey: params.repoKey } : {}),
+          authorHandle: config.handle,
+          ownerHandle: config.handle,
+        },
+      });
+      return { ok: true, message: 'Recorded lesson in Halo Circle LESSONS.' };
     },
   });
 
@@ -327,55 +546,229 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     return config.boundRepos[0]?.localPath || deps.getWorkspacePath();
   };
 
+  /** 判断路径是否严格落在 `storageRoot/circle/worktrees` 内（拒绝 `..` 逃逸与绝对路径）。 */
+  const isContainedWorktreePath = (candidate: string | undefined): candidate is string => {
+    if (!candidate?.trim()) return false;
+    const resolved = resolve(candidate);
+    const rel = relative(worktreesBaseDir, resolved);
+    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  };
+
+  /** 仅允许协作圈专用分支名 `halo-circle/<safe-id>`，杜绝借分支名触及其他分支。 */
+  const isSafeCircleBranch = (ref: string | undefined): ref is string =>
+    typeof ref === 'string' && /^halo-circle\/[A-Za-z0-9._-]+$/u.test(ref) && !ref.includes('..');
+
+  /** 把任意 taskId 规整为仅含 `[A-Za-z0-9._-]` 的片段，避免路径穿越或 git 引用注入。 */
+  const sanitizeTaskIdForPath = (taskId: string): string => {
+    const cleaned = taskId.replace(/[^A-Za-z0-9._-]+/gu, '-').replace(/\.\.+/gu, '.').replace(/^[-.]+|[-.]+$/gu, '');
+    return cleaned || randomUUID().slice(0, 8);
+  };
+
   const maybeCreateWorktree = async (
     repoPath: string,
     taskId: string,
   ): Promise<{ readonly worktreePath: string; readonly branch?: string; readonly isolated: boolean }> => {
-    const branch = `halo-circle/${taskId}`;
-    const wtRoot = join(storageRoot, 'circle', 'worktrees', taskId);
+    const safeId = sanitizeTaskIdForPath(taskId);
+    const branch = `halo-circle/${safeId}`;
+    const wtRoot = resolve(join(worktreesBaseDir, safeId));
+    if (!isContainedWorktreePath(wtRoot)) {
+      return { worktreePath: repoPath, isolated: false };
+    }
     try {
       await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: repoPath, timeout: 5_000 });
-      mkdirSync(join(storageRoot, 'circle', 'worktrees'), { recursive: true });
-      await execFileAsync('git', ['worktree', 'add', '-b', branch, wtRoot, 'HEAD'], { cwd: repoPath, timeout: 15_000 });
+      mkdirSync(worktreesBaseDir, { recursive: true });
+      // 曾失败/重试遗留的旧 worktree 与分支先安全清理，避免同名冲突
+      if (existsSync(wtRoot)) {
+        await cleanupTaskWorktree(repoPath, wtRoot, branch, true);
+      } else {
+        try {
+          await execFileAsync('git', ['-C', repoPath, 'branch', '-D', '--', branch], { timeout: 10_000 });
+        } catch {
+          // 分支不存在，忽略
+        }
+      }
+      await execFileAsync('git', ['worktree', 'add', '-b', branch, '--', wtRoot, 'HEAD'], {
+        cwd: repoPath,
+        timeout: 15_000,
+      });
       return { worktreePath: wtRoot, branch, isolated: true };
     } catch {
       return { worktreePath: repoPath, isolated: false };
     }
   };
 
-  const collectGitDiffSummary = async (
-    cwd: string,
-  ): Promise<{
-    readonly changedFiles: readonly string[];
-    readonly additions: number;
-    readonly deletions: number;
-    readonly diffPreview: string;
-  }> => {
+  const describeGitError = (err: unknown): string => {
+    const e = err as { stderr?: string; message?: string };
+    return (e.stderr?.trim() || e.message?.trim() || String(err)).slice(0, 300);
+  };
+
+  const findTask = (taskId: string): CircleTaskView | undefined =>
+    hubSnapshot?.messages.find((m) => m.task?.id === taskId)?.task;
+
+  /** 安全清理任务遗留的隔离 Worktree（并可删除已合并分支），任何失败只记日志不抛出。 */
+  const cleanupTaskWorktree = async (
+    repoPath: string | undefined,
+    worktreePath: string | undefined,
+    branch: string | undefined,
+    deleteBranch = false,
+  ): Promise<void> => {
+    if (!worktreePath || worktreePath === repoPath) return;
+    // 严格限制仅清理位于 storageRoot/circle/worktrees 内的路径，绝不删除任意远端路径
+    const rawPath = worktreePath;
+    if (!isContainedWorktreePath(worktreePath)) {
+      log(`[circle] skip cleanup of non-contained worktree path: ${rawPath}`);
+      return;
+    }
     try {
-      const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], { cwd, timeout: 8_000 });
-      const changedFiles = statusOut
-        .split(/\r?\n/u)
-        .map((line) => line.slice(3).trim())
-        .filter(Boolean);
-      const { stdout: diffOut } = await execFileAsync('git', ['diff', '--unified=2'], {
-        cwd,
-        timeout: 8_000,
-        maxBuffer: 1_024 * 1024,
-      });
-      let additions = 0;
-      let deletions = 0;
-      for (const line of diffOut.split(/\r?\n/u)) {
-        if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
-        else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+      if (repoPath) {
+        await execFileAsync('git', ['-C', repoPath, 'worktree', 'remove', '--force', '--', worktreePath], {
+          timeout: 15_000,
+        });
       }
-      return {
-        changedFiles,
-        additions,
-        deletions,
-        diffPreview: diffOut.slice(0, 6_000),
-      };
+    } catch (err) {
+      log(`[circle] git worktree remove failed: ${describeGitError(err)}`);
+    }
+    try {
+      if (existsSync(worktreePath)) {
+        rmSync(worktreePath, { recursive: true, force: true });
+      }
+    } catch (err) {
+      log(`[circle] remove residual worktree dir failed: ${String(err)}`);
+    }
+    if (deleteBranch && isSafeCircleBranch(branch) && repoPath) {
+      try {
+        await execFileAsync('git', ['-C', repoPath, 'branch', '-D', '--', branch], { timeout: 10_000 });
+      } catch (err) {
+        log(`[circle] git branch -D failed: ${describeGitError(err)}`);
+      }
+    }
+  };
+
+  /** 提交 Worktree 中的非敏感改动；必要时补上临时 git 身份并自动撤销 .circleignore 命中文件的暂存。 */
+  const commitWorktreeChanges = async (
+    worktreeDir: string,
+    commitMessage: string,
+  ): Promise<{ committed: boolean; headSha?: string }> => {
+    const readHeadSha = async (): Promise<string | undefined> => {
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: worktreeDir, timeout: 5_000 });
+        return stdout.trim() || undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const { stdout: statusOut } = await execFileAsync(
+      'git',
+      ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+      { cwd: worktreeDir, timeout: 10_000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    if (!statusOut.trim()) return { committed: false, headSha: await readHeadSha() };
+
+    const changedPaths = statusOut
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map((line) => {
+        let raw = line.slice(3).trim().replace(/^"/u, '').replace(/"$/u, '');
+        const arrow = raw.lastIndexOf(' -> ');
+        if (arrow >= 0) raw = raw.slice(arrow + 4).trim().replace(/^"/u, '').replace(/"$/u, '');
+        return raw;
+      })
+      .filter(Boolean);
+
+    await execFileAsync('git', ['add', '-A'], { cwd: worktreeDir, timeout: 10_000 });
+    const ignoredPaths = changedPaths.filter((p) => isSensitivePathIgnored(p, config.circleIgnorePatterns));
+
+    const { stdout: stagedOut } = await execFileAsync('git', ['diff', '--cached', '--name-only'], {
+      cwd: worktreeDir,
+      timeout: 10_000,
+    });
+    const stagedPaths = stagedOut
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const sensitiveStaged = stagedPaths.filter((p) => isSensitivePathIgnored(p, config.circleIgnorePatterns));
+    if (sensitiveStaged.length > 0) {
+      try {
+        // 同时兼容空 HEAD（unborn）与正常 HEAD：`git rm --cached` 可从暂存区安全移除敏感文件而不触碰工作区
+        await execFileAsync('git', ['rm', '--cached', '--quiet', '--', ...sensitiveStaged], {
+          cwd: worktreeDir,
+          timeout: 10_000,
+        });
+      } catch (err) {
+        throw new Error(`拒绝提交敏感文件（未能取消暂存）：${sensitiveStaged.join(', ')} (${describeGitError(err)})`);
+      }
+    }
+    // 未命中暂存清单但仍有忽略路径时，使用 reset 兜底取消暂存
+    if (ignoredPaths.length > 0 && sensitiveStaged.length === 0) {
+      try {
+        await execFileAsync('git', ['reset', 'HEAD', '--', ...ignoredPaths], { cwd: worktreeDir, timeout: 10_000 });
+      } catch (err) {
+        log(`[circle] unstage ignored files failed: ${describeGitError(err)}`);
+      }
+    }
+
+    const { stdout: stagedAfter } = await execFileAsync('git', ['diff', '--cached', '--name-only'], {
+      cwd: worktreeDir,
+      timeout: 10_000,
+    });
+    if (!stagedAfter.trim()) return { committed: false, headSha: await readHeadSha() };
+
+    const identityFlags: string[] = [];
+    let hasName = false;
+    let hasEmail = false;
+    try {
+      await execFileAsync('git', ['config', 'user.name'], { cwd: worktreeDir, timeout: 5_000 });
+      hasName = true;
     } catch {
-      return { changedFiles: [], additions: 0, deletions: 0, diffPreview: '' };
+      // git 未配置 user.name，使用机主展示名作为一次性提交身份
+    }
+    try {
+      await execFileAsync('git', ['config', 'user.email'], { cwd: worktreeDir, timeout: 5_000 });
+      hasEmail = true;
+    } catch {
+      // git 未配置 user.email，使用 handle 生成一次性占位邮箱
+    }
+    if (!hasName) identityFlags.push('-c', `user.name=${config.displayName || config.handle}`);
+    if (!hasEmail) identityFlags.push('-c', `user.email=${config.handle}@halo.circle`);
+
+    await execFileAsync('git', [...identityFlags, 'commit', '-m', commitMessage], {
+      cwd: worktreeDir,
+      timeout: 20_000,
+    });
+    return { committed: true, headSha: await readHeadSha() };
+  };
+
+  const reportTaskStage = (taskId: string, stage: CircleTaskStage, model?: string): void => {
+    sendHubFrame({
+      type: 'task.update',
+      taskId,
+      stage,
+      stageUpdatedAt: Date.now(),
+      ...(model ? { model } : {}),
+    });
+  };
+
+  const cleanupAbortHandle = (handle: {
+    readonly repoPath?: string;
+    readonly worktreePath?: string;
+    readonly branch?: string;
+    cleanedUp?: boolean;
+  }): void => {
+    if (handle.cleanedUp || !handle.worktreePath) return;
+    handle.cleanedUp = true;
+    void cleanupTaskWorktree(handle.repoPath, handle.worktreePath, handle.branch, true);
+  };
+
+  const cancelTaskLocally = (taskId: string): void => {
+    const handle = activeTaskAborts.get(taskId);
+    if (!handle) return;
+    // 仅触发中止信号；工作区清理交由 executeDispatchedTask 的 finally 在进程真正退出后执行，避免运行中删除目录
+    handle.abort();
+  };
+
+  const abortAllActiveTasks = (): void => {
+    for (const handle of activeTaskAborts.values()) {
+      handle.abort();
     }
   };
 
@@ -476,144 +869,243 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     }
 
     dailyQuotaUsed += 1;
-    const repoPath = resolveLocalRepoPath(task.repoKey);
-    const relevantLessons = queryLocalLessons({ repoKey: task.repoKey, limit: 8 });
-    const lessonsBlock =
-      relevantLessons.length > 0
-        ? `\n\n[团队错题本 LESSONS（请严格遵守）]\n${relevantLessons.map((l) => `- (${l.id} Seen ${l.distinctDatesCount}x) ${l.pattern}`).join('\n')}`
-        : '';
+    // 若同 taskId 已存在活动运行，先中止旧句柄
+    activeTaskAborts.get(task.id)?.abort();
+    let cancelled = false;
+    const controller = new AbortController();
+    const abortHandle: {
+      abort: () => void;
+      repoPath?: string;
+      worktreePath?: string;
+      branch?: string;
+      cleanedUp?: boolean;
+    } = {
+      abort: () => {
+        if (cancelled) return;
+        cancelled = true;
+        controller.abort();
+      },
+      repoPath: resolveLocalRepoPath(task.repoKey),
+    };
+    activeTaskAborts.set(task.id, abortHandle);
 
-    const permissionPreset =
-      effectiveLevel === 'L1'
-        ? 'read-only'
-        : 'workspace-write';
+    try {
+      const repoPath = abortHandle.repoPath;
+      reportTaskStage(task.id, 'preparing_worktree');
+      if (cancelled) return;
 
-    let executionDir = repoPath;
-    let worktreeBranch: string | undefined;
-    let isolatedWorktree = false;
+      const relevantLessons = queryLocalLessons({ repoKey: task.repoKey, limit: 8 });
+      const lessonsBlock =
+        relevantLessons.length > 0
+          ? `\n\n[团队错题本 LESSONS（请严格遵守）]\n${relevantLessons.map((l) => `- (${l.id} Seen ${l.distinctDatesCount}x) ${l.pattern}`).join('\n')}`
+          : '';
 
-    if ((effectiveLevel === 'L2' || effectiveLevel === 'L3') && repoPath) {
-      const wt = await maybeCreateWorktree(repoPath, task.id);
-      executionDir = wt.worktreePath;
-      worktreeBranch = wt.branch;
-      isolatedWorktree = wt.isolated;
-    }
-
-    const runner = deps.getUnattendedRunner?.();
-    const backendId = config.receptionBackendId || deps.getActiveBackendId() || deps.getProfiles()[0]?.id;
-    const profile = deps.getProfiles().find((p) => p.id === backendId);
-
-    let assistantOutput = '';
-    if (runner && profile && executionDir) {
-      try {
-        const composedPrompt = [
-          `[Halo Circle 跨端协作任务 | trace=${task.traceId} | hop=${task.hopCount}/${task.maxHops} | 权限=${effectiveLevel}]`,
-          `发起人：@${task.initiatorHandle}`,
-          `严禁读取或泄露任何受 .circleignore 屏蔽的敏感文件（.env / *.pem / *.key）。`,
-          effectiveLevel === 'L1'
-            ? '当前处于 L1 只读模式：仅分析代码并给出精准结论与建议，不要修改文件。'
-            : `当前处于 ${effectiveLevel} 自动预修复模式：请在当前隔离工作区完成最小改动并补充可复现单测，禁止篡改 lint/tsconfig/CI 门禁配置。`,
-          lessonsBlock,
-          `\n任务内容：\n${task.prompt}`,
-        ].join('\n');
-
-        const result = await runner.run({
-          profile,
-          projectPath: executionDir,
-          prompt: composedPrompt,
-          permission: permissionPreset,
-          onSessionCreated: () => undefined,
-          timeoutMs: 10 * 60_000,
-        });
-        assistantOutput = result.output?.trim() || (result.error ? `执行受阻：${result.error}` : '已完成分析处理');
-      } catch (err) {
-        assistantOutput = `本地执行异常：${err instanceof Error ? err.message : String(err)}`;
-      }
-    } else {
-      assistantOutput =
+      const permissionPreset =
         effectiveLevel === 'L1'
-          ? `[只读分析完成] 已结合本地仓库 ${task.repoKey ?? basename(repoPath || 'workspace')} 与 ${relevantLessons.length} 条团队错题本完成上下文排查。`
-          : `[${effectiveLevel} 预修复就绪] 已为 ${task.repoKey ?? basename(repoPath || 'workspace')} 准备隔离工作区${worktreeBranch ? ` (${worktreeBranch})` : ''}并等待机主拍板。`;
-    }
+          ? 'read-only'
+          : 'workspace-write';
 
-    if (effectiveLevel === 'L1') {
+      let executionDir = repoPath;
+      let worktreeBranch: string | undefined;
+      let isolatedWorktree = false;
+
+      if ((effectiveLevel === 'L2' || effectiveLevel === 'L3') && repoPath) {
+        const wt = await maybeCreateWorktree(repoPath, task.id);
+        if (!wt.isolated) {
+          // L2/L3 必须严格隔离：隔离失败时绝不回退到主工作区直接改动
+          sendHubFrame({
+            type: 'task.update',
+            taskId: task.id,
+            status: 'failed',
+            summary: t('circle.worktreeIsolatedFailed'),
+          });
+          return;
+        }
+        executionDir = wt.worktreePath;
+        worktreeBranch = wt.branch;
+        isolatedWorktree = true;
+        abortHandle.worktreePath = executionDir;
+        abortHandle.branch = worktreeBranch;
+      }
+      if (cancelled) return;
+
+      reportTaskStage(task.id, 'loading_context');
+      if (cancelled) return;
+
+      const runner = deps.getUnattendedRunner?.();
+      const backendId = config.receptionBackendId || deps.getActiveBackendId() || deps.getProfiles()[0]?.id;
+      const profile = deps.getProfiles().find((p) => p.id === backendId);
+
+      let assistantOutput = '';
+      if (runner && profile && executionDir) {
+        reportTaskStage(task.id, 'agent_running', config.receptionModel);
+        try {
+          const composedPrompt = [
+            `[Halo Circle 跨端协作任务 | trace=${task.traceId} | hop=${task.hopCount}/${task.maxHops} | 权限=${effectiveLevel}]`,
+            `发起人：@${task.initiatorHandle}`,
+            `严禁读取或泄露任何受 .circleignore 屏蔽的敏感文件（.env / *.pem / *.key）。`,
+            effectiveLevel === 'L1'
+              ? '当前处于 L1 只读模式：仅分析代码并给出精准结论与建议，不要修改文件。'
+              : `当前处于 ${effectiveLevel} 自动预修复模式：请在当前隔离工作区完成最小改动并补充可复现单测，禁止篡改 lint/tsconfig/CI 门禁配置。`,
+            lessonsBlock,
+            `\n任务内容：\n${task.prompt}`,
+          ].join('\n');
+
+          const result = await runner.run({
+            profile,
+            projectPath: executionDir,
+            prompt: composedPrompt,
+            permission: permissionPreset,
+            ...(config.receptionModel?.trim() ? { model: config.receptionModel.trim() } : {}),
+            signal: controller.signal,
+            onSessionCreated: () => undefined,
+            timeoutMs: 10 * 60_000,
+          });
+          assistantOutput = result.output?.trim() || (result.error ? `执行受阻：${result.error}` : '已完成分析处理');
+        } catch (err) {
+          assistantOutput = `本地执行异常：${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else {
+        assistantOutput =
+          effectiveLevel === 'L1'
+            ? `[只读分析完成] 已结合本地仓库 ${task.repoKey ?? basename(repoPath || 'workspace')} 与 ${relevantLessons.length} 条团队错题本完成上下文排查。`
+            : `[${effectiveLevel} 预修复就绪] 已为 ${task.repoKey ?? basename(repoPath || 'workspace')} 准备隔离工作区${worktreeBranch ? ` (${worktreeBranch})` : ''}并等待机主拍板。`;
+      }
+      if (cancelled) return;
+
+      if (effectiveLevel === 'L1') {
+        sendHubFrame({
+          type: 'task.update',
+          taskId: task.id,
+          status: 'approved',
+          summary: assistantOutput.slice(0, 1_500),
+        });
+        return;
+      }
+
+      reportTaskStage(task.id, 'verifying_proof');
+      if (cancelled) return;
+
+      const diff = executionDir
+        ? await collectWorktreeGitDiff(executionDir, config.circleIgnorePatterns).catch(() => ({
+            changedFiles: [] as readonly string[],
+            additions: 0,
+            deletions: 0,
+            diffPreview: '',
+          }))
+        : { changedFiles: [], additions: 0, deletions: 0, diffPreview: '' };
+      if (cancelled) return;
+
+      const route = (hubSnapshot?.repoRoutes ?? offlineCache.repoRoutes).find((r) => r.repoKey === task.repoKey);
+      const testCandidate = diff.changedFiles.find((f) => /\.(?:test|spec)\.[a-z]+$/iu.test(f));
+
+      const proof = await runDeterministicVerification({
+        worktreeDir: executionDir || process.cwd(),
+        ...(isolatedWorktree && repoPath ? { baseDir: repoPath } : {}),
+        ...(testCandidate ? { testTarget: testCandidate } : {}),
+        changedFiles: diff.changedFiles,
+        ...(route?.protectedPaths ? { protectedPaths: route.protectedPaths } : {}),
+        ...(route?.probes ? { probes: route.probes } : {}),
+      });
+      if (cancelled) return;
+
+      let linkedMrs: CircleLinkedMr[] | undefined;
+      let finalStatus: CircleTaskView['status'] = 'awaiting_decision';
+      let finalSummary = assistantOutput.slice(0, 1_200);
+
+      if (proof.guardrailTouched) {
+        finalSummary = `[门禁防篡改红灯] 检测到改动受保护路径（${proof.touchedProtectedPaths.join(', ')}），已强制降级为人工审批。\n${finalSummary}`;
+      } else if (proof.redGreenStatus === 'fake_green') {
+        finalSummary = `[反假绿红灯拦截] 新增测试在未修复基线上亦通过，疑似假绿测试，已强制降级等待人工审查。\n${finalSummary}`;
+      } else if (
+        canAutoCreateMr(proof, effectiveLevel) &&
+        executionDir &&
+        route &&
+        worktreeBranch &&
+        isSafeCircleBranch(worktreeBranch) &&
+        config.gitlabBaseUrl
+      ) {
+        const token = await platform.secrets.get(CIRCLE_GITLAB_TOKEN_SECRET_KEY);
+        if (token?.trim() && diff.changedFiles.length > 0) {
+          reportTaskStage(task.id, 'creating_mr');
+          if (cancelled) return;
+          try {
+            await commitWorktreeChanges(executionDir, `fix(circle): ${task.id}`);
+            if (cancelled) return;
+            await execFileAsync('git', ['push', '-u', 'origin', '--', worktreeBranch], {
+              cwd: executionDir,
+              timeout: 30_000,
+              env: processEnvWithProxy(process.env, platform.settings.getHttpProxy()),
+            });
+            if (cancelled) return;
+            const glClient = new GitlabApiClient({
+              baseUrl: config.gitlabBaseUrl,
+              token: token.trim(),
+              fetchImpl: createProxyAwareFetch(() => platform.settings.getHttpProxy()),
+            });
+            const mr = await glClient.createMergeRequest({
+              projectPath: route.gitlabProjectPath,
+              repoKey: route.repoKey,
+              sourceBranch: worktreeBranch,
+              targetBranch: route.defaultBranch,
+              title: `[Halo Circle L3] ${task.prompt.slice(0, 72)}`,
+              description: `由 Halo Circle L3 自动预修复并经确定性验证证明包签发（signature: \`${proof.signature}\`）。\n\n${finalSummary}`,
+              redGreenPassed: proof.redGreenStatus === 'passed',
+            });
+            if (cancelled) return;
+            linkedMrs = [mr];
+            finalStatus = 'approved';
+            finalSummary = `L3 验证全绿，已自动创建 GitLab MR !${mr.iid}：${mr.url}`;
+            if (isolatedWorktree) {
+              await cleanupTaskWorktree(repoPath, executionDir, worktreeBranch, true);
+              isolatedWorktree = false;
+            }
+          } catch (err) {
+            log(`[circle] L3 auto MR creation fallback to awaiting_decision: ${String(err)}`);
+          }
+        }
+      }
+      if (cancelled) return;
+
       sendHubFrame({
         type: 'task.update',
         taskId: task.id,
-        status: 'approved',
-        summary: assistantOutput.slice(0, 1_500),
+        status: finalStatus,
+        summary: finalSummary,
+        ...(worktreeBranch ? { worktreeBranch } : {}),
+        ...(isolatedWorktree ? { worktreePath: executionDir } : {}),
+        diffAdditions: diff.additions,
+        diffDeletions: diff.deletions,
+        changedFiles: diff.changedFiles,
+        diffPreview: diff.diffPreview,
+        proof,
+        ...(linkedMrs ? { linkedMrs } : {}),
       });
-      return;
-    }
-
-    const diff = executionDir ? await collectGitDiffSummary(executionDir) : { changedFiles: [], additions: 0, deletions: 0, diffPreview: '' };
-    const route = (hubSnapshot?.repoRoutes ?? offlineCache.repoRoutes).find((r) => r.repoKey === task.repoKey);
-    const testCandidate = diff.changedFiles.find((f) => /\.(?:test|spec)\.[a-z]+$/iu.test(f));
-
-    const proof = await runDeterministicVerification({
-      worktreeDir: executionDir || process.cwd(),
-      ...(isolatedWorktree && repoPath ? { baseDir: repoPath } : {}),
-      ...(testCandidate ? { testTarget: testCandidate } : {}),
-      changedFiles: diff.changedFiles,
-      ...(route?.protectedPaths ? { protectedPaths: route.protectedPaths } : {}),
-      ...(route?.probes ? { probes: route.probes } : {}),
-    });
-
-    let linkedMrs: CircleLinkedMr[] | undefined;
-    let finalStatus: CircleTaskView['status'] = 'awaiting_decision';
-    let finalSummary = assistantOutput.slice(0, 1_200);
-
-    if (proof.guardrailTouched) {
-      finalSummary = `[门禁防篡改红灯] 检测到改动受保护路径（${proof.touchedProtectedPaths.join(', ')}），已强制降级为人工审批。\n${finalSummary}`;
-    } else if (proof.redGreenStatus === 'fake_green') {
-      finalSummary = `[反假绿红灯拦截] 新增测试在未修复基线上亦通过，疑似假绿测试，已强制降级等待人工审查。\n${finalSummary}`;
-    } else if (canAutoCreateMr(proof, effectiveLevel) && route && worktreeBranch && config.gitlabBaseUrl) {
-      const token = await platform.secrets.get(CIRCLE_GITLAB_TOKEN_SECRET_KEY);
-      if (token?.trim() && diff.changedFiles.length > 0) {
-        try {
-          await execFileAsync('git', ['add', '-A'], { cwd: executionDir, timeout: 10_000 });
-          await execFileAsync('git', ['commit', '-m', `fix(circle): ${task.id}`], { cwd: executionDir, timeout: 10_000 });
-          await execFileAsync('git', ['push', '-u', 'origin', worktreeBranch], { cwd: executionDir, timeout: 30_000 });
-          const glClient = new GitlabApiClient({
-            baseUrl: config.gitlabBaseUrl,
-            token: token.trim(),
-            fetchImpl: createProxyAwareFetch(() => platform.settings.getHttpProxy()),
-          });
-          const mr = await glClient.createMergeRequest({
-            projectPath: route.gitlabProjectPath,
-            repoKey: route.repoKey,
-            sourceBranch: worktreeBranch,
-            targetBranch: route.defaultBranch,
-            title: `[Halo Circle L3] ${task.prompt.slice(0, 72)}`,
-            description: `由 Halo Circle L3 自动预修复并经确定性验证证明包签发（signature: \`${proof.signature}\`）。\n\n${finalSummary}`,
-            redGreenPassed: proof.redGreenStatus === 'passed',
-          });
-          linkedMrs = [mr];
-          finalStatus = 'approved';
-          finalSummary = `L3 验证全绿，已自动创建 GitLab MR !${mr.iid}：${mr.url}`;
-        } catch (err) {
-          log(`[circle] L3 auto MR creation fallback to awaiting_decision: ${String(err)}`);
-        }
+    } catch (err) {
+      if (!cancelled) {
+        const summary = `任务执行失败：${err instanceof Error ? err.message : String(err)}`.slice(0, 500);
+        sendHubFrame({ type: 'task.update', taskId: task.id, status: 'failed', summary });
+        post({ type: 'toast', payload: { level: 'error', text: summary } });
+      }
+    } finally {
+      if (activeTaskAborts.get(task.id) === abortHandle) {
+        activeTaskAborts.delete(task.id);
+      }
+      if (cancelled) {
+        cleanupAbortHandle(abortHandle);
       }
     }
-
-    sendHubFrame({
-      type: 'task.update',
-      taskId: task.id,
-      status: finalStatus,
-      summary: finalSummary,
-      ...(worktreeBranch ? { worktreeBranch } : {}),
-      ...(isolatedWorktree ? { worktreePath: executionDir } : {}),
-      diffAdditions: diff.additions,
-      diffDeletions: diff.deletions,
-      changedFiles: diff.changedFiles,
-      diffPreview: diff.diffPreview,
-      proof,
-      ...(linkedMrs ? { linkedMrs } : {}),
-    });
   };
 
-  const disconnect = async (): Promise<void> => {
+  const clearHeartbeatTimer = (): void => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
+
+  const closeSocket = (): void => {
+    clearHeartbeatTimer();
     if (ws) {
       try {
         ws.close();
@@ -622,13 +1114,53 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       }
       ws = undefined;
     }
+  };
+
+  const disconnect = async (): Promise<void> => {
+    intentionalDisconnect = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    reconnecting = false;
+    reconnectAttempt = 0;
+    closeSocket();
+    clearPendingHubWaits();
     status = 'disconnected';
     push();
   };
 
-  const connect = async (modeOverride?: 'remote' | 'embedded'): Promise<void> => {
+  const scheduleReconnect = (): void => {
+    if (intentionalDisconnect || deps.isDisposed() || !pluginRegistry.isEnabled('halo.circle')) return;
+    if (reconnectTimer) return;
+    const baseDelay = Math.min(30_000, 1_000 * 2 ** reconnectAttempt);
+    const delay = Math.round(baseDelay * (0.85 + Math.random() * 0.3));
+    const firstAttempt = reconnectAttempt === 0;
+    reconnecting = true;
+    reconnectAttempt += 1;
+    push();
+    if (firstAttempt) {
+      post({ type: 'toast', payload: { level: 'info', text: t('circle.reconnecting') } });
+    }
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (intentionalDisconnect || deps.isDisposed() || !pluginRegistry.isEnabled('halo.circle')) return;
+      void connect(config.hubMode, { isAutoReconnect: true });
+    }, delay);
+    reconnectTimer.unref?.();
+  };
+
+  const connect = async (
+    modeOverride?: 'remote' | 'embedded',
+    options?: { readonly isAutoReconnect?: boolean },
+  ): Promise<void> => {
     if (!pluginRegistry.isEnabled('halo.circle')) return;
-    await disconnect();
+    if (options?.isAutoReconnect) {
+      closeSocket();
+    } else {
+      await disconnect();
+    }
+    intentionalDisconnect = false;
     const mode = modeOverride ?? config.hubMode;
     config = { ...config, hubMode: mode };
     await platform.globalState.update(CIRCLE_CONFIG_STORAGE_KEY, config);
@@ -651,6 +1183,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
             ...(config.gitlabBaseUrl ? { gitlabBaseUrl: config.gitlabBaseUrl } : {}),
             ...(gitlabToken ? { gitlabToken } : {}),
             onExecuteBot: executeBotLocally,
+            onCollectLocalReworks: collectLocalReworks,
             fetchImpl: createProxyAwareFetch(() => platform.settings.getHttpProxy()),
             log,
           });
@@ -666,6 +1199,25 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
 
       socket.on('open', () => {
         if (ws !== socket) return;
+        reconnectAttempt = 0;
+        reconnecting = false;
+        lastPongAt = Date.now();
+        clearHeartbeatTimer();
+        heartbeatTimer = setInterval(() => {
+          if (ws !== socket || socket.readyState !== socket.OPEN) {
+            clearHeartbeatTimer();
+            return;
+          }
+          if (Date.now() - lastPongAt >= 60_000) {
+            log('[circle] heartbeat watchdog timeout, forcing reconnect');
+            clearHeartbeatTimer();
+            socket.close();
+            scheduleReconnect();
+            return;
+          }
+          sendHubFrame({ type: 'ping' });
+        }, 25_000);
+        heartbeatTimer.unref?.();
         status = 'connected';
         errorText = undefined;
         sendHubFrame({
@@ -691,6 +1243,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
 
       socket.on('message', (raw) => {
         if (ws !== socket) return;
+        lastPongAt = Date.now();
         let frame: HubServerFrame;
         try {
           frame = JSON.parse(String(raw)) as HubServerFrame;
@@ -708,7 +1261,27 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
             if (!frame.payload.channels.some((c) => c.id === activeChannelId) && frame.payload.channels[0]) {
               activeChannelId = frame.payload.channels[0].id;
             }
+            for (const [taskId, waiters] of [...taskWaiters.entries()]) {
+              const task = frame.payload.messages.find((m) => m.task?.id === taskId)?.task;
+              if (task && TERMINAL_TASK_STATUSES.has(task.status)) {
+                taskWaiters.delete(taskId);
+                for (const resolve of waiters) resolve(task);
+              }
+            }
             push();
+            break;
+          }
+          case 'message.ack': {
+            const pending = pendingMessageAcks.get(frame.clientRequestId);
+            if (pending) {
+              clearTimeout(pending.timer);
+              pendingMessageAcks.delete(frame.clientRequestId);
+              pending.resolve({
+                messageId: frame.messageId,
+                taskIds: frame.taskIds,
+                traceId: frame.traceId,
+              });
+            }
             break;
           }
           case 'task.dispatch': {
@@ -730,6 +1303,10 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
             push();
             break;
           }
+          case 'task.cancel': {
+            cancelTaskLocally(frame.taskId);
+            break;
+          }
           case 'pong':
           case 'bot.run':
             break;
@@ -741,12 +1318,17 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
         status = 'error';
         errorText = describeFetchError(err);
         push();
+        scheduleReconnect();
       });
 
       socket.on('close', () => {
+        clearHeartbeatTimer();
         if (ws !== socket) return;
         ws = undefined;
-        if (status !== 'error') {
+        if (!intentionalDisconnect && pluginRegistry.isEnabled('halo.circle') && !deps.isDisposed()) {
+          if (status !== 'error') status = 'disconnected';
+          scheduleReconnect();
+        } else {
           status = 'disconnected';
         }
         push();
@@ -755,17 +1337,23 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       status = 'error';
       errorText = describeFetchError(err);
       push();
+      if (!intentionalDisconnect && pluginRegistry.isEnabled('halo.circle') && !deps.isDisposed()) {
+        scheduleReconnect();
+      }
     }
   };
 
   const handleMessage = (message: WebviewToHost): boolean => {
     switch (message.type) {
       case 'togglePlugin': {
+        if (message.payload.id !== 'halo.circle') return false;
+        const pluginId = message.payload.id;
         void (async () => {
-          const changed = await pluginRegistry.setEnabled(message.payload.id, message.payload.enabled);
+          const changed = await pluginRegistry.setEnabled(pluginId, message.payload.enabled);
           if (!changed) return;
           await syncMcpLifecycle();
           if (!message.payload.enabled) {
+            abortAllActiveTasks();
             await disconnect();
             if (embeddedHub) {
               await embeddedHub.close();
@@ -795,9 +1383,29 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
               await platform.secrets.delete(CIRCLE_GITLAB_TOKEN_SECRET_KEY);
             }
           }
+          const nextReceptionBackendId =
+            rest.receptionBackendId !== undefined
+              ? rest.receptionBackendId.trim() || undefined
+              : config.receptionBackendId;
+          const nextReceptionModel =
+            rest.receptionModel !== undefined
+              ? rest.receptionModel.trim() || undefined
+              : config.receptionModel;
+          const {
+            receptionBackendId: _prevRb,
+            receptionModel: _prevRm,
+            ...baseConfig
+          } = config;
+          const {
+            receptionBackendId: _inRb,
+            receptionModel: _inRm,
+            ...restWithoutReception
+          } = rest;
           config = {
-            ...config,
-            ...rest,
+            ...baseConfig,
+            ...restWithoutReception,
+            ...(nextReceptionBackendId ? { receptionBackendId: nextReceptionBackendId } : {}),
+            ...(nextReceptionModel ? { receptionModel: nextReceptionModel } : {}),
           };
           await refreshGitlabTokenFlag();
           await platform.globalState.update(CIRCLE_CONFIG_STORAGE_KEY, config);
@@ -857,6 +1465,139 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
         return true;
       }
 
+      case 'circleTestConnection': {
+        void (async () => {
+          const p = message.payload;
+          // 明确目标：提供了 gitlabBaseUrl 且未提供 hubUrl 时一律测试 GitLab，绝不静默改测 Hub
+          const target: 'gitlab' | 'hub' =
+            p.gitlabBaseUrl !== undefined && p.hubUrl === undefined ? 'gitlab' : 'hub';
+          const fetchImpl = createProxyAwareFetch(() => platform.settings.getHttpProxy());
+          try {
+            if (target === 'gitlab') {
+              const gitlabBaseUrl = p.gitlabBaseUrl?.trim();
+              if (!gitlabBaseUrl) {
+                connectionTest = {
+                  ok: false,
+                  target: 'gitlab',
+                  summary: t('circle.testMissingGitlabUrl'),
+                  testedAt: Date.now(),
+                };
+                post({ type: 'toast', payload: { level: 'error', text: connectionTest.summary } });
+                push();
+                return;
+              }
+              const base = gitlabBaseUrl.replace(/\/+$/u, '');
+              let token = p.gitlabToken?.trim();
+              if (!token) {
+                const stored = (await platform.secrets.get(CIRCLE_GITLAB_TOKEN_SECRET_KEY))?.trim();
+                if (stored) {
+                  // 仅当测试目标与已配置的 GitLab 同源时才回退使用已保存 Token，防止向任意主机外泄凭据
+                  let sameOrigin = true;
+                  if (config.gitlabBaseUrl?.trim()) {
+                    try {
+                      sameOrigin = new URL(base).origin === new URL(config.gitlabBaseUrl.trim()).origin;
+                    } catch {
+                      sameOrigin = false;
+                    }
+                  }
+                  if (sameOrigin) {
+                    token = stored;
+                  } else {
+                    connectionTest = {
+                      ok: false,
+                      target: 'gitlab',
+                      summary: t('circle.testOriginMismatch'),
+                      testedAt: Date.now(),
+                    };
+                    post({ type: 'toast', payload: { level: 'error', text: connectionTest.summary } });
+                    push();
+                    return;
+                  }
+                }
+              }
+              if (!token) {
+                connectionTest = {
+                  ok: false,
+                  target,
+                  summary: t('circle.testMissingToken'),
+                  testedAt: Date.now(),
+                };
+                post({ type: 'toast', payload: { level: 'error', text: connectionTest.summary } });
+                push();
+                return;
+              }
+              const resp = await fetchImpl(`${base}/api/v4/user`, {
+                method: 'GET',
+                headers: { 'PRIVATE-TOKEN': token },
+                signal: AbortSignal.timeout(10_000),
+              });
+              if (!resp.ok) throw new Error(`GitLab HTTP ${resp.status}`);
+              const user = (await resp.json()) as { username?: string };
+              connectionTest = {
+                ok: true,
+                target,
+                summary: t('circle.testGitlabOk', user.username ?? ''),
+                testedAt: Date.now(),
+              };
+              post({ type: 'toast', payload: { level: 'info', text: connectionTest.summary } });
+            } else {
+              const baseUrl = resolveHttpBaseUrl(p.hubUrl);
+              const resp = await fetchImpl(`${baseUrl}/api/health`, {
+                method: 'GET',
+                signal: AbortSignal.timeout(10_000),
+              });
+              if (!resp.ok) throw new Error(`Hub HTTP ${resp.status}`);
+              const body = (await resp.json()) as { circleCount?: number };
+              connectionTest = {
+                ok: true,
+                target,
+                summary: t('circle.testHubOk', baseUrl, body.circleCount ?? 0),
+                testedAt: Date.now(),
+              };
+              post({ type: 'toast', payload: { level: 'info', text: connectionTest.summary } });
+            }
+          } catch (err) {
+            const summary = describeFetchError(err);
+            connectionTest = { ok: false, target, summary, testedAt: Date.now() };
+            post({ type: 'toast', payload: { level: 'error', text: summary } });
+          }
+          push();
+        })();
+        return true;
+      }
+
+      case 'circleExportBackup': {
+        void (async () => {
+          let lessonsMarkdown: string;
+          let json: string;
+          const fetchImpl = createProxyAwareFetch(() => platform.settings.getHttpProxy());
+          try {
+            if (!ws || ws.readyState !== ws.OPEN) throw new Error('Halo Circle is not connected.');
+            const resp = await fetchImpl(`${resolveHttpBaseUrl()}/api/export`, {
+              method: 'GET',
+              headers: { 'x-halo-invite-code': config.inviteCode },
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!resp.ok) throw new Error(`Hub HTTP ${resp.status}`);
+            const data = (await resp.json()) as { lessonsMarkdown?: string; json?: string };
+            lessonsMarkdown = data.lessonsMarkdown ?? renderLessonsMarkdown(config.circleName, hubSnapshot?.lessons ?? offlineCache.lessons);
+            json = data.json ?? JSON.stringify(getState(), null, 2);
+          } catch {
+            lessonsMarkdown = renderLessonsMarkdown(config.circleName, hubSnapshot?.lessons ?? offlineCache.lessons);
+            json = JSON.stringify(getState(), null, 2);
+          }
+          const timestampSlug = new Date().toISOString().replace(/[:.]/gu, '-');
+          const exportDir = join(storageRoot, 'circle', 'exports', timestampSlug);
+          mkdirSync(exportDir, { recursive: true });
+          writeFileSync(join(exportDir, 'LESSONS.md'), lessonsMarkdown, 'utf8');
+          writeFileSync(join(exportDir, 'circle-backup.json'), json, 'utf8');
+          lastExportPath = exportDir;
+          push();
+          post({ type: 'toast', payload: { level: 'info', text: t('circle.exported', exportDir) } });
+        })();
+        return true;
+      }
+
       case 'circleCreateRemote': {
         void (async () => {
           const p = message.payload;
@@ -870,6 +1611,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
                   port: 0,
                   dbPath: embeddedDbPath,
                   onExecuteBot: executeBotLocally,
+                  onCollectLocalReworks: collectLocalReworks,
                   fetchImpl: createProxyAwareFetch(() => platform.settings.getHttpProxy()),
                   log,
                 });
@@ -969,9 +1711,37 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
         return true;
       }
 
+      case 'circleCreateChannel': {
+        const p = message.payload;
+        sendHubFrame({
+          type: 'channel.create',
+          name: p.name,
+          ...(p.slug ? { slug: p.slug } : {}),
+          ...(p.description ? { description: p.description } : {}),
+        });
+        post({ type: 'toast', payload: { level: 'info', text: t('circle.channelCreated', p.slug?.trim() || p.name.trim()) } });
+        return true;
+      }
+
+      case 'circleDeleteChannel': {
+        const { channelId } = message.payload;
+        sendHubFrame({ type: 'channel.delete', channelId });
+        if (activeChannelId === channelId) {
+          activeChannelId = 'ch-lobby';
+          push();
+        }
+        return true;
+      }
+
       case 'circleSelectChannel': {
         activeChannelId = message.payload.channelId;
+        sendHubFrame({ type: 'channel.markRead', channelId: message.payload.channelId });
         push();
+        return true;
+      }
+
+      case 'circleMarkChannelRead': {
+        sendHubFrame({ type: 'channel.markRead', channelId: message.payload.channelId });
         return true;
       }
 
@@ -996,36 +1766,135 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
 
       case 'circleApproveTask': {
         void (async () => {
-          let linkedMr: CircleLinkedMr | undefined;
-          if (message.payload.action === 'create_mr') {
-            const task = hubSnapshot?.messages.find((m) => m.task?.id === message.payload.taskId)?.task;
-            const route = hubSnapshot?.repoRoutes.find((r) => r.repoKey === task?.repoKey);
-            const token = await platform.secrets.get(CIRCLE_GITLAB_TOKEN_SECRET_KEY);
-            if (task && route && task.worktreeBranch && config.gitlabBaseUrl && token?.trim()) {
+          const { taskId, action } = message.payload;
+          const task = findTask(taskId);
+
+          if (action === 'accept' && task?.worktreePath && task.worktreeBranch) {
+            const repoPath = resolveLocalRepoPath(task.repoKey);
+            const validWorktree =
+              task.worktreePath !== repoPath &&
+              isContainedWorktreePath(task.worktreePath) &&
+              existsSync(task.worktreePath);
+            if (validWorktree && isSafeCircleBranch(task.worktreeBranch)) {
+              reportTaskStage(taskId, 'merging');
+              let conflictDetail: string | undefined;
               try {
-                const gl = new GitlabApiClient({
-                  baseUrl: config.gitlabBaseUrl,
-                  token: token.trim(),
-                  fetchImpl: createProxyAwareFetch(() => platform.settings.getHttpProxy()),
+                await commitWorktreeChanges(task.worktreePath, `fix(circle): ${task.id}`);
+                // 合并前先确认主仓库干净；脏工作区直接失败，绝不调用 `git merge --abort`
+                const { stdout: dirty } = await execFileAsync('git', ['status', '--porcelain'], {
+                  cwd: repoPath,
+                  timeout: 10_000,
                 });
-                linkedMr = await gl.createMergeRequest({
-                  projectPath: route.gitlabProjectPath,
-                  repoKey: route.repoKey,
-                  sourceBranch: task.worktreeBranch,
-                  targetBranch: route.defaultBranch,
-                  title: `[Halo Circle] ${task.prompt.slice(0, 72)}`,
-                  description: task.summary ?? task.prompt,
-                  ...(task.proof ? { redGreenPassed: task.proof.redGreenStatus === 'passed' } : {}),
+                if (dirty.trim()) {
+                  throw new Error('主仓库存在未提交改动');
+                }
+                try {
+                  await execFileAsync(
+                    'git',
+                    ['merge', '--no-ff', '-m', `Merge Halo Circle ${task.id}`, '--', task.worktreeBranch],
+                    { cwd: repoPath, timeout: 30_000 },
+                  );
+                } catch (mergeErr) {
+                  conflictDetail = describeGitError(mergeErr);
+                  try {
+                    await execFileAsync('git', ['merge', '--abort'], { cwd: repoPath, timeout: 10_000 });
+                  } catch {
+                    // 无进行中的合并时忽略
+                  }
+                }
+                if (conflictDetail) {
+                  post({
+                    type: 'toast',
+                    payload: {
+                      level: 'error',
+                      text: t('circle.mergeConflict', task.worktreeBranch, conflictDetail),
+                    },
+                  });
+                  sendHubFrame({ type: 'task.update', taskId, status: 'awaiting_decision' });
+                  return;
+                }
+                await cleanupTaskWorktree(repoPath, task.worktreePath, task.worktreeBranch, true);
+                post({
+                  type: 'toast',
+                  payload: { level: 'info', text: t('circle.mergeSuccess', task.worktreeBranch) },
+                });
+                sendHubFrame({ type: 'task.approve', taskId, action });
+                return;
+              } catch (err) {
+                post({
+                  type: 'toast',
+                  payload: {
+                    level: 'error',
+                    text: t('circle.mergeConflict', task.worktreeBranch, describeGitError(err)),
+                  },
+                });
+                sendHubFrame({ type: 'task.update', taskId, status: 'awaiting_decision' });
+                return;
+              }
+            }
+          }
+
+          let linkedMr: CircleLinkedMr | undefined;
+          if (action === 'create_mr' && task) {
+            const route = hubSnapshot?.repoRoutes.find((r) => r.repoKey === task.repoKey);
+            const token = await platform.secrets.get(CIRCLE_GITLAB_TOKEN_SECRET_KEY);
+            // 在推送/批准前校验全部必要配置，缺一即报错且不批准未创建 MR 的任务
+            if (
+              !route ||
+              !config.gitlabBaseUrl?.trim() ||
+              !token?.trim() ||
+              !task.worktreeBranch ||
+              !isSafeCircleBranch(task.worktreeBranch)
+            ) {
+              post({ type: 'toast', payload: { level: 'error', text: t('circle.mrConfigMissing') } });
+              return;
+            }
+            if (task.worktreePath && isContainedWorktreePath(task.worktreePath) && existsSync(task.worktreePath)) {
+              reportTaskStage(taskId, 'creating_mr');
+              try {
+                await commitWorktreeChanges(task.worktreePath, `fix(circle): ${task.id}`);
+                await execFileAsync('git', ['push', '-u', 'origin', '--', task.worktreeBranch], {
+                  cwd: task.worktreePath,
+                  timeout: 30_000,
+                  env: processEnvWithProxy(process.env, platform.settings.getHttpProxy()),
                 });
               } catch (err) {
-                post({ type: 'toast', payload: { level: 'error', text: describeFetchError(err) } });
+                post({
+                  type: 'toast',
+                  payload: { level: 'error', text: t('circle.pushFailed', describeFetchError(err)) },
+                });
+                sendHubFrame({ type: 'task.update', taskId, status: 'awaiting_decision' });
+                return;
               }
+            }
+            try {
+              const gl = new GitlabApiClient({
+                baseUrl: config.gitlabBaseUrl,
+                token: token.trim(),
+                fetchImpl: createProxyAwareFetch(() => platform.settings.getHttpProxy()),
+              });
+              linkedMr = await gl.createMergeRequest({
+                projectPath: route.gitlabProjectPath,
+                repoKey: route.repoKey,
+                sourceBranch: task.worktreeBranch,
+                targetBranch: route.defaultBranch,
+                title: `[Halo Circle] ${task.prompt.slice(0, 72)}`,
+                description: task.summary ?? task.prompt,
+                ...(task.proof ? { redGreenPassed: task.proof.redGreenStatus === 'passed' } : {}),
+              });
+            } catch (err) {
+              post({ type: 'toast', payload: { level: 'error', text: describeFetchError(err) } });
+              sendHubFrame({ type: 'task.update', taskId, status: 'awaiting_decision' });
+              return;
+            }
+            if (task.worktreePath && isContainedWorktreePath(task.worktreePath)) {
+              await cleanupTaskWorktree(resolveLocalRepoPath(task.repoKey), task.worktreePath, task.worktreeBranch, true);
             }
           }
           sendHubFrame({
             type: 'task.approve',
-            taskId: message.payload.taskId,
-            action: message.payload.action,
+            taskId,
+            action,
             ...(linkedMr ? { linkedMr } : {}),
           });
         })();
@@ -1040,6 +1909,49 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
           ...(message.payload.recordLesson !== undefined ? { recordLesson: message.payload.recordLesson } : {}),
           ...(message.payload.scope ? { scope: message.payload.scope } : {}),
         });
+        const task = findTask(message.payload.taskId);
+        if (task?.worktreePath) {
+          void cleanupTaskWorktree(
+            resolveLocalRepoPath(task.repoKey),
+            task.worktreePath,
+            task.worktreeBranch,
+            true,
+          );
+        }
+        return true;
+      }
+
+      case 'circleToggleBot': {
+        sendHubFrame({
+          type: 'bot.toggle',
+          botId: message.payload.botId,
+          enabled: message.payload.enabled,
+        });
+        return true;
+      }
+
+      case 'circleCancelTask': {
+        cancelTaskLocally(message.payload.taskId);
+        sendHubFrame({ type: 'task.cancel', taskId: message.payload.taskId });
+        return true;
+      }
+
+      case 'circleRetryTask': {
+        sendHubFrame({ type: 'task.retry', taskId: message.payload.taskId });
+        return true;
+      }
+
+      case 'circleCleanupWorktree': {
+        const task = findTask(message.payload.taskId);
+        if (task?.worktreePath) {
+          void cleanupTaskWorktree(
+            resolveLocalRepoPath(task.repoKey),
+            task.worktreePath,
+            task.worktreeBranch,
+            true,
+          );
+        }
+        post({ type: 'toast', payload: { level: 'info', text: t('circle.worktreeCleaned') } });
         return true;
       }
 
@@ -1204,6 +2116,9 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
           type: 'lesson.approvePromotion',
           lessonId: message.payload.lessonId,
           ...(message.payload.hardeningKind ? { hardeningKind: message.payload.hardeningKind } : {}),
+          ...(message.payload.dispatchGuardTask !== undefined
+            ? { dispatchGuardTask: message.payload.dispatchGuardTask }
+            : {}),
         });
         return true;
       }
@@ -1250,6 +2165,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     },
     handleMessage,
     dispose: async () => {
+      abortAllActiveTasks();
       await disconnect();
       await mcpServer.stop();
       if (embeddedHub) {

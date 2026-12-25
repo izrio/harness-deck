@@ -912,7 +912,12 @@ describe('P0 Gateway & Host End-to-End Integration', () => {
         accountInspections: new Map(),
         refreshingAccountIds: new Set(),
         sessionChannels,
-        accountAuthFlow: { cancel: () => undefined, submitAuthCode: () => false, startLogin: async () => undefined } as never,
+        accountAuthFlow: {
+          cancel: () => undefined,
+          submitAuthCode: () => false,
+          checkNow: async () => 'inactive',
+          startLogin: async () => undefined,
+        } as never,
         unifiedTabs: new UnifiedTabsModel({ load: () => undefined, save: () => undefined }),
         getAccountAutomation: () => ({ ...DEFAULT_ACCOUNT_AUTOMATION }),
         persistAccountAutomation: async () => undefined,

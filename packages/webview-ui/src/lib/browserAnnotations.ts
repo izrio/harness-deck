@@ -146,6 +146,7 @@ export function browserElementToAnnotation(input: {
       width: Math.max(0, Math.round(viewport.width)),
       height: Math.max(0, Math.round(viewport.height)),
     },
+    ...(element.boxModel ? { boxModel: element.boxModel } : {}),
   };
 }
 

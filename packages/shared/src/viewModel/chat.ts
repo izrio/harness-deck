@@ -449,6 +449,16 @@ export interface TabsState {
 
 export type SplitLayoutKind = 'single' | 'cols-2' | 'rows-2' | 'grid-3' | 'grid-4';
 
+/** 异构分屏槽位内容类型（F4："Split Anything"）。 */
+export type SplitPaneKind = 'chat' | 'diff' | 'terminal' | 'browser';
+
+/** 单个分屏槽位的内容描述符。 */
+export type SplitSlotDescriptor =
+  | { readonly kind: 'chat'; readonly tabKey: string }
+  | { readonly kind: 'diff'; readonly path?: string }
+  | { readonly kind: 'terminal'; readonly terminalId?: string }
+  | { readonly kind: 'browser'; readonly tabId?: string };
+
 /** 多窗格分屏时单个次级窗格的轻量实时会话切片。 */
 export interface PaneSessionSnapshot {
   readonly tabKey: string;

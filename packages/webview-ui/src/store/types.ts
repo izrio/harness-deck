@@ -9,6 +9,7 @@ import type {
   BrowserElementAnnotation,
   BrowserState,
   CircleState,
+  CliInstallStatus,
   ClientSurface,
   CommandView,
   ConfigSyncConfig,
@@ -23,9 +24,11 @@ import type {
   MarkdownPreviewData,
   McpMarketDetail,
   ModelState,
+  OrchestrationExecutionMode,
   PaneSessionSnapshot,
   PendingInteraction,
   PermissionState,
+  PortsState,
   PreferencesState,
   PrivacyPreviewResult,
   ProjectsState,
@@ -45,16 +48,20 @@ import type {
   SessionRelocationPlan,
   SessionRelocationRecord,
   SkillMarketDetail,
+  SourceControlCiLogsResult,
   SourceControlCommitDetailView,
   SourceControlCommitFileView,
   SourceControlCommitView,
+  SourceControlPrReviewsResult,
   SplitLayoutKind,
+  SplitSlotDescriptor,
   SubSessionsState,
   TabsState,
   TerminalState,
   UsageSummaryView,
   WorkbenchModule,
   WorkbenchState,
+  WorkflowStepSpec,
   WorkspaceContentMatch,
   WorkspaceState,
 } from '@harness-deck/shared';
@@ -71,7 +78,7 @@ export type SettingsTab =
   | 'projects'
   | 'other';
 
-export type RightPanelTab = 'files' | 'git' | 'terminal' | 'browser';
+export type RightPanelTab = 'files' | 'git' | 'terminal' | 'browser' | 'canvas';
 
 export interface RightPanelTabItem {
   readonly id: string;
@@ -234,7 +241,15 @@ export interface MarkdownImageEntry {
   readonly status: 'loading' | 'loaded' | 'error';
   readonly dataUrl?: string;
   readonly resolvedPath?: string;
+  readonly version?: string;
   readonly error?: string;
+}
+
+export interface WorkflowDraftState {
+  readonly steps: readonly WorkflowStepSpec[];
+  readonly mode: OrchestrationExecutionMode;
+  readonly recipeName?: string;
+  readonly selectedStepId?: string;
 }
 
 export interface ViewState {
@@ -249,6 +264,8 @@ export interface ViewState {
   /** 桌面端/宽屏多窗格分屏布局与各窗格槽位绑定的标签 key。 */
   readonly splitLayout: SplitLayoutKind;
   readonly splitSlotKeys: readonly string[];
+  /** 异构分屏槽位描述符（chat / diff / terminal / browser，F4）。 */
+  readonly splitSlots: readonly SplitSlotDescriptor[];
   readonly paneSnapshots: Readonly<Record<string, PaneSessionSnapshot>>;
   /** 可选的底层和当前底层。 */
   readonly backends: BackendsState;
@@ -393,6 +410,9 @@ export interface ViewState {
   readonly workbench: WorkbenchState;
   readonly subSessions: SubSessionsState;
   readonly focusedSubSessionId?: string;
+  readonly workflowDraft?: WorkflowDraftState;
+  /** 按会话作用域（`${backendId}:${sessionId}` 或 `tab:${tabKey}`）隔离保存的多智能体编排草稿。 */
+  readonly workflowDraftsByScope: Readonly<Record<string, WorkflowDraftState>>;
   readonly activeModule: WorkbenchModule;
   /** 顶部标签栏中已打开的多实例工作台模块页签（与会话页签同栏展示）。 */
   readonly workbenchTabs: readonly WorkbenchTabItem[];
@@ -426,6 +446,37 @@ export interface ViewState {
   readonly fileReviews: readonly FileReviewNote[];
   readonly remote?: RemoteState;
   readonly circle?: CircleState;
+  /** 当前激活的第三方声明式插件面板 ID（F9）。 */
+  readonly activePluginPanelId?: string;
+  /** 多 worktree 活跃开发端口聚合状态（F7）。 */
+  readonly ports: PortsState;
+  /** `halo` CLI PATH 安装状态（F2）。 */
+  readonly cliStatus?: CliInstallStatus;
+  /** 最近一次拉取的失败 CI 日志结果（F3）。 */
+  readonly ciLogsResult?: SourceControlCiLogsResult;
+  /** 最近一次拉取的 PR/MR 评审评论结果（F3）。 */
+  readonly prReviewsResult?: SourceControlPrReviewsResult;
+  /** 最近一次非 force 移除 worktree 被阻止时的详情（用于弹出 Force Remove 确认框，F1）。 */
+  readonly worktreeRemoveBlocked?: {
+    readonly path: string;
+    readonly dirtyFilesCount: number;
+    readonly unmergedCommitsCount: number;
+    readonly reason: string;
+    readonly n: number;
+  };
+  /** 最近一次插件安装/卸载/密钥/动作操作结果（F9）。 */
+  readonly pluginActionResult?: {
+    readonly pluginId?: string;
+    readonly action: 'install' | 'uninstall' | 'saveSecret' | 'deleteSecret' | 'invoke' | 'refresh';
+    readonly ok: boolean;
+    readonly message?: string;
+    readonly n: number;
+  };
+  /** 最近一次系统目录选择器选中的本地插件目录（F9）。 */
+  readonly pickedPluginDir?: {
+    readonly dirPath?: string;
+    readonly n: number;
+  };
   readonly terminal: TerminalState;
   /** 后台未选中终端的新输出未读标记（切到该终端时清除）。 */
   readonly terminalUnreadIds: Readonly<Record<string, boolean>>;

@@ -2,7 +2,7 @@
   "name": "harness-deck",
   "displayName": "Halo",
   "description": "%extension.description%",
-  "version": "0.32.0",
+  "version": "0.33.0",
   "publisher": "izrio",
   "icon": "media/icon.png",
   "private": true,
@@ -30,6 +30,9 @@
     "Chat"
   ],
   "main": "./dist/extension.cjs",
+  "bin": {
+    "halo": "./dist/halo-cli.mjs"
+  },
   "activationEvents": [],
   "contributes": {
     "viewsContainers": {
@@ -149,6 +152,11 @@
       {
         "command": "harnessDeck.loginAccount",
         "title": "%command.loginAccount%",
+        "category": "Halo"
+      },
+      {
+        "command": "harnessDeck.checkinAccounts",
+        "title": "%command.checkinAccounts%",
         "category": "Halo"
       },
       {
@@ -392,6 +400,21 @@
           "default": false,
           "description": "Increase border and text contrast in Halo UI."
         },
+        "harnessDeck.ui.motion": {
+          "type": "string",
+          "enum": [
+            "system",
+            "on",
+            "reduced"
+          ],
+          "markdownEnumDescriptions": [
+            "%config.ui.motion.system%",
+            "%config.ui.motion.on%",
+            "%config.ui.motion.reduced%"
+          ],
+          "default": "system",
+          "markdownDescription": "%config.ui.motion%"
+        },
         "harnessDeck.browser.executablePath": {
           "type": "string",
           "scope": "machine",
@@ -472,6 +495,94 @@
           "maximum": 8,
           "markdownDescription": "%config.orchestration.maxConcurrency%"
         },
+        "harnessDeck.orchestration.recipes": {
+          "type": "array",
+          "scope": "application",
+          "default": [],
+          "markdownDescription": "%config.orchestration.recipes%",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "title",
+              "mode",
+              "steps"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "guided",
+                  "direct"
+                ]
+              },
+              "builtin": {
+                "type": "boolean"
+              },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "label",
+                    "backendId"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "backendId": {
+                      "type": "string"
+                    },
+                    "agentId": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "reasoningEffort": {
+                      "type": "string"
+                    },
+                    "permission": {
+                      "type": "string",
+                      "enum": [
+                        "read-only",
+                        "workspace-write",
+                        "danger-full-access"
+                      ]
+                    },
+                    "rolePrompt": {
+                      "type": "string"
+                    },
+                    "after": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "harnessDeck.projects": {
           "type": "object",
           "scope": "application",
@@ -497,6 +608,53 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "archiveCommands": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "setupAgentStartupPolicy": {
+                "type": "string",
+                "enum": [
+                  "wait-for-setup",
+                  "parallel"
+                ],
+                "default": "wait-for-setup"
+              },
+              "defaultTabs": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "terminal",
+                        "browser",
+                        "chat"
+                      ]
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "command": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "portOffsetStep": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 100
               }
             }
           }

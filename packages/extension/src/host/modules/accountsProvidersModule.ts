@@ -1,22 +1,24 @@
-import type {
-  AccountAutomationConfig,
-  AccountConfig,
-  AccountLoginProgress,
-  AccountsState,
-  AccountView,
-  BackendChannelBinding,
-  ConfigSyncConfig,
-  PrivacyAuditEntry,
-  PrivacyMaskingConfig,
-  ProviderApiKeySlotView,
-  ProviderConfig,
-  ProvidersState,
-  RoutingGroupConfig,
-  SceneProfilesState,
-  SessionRelocationRecord,
-  UsageSummaryView,
-  HostToWebview,
-  WebviewToHost,
+import {
+  backendCapabilities,
+  type AccountAutomationConfig,
+  type AccountCheckinStatus,
+  type AccountConfig,
+  type AccountLoginProgress,
+  type AccountsState,
+  type AccountView,
+  type BackendChannelBinding,
+  type ConfigSyncConfig,
+  type PrivacyAuditEntry,
+  type PrivacyMaskingConfig,
+  type ProviderApiKeySlotView,
+  type ProviderConfig,
+  type ProvidersState,
+  type RoutingGroupConfig,
+  type SceneProfilesState,
+  type SessionRelocationRecord,
+  type UsageSummaryView,
+  type HostToWebview,
+  type WebviewToHost,
 } from '@harness-deck/shared';
 import {
   ACCOUNT_AUTOMATION_STORAGE_KEY,
@@ -25,8 +27,19 @@ import {
 } from '../../accounts/AccountAutomation.ts';
 import { AccountAuthFlowManager } from '../../accounts/AccountAuthFlow.ts';
 import { inspectOfficialAccount, type AccountInspectionResult } from '../../accounts/AccountInspector.ts';
-import { switchCodebuddyCredentialSlot } from '../../accounts/AccountIsolation.ts';
+import { clearCodebuddyDiskAuth, switchCodebuddyCredentialSlot } from '../../accounts/AccountIsolation.ts';
 import {
+  CODEBUDDY_CHECKIN_STORAGE_KEY,
+  beijingDayString,
+  parseAccountCheckinRecords,
+  performCodebuddyCheckin,
+  shouldAutoCheckinAccount,
+} from '../../accounts/CodebuddyCheckin.ts';
+import {
+  ACCOUNT_API_KEY_SECRET_PREFIX,
+  ACCOUNT_COOKIE_SECRET_PREFIX,
+  ACCOUNT_SLOT_SECRET_PREFIX,
+  accountApiKeySecretKey,
   activeOfficialAccountId,
   isSystemAccountId,
   parseAccountsSetting,
@@ -43,6 +56,7 @@ import { ScopedProviderModelRegistry, SessionChannelStore, SESSION_CHANNELS_STOR
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
 import { t } from '../../i18n.ts';
 import { ProviderProxy } from '../../providers/ProviderProxy.ts';
+import { describeFetchError, type FetchLike } from '../../providers/proxyFetch.ts';
 import type { PrivacyMaskingEngine } from '../../providers/privacyMasking.ts';
 import type { UsageLedgerAppendInput } from '../../providers/usageLedger.ts';
 import {
@@ -103,8 +117,10 @@ export interface AccountsProvidersModuleDeps {
   readonly scheduleHubPush: () => void;
   readonly syncManagedBackendsForChannelChange: (onlyBackendId?: string) => void;
   readonly dispatchWebviewMessage: (message: WebviewToHost, clientId?: string) => void;
+  readonly switchOfficialAccount?: (backendId: string, accountId: string) => Promise<boolean>;
   readonly getGovernance?: () => ProviderGovernanceHooks | undefined;
   readonly runAntigravityUsageCli?: QuotaServiceOptions['runCliUsage'];
+  readonly checkinFetchImpl?: FetchLike;
 }
 
 export interface AccountsProvidersModule {
@@ -139,7 +155,9 @@ export interface AccountsProvidersModule {
   readonly getLastActiveCodebuddyAccountId: () => string | undefined;
   readonly setLastActiveCodebuddyAccountId: (id: string | undefined) => void;
   readonly currentSlotOwner: (backendId: string) => string | undefined;
-  readonly bumpAccountRevision: (backendId: string) => void;
+  readonly bumpAccountRevision: (backendId: string, accountId?: string) => void;
+  readonly getAccountRevision: (backendId: string, accountId?: string) => number;
+  readonly isAccountActiveOrKnown: (backendId: string, accountId: string) => boolean;
   readonly channelFor: (backendId: string) => BackendChannelBinding;
   readonly isPerSessionProcessBackend: (backendId: string) => boolean;
   readonly activeSessionRefFor: (backendId: string) => { readonly sessionId?: string; readonly tabKey?: string };
@@ -173,6 +191,13 @@ export interface AccountsProvidersModule {
     readonly includeQuota?: boolean;
   }) => Promise<void>;
   readonly syncAccountAutoRefreshTimer: () => void;
+  readonly syncCodebuddyCheckinTimer: () => void;
+  readonly runAccountCheckin: (options?: {
+    readonly id?: string;
+    readonly backendId?: string;
+    readonly manual?: boolean;
+  }) => Promise<void>;
+  readonly clearAccountCheckinRecord: (accountId: string) => Promise<void>;
   readonly evaluateAutoSwitch: (onlyBackendId?: string) => Promise<void>;
   readonly clearAccountQuotaCache: () => void;
   readonly clearGatewayLogTimer: () => void;
@@ -212,9 +237,32 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
 
   const accountInspections = new Map<string, AccountInspectionResult & { readonly checkedAt: number }>();
   const accountRevision = new Map<string, number>();
+  const inspectingAccountIds = new Set<string>();
   const refreshingAccountIds = new Set<string>();
-  let accountsChecking = false;
+  const checkinInFlightIds = new Set<string>();
+  const autoSwitchInFlight = new Set<string>();
+  const lastAutoSwitchAt = new Map<string, number>();
+  const AUTO_SWITCH_COOLDOWN_MS = 30_000;
+  const AUTO_CHECKIN_TICK_MS = 15 * 60_000;
+  const AUTO_CHECKIN_BOOT_DELAY_MS = 5_000;
+  let activeRefreshCount = 0;
   let accountAutoRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  let codebuddyCheckinTimer: ReturnType<typeof setInterval> | undefined;
+  let codebuddyBootCheckinTimer: ReturnType<typeof setTimeout> | undefined;
+  let checkinRecords: Record<string, AccountCheckinStatus> = parseAccountCheckinRecords(
+    platform.globalState.get<unknown>(CODEBUDDY_CHECKIN_STORAGE_KEY),
+  );
+  const persistCheckinRecords = async (): Promise<void> => {
+    const keys = Object.keys(checkinRecords);
+    await platform.globalState.update(CODEBUDDY_CHECKIN_STORAGE_KEY, keys.length > 0 ? { ...checkinRecords } : undefined);
+  };
+  const clearAccountCheckinRecord = async (accountId: string): Promise<void> => {
+    if (!(accountId in checkinRecords)) return;
+    const next = { ...checkinRecords };
+    delete next[accountId];
+    checkinRecords = next;
+    await persistCheckinRecords();
+  };
   let accountAutomation: AccountAutomationConfig = parseAccountAutomationConfig(
     platform.globalState.get<unknown>(ACCOUNT_AUTOMATION_STORAGE_KEY),
   );
@@ -297,8 +345,29 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     return undefined;
   };
 
-  const bumpAccountRevision = (backendId: string): void => {
-    accountRevision.set(backendId, (accountRevision.get(backendId) ?? 0) + 1);
+  const bumpAccountRevision = (backendId: string, accountId?: string): void => {
+    const key = accountId?.trim() ? `${backendId}:${accountId.trim()}` : `${backendId}:*`;
+    accountRevision.set(key, (accountRevision.get(key) ?? 0) + 1);
+  };
+
+  const getAccountRevision = (backendId: string, accountId?: string): number => {
+    const wild = accountRevision.get(`${backendId}:*`) ?? 0;
+    if (!accountId?.trim()) return wild;
+    return wild + (accountRevision.get(`${backendId}:${accountId.trim()}`) ?? 0);
+  };
+
+  const isAccountActiveOrKnown = (backendId: string, accountId: string): boolean => {
+    const cleanAccountId = accountId.trim();
+    if (!cleanAccountId) return false;
+    if (isSystemAccountId(cleanAccountId)) {
+      return cleanAccountId.slice('system:'.length).trim() === backendId;
+    }
+    const accounts = readAccounts();
+    if (accounts.some((a) => a.id === cleanAccountId && a.backendId === backendId)) {
+      return true;
+    }
+    const activeId = activeOfficialAccountId(backendId, readBackendChannels(), readProviders(), accounts);
+    return activeId === cleanAccountId;
   };
 
   const channelFor = (backendId: string): BackendChannelBinding =>
@@ -361,11 +430,13 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       channel.mode === 'official' && channel.accountId && !isSystemAccountId(channel.accountId)
         ? accounts.find((a) => a.id === channel.accountId)
         : undefined;
+    const effectiveAccId =
+      channel.mode === 'official' ? (channel.accountId ?? systemAccountId(backendId)) : undefined;
     return JSON.stringify({
       channel,
       provider: provider ?? null,
       account: activeAcc ?? null,
-      rev: accountRevision.get(backendId) ?? 0,
+      rev: getAccountRevision(backendId, effectiveAccId),
       gateway: readProtocolGatewayEnabled(),
       ...(provider ? { proxyOrigin: providerProxy.origin ?? null } : {}),
     });
@@ -414,10 +485,12 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     const loginProg = accountAuthFlow.progress;
 
     const quotaEnabled = deps.isQuotaFetchEnabled();
+    const todayBeijing = beijingDayString();
     const channels: Record<string, BackendChannelBinding> = {};
     const items: AccountView[] = [];
 
     for (const profile of profileList) {
+      const supportsCheckin = backendCapabilities(profile).account?.supportsCheckin === true;
       const backendCustomAccounts = configured.filter((a) => a.backendId === profile.id);
       const sysId = systemAccountId(profile.id);
       const isSysHidden = hiddenSystemAccounts.has(sysId);
@@ -435,6 +508,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
 
       if (!isSysHidden) {
         const sysInsp = accountInspections.get(sysId);
+        const sysCheckin = supportsCheckin ? checkinRecords[sysId] : undefined;
         const sysLoggingIn =
           loginProg?.accountId === sysId &&
           (loginProg.phase === 'starting' ||
@@ -457,6 +531,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
           ...(sysInsp?.hasSecret !== undefined ? { hasSecret: sysInsp.hasSecret } : {}),
           ...(sysInsp?.hasUsageCookie !== undefined ? { hasUsageCookie: sysInsp.hasUsageCookie } : {}),
           ...(quotaEnabled && sysInsp?.quota ? { quota: sysInsp.quota } : {}),
+          ...(sysCheckin && sysCheckin.day === todayBeijing ? { checkin: sysCheckin } : {}),
           ...(sysInsp?.checkedAt !== undefined ? { checkedAt: sysInsp.checkedAt } : {}),
           ...(sysInsp?.error ? { error: sysInsp.error } : {}),
         });
@@ -464,6 +539,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
 
       for (const acc of backendCustomAccounts) {
         const insp = accountInspections.get(acc.id);
+        const accCheckin = supportsCheckin ? checkinRecords[acc.id] : undefined;
         const loggingIn =
           loginProg?.accountId === acc.id &&
           (loginProg.phase === 'starting' ||
@@ -490,6 +566,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
           ...(insp?.hasSecret !== undefined ? { hasSecret: insp.hasSecret } : {}),
           ...(insp?.hasUsageCookie !== undefined ? { hasUsageCookie: insp.hasUsageCookie } : {}),
           ...(quotaEnabled && insp?.quota ? { quota: insp.quota } : {}),
+          ...(accCheckin && accCheckin.day === todayBeijing ? { checkin: accCheckin } : {}),
           ...(insp?.checkedAt !== undefined ? { checkedAt: insp.checkedAt } : {}),
           createdAt: acc.createdAt,
           ...(insp?.error ? { error: insp.error } : {}),
@@ -503,8 +580,9 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       automation: accountAutomation,
       profiles: readSceneProfiles(),
       ...(loginProg ? { loginProgress: loginProg } : {}),
-      ...(accountsChecking ? { checking: true } : {}),
+      ...(activeRefreshCount > 0 ? { checking: true } : {}),
       ...(refreshingAccountIds.size > 0 ? { refreshingIds: [...refreshingAccountIds] } : {}),
+      ...(checkinInFlightIds.size > 0 ? { checkinInFlightIds: [...checkinInFlightIds] } : {}),
     };
   };
 
@@ -545,26 +623,35 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
   ): Promise<void> => {
     const effectiveIncludeQuota = includeQuota && deps.isQuotaFetchEnabled();
     const activeAccountId = activeOfficialAccountId(backendId, readBackendChannels(), readProviders(), readAccounts());
-    const isActiveSlot = activeAccountId === accountId;
     const lowerBackend = backendId.toLowerCase();
+    // CodeBuddy 登录进行中独占磁盘 OAuth 槽位，期间禁止其他账号探测读取/覆写磁盘凭据以免串号
+    const codebuddyDiskLockedByLogin =
+      lowerBackend === 'codebuddy' && Boolean(accountAuthFlow.activeCodebuddyLoginAccountId);
+    const isActiveSlot = codebuddyDiskLockedByLogin ? false : activeAccountId === accountId;
     let cliCommand: string | undefined;
     if (lowerBackend === 'antigravity' && effectiveIncludeQuota) {
       const profile = deps.getProfiles().find((p) => p.id === backendId);
       cliCommand = await resolveAntigravityCliCommand(profile);
     }
-    const res = await inspectOfficialAccount({
-      backendId,
-      accountId,
-      ...(account ? { account } : {}),
-      isActiveSlot,
-      storageRoot,
-      baseEnv: processEnv(),
-      secrets: platform.secrets,
-      includeQuota: effectiveIncludeQuota,
-      getHttpProxy: () => platform.settings.getHttpProxy(),
-      ...(cliCommand ? { cliCommand } : {}),
-      ...(deps.runAntigravityUsageCli ? { runAntigravityUsageCli: deps.runAntigravityUsageCli } : {}),
-    });
+    let res: AccountInspectionResult;
+    inspectingAccountIds.add(accountId);
+    try {
+      res = await inspectOfficialAccount({
+        backendId,
+        accountId,
+        ...(account ? { account } : {}),
+        isActiveSlot,
+        storageRoot,
+        baseEnv: processEnv(),
+        secrets: platform.secrets,
+        includeQuota: effectiveIncludeQuota,
+        getHttpProxy: () => platform.settings.getHttpProxy(),
+        ...(cliCommand ? { cliCommand } : {}),
+        ...(deps.runAntigravityUsageCli ? { runAntigravityUsageCli: deps.runAntigravityUsageCli } : {}),
+      });
+    } finally {
+      inspectingAccountIds.delete(accountId);
+    }
     const prev = accountInspections.get(accountId);
     if (
       lowerBackend === 'antigravity' &&
@@ -616,6 +703,13 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     for (const profile of targetBackends) {
       const channel = state.channels[profile.id];
       if (!channel || channel.mode !== 'official') continue;
+      // 活跃会话本身处于 provider 模式时跳过官方账号自动切号
+      const activeEffective = resolveSessionEffectiveChannel(profile.id, activeSessionRefFor(profile.id));
+      if (activeEffective.mode !== 'official') continue;
+      if (autoSwitchInFlight.has(profile.id)) continue;
+      const lastAt = lastAutoSwitchAt.get(profile.id) ?? 0;
+      if (Date.now() - lastAt < AUTO_SWITCH_COOLDOWN_MS) continue;
+
       const managedList = deps.getAllManagedForBackend(profile.id);
       const isSessionRunning = managedList.some((m) => deps.isBackendRunningTurn(m));
       if (isSessionRunning) continue;
@@ -640,28 +734,45 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       });
       if (!decision) continue;
 
-      await persistAccountAutomation({
-        ...accountAutomation,
-        lastAutoSwitch: {
-          backendId: profile.id,
-          fromAccountId: activeId,
-          toAccountId: decision.target.id,
-          toLabel: decision.target.label,
-          reason: decision.reason,
-          at: Date.now(),
-        },
-      });
-      deps.dispatchWebviewMessage(
-        {
-          type: 'setBackendChannel',
-          payload: { backendId: profile.id, mode: 'official', accountId: decision.target.id },
-        },
-        'ide',
-      );
-      post({
-        type: 'toast',
-        payload: { level: 'info', text: t('account.autoSwitched', profile.name, decision.target.label) },
-      });
+      autoSwitchInFlight.add(profile.id);
+      try {
+        let switched = false;
+        if (deps.switchOfficialAccount) {
+          switched = await deps.switchOfficialAccount(profile.id, decision.target.id);
+        } else {
+          deps.dispatchWebviewMessage(
+            {
+              type: 'setBackendChannel',
+              payload: { backendId: profile.id, mode: 'official', accountId: decision.target.id },
+            },
+            'ide',
+          );
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const updated = readBackendChannels()[profile.id];
+          switched = updated?.mode === 'official' && updated.accountId === decision.target.id;
+        }
+        if (!switched) continue;
+        lastAutoSwitchAt.set(profile.id, Date.now());
+        await persistAccountAutomation({
+          ...accountAutomation,
+          lastAutoSwitch: {
+            backendId: profile.id,
+            fromAccountId: activeId,
+            toAccountId: decision.target.id,
+            toLabel: decision.target.label,
+            reason: decision.reason,
+            at: Date.now(),
+          },
+        });
+        post({
+          type: 'toast',
+          payload: { level: 'info', text: t('account.autoSwitched', profile.name, decision.target.label) },
+        });
+      } catch (error) {
+        log(`自动切号失败（backend=${profile.id}）：${describeFetchError(error)}`);
+      } finally {
+        autoSwitchInFlight.delete(profile.id);
+      }
     }
   };
 
@@ -669,7 +780,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     readonly backendId?: string;
     readonly includeQuota?: boolean;
   }): Promise<void> => {
-    accountsChecking = true;
+    activeRefreshCount += 1;
     pushAccounts();
     try {
       const configured = readAccounts();
@@ -689,7 +800,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       }
       await Promise.all(jobs);
     } finally {
-      accountsChecking = false;
+      activeRefreshCount = Math.max(0, activeRefreshCount - 1);
       pushAccounts();
     }
     if (options?.includeQuota === true) {
@@ -705,7 +816,7 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     const mins = accountAutomation.autoRefreshIntervalMin;
     if (mins > 0) {
       accountAutoRefreshTimer = setInterval(() => {
-        if (!accountsChecking) {
+        if (activeRefreshCount === 0) {
           void refreshAccountInspections({ includeQuota: deps.isQuotaFetchEnabled() });
         }
       }, mins * 60_000);
@@ -713,6 +824,223 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     }
   };
   syncAccountAutoRefreshTimer();
+
+  const formatSingleCheckinToast = (
+    label: string,
+    status: AccountCheckinStatus,
+  ): { readonly level: 'info' | 'error'; readonly text: string } => {
+    switch (status.outcome) {
+      case 'claimed': {
+        const parts: string[] = [];
+        if (status.credit !== undefined) parts.push(t('account.checkinCreditReward', status.credit));
+        if (status.streak !== undefined) parts.push(t('account.checkinStreak', status.streak));
+        return {
+          level: 'info',
+          text:
+            parts.length > 0
+              ? t('account.checkinClaimed', label, parts.join(' · '))
+              : t('account.checkinClaimedSimple', label),
+        };
+      }
+      case 'done':
+        return {
+          level: 'info',
+          text:
+            status.credit !== undefined
+              ? t('account.checkinAlreadyDoneCredits', label, status.credit)
+              : t('account.checkinAlreadyDone', label),
+        };
+      case 'inactive':
+        return { level: 'info', text: t('account.checkinInactive', label) };
+      case 'ineligible':
+        return {
+          level: 'info',
+          text: t('account.checkinIneligible', label, status.message ?? ''),
+        };
+      case 'failed':
+        return {
+          level: 'error',
+          text: t('account.checkinFailed', label, status.message ?? 'unknown error'),
+        };
+    }
+  };
+
+  const runAccountCheckin = async (options?: {
+    readonly id?: string;
+    readonly backendId?: string;
+    readonly manual?: boolean;
+  }): Promise<void> => {
+    const manual = options?.manual === true;
+    const configured = readAccounts();
+    const systemLabels = readSystemAccountLabels();
+    const hiddenSystemAccounts = readHiddenSystemAccounts();
+    const profiles = deps.getProfiles();
+    const checkinProfiles = profiles.filter((p) => {
+      if (options?.backendId && p.id !== options.backendId) return false;
+      return backendCapabilities(p).account?.supportsCheckin === true;
+    });
+
+    interface CheckinTarget {
+      readonly id: string;
+      readonly backendId: string;
+      readonly label: string;
+      readonly account?: AccountConfig;
+    }
+
+    const targets: CheckinTarget[] = [];
+    if (options?.id) {
+      const id = options.id;
+      const foundAcc = isSystemAccountId(id) ? undefined : configured.find((a) => a.id === id);
+      const targetBackendId =
+        foundAcc?.backendId ??
+        (isSystemAccountId(id) ? id.slice('system:'.length) : options.backendId?.trim() ?? '');
+      const profile = profiles.find((p) => p.id === targetBackendId);
+      if (!profile || backendCapabilities(profile).account?.supportsCheckin !== true) {
+        if (manual) {
+          post({ type: 'toast', payload: { level: 'info', text: t('account.checkinUnsupported') } });
+        }
+        return;
+      }
+      if (!isSystemAccountId(id) && !foundAcc) {
+        if (manual) {
+          post({ type: 'toast', payload: { level: 'error', text: t('account.notFound') } });
+        }
+        return;
+      }
+      if (foundAcc?.disabled) {
+        if (manual) {
+          post({ type: 'toast', payload: { level: 'error', text: t('account.notFound') } });
+        }
+        return;
+      }
+      const insp = accountInspections.get(id);
+      const label = foundAcc
+        ? foundAcc.label
+        : systemLabels[id] ||
+          (insp?.identity && !insp.identity.includes('…') ? insp.identity : undefined) ||
+          t('account.systemDefault');
+      targets.push({ id, backendId: profile.id, label, ...(foundAcc ? { account: foundAcc } : {}) });
+    } else {
+      const nowMs = Date.now();
+      for (const profile of checkinProfiles) {
+        const sysId = systemAccountId(profile.id);
+        if (!hiddenSystemAccounts.has(sysId)) {
+          const sysInsp = accountInspections.get(sysId);
+          // 自动签到时仅对已知不是未登录状态的系统默认账号尝试，或尚未检查过时由 performCodebuddyCheckin 检查磁盘凭据
+          const skipUnauthenticatedAuto = !manual && sysInsp?.status === 'unauthenticated';
+          if (!skipUnauthenticatedAuto && (manual || shouldAutoCheckinAccount(checkinRecords[sysId], nowMs))) {
+            const label =
+              systemLabels[sysId] ||
+              (sysInsp?.identity && !sysInsp.identity.includes('…') ? sysInsp.identity : undefined) ||
+              t('account.systemDefault');
+            targets.push({ id: sysId, backendId: profile.id, label });
+          }
+        }
+        for (const acc of configured.filter((a) => a.backendId === profile.id && !a.disabled)) {
+          const insp = accountInspections.get(acc.id);
+          const skipUnauthenticatedAuto = !manual && insp?.status === 'unauthenticated';
+          if (!skipUnauthenticatedAuto && (manual || shouldAutoCheckinAccount(checkinRecords[acc.id], nowMs))) {
+            targets.push({ id: acc.id, backendId: profile.id, label: acc.label, account: acc });
+          }
+        }
+      }
+    }
+
+    const runnable = targets.filter((item) => !checkinInFlightIds.has(item.id));
+    if (runnable.length === 0) {
+      if (manual && targets.length === 0) {
+        post({ type: 'toast', payload: { level: 'info', text: t('account.checkinNoTargets') } });
+      }
+      return;
+    }
+
+    for (const item of runnable) checkinInFlightIds.add(item.id);
+    pushAccounts();
+
+    const outcomes: { readonly target: CheckinTarget; readonly status: AccountCheckinStatus }[] = [];
+    for (const target of runnable) {
+      try {
+        const result = await performCodebuddyCheckin({
+          accountId: target.id,
+          ...(target.account ? { account: target.account } : {}),
+          isActiveSlot: currentSlotOwner(target.backendId) === target.id,
+          env: processEnv(),
+          secrets: platform.secrets,
+          getHttpProxy: () => platform.settings.getHttpProxy(),
+          ...(deps.checkinFetchImpl ? { fetchImpl: deps.checkinFetchImpl } : {}),
+        });
+        checkinRecords = { ...checkinRecords, [target.id]: result.status };
+        await persistCheckinRecords();
+        outcomes.push({ target, status: result.status });
+        log(
+          `[checkin] ${target.backendId}/${target.label}: ${result.status.outcome}` +
+            (result.status.credit !== undefined ? ` (+${result.status.credit})` : '') +
+            (result.status.message ? ` — ${result.status.message}` : ''),
+        );
+        if (result.status.outcome === 'claimed') {
+          clearQuotaCacheFor('codebuddy');
+          await inspectOneAccount(
+            target.backendId,
+            target.id,
+            target.account,
+            deps.isQuotaFetchEnabled(),
+          );
+        }
+      } catch (err) {
+        log(`[checkin] ${target.backendId}/${target.label} unexpected error: ${describeFetchError(err)}`);
+      } finally {
+        checkinInFlightIds.delete(target.id);
+        pushAccounts();
+      }
+    }
+
+    if (!manual || outcomes.length === 0) return;
+
+    if (options?.id && outcomes.length === 1) {
+      const only = outcomes[0]!;
+      post({ type: 'toast', payload: formatSingleCheckinToast(only.target.label, only.status) });
+      return;
+    }
+
+    let claimed = 0;
+    let done = 0;
+    let failed = 0;
+    let skipped = 0;
+    for (const { status } of outcomes) {
+      if (status.outcome === 'claimed') claimed += 1;
+      else if (status.outcome === 'done') done += 1;
+      else if (status.outcome === 'failed') failed += 1;
+      else skipped += 1;
+    }
+    const summaryParts: string[] = [];
+    if (claimed > 0) summaryParts.push(t('account.checkinBatchClaimed', claimed));
+    if (done > 0) summaryParts.push(t('account.checkinBatchDone', done));
+    if (failed > 0) summaryParts.push(t('account.checkinBatchFailed', failed));
+    if (skipped > 0) summaryParts.push(t('account.checkinBatchSkipped', skipped));
+    post({
+      type: 'toast',
+      payload: {
+        level: claimed === 0 && done === 0 && failed > 0 ? 'error' : 'info',
+        text: t('account.checkinBatchSummary', summaryParts.join(' · ')),
+      },
+    });
+  };
+
+  const syncCodebuddyCheckinTimer = (): void => {
+    if (codebuddyCheckinTimer) {
+      clearInterval(codebuddyCheckinTimer);
+      codebuddyCheckinTimer = undefined;
+    }
+    if (accountAutomation.codebuddyAutoCheckin === true) {
+      codebuddyCheckinTimer = setInterval(() => {
+        if (accountAutomation.codebuddyAutoCheckin === true && checkinInFlightIds.size === 0) {
+          void runAccountCheckin({ manual: false });
+        }
+      }, AUTO_CHECKIN_TICK_MS);
+      codebuddyCheckinTimer.unref?.();
+    }
+  };
+  syncCodebuddyCheckinTimer();
 
   accountAuthFlow = new AccountAuthFlowManager({
     storageRoot: platform.storageRoot,
@@ -729,33 +1057,81 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       pushAccounts();
     },
     onComplete: async (accountId, backendId) => {
-      const lowerBackend = backendId.toLowerCase();
-      const currentBinding = channelFor(backendId);
-      const activeId =
-        currentBinding.mode === 'official' ? (currentBinding.accountId ?? systemAccountId(backendId)) : undefined;
-      if (lowerBackend === 'antigravity') {
-        lastActiveAntigravityAccountId = accountId;
-      } else if (lowerBackend === 'codebuddy') {
-        lastActiveCodebuddyAccountId = accountId;
-        if (activeId && activeId !== accountId) {
-          const restored = await switchCodebuddyCredentialSlot({
-            targetAccountId: activeId,
-            previousAccountId: accountId,
-            secrets: platform.secrets,
-            env: processEnv(),
-          });
-          if (restored.activated) lastActiveCodebuddyAccountId = activeId;
+      try {
+        const lowerBackend = backendId.toLowerCase();
+        const currentBinding = channelFor(backendId);
+        const activeId =
+          currentBinding.mode === 'official' ? (currentBinding.accountId ?? systemAccountId(backendId)) : undefined;
+        const activeEffective = resolveSessionEffectiveChannel(backendId, activeSessionRefFor(backendId));
+        const activeEffectiveId =
+          activeEffective.mode === 'official' ? (activeEffective.accountId ?? systemAccountId(backendId)) : undefined;
+        const tabUsesAccount = deps.unifiedTabs.items.some((tab) => {
+          if (tab.backendId !== backendId) return false;
+          const ch = resolveSessionEffectiveChannel(
+            backendId,
+            tab.sessionId ? { sessionId: tab.sessionId } : { tabKey: tab.key },
+          );
+          return ch.mode === 'official' && (ch.accountId ?? systemAccountId(backendId)) === accountId;
+        });
+
+        if (lowerBackend === 'antigravity') {
+          // Antigravity 使用 L1 目录隔离，仅在目标账号即为当前激活官方账号时同步 lastActive，避免后台重登抢占槽位归属
+          if (activeId === accountId || activeEffectiveId === accountId) {
+            lastActiveAntigravityAccountId = accountId;
+          }
+        } else if (lowerBackend === 'codebuddy') {
+          const validAccountIds = new Set(readAccounts().map((a) => a.id));
+          const completedHasApiKey =
+            !isSystemAccountId(accountId) &&
+            Boolean((await platform.secrets.get(accountApiKeySecretKey(accountId)))?.trim());
+          if (!completedHasApiKey) {
+            lastActiveCodebuddyAccountId = accountId;
+          }
+          if (activeId && activeId !== accountId) {
+            const restored = await switchCodebuddyCredentialSlot({
+              targetAccountId: activeId,
+              previousAccountId: accountId,
+              validAccountIds,
+              secrets: platform.secrets,
+              env: processEnv(),
+            });
+            if (restored.usedApiKey) {
+              // 当前活跃账号走独立 API Key，不占用磁盘槽位：备份刚登录的非目标账号并尝试恢复 system:codebuddy，避免串槽
+              const sysId = systemAccountId(backendId);
+              if (accountId !== sysId) {
+                const sysRestored = await switchCodebuddyCredentialSlot({
+                  targetAccountId: sysId,
+                  previousAccountId: accountId,
+                  validAccountIds,
+                  secrets: platform.secrets,
+                  env: processEnv(),
+                });
+                if (sysRestored.activated) {
+                  lastActiveCodebuddyAccountId = sysId;
+                } else {
+                  await clearCodebuddyDiskAuth(processEnv());
+                  lastActiveCodebuddyAccountId = undefined;
+                }
+              }
+            } else if (restored.activated) {
+              lastActiveCodebuddyAccountId = activeId;
+            }
+          }
         }
+        clearQuotaCacheFor(quotaProviderFor(deps.getProfiles().find((p) => p.id === backendId)));
+        const acc = readAccounts().find((a) => a.id === accountId);
+        await inspectOneAccount(backendId, accountId, acc, true);
+        bumpAccountRevision(backendId, accountId);
+        if (activeId === accountId || activeEffectiveId === accountId || tabUsesAccount) {
+          deps.syncManagedBackendsForChannelChange(backendId);
+        }
+        pushAccounts();
+        post({ type: 'toast', payload: { level: 'info', text: t('account.loginSucceeded') } });
+      } catch (error) {
+        const detail = describeFetchError(error);
+        log(`账号登录完成后续处理异常（backend=${backendId}, account=${accountId}）：${detail}`);
+        post({ type: 'toast', payload: { level: 'error', text: t('account.actionFailed', detail) } });
       }
-      clearQuotaCacheFor(quotaProviderFor(deps.getProfiles().find((p) => p.id === backendId)));
-      const acc = readAccounts().find((a) => a.id === accountId);
-      await inspectOneAccount(backendId, accountId, acc, true);
-      bumpAccountRevision(backendId);
-      if (activeId === accountId) {
-        deps.syncManagedBackendsForChannelChange(backendId);
-      }
-      pushAccounts();
-      post({ type: 'toast', payload: { level: 'info', text: t('account.loginSucceeded') } });
     },
   });
 
@@ -916,39 +1292,63 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
 
   const unsubSecrets = platform.secrets.onDidChange((changedKey) => {
     void (async () => {
-      for (const p of readProviders()) {
-        if (changedKey === providerSecretKey(p.id)) {
-          const val = (await platform.secrets.get(changedKey))?.trim();
-          if (val) {
-            apiKeyCache.set(p.id, val);
-            providerHasKey.add(p.id);
-          } else {
-            apiKeyCache.delete(p.id);
-            providerHasKey.delete(p.id);
-          }
-          pushProviders();
-          continue;
-        }
-        for (const slot of p.keyPool ?? []) {
-          if (changedKey === providerPoolSecretKey(p.id, slot.id)) {
+      try {
+        for (const p of readProviders()) {
+          if (changedKey === providerSecretKey(p.id)) {
             const val = (await platform.secrets.get(changedKey))?.trim();
-            const poolHas = providerPoolHasKey.get(p.id) ?? new Set<string>();
-            const poolCache = providerPoolKeyCache.get(p.id) ?? new Map<string, string>();
             if (val) {
-              poolHas.add(slot.id);
-              poolCache.set(slot.id, val);
-              providerPoolHasKey.set(p.id, poolHas);
-              providerPoolKeyCache.set(p.id, poolCache);
+              apiKeyCache.set(p.id, val);
+              providerHasKey.add(p.id);
             } else {
-              poolHas.delete(slot.id);
-              poolCache.delete(slot.id);
-              if (poolHas.size === 0) providerPoolHasKey.delete(p.id);
-              if (poolCache.size === 0) providerPoolKeyCache.delete(p.id);
+              apiKeyCache.delete(p.id);
+              providerHasKey.delete(p.id);
             }
             pushProviders();
-            break;
+            return;
+          }
+          for (const slot of p.keyPool ?? []) {
+            if (changedKey === providerPoolSecretKey(p.id, slot.id)) {
+              const val = (await platform.secrets.get(changedKey))?.trim();
+              const poolHas = providerPoolHasKey.get(p.id) ?? new Set<string>();
+              const poolCache = providerPoolKeyCache.get(p.id) ?? new Map<string, string>();
+              if (val) {
+                poolHas.add(slot.id);
+                poolCache.set(slot.id, val);
+                providerPoolHasKey.set(p.id, poolHas);
+                providerPoolKeyCache.set(p.id, poolCache);
+              } else {
+                poolHas.delete(slot.id);
+                poolCache.delete(slot.id);
+                if (poolHas.size === 0) providerPoolHasKey.delete(p.id);
+                if (poolCache.size === 0) providerPoolKeyCache.delete(p.id);
+              }
+              pushProviders();
+              return;
+            }
           }
         }
+        const matchedPrefix = [
+          ACCOUNT_API_KEY_SECRET_PREFIX,
+          ACCOUNT_COOKIE_SECRET_PREFIX,
+          ACCOUNT_SLOT_SECRET_PREFIX,
+        ].find((prefix) => changedKey.startsWith(prefix));
+        if (matchedPrefix) {
+          const accountId = changedKey.slice(matchedPrefix.length).trim();
+          if (!accountId || inspectingAccountIds.has(accountId)) return;
+          const acc = isSystemAccountId(accountId) ? undefined : readAccounts().find((a) => a.id === accountId);
+          const backendId =
+            acc?.backendId ?? (isSystemAccountId(accountId) ? accountId.slice('system:'.length).trim() : '');
+          if (!backendId || !deps.getProfiles().some((p) => p.id === backendId)) return;
+          // 仅 API Key 外部变更才递增账号 revision（slot 会由探测/续期自动回写，cookie 仅用于额度查询，避免误杀常驻热进程）
+          if (matchedPrefix === ACCOUNT_API_KEY_SECRET_PREFIX) {
+            bumpAccountRevision(backendId, accountId);
+            deps.syncManagedBackendsForChannelChange(backendId);
+          }
+          await inspectOneAccount(backendId, accountId, acc, false);
+          pushAccounts();
+        }
+      } catch (error) {
+        log(`处理密钥变更事件异常（key=${changedKey}）：${describeFetchError(error)}`);
       }
     })();
   });
@@ -977,6 +1377,15 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
         .catch((err: unknown) => log(`启动本地协议转换网关失败：${String(err)}`));
     }
     void refreshProviderSecretFlags().then(() => pushProviders());
+    if (accountAutomation.codebuddyAutoCheckin === true && !codebuddyBootCheckinTimer) {
+      codebuddyBootCheckinTimer = setTimeout(() => {
+        codebuddyBootCheckinTimer = undefined;
+        if (accountAutomation.codebuddyAutoCheckin === true) {
+          void runAccountCheckin({ manual: false });
+        }
+      }, AUTO_CHECKIN_BOOT_DELAY_MS);
+      codebuddyBootCheckinTimer.unref?.();
+    }
   };
 
   return {
@@ -1016,6 +1425,8 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     },
     currentSlotOwner,
     bumpAccountRevision,
+    getAccountRevision,
+    isAccountActiveOrKnown,
     channelFor,
     isPerSessionProcessBackend,
     activeSessionRefFor,
@@ -1035,6 +1446,9 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     inspectOneAccount,
     refreshAccountInspections,
     syncAccountAutoRefreshTimer,
+    syncCodebuddyCheckinTimer,
+    runAccountCheckin,
+    clearAccountCheckinRecord,
     evaluateAutoSwitch,
     clearAccountQuotaCache,
     clearGatewayLogTimer,
@@ -1045,6 +1459,14 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
       if (accountAutoRefreshTimer) {
         clearInterval(accountAutoRefreshTimer);
         accountAutoRefreshTimer = undefined;
+      }
+      if (codebuddyCheckinTimer) {
+        clearInterval(codebuddyCheckinTimer);
+        codebuddyCheckinTimer = undefined;
+      }
+      if (codebuddyBootCheckinTimer) {
+        clearTimeout(codebuddyBootCheckinTimer);
+        codebuddyBootCheckinTimer = undefined;
       }
       accountAuthFlow.dispose();
       await providerProxy.dispose();

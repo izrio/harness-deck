@@ -16,6 +16,7 @@ export const DEFAULT_ACCOUNT_AUTOMATION: AccountAutomationConfig = {
   autoSwitchStrategy: 'highest-quota',
   cacheStickySession: true,
   autoRefreshIntervalMin: 0,
+  codebuddyAutoCheckin: false,
 };
 
 export function parseAccountAutomationConfig(raw: unknown): AccountAutomationConfig {
@@ -68,6 +69,7 @@ export function parseAccountAutomationConfig(raw: unknown): AccountAutomationCon
     autoSwitchStrategy: strategy,
     cacheStickySession,
     autoRefreshIntervalMin: interval,
+    codebuddyAutoCheckin: obj.codebuddyAutoCheckin === true,
     ...(lastAutoSwitch ? { lastAutoSwitch } : {}),
   };
 }
@@ -81,13 +83,15 @@ export function visibleQuotaWindowsForAccount(account: AccountView): readonly Qu
 export function accountMinRemainingPercent(account: AccountView): number | undefined {
   const windows = visibleQuotaWindowsForAccount(account);
   if (windows.length === 0) return undefined;
+  let foundFinite = false;
   let min = 100;
   for (const w of windows) {
     if (Number.isFinite(w.remainingPercent)) {
+      foundFinite = true;
       min = Math.min(min, Math.max(0, Math.min(100, w.remainingPercent)));
     }
   }
-  return min;
+  return foundFinite ? min : undefined;
 }
 
 export interface AutoSwitchDecision {

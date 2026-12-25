@@ -380,7 +380,7 @@ export function BackendCard({
                 data-testid={`backend-active-account-${backend.id}`}
                 title={t('settings.accounts.officialBadge', activeAccount.label)}
                 onClick={() => setSettingsTab('accounts')}
-                className="inline-flex max-w-44 cursor-pointer items-center gap-1 rounded-md bg-canvas/80 px-2 py-0.5 text-[11px] leading-tight text-ink-2 transition-colors hover:bg-canvas hover:text-ink dark:bg-page/55 dark:hover:bg-page/80"
+                className="inline-flex max-w-44 cursor-pointer items-center gap-1 rounded-md bg-canvas/80 px-2 py-0.5 text-caption leading-tight text-ink-2 transition-colors hover:bg-canvas hover:text-ink dark:bg-page/55 dark:hover:bg-page/80"
               >
                 <UsersIcon className="size-2.5 shrink-0" />
                 <span className="truncate">{t('settings.accounts.officialBadge', activeAccount.label)}</span>
@@ -390,7 +390,7 @@ export function BackendCard({
             {backend.available ? (
               <span
                 data-testid={`backend-protocol-${backend.id}`}
-                className="inline-flex shrink-0 items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-[11px] leading-tight font-medium text-ink-3 dark:bg-page/55"
+                className="inline-flex shrink-0 items-center rounded-md bg-canvas/85 px-1.5 py-0.5 text-caption leading-tight font-medium text-ink-3 dark:bg-page/55"
               >
                 {protocolLabel}
               </span>
@@ -399,7 +399,7 @@ export function BackendCard({
             {backend.managedVersion ? (
               <span
                 data-testid={`backend-managed-badge-${backend.id}`}
-                className="inline-flex shrink-0 items-center rounded-md bg-accent/12 px-1.5 py-0.5 text-[11px] leading-tight font-medium text-accent-ink"
+                className="inline-flex shrink-0 items-center rounded-md bg-accent/12 px-1.5 py-0.5 text-caption leading-tight font-medium text-accent-ink"
               >
                 {t('settings.backend.managedBadge')}
               </span>

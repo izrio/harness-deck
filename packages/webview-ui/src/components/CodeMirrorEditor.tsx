@@ -25,7 +25,7 @@ import {
   syntaxHighlighting,
 } from '@codemirror/language';
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
-import { Compartment, EditorState, type Extension } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, type Extension } from '@codemirror/state';
 import {
   drawSelection,
   EditorView,
@@ -35,6 +35,17 @@ import {
   lineNumbers,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
+import { readDocumentCspNonce } from '../lib/cspNonce.ts';
+
+const externalSyncAnnotation = Annotation.define<boolean>();
+
+function detectLineEnding(text: string): '\r\n' | '\n' {
+  return text.includes('\r\n') ? '\r\n' : '\n';
+}
+
+function normalizeToLf(text: string): string {
+  return text.replace(/\r\n?/gu, '\n');
+}
 
 export interface CodeMirrorSelection {
   readonly startLine: number;
@@ -57,11 +68,15 @@ export interface CodeMirrorEditorProps {
 function languageExtension(lang?: string): Extension {
   switch (lang?.toLowerCase()) {
     case 'ts':
+    case 'mts':
+    case 'cts':
     case 'typescript':
       return javascript({ typescript: true });
     case 'tsx':
       return javascript({ typescript: true, jsx: true });
     case 'js':
+    case 'mjs':
+    case 'cjs':
     case 'javascript':
       return javascript();
     case 'jsx':
@@ -75,8 +90,12 @@ function languageExtension(lang?: string): Extension {
       return css();
     case 'html':
     case 'htm':
+    case 'vue':
+    case 'svelte':
+    case 'astro':
       return html();
     case 'md':
+    case 'mdx':
     case 'markdown':
       return markdown();
     case 'py':
@@ -120,6 +139,9 @@ const BASE_THEME = EditorView.theme({
     color: 'var(--ink)',
     fontFamily: 'var(--font-mono)',
     fontSize: 'var(--terminal-font-size, 12.5px)',
+  },
+  '&.cm-focused': {
+    outline: 'none',
   },
   '.cm-scroller': {
     fontFamily: 'var(--font-mono)',
@@ -204,6 +226,7 @@ export default function CodeMirrorEditor({
   const onQuoteSelectionRef = useRef(onQuoteSelection);
   const readOnlyComp = useRef(new Compartment());
   const langComp = useRef(new Compartment());
+  const eolRef = useRef<'\r\n' | '\n'>(detectLineEnding(value));
 
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
@@ -214,11 +237,14 @@ export default function CodeMirrorEditor({
     const container = hostRef.current;
     if (!container) return;
 
+    eolRef.current = detectLineEnding(value);
+    const cspNonce = readDocumentCspNonce(container.ownerDocument);
+
     const customKeymap = keymap.of([
       {
         key: 'Mod-s',
         run: (view) => {
-          onSaveRef.current?.(view.state.doc.toString());
+          onSaveRef.current?.(view.state.doc.sliceString(0, undefined, eolRef.current));
           return true;
         },
       },
@@ -237,6 +263,7 @@ export default function CodeMirrorEditor({
     const state = EditorState.create({
       doc: value,
       extensions: [
+        ...(cspNonce ? [EditorView.cspNonce.of(cspNonce)] : []),
         lineNumbers(),
         foldGutter(),
         highlightActiveLineGutter(),
@@ -256,7 +283,10 @@ export default function CodeMirrorEditor({
         keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap, ...searchKeymap, indentWithTab]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            onChangeRef.current?.(update.state.doc.toString());
+            const isExternalSync = update.transactions.every((tr) => tr.annotation(externalSyncAnnotation));
+            if (!isExternalSync) {
+              onChangeRef.current?.(update.state.doc.sliceString(0, undefined, eolRef.current));
+            }
           }
           if (update.selectionSet || update.docChanged) {
             const main = update.state.selection.main;
@@ -291,9 +321,12 @@ export default function CodeMirrorEditor({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    if (view.state.doc.toString() !== value) {
+    const normalized = normalizeToLf(value);
+    if (view.state.doc.toString() !== normalized) {
+      eolRef.current = detectLineEnding(value);
       view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: value },
+        changes: { from: 0, to: view.state.doc.length, insert: normalized },
+        annotations: externalSyncAnnotation.of(true),
       });
     }
   }, [value]);

@@ -6,6 +6,11 @@ import type { HostSnapshot, HostToWebview } from '@harness-deck/shared';
 import { App } from '../src/App.tsx';
 import * as store from '../src/store.ts';
 import { browserElementToAnnotation, formatBrowserAnnotationsPrompt } from '../src/lib/browserAnnotations.ts';
+import {
+  computeSpacingOverlay,
+  formatBoxSides,
+  formatGapValue,
+} from '../src/components/workbench/browser/BrowserViewportOverlay.tsx';
 
 const posted: unknown[] = [];
 
@@ -1587,5 +1592,121 @@ describe('右侧面板拖动调宽与内置浏览器标签页（AI MCP 协同）
     // 切回会话 1 的浏览器标签页，仍保持会话 1 的 URL
     fireEvent.click(tab1);
     expect((await screen.findByTestId('browser-url-input') as HTMLInputElement).value).toBe('http://localhost:3000/login');
+  });
+
+  it('视口选中与悬停叠层可区分渲染 margin / padding / gap 色带与徽章图例', async () => {
+    // 1. 纯几何与格式辅助验证
+    expect(formatBoxSides([0, 0, 0, 0])).toBeUndefined();
+    expect(formatBoxSides([16, 16, 16, 16])).toBe('16');
+    expect(formatBoxSides([12, 24, 12, 24])).toBe('12 24');
+    expect(formatBoxSides([8, 16, 20, 16])).toBe('8 16 20');
+    expect(formatBoxSides([4, 8, 12, 16])).toBe('4 8 12 16');
+    expect(formatGapValue(16, 16)).toBe('16');
+    expect(formatGapValue(12, 20)).toBe('12 20');
+    expect(formatGapValue(12, 0)).toBe('row 12');
+    expect(formatGapValue(0, 18)).toBe('col 18');
+
+    const spacing = computeSpacingOverlay(
+      { x: 100, y: 80, width: 400, height: 200 },
+      {
+        margin: [16, 0, 24, 0],
+        border: [1, 1, 1, 1],
+        padding: [20, 24, 20, 24],
+        rowGap: 12,
+        columnGap: 16,
+        gapRects: [{ x: 280, y: 101, width: 16, height: 158, axis: 'column' }],
+      },
+      1000,
+      500,
+    );
+    expect(spacing?.marginStrips).toHaveLength(2);
+    expect(spacing?.paddingStrips).toHaveLength(4);
+    expect(spacing?.gapStrips).toHaveLength(1);
+    expect(spacing?.marginText).toBe('16 0 24');
+    expect(spacing?.paddingText).toBe('20 24');
+    expect(spacing?.gapText).toBe('12 16');
+
+    // 2. 真实 BrowserView 悬停与标注锁定选中均渲染三类间距条带和图例
+    host({ type: 'snapshot', payload: baseSnapshot() });
+    render(createElement(App));
+    fireEvent.click(screen.getByTestId('toggle-right-panel'));
+    fireEvent.click(screen.getByTestId('right-panel-launch-browser'));
+    await screen.findByTestId('right-panel-browser', undefined, { timeout: 5_000 });
+    host({
+      type: 'browserState',
+      payload: {
+        status: 'running',
+        url: 'http://localhost:3000/issues',
+        title: 'Issues',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        viewportWidth: 1000,
+        viewportHeight: 600,
+        viewportPreset: 'responsive',
+        aiEnabled: true,
+        consoleLogs: [],
+      },
+    });
+    host({
+      type: 'browserFrame',
+      payload: { data: 'AAAA', format: 'png', width: 1000, height: 600, timestamp: 1000 },
+    });
+
+    await screen.findByTestId('browser-annotate-btn');
+    fireEvent.click(screen.getByTestId('browser-annotate-btn'));
+
+    const richElement = {
+      tag: 'div',
+      classes: ['issue-details__container'],
+      selector: 'div.issue-details__container',
+      stableSelector: 'div.issue-details__container',
+      label: 'div.issue-details__container',
+      rect: { x: 120, y: 100, width: 600, height: 280 },
+      boxModel: {
+        margin: [16, 0, 20, 0] as const,
+        border: [1, 1, 1, 1] as const,
+        padding: [20, 24, 20, 24] as const,
+        rowGap: 12,
+        columnGap: 24,
+        gapRects: [{ x: 460, y: 121, width: 24, height: 238, axis: 'column' as const }],
+      },
+      attributes: [{ name: 'class', value: 'issue-details__container' }],
+      inlineStyle: '',
+      computedStyles: { display: 'flex', gap: '12px 24px' },
+      outerHtml: '<div class="issue-details__container"></div>',
+      ancestors: [],
+      children: [],
+    };
+
+    // 悬停高亮态
+    host({
+      type: 'browserInspectResult',
+      payload: { mode: 'hover', element: richElement },
+    });
+    const highlight = await screen.findByTestId('browser-dom-highlight');
+    expect(highlight.textContent).toContain('div.issue-details__container');
+    expect(highlight.textContent).toContain('margin 16 0 20');
+    expect(highlight.textContent).toContain('padding 20 24');
+    expect(highlight.textContent).toContain('gap 12 24');
+    expect(screen.getAllByTestId('browser-box-margin')).toHaveLength(2);
+    expect(screen.getAllByTestId('browser-box-padding')).toHaveLength(4);
+    expect(screen.getAllByTestId('browser-box-gap')).toHaveLength(1);
+    expect(screen.getByTestId('browser-box-gap').getAttribute('data-axis')).toBe('column');
+
+    // 点击锁定标注态：同样保留 margin / padding / gap 可视化
+    host({
+      type: 'browserInspectResult',
+      payload: { mode: 'annotate', element: richElement },
+    });
+    const selected = await screen.findByTestId('browser-selected-overlay');
+    expect(selected.className).toContain('halo-browser-selection-ring');
+    expect(selected.className).toContain('halo-browser-selection-ring--outlined');
+    expect(selected.textContent).toContain('margin 16 0 20');
+    expect(selected.textContent).toContain('padding 20 24');
+    expect(selected.textContent).toContain('gap 12 24');
+    expect(screen.getAllByTestId('browser-box-margin')).toHaveLength(2);
+    expect(screen.getAllByTestId('browser-box-padding')).toHaveLength(4);
+    expect(screen.getAllByTestId('browser-box-gap')).toHaveLength(1);
   });
 });

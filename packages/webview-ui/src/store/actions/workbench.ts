@@ -7,7 +7,7 @@ import type {
   WorkbenchModule,
 } from '@harness-deck/shared';
 import { postToHost, saveState } from '../../vscode.ts';
-import { getState, set } from '../core.ts';
+import { getState, set, setMinValidAccountsExportRequestId } from '../core.ts';
 import type {
   OverviewDoneEntry,
   OverviewTab,
@@ -173,6 +173,7 @@ export function openWorkbenchTab(
       settingsOpen: false,
       markdownPreview: undefined,
       diffContent: undefined,
+      activePluginPanelId: undefined,
       inspectScheduleRuleId: options?.inspectScheduleRuleId,
     });
     persistWorkbenchTabState(module, nextTabs, existing.id, state.tabOrder);
@@ -219,6 +220,7 @@ export function activateWorkbenchTab(tabId: string): void {
     settingsOpen: false,
     markdownPreview: undefined,
     diffContent: undefined,
+    activePluginPanelId: undefined,
     inspectScheduleRuleId: target.inspectScheduleRuleId,
   });
   persistWorkbenchTabState(target.module, state.workbenchTabs, target.id, state.tabOrder);
@@ -235,6 +237,7 @@ export function activateSessionTab(sessionTabKey?: string): void {
     settingsOpen: false,
     markdownPreview: undefined,
     diffContent: undefined,
+    activePluginPanelId: undefined,
     inspectScheduleRuleId: undefined,
   });
   persistWorkbenchTabState('sessions', state.workbenchTabs, undefined, state.tabOrder);
@@ -485,7 +488,21 @@ export function openSettingsPage(tab?: SettingsTab | 'interface' | 'extensions' 
     settingsOpen: true,
     markdownPreview: undefined,
     diffContent: undefined,
+    activePluginPanelId: undefined,
     ...(tab ? { settingsTab: normalizeSettingsTab(tab) } : {}),
+  });
+}
+
+export function setActivePluginPanel(pluginId: string | undefined): void {
+  set({
+    activePluginPanelId: pluginId,
+    ...(pluginId
+      ? {
+          settingsOpen: false,
+          markdownPreview: undefined,
+          diffContent: undefined,
+        }
+      : {}),
   });
 }
 
@@ -615,4 +632,20 @@ export function requestMcpMarketDetail(item: McpMarketItem): void {
 
 export function closeMcpMarketDetail(): void {
   set({ mcpMarketDetail: undefined });
+}
+
+export function beginAccountsExportRequest(requestId: number): void {
+  setMinValidAccountsExportRequestId(requestId);
+  if (getState().accountsExportResult !== undefined) {
+    set({ accountsExportResult: undefined });
+  }
+}
+
+export function clearAccountsExportResult(invalidateUpToRequestId?: number): void {
+  if (invalidateUpToRequestId !== undefined) {
+    setMinValidAccountsExportRequestId(invalidateUpToRequestId + 1);
+  }
+  if (getState().accountsExportResult !== undefined) {
+    set({ accountsExportResult: undefined });
+  }
 }

@@ -143,6 +143,64 @@ export interface SourceControlActionResult {
   readonly message?: string;
 }
 
+/** 源码控制 Diff 模式：工作区改动或相对 `merge-base` 的分支汇总改动。 */
+export type SourceControlDiffMode = 'working' | 'branch';
+
+/** 分支合并 Diff（相对 `merge-base` 到当前工作区）汇总视图（F5）。 */
+export interface SourceControlBranchDiffView {
+  readonly baseRef: string;
+  readonly mergeBase: string;
+  readonly availableBaseRefs: readonly string[];
+  readonly files: readonly SourceControlFileView[];
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+/** 单条失败 CI 检查日志摘要（F3）。 */
+export interface SourceControlCiLogItem {
+  readonly name: string;
+  readonly runId?: string;
+  readonly url?: string;
+  readonly status: string;
+  readonly logTail: string;
+}
+
+/** 拉取当前分支失败 CI 日志的结果（F3）。 */
+export interface SourceControlCiLogsResult {
+  readonly requestId: number;
+  readonly ok: boolean;
+  readonly provider?: 'github' | 'gitlab';
+  readonly branch?: string;
+  readonly items: readonly SourceControlCiLogItem[];
+  readonly formattedPrompt?: string;
+  readonly error?: string;
+}
+
+/** 单条 PR/MR 评审评论（含行级 Diff 评论，F3）。 */
+export interface SourceControlPrReviewComment {
+  readonly id: string;
+  readonly author: string;
+  readonly body: string;
+  readonly path?: string;
+  readonly line?: number;
+  readonly diffHunk?: string;
+  readonly url?: string;
+  readonly createdAt?: string;
+  readonly kind: 'review' | 'comment' | 'inline';
+}
+
+/** 拉取当前分支 PR/MR 评审评论的结果（F3）。 */
+export interface SourceControlPrReviewsResult {
+  readonly requestId: number;
+  readonly ok: boolean;
+  readonly provider?: 'github' | 'gitlab';
+  readonly prNumber?: number;
+  readonly prUrl?: string;
+  readonly comments: readonly SourceControlPrReviewComment[];
+  readonly formattedPrompt?: string;
+  readonly error?: string;
+}
+
 /** 源码控制只读状态：当前工作区的分支、远程、贮藏、进行中操作与未提交改动。 */
 export interface SourceControlState {
   /** 当前工作区是否是 Git 仓库。 */
@@ -178,6 +236,10 @@ export interface SourceControlState {
   readonly truncated?: boolean;
   /** 读取失败的原因。 */
   readonly error?: string;
+  /** 当前展示的 Diff 模式（working / branch），缺省 working。 */
+  readonly diffMode?: SourceControlDiffMode;
+  /** `branch` 模式下的 `merge-base` 汇总改动视图。 */
+  readonly branchDiff?: SourceControlBranchDiffView;
   /** GitHub CLI（gh）可用性与登录状态。 */
   readonly gh?: SourceControlGhStatus;
   /** 当前分支关联的 Pull Request 状态（需 gh 已登录且分支存在 PR）。 */

@@ -33,6 +33,7 @@ import {
   buildBuiltinBrowserMcpConfig,
   ensureBrowserMcpBridgeScript,
 } from '../src/browser/BrowserMcpServer.ts';
+import { computeLayoutGapRects } from '../src/browser/domInspect.ts';
 import {
   buildStableSelector,
   isInheritedCssProperty,
@@ -1694,5 +1695,64 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
 
     await manager.stop();
     expect(manager.getState().status).toBe('stopped');
+  });
+
+  it('computeLayoutGapRects 准确区分 Flex（横/纵/换行）与 Grid 的 row/column gap 并忽略普通 block', () => {
+    expect(
+      computeLayoutGapRects({
+        display: 'block',
+        rowGap: 16,
+        columnGap: 16,
+        contentBox: { left: 0, top: 0, right: 400, bottom: 200 },
+        children: [
+          { left: 0, top: 0, right: 400, bottom: 80 },
+          { left: 0, top: 96, right: 400, bottom: 180 },
+        ],
+      }),
+    ).toEqual([]);
+
+    const flexWrapGaps = computeLayoutGapRects({
+      display: 'flex',
+      flexDirection: 'row',
+      rowGap: 12,
+      columnGap: 16,
+      contentBox: { left: 20, top: 20, right: 320, bottom: 200 },
+      children: [
+        { left: 20, top: 20, right: 120, bottom: 70 },
+        { left: 136, top: 20, right: 236, bottom: 70 },
+        { left: 20, top: 82, right: 120, bottom: 132 },
+      ],
+    });
+    expect(flexWrapGaps).toEqual([
+      { x: 120, y: 20, width: 16, height: 50, axis: 'column' },
+      { x: 20, y: 70, width: 216, height: 12, axis: 'row' },
+    ]);
+
+    const flexColGaps = computeLayoutGapRects({
+      display: 'inline-flex',
+      flexDirection: 'column',
+      rowGap: 10,
+      columnGap: 0,
+      contentBox: { left: 10, top: 10, right: 210, bottom: 210 },
+      children: [
+        { left: 10, top: 10, right: 210, bottom: 50 },
+        { left: 10, top: 60, right: 210, bottom: 100 },
+      ],
+    });
+    expect(flexColGaps).toEqual([{ x: 10, y: 50, width: 200, height: 10, axis: 'row' }]);
+
+    const gridGaps = computeLayoutGapRects({
+      display: 'grid',
+      rowGap: 8,
+      columnGap: 20,
+      gridTemplateColumns: '100px 200px',
+      gridTemplateRows: '40px 60px',
+      contentBox: { left: 50, top: 30, right: 370, bottom: 138 },
+      children: [],
+    });
+    expect(gridGaps).toEqual([
+      { x: 150, y: 30, width: 20, height: 108, axis: 'column' },
+      { x: 50, y: 70, width: 320, height: 8, axis: 'row' },
+    ]);
   });
 });

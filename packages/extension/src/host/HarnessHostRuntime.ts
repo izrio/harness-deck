@@ -9,13 +9,16 @@
  * - 系统通知调度（NotificationDispatcher）与全部 16 个宿主命令
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   filterUnexpiredSessions,
   type BackendChannelBinding,
   type BackendsState,
+  type CliInstallStatus,
   type ClientSurface,
+  type CommandView,
   type ContextDetail,
   type ExtensionsState,
   type HostSnapshot,
@@ -31,6 +34,7 @@ import {
   type RemoteRouteKind,
   type RemoteScope,
   type RemoteState,
+  type RepoWorktreeConfigSummary,
   type RuntimeStatus,
   type SessionListItem,
   type SubSessionView,
@@ -57,8 +61,10 @@ import {
 } from '../backend/profiles.ts';
 import type { BackendProfile, RunningBackend } from '../backend/types.ts';
 import { createZcodeBackend } from '../backend/zcode.ts';
+import { getCliInstallStatus, installHaloCli, uninstallHaloCli } from '../cli/cliInstaller.ts';
+import { ControlPlaneServer } from '../cli/controlPlaneServer.ts';
 import { cleanupStaleLaunchFiles } from '../extensions/mcpService.ts';
-import { OfficialPluginRegistry } from '../extensions/pluginRegistry.ts';
+import { PluginRegistry } from '../extensions/pluginRegistry.ts';
 import { WorkbenchHub } from '../hub/WorkbenchHub.ts';
 import {
   AgentOrchestrationMcpServer,
@@ -69,27 +75,53 @@ import { SubSessionOrchestrator } from '../orchestration/SubSessionOrchestrator.
 import { getLocale, resolveLocale, setLocale, t, type HostMessageKey } from '../i18n.ts';
 import { NotificationDispatcher } from '../notifications/NotificationService.ts';
 import {
+  allocateWorktreePortOffset,
   buildProjectsState,
+  createProjectWorktree,
+  getWorktreePortOffset,
+  listGitWorktrees,
   normalizeProjectPath,
   parseProjectConfigs,
   parseRecentProjects,
   projectBaseName,
   recordRecentProject,
+  releaseWorktreePortOffset,
   removeProjectWorktree,
   removeRecentProjectFromList,
 } from '../projects/ProjectService.ts';
+import { loadRepoWorktreeConfig, mergeWorktreeConfigs } from '../projects/worktreeConfigParser.ts';
 import { rewritePathPrefix } from '../projects/SessionRelocationService.ts';
+import { fetchIssueOrPrContext } from '../sourceControl/prWorkflowService.ts';
+import {
+  antigravityAccountIsolationPaths,
+  clearCodebuddyDiskAuth,
+  removeIsolatedAccountData,
+} from '../accounts/AccountIsolation.ts';
 import {
   accountApiKeySecretKey,
   accountCookieSecretKey,
   accountSlotSecretKey,
+  isSystemAccountId,
+  parseAccountsSetting,
+  parseBackendChannelsSetting,
 } from '../accounts/AccountStore.ts';
-import { providerSecretKey } from '../providers/ProviderStore.ts';
-import { type QuotaServiceOptions } from '../quota/provider.ts';
+import { pruneDeletedReferencesFromProfiles } from '../accounts/SceneProfileStore.ts';
+import {
+  parseProvidersSetting,
+  providerPoolSecretKey,
+  providerSecretKey,
+  pruneProviderFromRoutingGroups,
+} from '../providers/ProviderStore.ts';
+import { clearQuotaCacheFor, quotaProviderFor, type QuotaServiceOptions } from '../quota/provider.ts';
 import { isWslEnvironment } from '../runtime/wsl.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { UnifiedTabsModel } from '../vm/UnifiedTabs.ts';
-import { createAccountsMessageHandler } from './modules/accountsHandlers.ts';
+import {
+  createAccountsMessageHandler,
+  isAccountReferencedByRunningBackend,
+  runSetBackendChannel,
+  type AccountsHandlersDeps,
+} from './modules/accountsHandlers.ts';
 import { createAccountsProvidersModule } from './modules/accountsProvidersModule.ts';
 import { createBackendEnvModule } from './modules/backendEnvModule.ts';
 import { createBackendHostForProfile } from './modules/backendHostFactory.ts';
@@ -102,7 +134,10 @@ import {
 } from './modules/gatewayGovernanceModule.ts';
 import { createHostCommandExecutor } from './modules/hostCommandsModule.ts';
 import { createPreferencesModule } from './modules/preferencesModule.ts';
-import { createProjectsTurnsMessageHandler } from './modules/projectsTurnsHandlers.ts';
+import {
+  createProjectsTurnsMessageHandler,
+  loadRepoConfigsForProjects,
+} from './modules/projectsTurnsHandlers.ts';
 import { createProvidersMessageHandler } from './modules/providersHandlers.ts';
 import { createQuotaHandler } from './modules/quotaModule.ts';
 import { createRemoteAccessModule, type RemoteAccessModule } from './modules/remoteAccessModule.ts';
@@ -209,6 +244,10 @@ const WORKBENCH_MESSAGE_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'sourceControlContinueOp',
   'sourceControlAbortOp',
   'sourceControlResolveConflict',
+  'sourceControlSetDiffMode',
+  'sourceControlSetDiffBaseRef',
+  'sourceControlFetchCiLogs',
+  'sourceControlFetchPrReviews',
   'sourceControlFetchLog',
   'sourceControlFetchCommitDetail',
   'sourceControlOpenCommitFileDiff',
@@ -231,6 +270,7 @@ const WORKBENCH_MESSAGE_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'runScheduleNow',
   'cancelScheduleRun',
   'markScheduleRunRead',
+  'testAutomationEvent',
   'upsertAgent',
   'deleteAgent',
   'startAgentSession',
@@ -272,9 +312,14 @@ export interface HarnessHostRuntimeOptions {
   readonly createBackend?: (profile: BackendProfile, host: BackendHost) => RunningBackend;
   readonly remotePort?: number;
   readonly remoteBindHost?: string;
+  readonly remoteStaticToken?: string;
+  readonly remoteStaticScope?: RemoteScope;
   readonly tailscaleExec?: TailscaleExec;
   readonly fetchImpl?: typeof fetch;
   readonly runAntigravityUsageCli?: QuotaServiceOptions['runCliUsage'];
+  readonly disableControlPlane?: boolean;
+  readonly controlPlaneDiscoveryFile?: string;
+  readonly controlPlaneToken?: string;
 }
 
 export function createHarnessHostRuntime(
@@ -305,7 +350,85 @@ export function createHarnessHostRuntime(
   let extensionsModuleRef: ExtensionsModule | undefined;
   let gatewayGovernanceRef: GatewayGovernanceModule | undefined;
   let circleModuleRef: CircleModule | undefined;
-  const pluginRegistry = new OfficialPluginRegistry(platform.globalState);
+  const pluginRegistry = new PluginRegistry(platform.globalState, {
+    secrets: platform.secrets,
+    userPluginsDir: join(homedir(), '.halo', 'plugins'),
+  });
+  let cachedCliStatus: CliInstallStatus | undefined;
+  let lastBaseCommands: readonly CommandView[] = [];
+  let repoConfigsCache: Record<string, RepoWorktreeConfigSummary> = {};
+  let repoConfigsLoadSeq = 0;
+  let repoConfigsCacheJson = '{}';
+  let controlPlaneServer: ControlPlaneServer | undefined;
+
+  const expandPluginSlashCommand = (rawText: string): string => {
+    const trimmed = rawText.trim();
+    const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(trimmed);
+    if (!match) return rawText;
+    const cmdName = match[1]!.toLowerCase();
+    const trailingArgs = (match[2] ?? '').trim();
+    const enabled = pluginRegistry.getEnabledCommands();
+    const hit = enabled.find((cmd) => cmd.name.trim().replace(/^\/+/u, '').toLowerCase() === cmdName);
+    if (!hit || !hit.prompt.trim()) return rawText;
+    if (hit.prompt.includes('$ARGUMENTS')) {
+      return hit.prompt.replace(/\$ARGUMENTS/gu, trailingArgs);
+    }
+    return trailingArgs ? `${hit.prompt}\n\n${trailingArgs}` : hit.prompt;
+  };
+
+  const removeWorktreeWithLifecycleHooks = async (
+    targetPath: string,
+    options?: { readonly force?: boolean },
+  ): Promise<{ readonly mainRepoPath: string }> => {
+    const target = normalizeProjectPath(targetPath) || targetPath;
+    const worktrees = await listGitWorktrees(target).catch(() => []);
+    const mainPath = worktrees[0]?.path ?? target;
+    const mainRepoSummary = await loadRepoWorktreeConfig(mainPath).catch(() => undefined);
+    const fallbackSummary = mainRepoSummary ? undefined : await loadRepoWorktreeConfig(target).catch(() => undefined);
+    const configs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
+    const normMain = normalizeProjectPath(mainPath) || mainPath;
+    const merged = mergeWorktreeConfigs((mainRepoSummary ?? fallbackSummary)?.config, configs[normMain] ?? configs[target]);
+    const archiveCommands = merged.archiveCommands ?? [];
+    const portOffset = getWorktreePortOffset(platform.globalState, target);
+    const httpProxy = platform.settings.getHttpProxy();
+    const { mainRepoPath } = await removeProjectWorktree({
+      worktreePath: target,
+      ...(options?.force !== undefined ? { force: options.force } : {}),
+      ...(archiveCommands.length > 0 ? { archiveCommands } : {}),
+      ...(portOffset !== undefined ? { portOffset } : {}),
+      ...(httpProxy ? { httpProxy } : {}),
+      log,
+    });
+    await releaseWorktreePortOffset(platform.globalState, target);
+    const nextRecent = removeRecentProjectFromList(readRecentProjects(), target);
+    await platform.globalState.update(RECENT_PROJECTS_KEY, nextRecent);
+    hub?.removeProjectSessions(target);
+    if (normalizeProjectPath(target) === normalizeProjectPath(workspacePath)) {
+      await switchWorkspace(mainRepoPath);
+    } else {
+      pushProjects();
+    }
+    return { mainRepoPath };
+  };
+
+  const mergePluginCommands = (baseCommands: readonly CommandView[]): readonly CommandView[] => {
+    const enabled = pluginRegistry.getEnabledCommands();
+    if (enabled.length === 0) return baseCommands;
+    const seen = new Set(baseCommands.map((c) => c.name.trim().toLowerCase()));
+    const merged: CommandView[] = [...baseCommands];
+    for (const cmd of enabled) {
+      const normalized = cmd.name.trim().toLowerCase();
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      merged.push({
+        name: cmd.name,
+        description: cmd.description,
+        ...(cmd.hint ? { hint: cmd.hint } : {}),
+        source: 'plugin',
+      });
+    }
+    return merged;
+  };
   let startIfNeededRef: () => void = () => undefined;
   let checkGitStateNowRef: () => void = () => undefined;
   let activeWorkspacePathRef: () => string | undefined = () => undefined;
@@ -474,6 +597,40 @@ export function createHarnessHostRuntime(
         : defaultWorkspacePath());
   workspacePathRef = () => workspacePath;
 
+  const cliInstallerOptions = () => ({
+    ...(platform.extensionDir ? { extensionDir: platform.extensionDir } : {}),
+    isWsl: isWslEnvironment(),
+  });
+
+  const refreshCliStatus = async (): Promise<CliInstallStatus> => {
+    const status = await getCliInstallStatus(cliInstallerOptions());
+    cachedCliStatus = status;
+    return status;
+  };
+
+  const broadcastCommands = (): void => {
+    post({ type: 'commands', payload: mergePluginCommands(lastBaseCommands) });
+  };
+
+  const reloadPluginsForWorkspace = async (dirPath: string): Promise<void> => {
+    const wsPluginsDir = dirPath ? join(dirPath, '.halo', 'plugins') : undefined;
+    try {
+      await pluginRegistry.reload(wsPluginsDir);
+      if (runtimeDisposed) return;
+      broadcastCommands();
+      extensionsModuleRef?.push();
+    } catch (error) {
+      log(`加载插件失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  void reloadPluginsForWorkspace(workspacePath);
+  void refreshCliStatus().then((status) => {
+    if (!runtimeDisposed) {
+      post({ type: 'cliStatus', payload: status });
+    }
+  }).catch(() => undefined);
+
   interface ManagedBackend {
     readonly backend: RunningBackend;
     profileSignature: string;
@@ -484,6 +641,7 @@ export function createHarnessHostRuntime(
     workspacePath: string;
     poolKey?: string;
     pinnedChannel?: BackendChannelBinding;
+    pendingChannelReload?: boolean;
     /** 底层冷启动完成前用户先发出的待发消息队列与最近一次选择，连上后自动 flush。 */
     pendingColdSends?: QueuedColdSend[];
     flushingColdSends?: boolean;
@@ -936,6 +1094,8 @@ export function createHarnessHostRuntime(
     stopAndDeleteManagedBackend: (id) => stopAndDeleteManagedBackendRef(id),
     activateBackend: (id) => activateBackendRef(id),
     createManagedEntry: (profile) => createManagedEntryRef(profile),
+    getWarmCatalog: (id) => warmCatalogCache.get(id),
+    rememberWarmCatalog,
     ...(runtimeOptions.fetchImpl ? { fetchImpl: runtimeOptions.fetchImpl } : {}),
   });
   const {
@@ -1196,8 +1356,11 @@ export function createHarnessHostRuntime(
       },
       tabs: buildUnifiedTabsState(),
       projects: projectsState(),
+      commands: mergePluginCommands(snapshot.commands),
       terminal: terminalManager.getState(),
       browser: terminalBrowserModule.browserManager.getState(),
+      ports: terminalBrowserModule.getPortsState(),
+      ...(cachedCliStatus ? { cliStatus: cachedCliStatus } : {}),
       subSessions: orchestratorRef?.getState() ?? { items: [] },
       ...(circleModuleRef ? { circle: circleModuleRef.getState() } : {}),
     };
@@ -1319,6 +1482,7 @@ export function createHarnessHostRuntime(
       : { kind: 'local' as const };
     return {
       ...base,
+      ...(Object.keys(repoConfigsCache).length > 0 ? { repoConfigs: repoConfigsCache } : {}),
       cloudEnvironments,
       activeEnvironment,
       ...(activeEntry && cloudProxy && cloudProxy.state.cloudRecent.length > 0
@@ -1361,9 +1525,28 @@ export function createHarnessHostRuntime(
     hub?.schedulePush();
   };
   pushBackendsRef = pushBackends;
+  const refreshRepoConfigsAsync = (projectPaths: readonly string[]): void => {
+    const seq = ++repoConfigsLoadSeq;
+    void loadRepoConfigsForProjects(projectPaths)
+      .then((loaded) => {
+        if (runtimeDisposed || seq !== repoConfigsLoadSeq) return;
+        const nextJson = JSON.stringify(loaded);
+        if (nextJson === repoConfigsCacheJson) return;
+        repoConfigsCache = loaded;
+        repoConfigsCacheJson = nextJson;
+        post({ type: 'projects', payload: projectsState() });
+      })
+      .catch(() => undefined);
+  };
   const pushProjects = (): void => {
-    post({ type: 'projects', payload: projectsState() });
+    const currentState = projectsState();
+    post({ type: 'projects', payload: currentState });
     hub?.schedulePush();
+    const projectPaths = [
+      ...(currentState.currentPath ? [currentState.currentPath] : []),
+      ...currentState.recent.map((r) => r.path),
+    ];
+    refreshRepoConfigsAsync(projectPaths);
   };
   remoteStorageModule.hydrateOnBoot();
 
@@ -1418,6 +1601,7 @@ export function createHarnessHostRuntime(
   const storageRoot = platform.storageRoot;
   let syncManagedBackendsForChannelChange = (_targetBackendId?: string): void => undefined;
   let handleWebviewMessageRef: (message: WebviewToHost, clientId?: string) => void = () => undefined;
+  let switchOfficialAccountRef: ((backendId: string, accountId: string) => Promise<boolean>) | undefined;
 
   const accountsProviders = createAccountsProvidersModule({
     platform,
@@ -1441,6 +1625,8 @@ export function createHarnessHostRuntime(
     scheduleHubPush: () => hub?.schedulePush(),
     syncManagedBackendsForChannelChange: (onlyBackendId) => syncManagedBackendsForChannelChange(onlyBackendId),
     dispatchWebviewMessage: (message, clientId) => handleWebviewMessageRef(message, clientId),
+    switchOfficialAccount: (backendId, accountId) =>
+      switchOfficialAccountRef ? switchOfficialAccountRef(backendId, accountId) : Promise.resolve(false),
     getGovernance: () => gatewayGovernanceRef,
     ...(runtimeOptions.runAntigravityUsageCli ? { runAntigravityUsageCli: runtimeOptions.runAntigravityUsageCli } : {}),
   });
@@ -1470,6 +1656,8 @@ export function createHarnessHostRuntime(
     nextAutoAccountLabel,
     currentSlotOwner,
     bumpAccountRevision,
+    getAccountRevision,
+    isAccountActiveOrKnown,
     channelFor,
     isPerSessionProcessBackend,
     activeSessionRefFor,
@@ -1522,6 +1710,17 @@ export function createHarnessHostRuntime(
     isCircleEnabled: () => pluginRegistry.isEnabled('halo.circle'),
     getCircleMcpInfo: () => circleModuleRef?.getMcpInfo() ?? { token: '' },
     getPluginsState: () => pluginRegistry.getState(),
+    pluginRegistry,
+    onPluginsChanged: () => {
+      broadcastCommands();
+      pushExtensions();
+      reloadActiveIfExtensionsChangedRef();
+    },
+    onPluginActionPrompt: (value) => {
+      post({ type: 'switchWorkbenchModule', payload: { module: 'sessions' } });
+      post({ type: 'restoreDraft', payload: { text: value } });
+      post({ type: 'focusComposer', payload: {} });
+    },
     notifyExtensionsChanged: (state) => {
       if (active?.backend.controller.extensionsChanged) {
         active.backend.controller.extensionsChanged();
@@ -1626,12 +1825,64 @@ export function createHarnessHostRuntime(
     getAccountAutomation: accountsProviders.getAccountAutomation,
     readMcpServers: () => extensionsModule.readMcpServers(),
     readProtocolGatewayEnabled,
-    applySyncedPayload: async (merged) => {
-      if (merged.providers !== undefined) {
-        await writeSetting(undefined, 'providers', merged.providers.length > 0 ? merged.providers : undefined);
+    applySyncedPayload: async (merged, strategy) => {
+      const profileList = profiles();
+      const knownBackendIds = new Set(profileList.map((p) => p.id));
+      const affectedBackends = new Set<string>();
+
+      const prevProviders = readProviders();
+      const prevChannels = readBackendChannels();
+      const sanitizedProviders =
+        merged.providers !== undefined ? parseProvidersSetting(merged.providers) : undefined;
+      if (sanitizedProviders !== undefined) {
+        await writeSetting(undefined, 'providers', sanitizedProviders.length > 0 ? sanitizedProviders : undefined);
+      }
+      const validProviderIds = new Set((sanitizedProviders ?? readProviders()).map((p) => p.id));
+      if (strategy === 'overwrite' && sanitizedProviders !== undefined) {
+        let currentProfiles = readSceneProfiles();
+        let profilesChanged = false;
+        let currentGroups = readRoutingGroups();
+        let groupsChanged = false;
+        for (const oldProvider of prevProviders) {
+          if (validProviderIds.has(oldProvider.id)) continue;
+          const slotIds = new Set<string>();
+          for (const slot of oldProvider.keyPool ?? []) slotIds.add(slot.id);
+          for (const cachedSlotId of providerPoolHasKey.get(oldProvider.id) ?? []) slotIds.add(cachedSlotId);
+          await Promise.all([
+            platform.secrets.delete(providerSecretKey(oldProvider.id)),
+            ...[...slotIds].map((slotId) => platform.secrets.delete(providerPoolSecretKey(oldProvider.id, slotId))),
+          ]);
+          apiKeyCache.delete(oldProvider.id);
+          providerHasKey.delete(oldProvider.id);
+          providerPoolHasKey.delete(oldProvider.id);
+          providerPoolKeyCache.delete(oldProvider.id);
+          providerProxy.resetCooldown(oldProvider.id);
+          scopedProviderModels.deleteProvider(oldProvider.id);
+          sessionChannels.pruneProvider(oldProvider.id);
+          const nextGroups = pruneProviderFromRoutingGroups(currentGroups, oldProvider.id);
+          if (nextGroups !== currentGroups) {
+            currentGroups = nextGroups;
+            groupsChanged = true;
+          }
+          const nextProfiles = pruneDeletedReferencesFromProfiles(currentProfiles, {
+            deletedProviderId: oldProvider.id,
+          });
+          if (nextProfiles !== currentProfiles) {
+            currentProfiles = nextProfiles;
+            profilesChanged = true;
+          }
+          for (const [bid, binding] of Object.entries(prevChannels)) {
+            if (binding.mode === 'provider' && binding.providerId === oldProvider.id) {
+              affectedBackends.add(bid);
+            }
+          }
+        }
+        if (groupsChanged) await saveRoutingGroups(currentGroups);
+        if (profilesChanged) await saveSceneProfiles(currentProfiles);
       }
       if (merged.providerSecrets) {
         for (const [providerId, apiKey] of Object.entries(merged.providerSecrets)) {
+          if (!validProviderIds.has(providerId)) continue;
           const clean = apiKey.trim();
           if (!clean) continue;
           await platform.secrets.store(providerSecretKey(providerId), clean);
@@ -1639,28 +1890,151 @@ export function createHarnessHostRuntime(
           providerHasKey.add(providerId);
         }
       }
-      if (merged.accounts !== undefined) {
-        await writeSetting(undefined, 'accounts', merged.accounts.length > 0 ? merged.accounts : undefined);
+
+      const prevAccounts = readAccounts();
+      const sanitizedAccounts =
+        merged.accounts !== undefined ? parseAccountsSetting(merged.accounts) : undefined;
+      let effectiveAccounts = sanitizedAccounts;
+      if (sanitizedAccounts !== undefined) {
+        const preservedRunningAccounts: (typeof prevAccounts)[number][] = [];
+        const deletedAccountIds = new Set<string>();
+        if (strategy === 'overwrite') {
+          const nextAccountIds = new Set(sanitizedAccounts.map((acc) => acc.id));
+          let currentProfiles = readSceneProfiles();
+          let profilesChanged = false;
+          for (const oldAcc of prevAccounts) {
+            if (nextAccountIds.has(oldAcc.id)) continue;
+            const inUse = await isAccountReferencedByRunningBackend(
+              {
+                platform,
+                getAllManagedForBackend: allManagedForBackend,
+                isBackendRunningTurn: (entry) => isBackendRunningTurn(entry as ManagedBackend),
+                isPerSessionProcessBackend,
+                channelFor,
+                readBackendChannels,
+                currentSlotOwner,
+                sessionChannels,
+              },
+              oldAcc.backendId,
+              oldAcc.id,
+            );
+            if (inUse) {
+              preservedRunningAccounts.push(oldAcc);
+              log(`跳过同步覆盖删除运行中的账号：${oldAcc.id}（backend=${oldAcc.backendId}）`);
+              continue;
+            }
+            affectedBackends.add(oldAcc.backendId);
+            deletedAccountIds.add(oldAcc.id);
+            accountAuthFlow.cancel(oldAcc.id);
+            const lowerOldBackend = oldAcc.backendId.toLowerCase();
+            if (lowerOldBackend === 'codebuddy' && currentSlotOwner(oldAcc.backendId) === oldAcc.id) {
+              await clearCodebuddyDiskAuth(processEnv());
+              accountsProviders.setLastActiveCodebuddyAccountId(undefined);
+            }
+            if (
+              lowerOldBackend === 'antigravity' &&
+              accountsProviders.getLastActiveAntigravityAccountId() === oldAcc.id
+            ) {
+              accountsProviders.setLastActiveAntigravityAccountId(undefined);
+            }
+            await removeIsolatedAccountData({
+              backendId: oldAcc.backendId,
+              accountId: oldAcc.id,
+              storageRoot,
+              secrets: platform.secrets,
+            });
+            accountInspections.delete(oldAcc.id);
+            sessionChannels.pruneAccount(oldAcc.backendId, oldAcc.id);
+            const nextProfiles = pruneDeletedReferencesFromProfiles(currentProfiles, {
+              deletedAccountId: oldAcc.id,
+            });
+            if (nextProfiles !== currentProfiles) {
+              currentProfiles = nextProfiles;
+              profilesChanged = true;
+            }
+          }
+          if (profilesChanged) await saveSceneProfiles(currentProfiles);
+          if (deletedAccountIds.size > 0) {
+            const automation = accountsProviders.getAccountAutomation();
+            const last = automation.lastAutoSwitch;
+            if (last && (deletedAccountIds.has(last.fromAccountId) || deletedAccountIds.has(last.toAccountId))) {
+              const { lastAutoSwitch: _omit, ...rest } = automation;
+              await persistAccountAutomation(rest);
+            }
+          }
+        }
+        effectiveAccounts =
+          preservedRunningAccounts.length > 0
+            ? [...sanitizedAccounts, ...preservedRunningAccounts]
+            : sanitizedAccounts;
+        await writeSetting(undefined, 'accounts', effectiveAccounts.length > 0 ? effectiveAccounts : undefined);
+        for (const acc of effectiveAccounts) affectedBackends.add(acc.backendId);
       }
+
+      const activeAccounts = effectiveAccounts ?? readAccounts();
+      const validAccountsById = new Map(activeAccounts.map((acc) => [acc.id, acc]));
       if (merged.accountSecrets) {
         for (const [accountId, secret] of Object.entries(merged.accountSecrets)) {
+          const knownAcc = validAccountsById.get(accountId);
+          const isValidSystem =
+            isSystemAccountId(accountId) && knownBackendIds.has(accountId.slice('system:'.length).trim());
+          if (!knownAcc && !isValidSystem) continue;
+          const targetBackendId = knownAcc?.backendId ?? accountId.slice('system:'.length).trim();
           if (secret.apiKey?.trim()) {
             await platform.secrets.store(accountApiKeySecretKey(accountId), secret.apiKey.trim());
+            affectedBackends.add(targetBackendId);
           }
           if (secret.usageCookie?.trim()) {
             await platform.secrets.store(accountCookieSecretKey(accountId), secret.usageCookie.trim());
+            affectedBackends.add(targetBackendId);
           }
           if (secret.slotRaw?.trim()) {
-            await platform.secrets.store(accountSlotSecretKey(accountId), secret.slotRaw.trim());
+            const cleanSlot = secret.slotRaw.trim();
+            let validSlotJson = false;
+            try {
+              const parsed: unknown = JSON.parse(cleanSlot);
+              validSlotJson = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+            } catch {
+              validSlotJson = false;
+            }
+            if (validSlotJson) {
+              const slotKey = accountSlotSecretKey(accountId);
+              const prevSlot = (await platform.secrets.get(slotKey))?.trim();
+              await platform.secrets.store(slotKey, cleanSlot);
+              affectedBackends.add(targetBackendId);
+              if (knownAcc && targetBackendId.toLowerCase() === 'antigravity') {
+                const { appDataDir, tokenPath } = antigravityAccountIsolationPaths(
+                  storageRoot,
+                  targetBackendId,
+                  accountId,
+                );
+                const diskRaw = await readFile(tokenPath, 'utf8').then((r) => r.trim(), () => '');
+                if (prevSlot !== cleanSlot || diskRaw !== cleanSlot) {
+                  await mkdir(appDataDir, { recursive: true, mode: 0o700 });
+                  const tmpPath = `${tokenPath}.${process.pid}.${Date.now()}.tmp`;
+                  await writeFile(tmpPath, cleanSlot, { encoding: 'utf8', mode: 0o600 });
+                  try {
+                    await rename(tmpPath, tokenPath);
+                  } catch (error) {
+                    await rm(tmpPath, { force: true }).catch(() => undefined);
+                    throw error;
+                  }
+                }
+              }
+            }
           }
         }
       }
+
       if (merged.backendChannels !== undefined) {
+        const sanitizedChannels = parseBackendChannelsSetting(merged.backendChannels);
+        for (const bid of Object.keys(prevChannels)) affectedBackends.add(bid);
         await writeSetting(
           undefined,
           'backendChannels',
-          Object.keys(merged.backendChannels).length > 0 ? merged.backendChannels : undefined,
+          Object.keys(sanitizedChannels).length > 0 ? sanitizedChannels : undefined,
         );
+        for (const bid of Object.keys(sanitizedChannels)) affectedBackends.add(bid);
       }
       if (merged.accountAutomation !== undefined) {
         await persistAccountAutomation(merged.accountAutomation);
@@ -1678,9 +2052,9 @@ export function createHarnessHostRuntime(
         }
       }
       await accountsProviders.refreshProviderSecretFlags();
-      if (merged.accounts) {
-        const affectedBackends = new Set(merged.accounts.map((acc) => acc.backendId));
-        for (const bid of affectedBackends) bumpAccountRevision(bid);
+      for (const bid of affectedBackends) {
+        clearQuotaCacheFor(quotaProviderFor(profileList.find((p) => p.id === bid)));
+        bumpAccountRevision(bid);
       }
       syncManagedBackendsForChannelChange();
     },
@@ -1747,7 +2121,7 @@ export function createHarnessHostRuntime(
           includeActiveByDefault: platform.settings.get<boolean>('context.includeActiveEditor', true),
           pinned: [],
         },
-        commands: [],
+        commands: mergePluginCommands([]),
         locale: getLocale(),
         appearance: readAppearance(),
         preferences: readPreferences(),
@@ -1760,6 +2134,8 @@ export function createHarnessHostRuntime(
         ...(currentRemoteState() ? { remote: currentRemoteState() } : {}),
         terminal: terminalManager.getState(),
         browser: terminalBrowserModule.browserManager.getState(),
+        ports: terminalBrowserModule.getPortsState(),
+        ...(cachedCliStatus ? { cliStatus: cachedCliStatus } : {}),
         subSessions: orchestratorRef?.getState() ?? { items: [] },
         ...(circleModuleRef ? { circle: circleModuleRef.getState() } : {}),
       },
@@ -1995,6 +2371,7 @@ export function createHarnessHostRuntime(
       return;
     }
     if (message.type === 'snapshot') {
+      lastBaseCommands = message.payload.commands;
       if (isSourceActive) {
         const patched = applyWarmCatalogAndColdOverlay(withUnifiedTabs(message.payload), backendId, resolvedEntry);
         lastPostedTabsJson = JSON.stringify(patched.tabs);
@@ -2122,6 +2499,9 @@ export function createHarnessHostRuntime(
             ...(curTabKey && !message.payload.tabKey ? { tabKey: curTabKey } : {}),
           },
         } as HostToWebview);
+      } else if (message.type === 'commands') {
+        lastBaseCommands = message.payload;
+        post({ type: 'commands', payload: mergePluginCommands(message.payload) });
       } else {
         post(message);
       }
@@ -2199,6 +2579,15 @@ export function createHarnessHostRuntime(
         cachedExecutables,
         getManagedExecutable,
         persistEnvCache,
+        onBackendIdleAfterTurn: (backendId) => {
+          const entries = allManagedForBackend(backendId);
+          if (entries.some((item) => item.pendingChannelReload && !isBackendRunningTurn(item))) {
+            for (const item of entries) {
+              if (!isBackendRunningTurn(item)) item.pendingChannelReload = false;
+            }
+            syncManagedBackendsForChannelChange(backendId);
+          }
+        },
         accountsProviders,
       },
       profile,
@@ -2236,8 +2625,15 @@ export function createHarnessHostRuntime(
         continue;
       }
       const nextSig = boundProviderSignatureFor(id);
-      if (nextSig === entry.boundProviderSignature) continue;
-      if (isBackendRunningTurn(entry)) continue;
+      if (nextSig === entry.boundProviderSignature) {
+        entry.pendingChannelReload = false;
+        continue;
+      }
+      if (isBackendRunningTurn(entry)) {
+        entry.pendingChannelReload = true;
+        continue;
+      }
+      entry.pendingChannelReload = false;
       const prevSig = entry.boundProviderSignature;
       const matchingTabs = unifiedTabs.items.filter((tab) => {
         if (tab.backendId !== id) return false;
@@ -2303,6 +2699,7 @@ export function createHarnessHostRuntime(
         if (!current) return;
         if (isBackendRunningTurn(current)) {
           current.boundProviderSignature = prevSig;
+          current.pendingChannelReload = true;
           return;
         }
         if (active === current) {
@@ -2325,19 +2722,58 @@ export function createHarnessHostRuntime(
       }
       if (entry.pinnedChannel) {
         const nextPinnedSig = channelSignatureFor(id, entry.pinnedChannel);
-        if (nextPinnedSig === entry.boundProviderSignature) continue;
+        if (nextPinnedSig === entry.boundProviderSignature) {
+          entry.pendingChannelReload = false;
+          continue;
+        }
       } else {
         const nextSig = boundProviderSignatureFor(id);
-        if (nextSig === entry.boundProviderSignature) continue;
+        if (nextSig === entry.boundProviderSignature) {
+          entry.pendingChannelReload = false;
+          continue;
+        }
       }
-      if (isBackendRunningTurn(entry)) continue;
+      if (isBackendRunningTurn(entry)) {
+        entry.pendingChannelReload = true;
+        continue;
+      }
+      entry.pendingChannelReload = false;
       void enqueueBackendTransition(async () => {
         const current = worktreeBackends.get(poolKey);
-        if (!current || isBackendRunningTurn(current)) return;
+        if (!current) return;
+        if (isBackendRunningTurn(current)) {
+          current.pendingChannelReload = true;
+          return;
+        }
+        current.pendingChannelReload = false;
+        const wasActive = active === current;
         worktreeBackends.delete(poolKey);
-        if (active === current) active = undefined;
+        if (wasActive) active = undefined;
         await current.backend.stop().catch((error: unknown) => log(`停止并行底层失败：${String(error)}`));
-        pushBackends();
+        if (wasActive) {
+          const curTab = unifiedTabs.current;
+          const desiredCh = resolveSessionEffectiveChannel(
+            id,
+            curTab?.backendId === id
+              ? (curTab.sessionId ? { sessionId: curTab.sessionId } : { tabKey: curTab.key })
+              : undefined,
+          );
+          const opts =
+            curTab?.backendId === id
+              ? {
+                  ...(curTab.sessionId ? { targetSessionId: curTab.sessionId } : { openBlank: true }),
+                  ...(curTab.worktreePath || curTab.projectPath
+                    ? { workspacePath: curTab.worktreePath ?? curTab.projectPath }
+                    : {}),
+                }
+              : undefined;
+          targetBackendId = id;
+          if (!(await reloadSingleProcessBackendForChannel(id, desiredCh, opts))) {
+            await activateBackend(id, false, opts);
+          }
+        } else {
+          pushBackends();
+        }
       });
     }
   };
@@ -2739,6 +3175,7 @@ export function createHarnessHostRuntime(
       active.backend.controller.backendsChanged();
     }
     if (changed) {
+      void reloadPluginsForWorkspace(workspacePath);
       pushProjects();
       void hub?.refreshSourceControl();
       void hub?.refreshArtifacts();
@@ -3229,17 +3666,33 @@ export function createHarnessHostRuntime(
     log,
     runtimeLog,
     processEnv,
-    getActiveDshClient: () => managedBackends.get(DSH_PROFILE.id)?.backend.dshClient?.(),
+    getActiveDshClient: () => {
+      const entry = managedBackends.get(DSH_PROFILE.id);
+      if (!entry) return undefined;
+      const desiredChannel = effectiveChannelFor(DSH_PROFILE.id);
+      const desiredSig = channelSignatureFor(DSH_PROFILE.id, desiredChannel);
+      const entryChannel = entry.pinnedChannel ?? channelFor(DSH_PROFILE.id);
+      const entrySig = channelSignatureFor(DSH_PROFILE.id, entryChannel);
+      if (entry.boundProviderSignature !== desiredSig || entrySig !== desiredSig) {
+        return undefined;
+      }
+      return entry.backend.dshClient?.();
+    },
     ensureBrowserMcpReady,
     ensureAgentsMcpReady: () => ensureAgentsMcpReadyRef(),
     getInstalledSkills: () => extensionsModule.getInstalledSkills(),
     resolveMcpServersForLaunch,
+    channelFor,
     effectiveChannelFor,
     readProviders,
     readAccounts,
     readProtocolGatewayEnabled,
     providerProxy,
     getManagedExecutable,
+    getWorkspacePath: () => workspacePath,
+    isBackendRunningTurn: (backendId) => allManagedForBackend(backendId).some((entry) => isBackendRunningTurn(entry)),
+    currentSlotOwner,
+    setLastActiveCodebuddyAccountId: accountsProviders.setLastActiveCodebuddyAccountId,
   });
 
   const contextForManaged = (entry: ManagedBackend) => ({
@@ -3262,6 +3715,19 @@ export function createHarnessHostRuntime(
     ...(platform.onSchedulesChanged ? { onSchedulesChanged: platform.onSchedulesChanged } : {}),
     openFile: (path) => sendInlineFile(path),
     openDiff: (request, meta) => sendInlineDiff(request, meta),
+    getHttpProxy: () => platform.settings.getHttpProxy(),
+    getWebhookBaseUrl: () => {
+      const state = currentRemoteState();
+      if (state?.tunnelUrl) return state.tunnelUrl;
+      if (state?.relay?.publicUrl) return state.relay.publicUrl;
+      if (state?.quickTunnel?.url) return state.quickTunnel.url;
+      if (state?.running && state.port) return `http://127.0.0.1:${state.port}`;
+      return undefined;
+    },
+    getWebhookSecret: (ruleId) => platform.secrets.get(`halo.automation.webhookSecret.${ruleId}`),
+    setWebhookSecret: (ruleId, secret) => platform.secrets.store(`halo.automation.webhookSecret.${ruleId}`, secret),
+    deleteWebhookSecret: (ruleId) => platform.secrets.delete(`halo.automation.webhookSecret.${ruleId}`),
+    getGitLabToken: () => platform.secrets.get('harnessDeck.circle.gitlabToken'),
     confirm: (message, detail, action) => mobileAwareWorkbench.confirm(message, detail, action),
     getDirectProvider: async () => {
       const providers = readProviders();
@@ -3280,15 +3746,7 @@ export function createHarnessHostRuntime(
       return undefined;
     },
     removeWorktree: async (target) => {
-      const { mainRepoPath } = await removeProjectWorktree({ worktreePath: target, log });
-      const nextRecent = removeRecentProjectFromList(readRecentProjects(), target);
-      await platform.globalState.update(RECENT_PROJECTS_KEY, nextRecent);
-      hub?.removeProjectSessions(target);
-      if (normalizeProjectPath(target) === normalizeProjectPath(workspacePath)) {
-        await switchWorkspace(mainRepoPath);
-      } else {
-        pushProjects();
-      }
+      await removeWorktreeWithLifecycleHooks(target);
     },
     workspacePath: () => workspacePath,
     projects: projectsState,
@@ -3457,6 +3915,7 @@ export function createHarnessHostRuntime(
     getAgentProfiles: () => hub?.getAgents() ?? [],
     getPreferences: readOrchestrationPreferences,
     isWorkspaceTrusted: () => platform.isWorkspaceTrusted(),
+    storagePath: join(storageRoot, 'sub-sessions.json'),
     onChange: (state) => {
       post({ type: 'subSessions', payload: state });
       hub?.schedulePush();
@@ -3529,11 +3988,19 @@ export function createHarnessHostRuntime(
     handleWebviewMessage: (msg, clientId) => handleWebviewMessageRef(msg, clientId),
     ...(runtimeOptions.remotePort !== undefined ? { remotePort: runtimeOptions.remotePort } : {}),
     ...(runtimeOptions.remoteBindHost ? { remoteBindHost: runtimeOptions.remoteBindHost } : {}),
+    ...(runtimeOptions.remoteStaticToken ? { remoteStaticToken: runtimeOptions.remoteStaticToken } : {}),
+    ...(runtimeOptions.remoteStaticScope ? { remoteStaticScope: runtimeOptions.remoteStaticScope } : {}),
     ...(runtimeOptions.tailscaleExec ? { tailscaleExec: runtimeOptions.tailscaleExec } : {}),
     ...(runtimeOptions.fetchImpl ? { fetchImpl: runtimeOptions.fetchImpl } : {}),
   });
   remoteAccessRef = remoteAccessModule;
   const { remoteBridge } = remoteAccessModule;
+  remoteBridge.setWebhookHandler(async (params) => {
+    if (!hub) {
+      return { ok: false, triggered: false, statusCode: 404, reason: 'Workbench hub is not ready' };
+    }
+    return hub.dispatchWebhook(params);
+  });
   remoteAccessModule.restoreOnBoot();
 
   const circleModule = createCircleModule({
@@ -3689,6 +4156,9 @@ export function createHarnessHostRuntime(
     processEnv,
     getLastActiveAntigravityAccountId: accountsProviders.getLastActiveAntigravityAccountId,
     getLastActiveCodebuddyAccountId: accountsProviders.getLastActiveCodebuddyAccountId,
+    getActiveCodebuddyLoginAccountId: () => accountsProviders.accountAuthFlow.activeCodebuddyLoginAccountId,
+    getAccountRevision,
+    isAccountActiveOrKnown,
     resolveAntigravityCliCommand,
     accountInspections,
     lastQuotaFailureLog,
@@ -3727,10 +4197,11 @@ export function createHarnessHostRuntime(
 
   let executeCommandRef: (cmd: HostCommandId) => Promise<void> = async () => undefined;
 
-  const handleAccountsMessage = createAccountsMessageHandler({
+  const accountsHandlersDeps: AccountsHandlersDeps = {
     platform,
     storageRoot,
     post,
+    log,
     processEnv,
     writeSetting,
     getProfiles: profiles,
@@ -3768,6 +4239,9 @@ export function createHarnessHostRuntime(
     getAccountAutomation: accountsProviders.getAccountAutomation,
     persistAccountAutomation,
     syncAccountAutoRefreshTimer,
+    syncCodebuddyCheckinTimer: accountsProviders.syncCodebuddyCheckinTimer,
+    runAccountCheckin: accountsProviders.runAccountCheckin,
+    clearAccountCheckinRecord: accountsProviders.clearAccountCheckinRecord,
     bumpAccountRevision,
     inspectOneAccount,
     refreshAccountInspections,
@@ -3779,6 +4253,7 @@ export function createHarnessHostRuntime(
     enqueueBackendTransition,
     stopAndDeleteManagedBackend,
     activateBackend,
+    getLastActiveAntigravityAccountId: accountsProviders.getLastActiveAntigravityAccountId,
     setLastActiveAntigravityAccountId: accountsProviders.setLastActiveAntigravityAccountId,
     setLastActiveCodebuddyAccountId: accountsProviders.setLastActiveCodebuddyAccountId,
     channelFor,
@@ -3833,7 +4308,10 @@ export function createHarnessHostRuntime(
     },
     withUnifiedTabs,
     executeCommand: (cmd) => executeCommandRef(cmd),
-  });
+  };
+  switchOfficialAccountRef = (backendId, accountId) =>
+    runSetBackendChannel(accountsHandlersDeps, { backendId, mode: 'official', accountId });
+  const handleAccountsMessage = createAccountsMessageHandler(accountsHandlersDeps);
 
   const handleProjectsTurnsMessage = createProjectsTurnsMessageHandler({
     platform,
@@ -4008,6 +4486,54 @@ export function createHarnessHostRuntime(
     if (workspaceFilesModule.handleMessage(message)) return;
     if (terminalBrowserModule.handleMessage(message)) return;
     if (remoteAccessModule.handleMessage(message)) return;
+    if (message.type === 'getCliStatus') {
+      void refreshCliStatus()
+        .then((status) => {
+          post({ type: 'cliStatus', payload: status });
+        })
+        .catch((error: unknown) => {
+          log(`查询 CLI 状态失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      return;
+    }
+    if (message.type === 'installHaloCli') {
+      void installHaloCli(cliInstallerOptions())
+        .then((status) => {
+          cachedCliStatus = status;
+          post({ type: 'cliStatus', payload: status });
+          if (status.error) {
+            post({ type: 'toast', payload: { level: 'error', text: t('cli.installFailed', status.error) } });
+          } else {
+            post({ type: 'toast', payload: { level: 'info', text: t('cli.installed', status.installPath ?? '') } });
+          }
+        })
+        .catch((error: unknown) => {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('cli.installFailed', error instanceof Error ? error.message : String(error)) },
+          });
+        });
+      return;
+    }
+    if (message.type === 'uninstallHaloCli') {
+      void uninstallHaloCli(cliInstallerOptions())
+        .then((status) => {
+          cachedCliStatus = status;
+          post({ type: 'cliStatus', payload: status });
+          if (status.error) {
+            post({ type: 'toast', payload: { level: 'error', text: t('cli.installFailed', status.error) } });
+          } else {
+            post({ type: 'toast', payload: { level: 'info', text: t('cli.uninstalled') } });
+          }
+        })
+        .catch((error: unknown) => {
+          post({
+            type: 'toast',
+            payload: { level: 'error', text: t('cli.installFailed', error instanceof Error ? error.message : String(error)) },
+          });
+        });
+      return;
+    }
     if (message.type === 'startSubSession') {
       const p = message.payload;
       const baseCtx = resolveParentContext();
@@ -4038,6 +4564,40 @@ export function createHarnessHostRuntime(
           ...(p.retryOf ? { retryOf: p.retryOf } : {}),
           origin: 'user-composer',
           ...(p.autoReport !== undefined ? { autoReport: p.autoReport } : {}),
+        })
+        .catch((error: unknown) => {
+          post({
+            type: 'toast',
+            payload: {
+              level: 'error',
+              text: t('subsession.startFailed', error instanceof Error ? error.message : String(error)),
+            },
+          });
+        });
+      return;
+    }
+    if (message.type === 'startSubSessionWorkflow') {
+      const p = message.payload;
+      const baseCtx = resolveParentContext();
+      const parentBackendId = baseCtx.parentBackendId;
+      const parentSessionId = p.parentSessionId ?? baseCtx.parentSessionId;
+      const parentTabKey = p.parentTabKey ?? baseCtx.parentTabKey;
+      const parentKey = parentSessionId
+        ? `${parentBackendId}:${parentSessionId}`
+        : parentTabKey
+          ? `tab:${parentTabKey}`
+          : baseCtx.parentKey;
+      void orchestrator
+        .startWorkflow({
+          parentKey,
+          parentBackendId,
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(parentTabKey ? { parentTabKey } : {}),
+          ...(baseCtx.parentPermission ? { parentPermission: baseCtx.parentPermission } : {}),
+          projectPath: baseCtx.projectPath,
+          goal: p.goal,
+          steps: p.steps,
+          origin: 'user-composer',
         })
         .catch((error: unknown) => {
           post({
@@ -4121,11 +4681,16 @@ export function createHarnessHostRuntime(
       return;
     }
     if (message.type === 'sendMessage') {
+      const expandedText = expandPluginSlashCommand(message.payload.text);
+      const effectiveMessage: Extract<WebviewToHost, { type: 'sendMessage' }> =
+        expandedText !== message.payload.text
+          ? { ...message, payload: { ...message.payload, text: expandedText } }
+          : message;
       const currentEntry = active;
       if (!currentEntry) {
         const queued: QueuedColdSend = {
           id: `cold-send-${++coldSendSeq}`,
-          message,
+          message: effectiveMessage,
           createdAt: Date.now(),
           sessionKey: '',
           ...(unifiedTabs.current?.key ? { tabKey: unifiedTabs.current.key } : {}),
@@ -4138,14 +4703,14 @@ export function createHarnessHostRuntime(
       }
       const status = currentEntry.backend.currentStatus();
       if (isBlockingRuntimeStatus(status)) {
-        if (message.payload.text.trim()) {
+        if (effectiveMessage.payload.text.trim()) {
           const curTabKey = unifiedTabs.current?.key;
           post({
             type: 'restoreDraft',
             payload: { text: message.payload.text, ...(curTabKey ? { tabKey: curTabKey } : {}) },
           });
         }
-        void currentEntry.backend.controller.handle(message);
+        void currentEntry.backend.controller.handle(effectiveMessage);
         return;
       }
       if (!isEntryConnected(currentEntry)) {
@@ -4153,7 +4718,7 @@ export function createHarnessHostRuntime(
         const curSnap = currentEntry.backend.controller.peekSnapshot?.();
         const queued: QueuedColdSend = {
           id: `cold-send-${++coldSendSeq}`,
-          message,
+          message: effectiveMessage,
           createdAt: Date.now(),
           sessionKey: curSnap?.session.id ?? '',
           ...(unifiedTabs.current?.key ? { tabKey: unifiedTabs.current.key } : {}),
@@ -4170,7 +4735,7 @@ export function createHarnessHostRuntime(
         }
         return;
       }
-      void currentEntry.backend.controller.handle(message);
+      void currentEntry.backend.controller.handle(effectiveMessage);
       return;
     }
     if (message.type === 'selectModel') {
@@ -4280,6 +4845,231 @@ export function createHarnessHostRuntime(
   });
   executeCommandRef = executeCommand;
 
+  const shouldStartControlPlane =
+    runtimeOptions.disableControlPlane !== true &&
+    (!process.env.VITEST || Boolean(runtimeOptions.controlPlaneDiscoveryFile));
+  if (shouldStartControlPlane) {
+    controlPlaneServer = new ControlPlaneServer(
+      {
+        getStatus: () => {
+          const remoteState = currentRemoteState();
+          const remoteUrl =
+            remoteState?.tunnelUrl ??
+            remoteState?.relay?.publicUrl ??
+            remoteState?.quickTunnel?.url ??
+            (remoteState?.running && remoteState.port ? `http://127.0.0.1:${remoteState.port}` : undefined);
+          return {
+            status: runtimeDisposed ? 'disposed' : 'running',
+            hostKind: platform.hostKind,
+            activeBackendId: active?.backend.profile.id ?? targetBackendId,
+            workspacePath,
+            tabs: buildUnifiedTabsState(),
+            ports: terminalBrowserModule.getPortsState(),
+            ...(remoteUrl ? { remoteUrl } : {}),
+          };
+        },
+        listWorktrees: async () => {
+          const entries = await listGitWorktrees(workspacePath);
+          return {
+            items: entries.map((entry) => ({
+              ...entry,
+              ...(getWorktreePortOffset(platform.globalState, entry.path) !== undefined
+                ? { portOffset: getWorktreePortOffset(platform.globalState, entry.path) }
+                : {}),
+            })),
+          };
+        },
+        createWorktree: async (input) => {
+          const repoPath = normalizeProjectPath(input.path ?? workspacePath) || workspacePath;
+          const httpProxy = platform.settings.getHttpProxy();
+          const gitlabToken = await platform.secrets.get('harnessDeck.circle.gitlabToken');
+          let branch = input.branch;
+          let issueOrPrPrompt: string | undefined;
+          let issueOrPrTitle: string | undefined;
+          const ref = input.pr?.trim() || input.issue?.trim();
+          if (ref) {
+            const ctx = await fetchIssueOrPrContext({
+              cwd: repoPath,
+              reference: ref,
+              ...(httpProxy ? { httpProxy } : {}),
+              ...(gitlabToken?.trim() ? { gitlabToken: gitlabToken.trim() } : {}),
+            });
+            branch = branch || ctx.suggestedBranch;
+            issueOrPrPrompt = ctx.formattedPrompt;
+            issueOrPrTitle = ctx.title;
+          }
+          const configs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
+          const repoSummary = await loadRepoWorktreeConfig(repoPath).catch(() => undefined);
+          const mergedConfig = mergeWorktreeConfigs(repoSummary?.config, configs[repoPath]);
+          const effectiveBranch =
+            branch?.trim() || `wt-${new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 19)}`;
+          const safeSuffix = effectiveBranch.replace(/[^a-zA-Z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '') || 'worktree';
+          const predictedPath = join(dirname(repoPath), `${basename(repoPath)}-${safeSuffix}`);
+          const portOffset = await allocateWorktreePortOffset(
+            platform.globalState,
+            predictedPath,
+            mergedConfig.portOffsetStep,
+          );
+          let created;
+          try {
+            created = await createProjectWorktree({
+              repoPath,
+              branch: effectiveBranch,
+              config: mergedConfig,
+              log,
+              portOffset,
+              ...(httpProxy ? { httpProxy } : {}),
+              startupPolicy: mergedConfig.setupAgentStartupPolicy ?? 'wait-for-setup',
+              runSetupInBackground: mergedConfig.setupAgentStartupPolicy === 'parallel',
+            });
+          } catch (err) {
+            await releaseWorktreePortOffset(platform.globalState, predictedPath);
+            throw err;
+          }
+          if (normalizeProjectPath(created.worktreePath) !== normalizeProjectPath(predictedPath)) {
+            await releaseWorktreePortOffset(platform.globalState, predictedPath);
+            await allocateWorktreePortOffset(
+              platform.globalState,
+              created.worktreePath,
+              mergedConfig.portOffsetStep,
+            );
+          }
+          await saveRecentProjectPath(created.worktreePath);
+          pushProjects();
+          return {
+            worktreePath: created.worktreePath,
+            branch: created.branch,
+            mainRepoPath: repoPath,
+            portOffset,
+            ...(issueOrPrTitle ? { title: issueOrPrTitle } : {}),
+            ...(issueOrPrPrompt ? { prompt: issueOrPrPrompt } : {}),
+          };
+        },
+        removeWorktree: async (input) => {
+          const { mainRepoPath } = await removeWorktreeWithLifecycleHooks(input.path, {
+            ...(input.force !== undefined ? { force: input.force } : {}),
+          });
+          return { removed: input.path, mainRepoPath };
+        },
+        listSessions: () => ({
+          tabs: buildUnifiedTabsState(),
+          sessionGroups: hub?.state().sessionGroups ?? [],
+        }),
+        createSession: async (input) => {
+          if (input.projectPath) {
+            await switchWorkspace(input.projectPath, { preserveCurrentTab: true });
+          }
+          if (input.backendId) {
+            await switchBackend(input.backendId);
+          }
+          await openNewTabInActive();
+          const activeTab = unifiedTabs.current;
+          if (input.prompt?.trim()) {
+            handleWebviewMessage({ type: 'sendMessage', payload: { text: input.prompt } });
+          }
+          return {
+            backendId: activeTab?.backendId ?? active?.backend.profile.id ?? targetBackendId,
+            ...(activeTab?.key ? { tabKey: activeTab.key } : {}),
+            ...(activeTab?.sessionId ? { sessionId: activeTab.sessionId } : {}),
+            workspacePath,
+          };
+        },
+        sendSessionMessage: async (sessionId, input) => {
+          if (sessionId !== 'active') {
+            const tab = unifiedTabs.items.find((item) => item.sessionId === sessionId || item.key === sessionId);
+            if (tab) {
+              await activateUnifiedTab(tab.key);
+            } else {
+              await openSessionInActive({ sessionId });
+            }
+          }
+          handleWebviewMessage({ type: 'sendMessage', payload: { text: input.text } });
+          const cur = unifiedTabs.current;
+          return {
+            sent: true,
+            ...(cur?.sessionId ? { sessionId: cur.sessionId } : {}),
+            ...(cur?.key ? { tabKey: cur.key } : {}),
+          };
+        },
+        listTerminals: () => terminalManager.getState(),
+        sendTerminalInput: (terminalId, input) => {
+          const state = terminalManager.getState();
+          const resolvedId = terminalId === 'active' ? state.activeId : terminalId;
+          if (!resolvedId || !state.sessions.some((item) => item.id === resolvedId)) {
+            throw new Error(`Terminal not found: ${terminalId}`);
+          }
+          const payload = input.appendNewline === false ? input.data : `${input.data}\r`;
+          terminalManager.write(resolvedId, payload);
+          return { sent: true, terminalId: resolvedId };
+        },
+        openBrowser: async (input) => {
+          const target = terminalBrowserModule.resolveBrowserForSession(input.tabId);
+          await target.browser.ensureRunning(input.url);
+          const result = await target.browser.navigate(input.url);
+          return { tabId: target.tabId, ...result };
+        },
+        screenshotBrowser: async (input) => {
+          const target = terminalBrowserModule.resolveBrowserForSession(input.tabId);
+          const shot = await target.browser.aiScreenshot();
+          const buf = Buffer.from(shot.data, 'base64');
+          if (input.outputPath) {
+            await mkdir(dirname(input.outputPath), { recursive: true });
+            await writeFile(input.outputPath, buf);
+            return {
+              tabId: target.tabId,
+              mimeType: shot.mimeType,
+              bytes: buf.byteLength,
+              outputPath: input.outputPath,
+            };
+          }
+          return {
+            tabId: target.tabId,
+            mimeType: shot.mimeType,
+            bytes: buf.byteLength,
+            dataBase64: shot.data,
+          };
+        },
+        dispatchWebhook: async (ruleId, input) => {
+          if (!hub) {
+            return { ok: false, statusCode: 404, error: 'Workbench hub is not ready' };
+          }
+          const res = await hub.dispatchWebhook({
+            ruleId,
+            rawBody: input.rawBody,
+            headers: input.headers,
+            authenticatedByBearer: input.authenticatedByBearer,
+          });
+          return {
+            ...res,
+            accepted: res.triggered,
+            ...(res.reason ? { error: res.reason } : {}),
+          };
+        },
+        dispatchGitHook: async (input) => {
+          if (!hub) {
+            return { matched: 0, triggeredRuleIds: [], skippedRuleIds: [] };
+          }
+          return hub.dispatchGitHook({
+            hookEvent: input.hookEvent,
+            repoPath: input.repoPath ?? workspacePath,
+            ...(input.branch ? { branch: input.branch } : {}),
+            ...(input.summary ? { summary: input.summary } : {}),
+          });
+        },
+      },
+      {
+        ...(runtimeOptions.controlPlaneDiscoveryFile ? { discoveryFile: runtimeOptions.controlPlaneDiscoveryFile } : {}),
+        ...(runtimeOptions.controlPlaneToken ? { token: runtimeOptions.controlPlaneToken } : {}),
+        workspacePath,
+        hostKind: platform.hostKind,
+        log,
+      },
+    );
+    void controlPlaneServer.start().catch((error: unknown) => {
+      log(`启动本地控制面失败：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
   return {
     handleWebviewMessage,
     registerIdeClient: (clientId, send) =>
@@ -4294,7 +5084,10 @@ export function createHarnessHostRuntime(
       startIfNeeded();
       hub?.checkGitStateNow();
     },
-    onWorkspaceChanged: () => active?.backend.controller.workspaceChanged(),
+    onWorkspaceChanged: () => {
+      void reloadPluginsForWorkspace(workspacePath);
+      active?.backend.controller.workspaceChanged();
+    },
     onExternalGitChanged: () => hub?.checkGitStateNow({ forceRefresh: true }),
     executeCommand,
     getRemoteState: () => currentRemoteState() ?? remoteBridge.getState(),
@@ -4316,6 +5109,8 @@ export function createHarnessHostRuntime(
       workspaceFilesModule.dispose();
       await terminalBrowserModule.dispose();
       for (const dispose of disposers.splice(0)) dispose();
+      await controlPlaneServer?.dispose();
+      controlPlaneServer = undefined;
       await remoteAccessModule.dispose();
       clientHub.dispose();
       hub?.dispose();

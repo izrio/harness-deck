@@ -31,6 +31,22 @@ const PREFERRED_AUTH_FILE = 'Tencent-Cloud.coding-copilot.info';
 
 const cache = new Map<string, { readonly at: number; readonly value: QuotaView }>();
 const inFlight = new Map<string, Promise<QuotaView | undefined>>();
+const MAX_CACHE_ENTRIES = 64;
+
+function setCacheEntry(key: string, value: QuotaView, at: number): void {
+  for (const [entryKey, entry] of cache) {
+    if (at - entry.at >= CODEBUDDY_CACHE_MS) {
+      cache.delete(entryKey);
+    }
+  }
+  cache.delete(key);
+  while (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, { at, value });
+}
 
 export function clearCodebuddyQuotaCache(): void {
   cache.clear();
@@ -1017,7 +1033,10 @@ export async function queryCodebuddyQuota(options: QuotaServiceOptions = {}): Pr
 
   const key = cacheKeyFor(candidates, env);
   const cached = cache.get(key);
-  if (cached && now() - cached.at < CODEBUDDY_CACHE_MS) return cached.value;
+  if (cached) {
+    if (now() - cached.at < CODEBUDDY_CACHE_MS) return cached.value;
+    cache.delete(key);
+  }
 
   const running = inFlight.get(key);
   if (running) return running;
@@ -1032,7 +1051,7 @@ export async function queryCodebuddyQuota(options: QuotaServiceOptions = {}): Pr
             ? await queryBaseWithOAuth(fetchFn, base, auth, now(), options.onDebug)
             : await queryBaseWithCookie(fetchFn, base, auth, now(), options.onDebug);
         if (view) {
-          cache.set(key, { at: now(), value: view });
+          setCacheEntry(key, view, now());
           return view;
         }
       }

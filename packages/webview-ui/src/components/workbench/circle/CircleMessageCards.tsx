@@ -1,19 +1,24 @@
 /**
  * 协作圈四大「王牌决策卡片」、普通聊天消息与 Bot → AI 因果连线块渲染：
- * 1. L0–L4 任务交付卡片（单行清爽信息头 + 柔和翡翠绿红→绿验真徽章 + 单行内凹 Worktree Diff 条 + 1px 底栏分割 + 克制幽灵态打回按钮）
+ * 1. L0–L4 任务交付卡片（单行清爽信息头 + 实时阶段/状态徽章 + 柔和翡翠绿红→绿验真徽章 + 内凹 Worktree Diff 条（支持展开彩色 Diff 预览）+ 探针证据条 + 1px 底栏分割 + 克制幽灵态打回/取消/重试/清理 Worktree）
  * 2. 跨仓巡检 / GitLab MR 影响雷达卡片（支持标记已知并忽略 30 天）
  * 3. 夜间复盘官每日晨报卡片（4 路信号采集统计）
- * 4. 三振晋升提案卡片（不同日复发证据 + 历史 3/3 回放命中标 + 一键批准提业务仓 MR）
+ * 4. 三振晋升提案卡片（不同日复发证据 + 历史 3/3 回放命中标 + 一键批准提业务仓 MR / 批准并派单生成门禁）
  * 5. Bot / 成员触发消息 → 队友 AI 交付卡片的极细竖向因果连线容器
+ * 富文本支持行内代码、围栏代码块、加粗、列表行与 `@mention` 高亮（零 raw HTML，轻量确定性解析）
  */
-import type { CircleMessageView, CircleTaskView } from '@harness-deck/shared';
+import { useState, type ReactNode } from 'react';
+import type { CircleMessageView, CircleTaskStatus, CircleTaskView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
-import { useT } from '../../../i18n.ts';
+import { useT, type Translate } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
 import {
   AlertTriangleIcon,
+  BanIcon,
   CheckCircleIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   ExternalLinkIcon,
   GitBranchIcon,
   GitMergeIcon,
@@ -21,11 +26,14 @@ import {
   MoonIcon,
   PlayIcon,
   ReplyIcon,
+  RotateCcwIcon,
   ShieldAlertIcon,
   SparklesIcon,
+  TrashIcon,
 } from '../../icons.tsx';
 import { CircleAvatar } from './CircleAvatar.tsx';
-import { splitCircleMentions, type CircleTimelineBlock } from './circleFormat.ts';
+import { CircleDiffPreview, CircleProbeResultsBar } from './CircleDiffPreview.tsx';
+import type { CircleTimelineBlock } from './circleFormat.ts';
 
 export interface CircleMessageCardProps {
   readonly message: CircleMessageView;
@@ -35,8 +43,12 @@ export interface CircleMessageCardProps {
   readonly onOpenRejectTask: (task: CircleTaskView) => void;
   readonly onTakeoverTask: (task: CircleTaskView) => void;
   readonly onIgnoreAlert: (alertId: string) => void;
-  readonly onApprovePromotion: (lessonId: string) => void;
+  readonly onApprovePromotion: (lessonId: string, dispatchGuardTask?: boolean) => void;
   readonly onOpenExternal: (url: string) => void;
+  readonly onCancelTask?: (task: CircleTaskView) => void;
+  readonly onRetryTask?: (task: CircleTaskView) => void;
+  readonly onCleanupWorktree?: (task: CircleTaskView) => void;
+  readonly onCopyText?: (text: string) => void;
 }
 
 export interface CircleTimelineBlockViewProps extends Omit<CircleMessageCardProps, 'message'> {
@@ -50,22 +62,105 @@ function formatTime(ts: number): string {
   return `${hh}:${mm}`;
 }
 
-function MentionHighlightedText({ content }: { readonly content: string }) {
-  const segments = splitCircleMentions(content);
-  if (segments.length === 0) return null;
-  return (
-    <>
-      {segments.map((seg, idx) =>
-        seg.isMention ? (
-          <span key={idx} className="font-medium text-accent-ink">
-            {seg.text}
-          </span>
-        ) : (
-          <span key={idx}>{seg.text}</span>
-        ),
-      )}
-    </>
-  );
+/** 将普通行内文本拆分为 `@mention`、行内代码与加粗片段，零 raw HTML。 */
+function renderInline(line: string, keyPrefix: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  let tokenIndex = 0;
+  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|@[a-zA-Z0-9._-]+/gu;
+  for (const match of line.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (index > last) {
+      nodes.push(<span key={`${keyPrefix}-t-${tokenIndex++}`}>{line.slice(last, index)}</span>);
+    }
+    const token = match[0];
+    if (token.startsWith('`')) {
+      nodes.push(
+        <code
+          key={`${keyPrefix}-c-${tokenIndex++}`}
+          className="rounded bg-field/85 px-1 py-0.5 font-mono text-[0.92em] text-ink ring-1 ring-inset ring-line/55 dark:bg-inset/90"
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (token.startsWith('**')) {
+      nodes.push(
+        <strong key={`${keyPrefix}-b-${tokenIndex++}`} className="font-semibold text-ink">
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else {
+      nodes.push(
+        <span key={`${keyPrefix}-m-${tokenIndex++}`} className="font-medium text-accent-ink">
+          {token}
+        </span>,
+      );
+    }
+    last = index + token.length;
+  }
+  if (last < line.length) {
+    nodes.push(<span key={`${keyPrefix}-t-${tokenIndex++}`}>{line.slice(last)}</span>);
+  }
+  return nodes;
+}
+
+/** Markdown 友好富文本：围栏代码块、列表行、行内代码、加粗与 `@mention` 高亮。 */
+function RichText({ content, className }: { readonly content: string; readonly className?: string }) {
+  if (!content) return null;
+  const blocks: ReactNode[] = [];
+  const fenceRe = /```[^\n]*\n?([\s\S]*?)```/gu;
+  let cursor = 0;
+  let blockIndex = 0;
+
+  const pushPlain = (text: string) => {
+    if (!text) return;
+    const lines = text.split(/\r?\n/u);
+    const rendered: ReactNode[] = [];
+    lines.forEach((line, i) => {
+      const trimmed = line.trim();
+      if (trimmed === '') {
+        rendered.push(<span key={`sp-${i}`} className="block h-2" aria-hidden="true" />);
+        return;
+      }
+      const bullet = /^\s*[-*]\s+(.*)$/u.exec(line);
+      if (bullet) {
+        rendered.push(
+          <span key={`li-${i}`} className="flex items-start gap-1.5">
+            <span className="mt-[0.55em] size-1 shrink-0 rounded-full bg-ink-3" aria-hidden="true" />
+            <span className="min-w-0">{renderInline(bullet[1] ?? '', `${blockIndex}-${i}`)}</span>
+          </span>,
+        );
+        return;
+      }
+      rendered.push(
+        <span key={`ln-${i}`} className="block">
+          {renderInline(line, `${blockIndex}-${i}`)}
+        </span>,
+      );
+    });
+    blocks.push(
+      <span key={`p-${blockIndex++}`} className="block">
+        {rendered}
+      </span>,
+    );
+  };
+
+  for (const match of content.matchAll(fenceRe)) {
+    const index = match.index ?? 0;
+    if (index > cursor) pushPlain(content.slice(cursor, index));
+    blocks.push(
+      <pre
+        key={`f-${blockIndex++}`}
+        className="m-0 overflow-x-auto rounded-xl bg-canvas/85 px-3 py-2 font-mono text-caption leading-5 whitespace-pre text-ink-2 ring-1 ring-inset ring-line/55 dark:bg-page/65"
+      >
+        {(match[1] ?? '').replace(/\n$/u, '')}
+      </pre>,
+    );
+    cursor = index + match[0].length;
+  }
+  if (cursor < content.length) pushPlain(content.slice(cursor));
+
+  return <div className={cn('flex flex-col gap-1.5 text-body leading-relaxed text-ink', className)}>{blocks}</div>;
 }
 
 const CARD_SURFACE_CLASS =
@@ -73,6 +168,77 @@ const CARD_SURFACE_CLASS =
 
 const META_CHIP_CLASS =
   'inline-flex items-center gap-1 rounded-md bg-field/85 px-1.5 py-0.5 text-micro font-medium text-ink-2 ring-1 ring-inset ring-line/55 dark:bg-inset/90';
+
+function statusLabelKey(status: CircleTaskStatus): Parameters<Translate>[0] | undefined {
+  switch (status) {
+    case 'running':
+      return 'circle.card.runningBadge';
+    case 'approved':
+      return 'circle.card.approvedBadge';
+    case 'rejected':
+      return 'circle.card.rejectedBadge';
+    case 'cancelled':
+      return 'circle.card.cancelledBadge';
+    case 'failed':
+      return 'circle.card.failedBadge';
+    case 'circuit_broken':
+      return 'circle.card.circuitBrokenBadge';
+    default:
+      return undefined;
+  }
+}
+
+/** 渲染任务状态徽章（running 带脉冲点与实时阶段文案）。 */
+export function TaskStatusBadge({ task, t }: { readonly task: CircleTaskView; readonly t: Translate }) {
+  const { status, stage } = task;
+  if (status === 'running') {
+    const stageText = stage ? t(`circle.stage.${stage}`) : t('circle.card.runningBadge');
+    return (
+      <span
+        data-testid={`task-status-badge-${task.id}`}
+        className="inline-flex items-center gap-1.5 rounded-md bg-brand/12 px-2 py-0.5 text-micro font-medium text-brand ring-1 ring-inset ring-brand/25"
+      >
+        <span className="size-1.5 animate-pulse rounded-full bg-brand" aria-hidden="true" />
+        <span>{stageText}</span>
+      </span>
+    );
+  }
+  const labelKey = statusLabelKey(status);
+  if (!labelKey) return null;
+  const tone =
+    status === 'approved'
+      ? 'bg-green-tint text-green ring-green/20'
+      : status === 'rejected' || status === 'failed' || status === 'circuit_broken'
+        ? 'bg-red-tint text-red ring-red/20'
+        : 'bg-field/85 text-ink-2 ring-line/55';
+  return (
+    <span
+      data-testid={`task-status-badge-${task.id}`}
+      className={cn(
+        'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-micro font-medium ring-1 ring-inset',
+        tone,
+      )}
+    >
+      {status === 'approved' ? <CheckIcon className="size-3" /> : null}
+      {status === 'cancelled' ? <BanIcon className="size-3" /> : null}
+      {status === 'failed' || status === 'circuit_broken' || status === 'rejected' ? (
+        <AlertTriangleIcon className="size-3" />
+      ) : null}
+      <span>{t(labelKey)}</span>
+    </span>
+  );
+}
+
+/** 任务卡片内的富摘要（含 Markdown 友好与 @mention 高亮）。 */
+export function TaskSummaryRichText({ task }: { readonly task: CircleTaskView }) {
+  const content = task.summary || task.prompt;
+  if (!content) return null;
+  return <RichText content={content} />;
+}
+
+const CANCELABLE_STATUSES: readonly CircleTaskStatus[] = ['running', 'pending_approval', 'queued_offline'];
+const RETRYABLE_STATUSES: readonly CircleTaskStatus[] = ['failed', 'cancelled', 'circuit_broken', 'rejected'];
+const CLEANABLE_STATUSES: readonly CircleTaskStatus[] = ['approved', 'rejected', 'cancelled', 'failed'];
 
 export function CircleMessageCard({
   message,
@@ -84,8 +250,13 @@ export function CircleMessageCard({
   onIgnoreAlert,
   onApprovePromotion,
   onOpenExternal,
+  onCancelTask,
+  onRetryTask,
+  onCleanupWorktree,
+  onCopyText,
 }: CircleMessageCardProps) {
   const t = useT();
+  const [diffOpen, setDiffOpen] = useState(false);
 
   const senderRoleChip =
     message.senderKind === 'cloud_bot' ? (
@@ -127,10 +298,20 @@ export function CircleMessageCard({
         typeof task.diffDeletions === 'number' ||
         (task.changedFiles && task.changedFiles.length > 0),
     );
+    const hasDiffPreview = Boolean(task.diffPreview && task.diffPreview.trim());
+    const showProbeBar = Boolean(
+      proof &&
+        ((proof.probeResults?.length ?? 0) > 0 ||
+          proof.redExitCode !== undefined ||
+          (proof.touchedProtectedPaths?.length ?? 0) > 0),
+    );
+    const canCancel = onCancelTask && CANCELABLE_STATUSES.includes(task.status);
+    const canRetry = onRetryTask && RETRYABLE_STATUSES.includes(task.status);
+    const canCleanup = onCleanupWorktree && Boolean(task.worktreePath) && CLEANABLE_STATUSES.includes(task.status);
 
     return (
       <article data-testid={`circle-task-card-${task.id}`} className={CARD_SURFACE_CLASS}>
-        {/* 单行清爽信息头：DiceBear 头像 + @handle + L2 + 仓库 + 红→绿验真徽章 */}
+        {/* 单行清爽信息头：DiceBear 头像 + @handle + L2 + 仓库 + 状态/验真徽章 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <CircleAvatar
@@ -153,6 +334,7 @@ export function CircleMessageCard({
                 {t('circle.card.hop', task.hopCount, task.maxHops)}
               </span>
             ) : null}
+            <TaskStatusBadge task={task} t={t} />
             {proof?.redGreenStatus === 'passed' ? (
               <span
                 data-testid={`task-proof-badge-${task.id}`}
@@ -194,10 +376,10 @@ export function CircleMessageCard({
           <span className="shrink-0 text-caption text-ink-3 tabular-nums">{formatTime(task.updatedAt)}</span>
         </div>
 
-        {/* 交付正文摘要 */}
-        <p className="m-0 text-body leading-relaxed text-ink">{task.summary || task.prompt}</p>
+        {/* 交付正文摘要（富文本 + @mention） */}
+        <TaskSummaryRichText task={task} />
 
-        {/* 单行内凹 Worktree Diff 条 */}
+        {/* 单行内凹 Worktree Diff 条 + 可展开彩色 Diff 预览 */}
         {hasDiffStrip ? (
           <div
             data-testid={`task-diff-strip-${task.id}`}
@@ -220,8 +402,36 @@ export function CircleMessageCard({
                 {t('circle.card.changedFiles', task.changedFiles.length)}
               </span>
             ) : null}
+            {hasDiffPreview ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid={`task-diff-toggle-${task.id}`}
+                aria-expanded={diffOpen}
+                onClick={() => setDiffOpen((prev) => !prev)}
+                className="ml-auto gap-1 text-ink-2"
+              >
+                {diffOpen ? <ChevronUpIcon className="size-3" /> : <ChevronDownIcon className="size-3" />}
+                <span>{diffOpen ? t('circle.card.hideDiff') : t('circle.card.viewDiff')}</span>
+              </Button>
+            ) : null}
           </div>
         ) : null}
+
+        {/* 展开的彩色 Diff 预览 */}
+        {hasDiffPreview && diffOpen ? (
+          <div data-testid={`task-diff-preview-${task.id}`}>
+            <CircleDiffPreview
+              diffPreview={task.diffPreview!}
+              changedFiles={task.changedFiles}
+              {...(onCopyText ? { onCopy: () => onCopyText(task.diffPreview!) } : {})}
+            />
+          </div>
+        ) : null}
+
+        {/* 红→绿探针证据条 */}
+        {proof && showProbeBar ? <CircleProbeResultsBar proof={proof} /> : null}
 
         {/* 跨仓联动 MR 列表 */}
         {task.linkedMrs && task.linkedMrs.length > 0 ? (
@@ -254,7 +464,7 @@ export function CircleMessageCard({
           </div>
         ) : null}
 
-        {/* 1px 分割线隔开的底部 HOTL 操作栏（打回记错题默认克制幽灵态，悬停显柔红） */}
+        {/* 1px 分割线隔开的底部 HOTL 操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-line/55 pt-3">
           <div className="flex flex-wrap items-center gap-1">
             {isPendingApproval ? (
@@ -297,6 +507,45 @@ export function CircleMessageCard({
                   </Button>
                 ) : null}
               </>
+            ) : null}
+            {canCancel ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid={`task-cancel-${task.id}`}
+                onClick={() => onCancelTask?.(task)}
+                className="gap-1 px-1.5 text-orange hover:bg-orange-tint hover:text-orange"
+              >
+                <BanIcon className="size-3" />
+                <span>{t('circle.card.cancel')}</span>
+              </Button>
+            ) : null}
+            {canRetry ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid={`task-retry-${task.id}`}
+                onClick={() => onRetryTask?.(task)}
+                className="gap-1 px-1.5 text-ink-2 hover:text-ink"
+              >
+                <RotateCcwIcon className="size-3" />
+                <span>{t('circle.card.retry')}</span>
+              </Button>
+            ) : null}
+            {canCleanup ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid={`task-cleanup-worktree-${task.id}`}
+                onClick={() => onCleanupWorktree?.(task)}
+                className="gap-1 px-1.5 text-ink-3 hover:text-ink"
+              >
+                <TrashIcon className="size-3" />
+                <span>{t('circle.card.cleanupWorktree')}</span>
+              </Button>
             ) : null}
             <Button
               type="button"
@@ -353,7 +602,7 @@ export function CircleMessageCard({
           </div>
           <span className="shrink-0 text-caption text-ink-3 tabular-nums">{formatTime(message.createdAt)}</span>
         </div>
-        <p className="m-0 text-body leading-relaxed text-ink-2">{alert.summary}</p>
+        <RichText content={alert.summary} className="text-ink-2" />
         <div className="flex flex-wrap items-center gap-1.5">
           {alert.affectedRepos.map((repo) => (
             <span key={repo} className={META_CHIP_CLASS}>
@@ -414,7 +663,7 @@ export function CircleMessageCard({
           </div>
           <span className="shrink-0 text-caption text-ink-3 tabular-nums">{formatTime(r.generatedAt)}</span>
         </div>
-        <p className="m-0 text-body leading-relaxed text-ink-2">{r.summary}</p>
+        <RichText content={r.summary} className="text-ink-2" />
         <div className="flex flex-wrap items-center gap-1.5">
           <span className={cn(META_CHIP_CLASS, 'tabular-nums')}>
             {t('circle.card.retroGitReworks', r.scannedGitReworks)}
@@ -486,24 +735,37 @@ export function CircleMessageCard({
         ) : null}
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/55 pt-3">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {p.status === 'promoted' ? (
               <span className="inline-flex items-center gap-1 rounded-md bg-green-tint px-2 py-1 text-caption font-medium text-green">
                 <CheckCircleIcon className="size-3" />
                 <span>{t('circle.card.promoPromoted')}</span>
               </span>
             ) : (
-              <Button
-                type="button"
-                variant="default"
-                size="xs"
-                data-testid={`promo-approve-${p.lessonId}`}
-                onClick={() => onApprovePromotion(p.lessonId)}
-                className="gap-1"
-              >
-                <GitMergeIcon className="size-3" />
-                <span>{t('circle.card.promoApprove')}</span>
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="xs"
+                  data-testid={`promo-approve-${p.lessonId}`}
+                  onClick={() => onApprovePromotion(p.lessonId)}
+                  className="gap-1"
+                >
+                  <GitMergeIcon className="size-3" />
+                  <span>{t('circle.card.promoApprove')}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  data-testid={`promo-dispatch-guard-${p.lessonId}`}
+                  onClick={() => onApprovePromotion(p.lessonId, true)}
+                  className="gap-1"
+                >
+                  <PlayIcon className="size-2.5" />
+                  <span>{t('circle.card.promoDispatchGuard')}</span>
+                </Button>
+              </>
             )}
             {p.promotedMrUrl ? (
               <Button
@@ -549,9 +811,7 @@ export function CircleMessageCard({
             {threadButton}
           </div>
         </div>
-        <div className="whitespace-pre-wrap text-body leading-relaxed text-ink-2">
-          <MentionHighlightedText content={message.content} />
-        </div>
+        <RichText content={message.content} className="text-ink-2" />
         {message.replies.length > 0 ? <div className="pt-0.5">{threadButton}</div> : null}
       </div>
     </article>
@@ -574,9 +834,19 @@ export function CircleTimelineBlockView({
   onIgnoreAlert,
   onApprovePromotion,
   onOpenExternal,
+  onCancelTask,
+  onRetryTask,
+  onCleanupWorktree,
+  onCopyText,
 }: CircleTimelineBlockViewProps) {
   const t = useT();
   const { root, linkedTasks } = block;
+  const richHandlers = {
+    onCancelTask,
+    onRetryTask,
+    onCleanupWorktree,
+    onCopyText,
+  };
 
   if (linkedTasks.length === 0) {
     return (
@@ -590,6 +860,10 @@ export function CircleTimelineBlockView({
         onIgnoreAlert={onIgnoreAlert}
         onApprovePromotion={onApprovePromotion}
         onOpenExternal={onOpenExternal}
+        onCancelTask={richHandlers.onCancelTask}
+        onRetryTask={richHandlers.onRetryTask}
+        onCleanupWorktree={richHandlers.onCleanupWorktree}
+        onCopyText={richHandlers.onCopyText}
       />
     );
   }
@@ -608,10 +882,7 @@ export function CircleTimelineBlockView({
       ) : null;
 
     return (
-      <div
-        data-testid={`circle-causal-block-${root.id}`}
-        className="group flex items-stretch gap-3"
-      >
+      <div data-testid={`circle-causal-block-${root.id}`} className="group flex items-stretch gap-3">
         {/* 左侧头像 + 极细竖向因果连线 */}
         <div className="flex w-7 shrink-0 flex-col items-center">
           <CircleAvatar
@@ -650,9 +921,7 @@ export function CircleTimelineBlockView({
                 </Button>
               </div>
             </div>
-            <div className="whitespace-pre-wrap text-body leading-relaxed text-ink-2">
-              <MentionHighlightedText content={root.content} />
-            </div>
+            <RichText content={root.content} className="text-ink-2" />
           </div>
 
           <div className="flex flex-col gap-2.5">
@@ -667,6 +936,10 @@ export function CircleTimelineBlockView({
                 onIgnoreAlert={onIgnoreAlert}
                 onApprovePromotion={onApprovePromotion}
                 onOpenExternal={onOpenExternal}
+                onCancelTask={richHandlers.onCancelTask}
+                onRetryTask={richHandlers.onRetryTask}
+                onCleanupWorktree={richHandlers.onCleanupWorktree}
+                onCopyText={richHandlers.onCopyText}
               />
             ))}
           </div>
@@ -688,6 +961,10 @@ export function CircleTimelineBlockView({
         onIgnoreAlert={onIgnoreAlert}
         onApprovePromotion={onApprovePromotion}
         onOpenExternal={onOpenExternal}
+        onCancelTask={richHandlers.onCancelTask}
+        onRetryTask={richHandlers.onRetryTask}
+        onCleanupWorktree={richHandlers.onCleanupWorktree}
+        onCopyText={richHandlers.onCopyText}
       />
       <div className="ml-4 flex flex-col gap-2.5 border-l border-line/75 pt-2.5 pl-4">
         {linkedTasks.map((taskMsg) => (
@@ -701,6 +978,10 @@ export function CircleTimelineBlockView({
             onIgnoreAlert={onIgnoreAlert}
             onApprovePromotion={onApprovePromotion}
             onOpenExternal={onOpenExternal}
+            onCancelTask={richHandlers.onCancelTask}
+            onRetryTask={richHandlers.onRetryTask}
+            onCleanupWorktree={richHandlers.onCleanupWorktree}
+            onCopyText={richHandlers.onCopyText}
           />
         ))}
       </div>

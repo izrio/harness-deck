@@ -18,7 +18,14 @@ import { cleanReplayUserText, splitContext } from '../vm/context.ts';
 import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
 import { displayPath } from '../vm/paths.ts';
 import { canonicalTool } from '../vm/toolNames.ts';
-import { activityLabel, parseArguments, summarizeExplore, toolVariant } from '../vm/toolRows.ts';
+import {
+  activityLabel,
+  extractFilePathFromResult,
+  parseArguments,
+  summarizeExplore,
+  toolVariant,
+  tryParseJsonObject,
+} from '../vm/toolRows.ts';
 import {
   addUsage,
   inferContextWindowFromObservedTokens,
@@ -75,6 +82,8 @@ export class CodebuddySessionProjection {
   private changesCache: { readonly version: number; readonly value: readonly CodebuddyFileChange[] } | undefined;
   private streamedText = false;
   private streamedThinking = false;
+  private readonly streamingTools = new Map<number, { toolCallId: string; toolName: string; partialJson: string }>();
+  private lastStreamingToolIndex?: number;
   private contextWindow = DEFAULT_CONTEXT_WINDOW;
   private contextWindowAuthoritative = false;
   private readonly messageUsage = new Map<string, Record<string, unknown>>();
@@ -193,6 +202,8 @@ export class CodebuddySessionProjection {
     this.contextWindowAuthoritative = false;
     this.streamedText = false;
     this.streamedThinking = false;
+    this.streamingTools.clear();
+    this.lastStreamingToolIndex = undefined;
     this.messageUsage.clear();
     this.currentMessageId = undefined;
     this.lastMessageId = undefined;
@@ -255,6 +266,8 @@ export class CodebuddySessionProjection {
     if (this.runningSince === undefined) this.runningSince = now;
     this.streamedText = false;
     this.streamedThinking = false;
+    this.streamingTools.clear();
+    this.lastStreamingToolIndex = undefined;
     this.turnSeq += 1;
     this.turnRecordedUsage = false;
     this.timing.start(now);
@@ -269,6 +282,8 @@ export class CodebuddySessionProjection {
     this.timing.finish(last?.output, now);
     this.streamedText = false;
     this.streamedThinking = false;
+    this.streamingTools.clear();
+    this.lastStreamingToolIndex = undefined;
     this.currentMessageId = undefined;
     this.items = this.items.map((item) =>
       item.kind === 'assistant' && item.streaming
@@ -395,7 +410,13 @@ export class CodebuddySessionProjection {
       this.applyUsageObject(usage);
       this.recordMessageUsage(msgId, usage);
     }
-    const input = parseArguments(rec.arguments);
+    const parsedInput = parseArguments(rec.arguments);
+    const displayArg =
+      typeof providerData?.argumentsDisplayText === 'string' ? providerData.argumentsDisplayText.trim() : '';
+    const input =
+      Object.keys(parsedInput).length === 0 && displayArg && canonicalTool(name) === 'read'
+        ? { file_path: displayArg }
+        : parsedInput;
     const call: CodebuddyToolState = {
       toolCallId: callId,
       toolName: name,
@@ -536,6 +557,8 @@ export class CodebuddySessionProjection {
         if (evType === 'message_start') {
           this.streamedText = false;
           this.streamedThinking = false;
+          this.streamingTools.clear();
+          this.lastStreamingToolIndex = undefined;
           if (!isReplay) this.timing.start(now);
           const msg = event.message && typeof event.message === 'object' ? (event.message as Record<string, unknown>) : undefined;
           this.currentMessageId =
@@ -551,6 +574,9 @@ export class CodebuddySessionProjection {
               : undefined;
           if (cb?.type === 'tool_use' && typeof cb.id === 'string' && typeof cb.name === 'string') {
             this.settleText();
+            const blockIndex = typeof event.index === 'number' ? event.index : this.streamingTools.size;
+            this.streamingTools.set(blockIndex, { toolCallId: cb.id, toolName: cb.name, partialJson: '' });
+            this.lastStreamingToolIndex = blockIndex;
             const input = parseArguments(cb.input);
             this.upsertTool({
               toolCallId: cb.id,
@@ -573,6 +599,30 @@ export class CodebuddySessionProjection {
             if (chunk) {
               this.appendAssistant(chunk, 'reasoning', true, now);
               this.streamedThinking = true;
+            }
+          } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string' && delta.partial_json) {
+            if (!isReplay) this.timing.markFirstToken(now);
+            const blockIndex = typeof event.index === 'number' ? event.index : this.lastStreamingToolIndex;
+            const pending = blockIndex !== undefined ? this.streamingTools.get(blockIndex) : undefined;
+            if (pending) {
+              pending.partialJson += delta.partial_json;
+              const parsed = tryParseJsonObject(pending.partialJson);
+              if (parsed && Object.keys(parsed).length > 0) {
+                this.applyStreamedToolInput(pending.toolCallId, pending.toolName, parsed);
+              }
+            }
+          }
+        } else if (evType === 'content_block_stop') {
+          const blockIndex = typeof event.index === 'number' ? event.index : this.lastStreamingToolIndex;
+          if (blockIndex !== undefined) {
+            const pending = this.streamingTools.get(blockIndex);
+            this.streamingTools.delete(blockIndex);
+            if (this.lastStreamingToolIndex === blockIndex) this.lastStreamingToolIndex = undefined;
+            if (pending && pending.partialJson) {
+              const parsed = tryParseJsonObject(pending.partialJson);
+              if (parsed && Object.keys(parsed).length > 0) {
+                this.applyStreamedToolInput(pending.toolCallId, pending.toolName, parsed);
+              }
             }
           }
         } else if (evType === 'message_delta') {
@@ -684,8 +734,14 @@ export class CodebuddySessionProjection {
 
               const rawText = extractRawToolResultText(tr.content);
               const output = formatToolOutput(prev.toolName, rawText, rawResponse, undefined, isError);
+              const fallbackPath = !inputFilePath(prev.input)
+                ? (extractFilePathFromResult(rawResponse) ??
+                  extractFilePathFromResult(trMeta) ??
+                  (toolResults.length === 1 ? extractFilePathFromResult(raw.tool_use_result ?? raw.toolUseResult) : undefined))
+                : undefined;
               this.upsertTool({
                 ...prev,
+                ...(fallbackPath ? { input: { ...prev.input, file_path: fallbackPath } } : {}),
                 status: isError ? 'error' : 'ok',
                 ...(output ? { output } : {}),
               });
@@ -853,6 +909,24 @@ export class CodebuddySessionProjection {
   private settleText(): void {
     if (!this.items.some((item) => item.kind === 'assistant' && item.streaming)) return;
     this.items = this.items.map((item) => (item.kind === 'assistant' && item.streaming ? { ...item, streaming: false } : item));
+  }
+
+  private applyStreamedToolInput(toolCallId: string, toolName: string, input: Record<string, unknown>): void {
+    const existing = this.tools.get(toolCallId);
+    const resolvedName = toolName || existing?.toolName || 'tool';
+    const call: CodebuddyToolState = {
+      toolCallId,
+      toolName: resolvedName,
+      status: existing?.status === 'ok' || existing?.status === 'error' ? existing.status : 'running',
+      input,
+      ...(existing?.output !== undefined ? { output: existing.output } : {}),
+      diffs: extractCodebuddyDiffs(resolvedName, input),
+    };
+    const todos = extractTodosFromTool(call);
+    if (todos) this.todos = todos;
+    const goal = extractGoalFromTool(call);
+    if (goal) this.goal = goal;
+    this.upsertTool(call);
   }
 
   private upsertTool(call: CodebuddyToolState): void {

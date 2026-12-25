@@ -18,14 +18,16 @@ import {
   ImageIcon,
   PlusIcon,
   SlashIcon,
+  WorkflowIcon,
 } from './icons.tsx';
 
 export interface AttachMenuButtonProps {
-  readonly mode?: 'ide' | 'mobile';
-  readonly onPick: (kind: FilePickKind) => void;
+  readonly mode?: 'ide' | 'mobile' | 'prompt';
+  readonly onPick?: (kind: FilePickKind) => void;
   readonly onPickImage?: () => void;
   readonly onInsertTrigger?: (trigger: '@' | '/') => void;
   readonly onOpenDelegate?: () => void;
+  readonly onOpenOrchestrate?: () => void;
   readonly disabled?: boolean;
   readonly testId?: string;
   readonly menuTestId?: string;
@@ -38,6 +40,7 @@ export function AttachMenuButton({
   onPickImage,
   onInsertTrigger,
   onOpenDelegate,
+  onOpenOrchestrate,
   disabled = false,
   testId = 'composer-attach-btn',
   menuTestId = 'composer-attach-menu',
@@ -50,7 +53,7 @@ export function AttachMenuButton({
 
   const select = (kind: FilePickKind) => {
     setOpen(false);
-    onPick(kind);
+    onPick?.(kind);
   };
 
   const closeAndRun = (action: () => void, suppressFocusReturn = false) => {
@@ -92,7 +95,7 @@ export function AttachMenuButton({
       >
         <div role="menu" data-testid={menuTestId}>
           <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-control bg-hover">
-            {mode === 'mobile' ? (
+            {mode === 'mobile' || mode === 'prompt' ? (
               <>
                 {onPickImage ? (
                   <MenuItem
@@ -133,6 +136,15 @@ export function AttachMenuButton({
                     {t('mobile.composer.delegateAgent')}
                   </MenuItem>
                 ) : null}
+                {onOpenOrchestrate ? (
+                  <MenuItem
+                    icon={<WorkflowIcon className="size-3.5" />}
+                    data-testid={`${menuTestId}-orchestrate`}
+                    onSelect={() => closeAndRun(onOpenOrchestrate, true)}
+                  >
+                    {t('composer.orchestrateAction')}
+                  </MenuItem>
+                ) : null}
               </>
             ) : (
               <>
@@ -157,6 +169,15 @@ export function AttachMenuButton({
                     onSelect={() => closeAndRun(onOpenDelegate, true)}
                   >
                     {t('composer.delegateAction')}
+                  </MenuItem>
+                ) : null}
+                {onOpenOrchestrate ? (
+                  <MenuItem
+                    icon={<WorkflowIcon className="size-3.5" />}
+                    data-testid={`${menuTestId}-orchestrate`}
+                    onSelect={() => closeAndRun(onOpenOrchestrate, true)}
+                  >
+                    {t('composer.orchestrateAction')}
                   </MenuItem>
                 ) : null}
               </>

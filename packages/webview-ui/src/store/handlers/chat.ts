@@ -1,6 +1,13 @@
 import type { HostToWebview, Item } from '@harness-deck/shared';
 import { pushLocalToast, requestPrefill, trimMarkdownImageCache } from '../actions/chat.ts';
-import { computeWorkspaceBucketSwap, getState, matchesActiveSessionScope, set } from '../core.ts';
+import { computeWorkflowDraftScopePatch } from '../actions/workflowDraft.ts';
+import {
+  clearMarkdownImageRevalidation,
+  computeWorkspaceBucketSwap,
+  getState,
+  matchesActiveSessionScope,
+  set,
+} from '../core.ts';
 import type { MarkdownImageEntry } from '../types.ts';
 
 export type ChatHostMessage = Extract<
@@ -37,9 +44,15 @@ export function handleChatMessage(message: ChatHostMessage): void {
       }
       const nextSessionKey = message.payload.id ?? message.sessionKey ?? state.sessionKey;
       const workspaceSwap = computeWorkspaceBucketSwap(state.projects, state.tabs, message.payload);
+      const draftScopePatch = computeWorkflowDraftScopePatch(state, {
+        backendId: message.backendId ?? state.backends.active,
+        sessionId: message.payload.id,
+        tabKey: state.tabs.active,
+      });
       set({
         session: message.payload,
         sessionKey: nextSessionKey,
+        ...draftScopePatch,
         ...(workspaceSwap ?? {}),
       });
       return;
@@ -77,15 +90,46 @@ export function handleChatMessage(message: ChatHostMessage): void {
       set({ images: { ...state.images, [message.payload.attachmentId]: message.payload.dataUrl ?? 'error' } });
       return;
     case 'markdownImageData': {
-      const { src, dataUrl, resolvedPath, error } = message.payload;
+      const { src, dataUrl, resolvedPath, version, unchanged, error } = message.payload;
+      clearMarkdownImageRevalidation(src);
+      const prev = state.markdownImages[src];
+      if (unchanged && prev?.status === 'loaded' && prev.dataUrl) {
+        if ((version && version !== prev.version) || (resolvedPath && resolvedPath !== prev.resolvedPath)) {
+          set({
+            markdownImages: trimMarkdownImageCache({
+              ...state.markdownImages,
+              [src]: {
+                ...prev,
+                ...(resolvedPath ? { resolvedPath } : {}),
+                ...(version ? { version } : {}),
+              },
+            }),
+          });
+        }
+        return;
+      }
       const entry: MarkdownImageEntry = dataUrl
-        ? { status: 'loaded', dataUrl, ...(resolvedPath ? { resolvedPath } : {}) }
+        ? {
+            status: 'loaded',
+            dataUrl,
+            ...(resolvedPath ? { resolvedPath } : {}),
+            ...(version ? { version } : {}),
+          }
         : { status: 'error', ...(resolvedPath ? { resolvedPath } : {}), ...(error ? { error } : {}) };
+      const nextCache: Record<string, MarkdownImageEntry> = {
+        ...state.markdownImages,
+        [src]: entry,
+      };
+      // 同步刷新缓存里指向同一物理文件的不同写法（如相对路径与 file:// URI），避免上下预览不一致
+      if (resolvedPath && entry.status === 'loaded') {
+        for (const [otherSrc, otherEntry] of Object.entries(state.markdownImages)) {
+          if (otherSrc !== src && otherEntry.resolvedPath === resolvedPath) {
+            nextCache[otherSrc] = entry;
+          }
+        }
+      }
       set({
-        markdownImages: trimMarkdownImageCache({
-          ...state.markdownImages,
-          [src]: entry,
-        }),
+        markdownImages: trimMarkdownImageCache(nextCache),
       });
       return;
     }

@@ -308,21 +308,36 @@ export function pruneDeletedReferencesFromProfiles(
   if (!deletedProviderId && !deletedAccountId) {
     return state;
   }
+  const deletedSystemBackend =
+    deletedAccountId && deletedAccountId.startsWith('system:')
+      ? deletedAccountId.slice('system:'.length)
+      : undefined;
 
   let anyChanged = false;
   const nextItems = state.items.map((profile) => {
     let profileChanged = false;
-    const nextEntries = profile.entries.map((entry) => {
+    const nextEntries: SceneProfileBackendEntry[] = [];
+    for (const entry of profile.entries) {
       if (
         deletedProviderId &&
         entry.channel.mode === 'provider' &&
         entry.channel.providerId === deletedProviderId
       ) {
         profileChanged = true;
-        return {
+        nextEntries.push({
           ...entry,
           channel: { mode: 'official' } as const,
-        };
+        });
+        continue;
+      }
+      if (
+        deletedSystemBackend &&
+        entry.backendId === deletedSystemBackend &&
+        entry.channel.mode === 'official' &&
+        (!entry.channel.accountId || entry.channel.accountId === deletedAccountId)
+      ) {
+        profileChanged = true;
+        continue;
       }
       if (
         deletedAccountId &&
@@ -330,13 +345,14 @@ export function pruneDeletedReferencesFromProfiles(
         entry.channel.accountId === deletedAccountId
       ) {
         profileChanged = true;
-        return {
+        nextEntries.push({
           ...entry,
           channel: { mode: 'official' } as const,
-        };
+        });
+        continue;
       }
-      return entry;
-    });
+      nextEntries.push(entry);
+    }
 
     if (!profileChanged) return profile;
     anyChanged = true;

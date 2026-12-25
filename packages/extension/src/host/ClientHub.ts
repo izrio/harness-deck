@@ -44,6 +44,7 @@ export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = ne
   'browserConsoleCompletions',
   'browserElementScreenshot',
   'accountsExported',
+  'accountLoginProgress',
   'remoteStorageAuthProgress',
   'remoteFilesListed',
   'remoteFileActionDone',

@@ -2,36 +2,12 @@
 // 团队协作圈（Halo Circle）双环自进化协作环境视图模型
 // ────────────────────────────────────────────────────────────
 
-export type HaloPluginId = 'halo.circle';
-
-export type HaloPluginCategory = 'collab' | 'workflow' | 'quality' | 'devtools';
-
-/** 官方预置模块化插件视图（市场 -> 插件分类）。 */
-export interface InstalledPluginView {
-  readonly id: HaloPluginId;
-  readonly name: string;
-  readonly nameZh: string;
-  readonly nameEn: string;
-  readonly taglineZh: string;
-  readonly taglineEn: string;
-  readonly descriptionZh: string;
-  readonly descriptionEn: string;
-  readonly version: string;
-  readonly category: HaloPluginCategory;
-  readonly official: boolean;
-  readonly enabled: boolean;
-  /** 启用后挂载的工作台模块 ID（如 `circle`）。 */
-  readonly workbenchModule?: 'circle';
-  /** 启用后自动注入本地底层的内置 MCP 服务器名（如 `halo-circle`）。 */
-  readonly contributedMcpName?: string;
-  /** 能力亮点标签（中英文）。 */
-  readonly highlightsZh: readonly string[];
-  readonly highlightsEn: readonly string[];
-}
-
-export interface PluginsState {
-  readonly items: readonly InstalledPluginView[];
-}
+export type {
+  HaloPluginCategory,
+  HaloPluginId,
+  InstalledPluginView,
+  PluginsState,
+} from './plugins.ts';
 
 // ────────────────────────────────────────────────────────────
 // 协作圈实体模型（Hub 数据库优先 + 私有 GitLab 多仓联动 + 双环进化）
@@ -41,6 +17,14 @@ export interface PluginsState {
 export type CircleTrustLevel = 'L0' | 'L1' | 'L2' | 'L3' | 'L4';
 
 export type CircleConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+/** 最近一次 Hub / GitLab 连通性探测结果。 */
+export interface CircleConnectionTestResult {
+  readonly ok: boolean;
+  readonly target: 'hub' | 'gitlab';
+  readonly summary: string;
+  readonly testedAt: number;
+}
 
 export type CircleHubMode = 'remote' | 'embedded';
 
@@ -140,6 +124,24 @@ export type CircleBotTemplateId =
 
 export type CircleBotTriggerKind = 'cron' | 'mention' | 'gitlab_webhook';
 
+/** 云端/协作圈 Bot 一次实际运行的触发来源（含手动触发）。 */
+export type CircleBotRunTriggerKind = 'cron' | 'mention' | 'manual' | 'gitlab_webhook';
+
+/** Bot 单次执行记录（用于巡检历史与运行审计）。 */
+export interface CircleBotRunRecord {
+  readonly id: string;
+  readonly startedAt: number;
+  readonly finishedAt?: number;
+  readonly status: 'running' | 'succeeded' | 'failed';
+  readonly triggerKind: CircleBotRunTriggerKind;
+  readonly executedBackend?: string;
+  readonly model?: string;
+  readonly appliedRuleSources?: readonly string[];
+  readonly appliedMcpNames?: readonly string[];
+  readonly summary?: string;
+  readonly error?: string;
+}
+
 /** 圈子共享 Skill / 规则包（存入 Hub 数据库，供云端 Bot 巡检按需勾选挂载并全队共享）。 */
 export interface CircleSharedSkill {
   readonly id: string;
@@ -218,6 +220,7 @@ export interface CircleBotView {
   readonly lastRunAt?: number;
   readonly nextRunAt?: number;
   readonly lastSummary?: string;
+  readonly recentRuns?: readonly CircleBotRunRecord[];
   /** BYO-Docker 模式下展示脱敏 Token 前缀（完整 Token 仅创建时返回）。 */
   readonly tokenPrefix?: string;
 }
@@ -266,8 +269,18 @@ export type CircleTaskStatus =
   | 'awaiting_decision'
   | 'approved'
   | 'rejected'
+  | 'cancelled'
   | 'circuit_broken'
   | 'failed';
+
+/** 协作任务执行阶段（用于实时进度展示）。 */
+export type CircleTaskStage =
+  | 'preparing_worktree'
+  | 'loading_context'
+  | 'agent_running'
+  | 'verifying_proof'
+  | 'creating_mr'
+  | 'merging';
 
 /** 协作任务状态与交付载荷（主频道折叠卡片 + 右侧 Thread 详单）。 */
 export interface CircleTaskView {
@@ -281,6 +294,10 @@ export interface CircleTaskView {
   readonly prompt: string;
   readonly appliedLevel: CircleTrustLevel;
   readonly status: CircleTaskStatus;
+  readonly stage?: CircleTaskStage;
+  readonly stageUpdatedAt?: number;
+  readonly cancelledBy?: string;
+  readonly parentMessageId?: string;
   readonly worktreeBranch?: string;
   readonly worktreePath?: string;
   readonly summary?: string;
@@ -502,6 +519,8 @@ export interface CircleState {
   readonly status: CircleConnectionStatus;
   readonly embeddedHubUrl?: string;
   readonly error?: string;
+  readonly reconnecting?: boolean;
+  readonly reconnectAttempt?: number;
   readonly circleId?: string;
   readonly circleName?: string;
   readonly activeChannelId?: string;
@@ -520,6 +539,8 @@ export interface CircleState {
   readonly evalSamples: readonly CircleEvalSample[];
   readonly inbox: readonly CircleInboxItem[];
   readonly lastSyncedAt?: number;
+  readonly lastExportPath?: string;
+  readonly connectionTest?: CircleConnectionTestResult;
   /** 最近一次新建 BYO-Docker Bot 时下发的一次性明文 Token（仅展示一次）。 */
   readonly lastGeneratedBotToken?: {
     readonly botId: string;

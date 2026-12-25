@@ -38,6 +38,7 @@ import {
   MAX_BROWSER_ANNOTATIONS,
 } from '../../lib/browserAnnotations.ts';
 import { cn } from '../../lib/utils.ts';
+import { dockToSplitPane } from '../../store/actions/chat.ts';
 import {
   addBrowserAnnotation,
   clearActiveBrowserSelection,
@@ -57,6 +58,7 @@ import {
 import { postToHost } from '../../vscode.ts';
 import {
   AnnotateElementIcon,
+  ColumnsIcon,
   GlobeIcon,
   PlusIcon,
   RefreshIcon,
@@ -86,7 +88,15 @@ import {
 
 const EMPTY_ANNOTATIONS: readonly BrowserElementAnnotation[] = [];
 
-export default function BrowserView({ panelTabId = 'browser' }: { readonly panelTabId?: string } = {}) {
+export interface BrowserViewProps {
+  readonly panelTabId?: string;
+  readonly embedded?: boolean;
+}
+
+export default function BrowserView({
+  panelTabId = 'browser',
+  embedded = false,
+}: BrowserViewProps = {}) {
   const t = useT();
   const browser = useView((s) => s.browsersByTab[panelTabId] ?? s.browser);
   const currentTabAnnotations = useView(
@@ -582,6 +592,7 @@ export default function BrowserView({ panelTabId = 'browser' }: { readonly panel
         id: ann.id,
         label: ann.selector || ann.label || ann.tag,
         rect: ann.rect,
+        ...(ann.boxModel ? { boxModel: ann.boxModel } : {}),
       });
     }
     if (highlightSelected && selectedElementExplicit && selectedElement && !pickingMode) {
@@ -593,6 +604,7 @@ export default function BrowserView({ panelTabId = 'browser' }: { readonly panel
           id: 'devtools-selected-element',
           label,
           rect: selectedElement.rect,
+          ...(selectedElement.boxModel ? { boxModel: selectedElement.boxModel } : {}),
         });
       }
     }
@@ -649,37 +661,59 @@ export default function BrowserView({ panelTabId = 'browser' }: { readonly panel
       : undefined;
   const isSideDock = devtoolsDock === 'left' || devtoolsDock === 'right';
 
+  const toolbar = (
+    <BrowserToolbar
+      browser={browser}
+      isRunning={isRunning}
+      isStarting={isStarting}
+      hasRealUrl={hasRealUrl}
+      remoteReadOnly={remoteReadOnly}
+      urlInput={urlInput}
+      urlInputRef={urlInputRef}
+      urlFocusedRef={urlFocusedRef}
+      annotateMode={annotateMode}
+      canAnnotate={canAnnotate}
+      hasLockedSelection={hasLockedSelection}
+      viewportPopoverOpen={viewportPopoverOpen}
+      findOpen={findOpen}
+      devtoolsOpen={devtoolsOpen}
+      errorCount={errorCount}
+      onUrlInputChange={setUrlInput}
+      onSubmitUrl={handleSubmitUrl}
+      onTriggerSubmitUrl={() => submitUrl()}
+      onToggleAnnotateMode={toggleAnnotateMode}
+      onViewportPopoverOpenChange={setViewportPopoverOpen}
+      onSelectViewportPreset={selectViewportPreset}
+      onToggleFindBar={toggleFindBar}
+      onToggleDevtools={() => setDevtoolsOpen((v) => !v)}
+      onCloseFindBar={closeFindBar}
+      onCancelPageSelections={cancelPageSelections}
+    />
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas" data-testid="right-panel-browser">
       {/* 顶部地址栏与工具条：首次空白页不展示，仅打开网页后展示（严格统一 size="xs" / "icon-xs"，右侧仅保留 5 个核心操作） */}
       {hasOpenPage ? (
-        <BrowserToolbar
-          browser={browser}
-          isRunning={isRunning}
-          isStarting={isStarting}
-          hasRealUrl={hasRealUrl}
-          remoteReadOnly={remoteReadOnly}
-          urlInput={urlInput}
-          urlInputRef={urlInputRef}
-          urlFocusedRef={urlFocusedRef}
-          annotateMode={annotateMode}
-          canAnnotate={canAnnotate}
-          hasLockedSelection={hasLockedSelection}
-          viewportPopoverOpen={viewportPopoverOpen}
-          findOpen={findOpen}
-          devtoolsOpen={devtoolsOpen}
-          errorCount={errorCount}
-          onUrlInputChange={setUrlInput}
-          onSubmitUrl={handleSubmitUrl}
-          onTriggerSubmitUrl={() => submitUrl()}
-          onToggleAnnotateMode={toggleAnnotateMode}
-          onViewportPopoverOpenChange={setViewportPopoverOpen}
-          onSelectViewportPreset={selectViewportPreset}
-          onToggleFindBar={toggleFindBar}
-          onToggleDevtools={() => setDevtoolsOpen((v) => !v)}
-          onCloseFindBar={closeFindBar}
-          onCancelPageSelections={cancelPageSelections}
-        />
+        !embedded ? (
+          <div className="flex h-ctl-lg shrink-0 items-center border-b border-sidebar-border bg-sidebar/60 pr-1.5 [&>*:first-child]:min-w-0 [&>*:first-child]:flex-1 [&>*:first-child]:border-b-0 [&>*:first-child]:bg-transparent">
+            {toolbar}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="browser-dock-split-btn"
+              aria-label={t('split.dockToSplit')}
+              title={t('split.dockToSplit')}
+              className="shrink-0 text-ink-2 hover:bg-hover hover:text-ink"
+              onClick={() => dockToSplitPane({ kind: 'browser', tabId: panelTabId })}
+            >
+              <ColumnsIcon className="size-3.5" />
+            </Button>
+          </div>
+        ) : (
+          toolbar
+        )
       ) : null}
 
       {/* 页面导航错误提示条（浏览器保持运行，不阻断重新输入地址或重试） */}
@@ -806,6 +840,20 @@ export default function BrowserView({ panelTabId = 'browser' }: { readonly panel
               hasOpenPage ? 'bg-inset/60' : 'bg-canvas',
             )}
           >
+            {!hasOpenPage && !embedded ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                data-testid="browser-dock-split-btn"
+                aria-label={t('split.dockToSplit')}
+                title={t('split.dockToSplit')}
+                className="absolute top-2 right-2 z-10 text-ink-3 hover:text-ink"
+                onClick={() => dockToSplitPane({ kind: 'browser', tabId: panelTabId })}
+              >
+                <ColumnsIcon className="size-3.5" />
+              </Button>
+            ) : null}
             {hasOpenPage ? (
               desktopNative.isNativeActive && !desktopNative.isCovered ? (
                 <div

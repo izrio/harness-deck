@@ -3,6 +3,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
 import type { HostToWebview } from '@harness-deck/shared';
+import { makeSnapshot } from './setup.ts';
 
 const posted: unknown[] = [];
 let ModelPicker: typeof import('../src/components/ModelPicker.tsx').ModelPicker;
@@ -171,5 +172,59 @@ describe('模型选择', () => {
     posted.length = 0;
     fireEvent.keyDown(track, { key: 'ArrowLeft' });
     expect(posted).toEqual([{ type: 'selectModel', payload: { provider: 'p', model: 'm1', reasoningEffort: 'off' } }]);
+  });
+
+  it('浮层与模型滚动区提供充足视口高度，展开渠道列表时独立限高滚动不挤压模型区', () => {
+    store.applyHostMessage({
+      type: 'snapshot',
+      payload: makeSnapshot({
+        models: {
+          options: [
+            { provider: 'p', model: 'flash', name: 'V4.1-Flash', group: 'custom', multiplier: 0.11, efforts, defaultEffort: 'high' },
+            { provider: 'p', model: 'old', name: 'V4-Flash-0731', group: 'custom', efforts: [] },
+          ],
+          current: { provider: 'p', model: 'flash', reasoningEffort: 'medium' },
+        },
+        backends: {
+          active: 'claude',
+          items: [
+            {
+              id: 'claude',
+              kind: 'claude',
+              name: 'Claude',
+              available: true,
+              capabilities: {
+                protocols: { kind: 'supported', values: ['anthropic'] },
+              },
+            },
+          ],
+        },
+        accounts: {
+          items: [{ id: 'system:claude', backendId: 'claude', label: 'A省省侠', isSystemDefault: true }],
+          channels: { claude: { mode: 'official', accountId: 'system:claude' } },
+        },
+        providers: {
+          items: [
+            { id: 'p1', name: 'xingchiapi', protocol: 'anthropic', baseUrl: 'https://a.example', hasApiKey: true, models: ['m'] },
+            { id: 'p2', name: 'any', protocol: 'anthropic', baseUrl: 'https://b.example', hasApiKey: true, models: ['m'] },
+          ],
+          routingGroups: [],
+        },
+      } as unknown as Parameters<typeof makeSnapshot>[0]),
+    });
+
+    render(createElement(ModelPicker, { disabled: false }));
+    fireEvent.click(screen.getByTestId('model-picker'));
+
+    const menu = document.querySelector('.model-menu');
+    expect(menu?.className).toContain('max-h-[min(34rem');
+    const modelScroll = screen.getByTestId('model-list-scroll');
+    expect(modelScroll.className).toContain('flex-1');
+    expect(modelScroll.className).toContain('max-h-[min(22rem,52dvh)]');
+    expect(screen.getByTestId('effort-menu').className).toContain('shrink-0');
+
+    fireEvent.click(screen.getByTestId('model-channel-toggle'));
+    const channelScroll = screen.getByTestId('model-channel-scroll');
+    expect(channelScroll.className).toContain('max-h-[min(9rem,24dvh)]');
   });
 });

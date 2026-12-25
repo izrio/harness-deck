@@ -5,8 +5,9 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join, dirname } from 'node:path';
 import type { RemoteRouteKind, RemoteScope, RemoteState } from '@harness-deck/shared';
+import { renderAsciiQrHint } from '../cli/serviceTemplates.ts';
 import { createHarnessHostRuntime, type HarnessHostRuntime } from '../host/HarnessHostRuntime.ts';
 import type { HostPlatform } from '../host/HostPlatform.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
@@ -35,7 +36,26 @@ export interface HeadlessServerOptions {
   readonly relayToken?: string;
   /** 自建中转可选隧道 ID（多机子域名模式）。 */
   readonly relayTunnelId?: string;
+  /** 可选静态 Bearer Token（供 CLI/API 认证；缺省回退环境变量 `HALO_SERVER_TOKEN`）。 */
+  readonly token?: string;
+  /** 以单行 JSON 格式输出启动连接摘要（适合脚本与 CI 集成）。 */
+  readonly json?: boolean;
   readonly log?: (line: string) => void;
+}
+
+export interface HeadlessServerConnectionSummary {
+  readonly pid: number;
+  readonly configRoot: string;
+  readonly projectPath: string;
+  readonly localUrl: string;
+  readonly port?: number;
+  readonly bindHost: string;
+  readonly routeKind: RemoteRouteKind;
+  readonly scope: RemoteScope;
+  readonly publicUrl?: string;
+  readonly pairingUrl?: string;
+  readonly pairingCode?: string;
+  readonly tokenConfigured: boolean;
 }
 
 export interface HeadlessServerStatus {
@@ -49,6 +69,7 @@ export interface HeadlessServerStatus {
 
 export interface HeadlessServerHandle {
   readonly runtime: HarnessHostRuntime;
+  readonly summary: HeadlessServerConnectionSummary;
   readonly getState: () => RemoteState | undefined;
   readonly stop: () => Promise<void>;
 }
@@ -193,16 +214,27 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     runInTerminal: async () => undefined,
   };
 
+  const pairingScope: RemoteScope = options.scope ?? 'operate';
+  const effectiveToken = options.token?.trim() || process.env.HALO_SERVER_TOKEN?.trim() || undefined;
+
   const runtime = createHarnessHostRuntime(platform, {
     ...(options.port !== undefined ? { remotePort: options.port } : {}),
     ...(options.bindHost ? { remoteBindHost: options.bindHost } : {}),
+    ...(effectiveToken
+      ? {
+          controlPlaneToken: effectiveToken,
+          remoteStaticToken: effectiveToken,
+          remoteStaticScope: pairingScope,
+        }
+      : {}),
   });
 
-  const pairingScope: RemoteScope = options.scope ?? 'operate';
   let activeRouteKind: RemoteRouteKind = 'lan';
+  let activePublicUrl: string | undefined;
 
   if (options.publicUrl?.trim()) {
-    await runtime.updateRemoteConfig?.({ tunnelUrl: options.publicUrl.trim(), scope: pairingScope });
+    activePublicUrl = options.publicUrl.trim();
+    await runtime.updateRemoteConfig?.({ tunnelUrl: activePublicUrl, scope: pairingScope });
     activeRouteKind = 'tunnel';
   } else if (pairingScope !== 'operate') {
     await runtime.updateRemoteConfig?.({ scope: pairingScope });
@@ -212,15 +244,17 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     const qt = await runtime.setQuickTunnelEnabled?.(true);
     if (qt?.status === 'running' && qt.url) {
       activeRouteKind = 'quick-tunnel';
-      log(`quick tunnel ready: ${qt.url}`);
-    } else {
+      activePublicUrl = qt.url;
+      if (!options.json) log(`quick tunnel ready: ${qt.url}`);
+    } else if (!options.json) {
       log(`quick tunnel unavailable (${qt?.error ?? 'not installed'}), falling back to ${activeRouteKind}`);
     }
   } else if (options.tunnel === 'tailscale') {
     const ts = await runtime.configureTailscaleServe?.(true);
     if (ts?.ok) {
       activeRouteKind = 'tailscale';
-    } else {
+      activePublicUrl = runtime.getRemoteState?.().tailscale?.serveUrl ?? activePublicUrl;
+    } else if (!options.json) {
       log(`tailscale serve unavailable (${ts?.error ?? 'failed'}), falling back to ${activeRouteKind}`);
     }
   } else if (options.tunnel === 'relay' || options.relayUrl?.trim()) {
@@ -237,8 +271,9 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     const relayView = await runtime.setRemoteRelayEnabled?.(true);
     if (relayView?.status === 'connected' && relayView.publicUrl) {
       activeRouteKind = 'relay';
-      log(`self-hosted relay connected: ${relayView.publicUrl}`);
-    } else {
+      activePublicUrl = relayView.publicUrl;
+      if (!options.json) log(`self-hosted relay connected: ${relayView.publicUrl}`);
+    } else if (!options.json) {
       log(`self-hosted relay unavailable (${relayView?.error ?? 'failed'}), falling back to ${activeRouteKind}`);
     }
   }
@@ -264,21 +299,66 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
         null,
         2,
       ),
-      'utf8',
+      { encoding: 'utf8', mode: 0o600 },
     );
   };
 
   await writeServerInfo();
   const state = runtime.getRemoteState?.();
-  log(`headless server listening on port ${String(state?.port ?? 'unknown')}`);
-  if (state?.pairing?.url) {
-    log(`pairing URL: ${state.pairing.url}`);
+  const bindHost = options.bindHost?.trim() || state?.bindHost || '127.0.0.1';
+  const displayHost = bindHost === '0.0.0.0' || bindHost === '::' ? '127.0.0.1' : bindHost;
+  const formattedHost = displayHost.includes(':') ? `[${displayHost}]` : displayHost;
+  const resolvedPort = state?.port ?? options.port;
+  const localUrl = resolvedPort !== undefined ? `http://${formattedHost}:${resolvedPort}` : `http://${formattedHost}`;
+  const summaryPublicUrl =
+    activePublicUrl ??
+    state?.relay?.publicUrl ??
+    state?.quickTunnel?.url ??
+    state?.tailscale?.serveUrl ??
+    state?.tunnelUrl;
+
+  const summary: HeadlessServerConnectionSummary = {
+    pid: process.pid,
+    configRoot,
+    projectPath,
+    localUrl,
+    ...(resolvedPort !== undefined ? { port: resolvedPort } : {}),
+    bindHost,
+    routeKind: activeRouteKind,
+    scope: pairingScope,
+    ...(summaryPublicUrl ? { publicUrl: summaryPublicUrl } : {}),
+    ...(state?.pairing?.url ? { pairingUrl: state.pairing.url } : {}),
+    ...(state?.pairing?.code ? { pairingCode: state.pairing.code } : {}),
+    tokenConfigured: Boolean(effectiveToken),
+  };
+
+  if (options.json) {
+    log(JSON.stringify(summary));
+  } else {
+    log(`headless server listening on port ${String(resolvedPort ?? 'unknown')}`);
+    log(`local URL: ${localUrl}`);
+    if (summaryPublicUrl) {
+      log(`public URL (${activeRouteKind}): ${summaryPublicUrl}`);
+    }
+    if (effectiveToken) {
+      log('static auth token: configured');
+    }
+    if (state?.pairing?.url) {
+      log(`pairing URL: ${state.pairing.url}`);
+      if (state.pairing.code) {
+        log(`pairing code: ${state.pairing.code}`);
+      }
+      const qrHint = renderAsciiQrHint(state.pairing.url);
+      if (qrHint) {
+        log(qrHint);
+      }
+    }
   }
 
   const onRefreshPairing = (): void => {
     void runtime.generateRemotePairing?.({ scope: pairingScope, routeKind: activeRouteKind }).then(async (next) => {
       await writeServerInfo();
-      if (next.pairing?.url) {
+      if (next.pairing?.url && !options.json) {
         log(`refreshed pairing URL: ${next.pairing.url}`);
       }
     });
@@ -293,6 +373,7 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
 
   return {
     runtime,
+    summary,
     getState: () => runtime.getRemoteState?.(),
     stop: async () => {
       if (stopped) return;

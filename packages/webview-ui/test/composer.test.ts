@@ -114,8 +114,9 @@ describe('输入框', () => {
     // 选择文件 -> 发送 pickFiles({ kind: 'files' })
     fireEvent.click(screen.getByTestId('composer-attach-btn'));
     expect(screen.getByTestId('composer-attach-menu')).toBeTruthy();
-    expect(screen.getAllByRole('menuitem')).toHaveLength(3);
+    expect(screen.getAllByRole('menuitem')).toHaveLength(4);
     expect(screen.getByRole('menuitem', { name: '委派子智能体' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '编排流程' })).toBeTruthy();
     fireEvent.click(screen.getByRole('menuitem', { name: '选择文件' }));
     expect(posted.at(-1)).toEqual({ type: 'pickFiles', payload: { kind: 'files' } });
     expect(screen.queryByTestId('composer-attach-menu')).toBeNull();
@@ -162,7 +163,9 @@ describe('输入框', () => {
 
     const completion = screen.getByTestId('completion');
     const labels = [...completion.querySelectorAll('.completion__label')].map((el) => el.textContent);
-    expect(labels).toEqual(['/explain', '/custom']);
+    expect(labels.slice(0, 2)).toEqual(['/explain', '/custom']);
+    expect(labels).toContain('/plan-code-review');
+    expect(labels).toContain('/flow');
     expect(completion.querySelectorAll('.completion__icon')).toHaveLength(0);
   });
 

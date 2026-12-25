@@ -1,12 +1,14 @@
-import { basename, isAbsolute, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   deriveTurns,
   type ClientSurface,
   type HostSnapshot,
   type HostToWebview,
   type RecentProject,
+  type RepoWorktreeConfigSummary,
   type TabsState,
   type WebviewToHost,
+  type WorktreeProjectConfig,
 } from '@harness-deck/shared';
 import { DSH_PROFILE } from '../../backend/profiles.ts';
 import type { BackendProfile, RunningBackend } from '../../backend/types.ts';
@@ -15,17 +17,55 @@ import type { WorkbenchHub } from '../../hub/WorkbenchHub.ts';
 import { t } from '../../i18n.ts';
 import {
   EMPTY_WORKTREE_CONFIG,
+  WorktreeDirtyError,
+  allocateWorktreePortOffset,
   createProjectWorktree,
+  getWorktreePortOffset,
+  listGitWorktrees,
   normalizeProjectPath,
   parseProjectConfigs,
+  releaseWorktreePortOffset,
   removeProjectWorktree,
   removeRecentProjectFromList,
   updateProjectConfigsMap,
+  type CreateWorktreeResult,
 } from '../../projects/ProjectService.ts';
+import { loadRepoWorktreeConfig, mergeWorktreeConfigs } from '../../projects/worktreeConfigParser.ts';
+import { fetchIssueOrPrContext } from '../../sourceControl/prWorkflowService.ts';
 import type { UnifiedTabsModel } from '../../vm/UnifiedTabs.ts';
 import { buildContextHandoffPrompt } from '../../vm/handoff.ts';
 import type { Workbench } from '../../vm/workbench.ts';
 import type { HostPlatform } from '../HostPlatform.ts';
+
+/** 批量加载一组项目目录的仓库级 Worktree 配置摘要（供 Wave 4 `HarnessHostRuntime.pushProjects()` 使用）。 */
+export async function loadRepoConfigsForProjects(
+  projectPaths: readonly string[],
+): Promise<Record<string, RepoWorktreeConfigSummary>> {
+  const out: Record<string, RepoWorktreeConfigSummary> = {};
+  const seen = new Set<string>();
+  for (const raw of projectPaths) {
+    const norm = normalizeProjectPath(raw) || raw;
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    try {
+      const summary = await loadRepoWorktreeConfig(norm);
+      if (summary) {
+        out[norm] = summary;
+      }
+    } catch {
+      // 单个项目读取异常不阻塞其余项目
+    }
+  }
+  return out;
+}
+
+function predictWorktreePath(repoPath: string, rawBranch?: string): { readonly branch: string; readonly worktreePath: string } {
+  const resolvedRepo = resolve(repoPath);
+  const branch = rawBranch?.trim() || `wt-${new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 19)}`;
+  const safeSuffix = branch.replace(/[^a-zA-Z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '') || 'worktree';
+  const worktreePath = join(dirname(resolvedRepo), `${basename(resolvedRepo)}-${safeSuffix}`);
+  return { branch, worktreePath };
+}
 
 export interface ProjectManagedEntry {
   readonly backend: RunningBackend;
@@ -81,6 +121,100 @@ export interface ProjectsTurnsHandlersDeps {
 export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDeps): (message: WebviewToHost) => boolean {
   const { platform, post, log, mobileAwareWorkbench, unifiedTabs, splitTabKeys } = deps;
 
+  const loadMergedWorktreeConfig = async (repoPath: string): Promise<WorktreeProjectConfig> => {
+    const normRepo = normalizeProjectPath(repoPath) || repoPath;
+    const configs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
+    const localConfig = configs[normRepo] ?? EMPTY_WORKTREE_CONFIG;
+    const repoSummary = await loadRepoWorktreeConfig(repoPath).catch(() => undefined);
+    return mergeWorktreeConfigs(repoSummary?.config, localConfig);
+  };
+
+  const attachParallelSetupToasts = (result: CreateWorktreeResult): void => {
+    if (!result.setupPromise) return;
+    result.setupPromise.then(
+      () => {
+        post({ type: 'toast', payload: { level: 'info', text: t('projects.worktreeSetupParallelDone', result.branch) } });
+      },
+      (error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        log(`[worktree:setup-parallel] ${result.worktreePath}: ${msg}`);
+        post({ type: 'toast', payload: { level: 'error', text: t('projects.worktreeSetupParallelFailed', msg) } });
+      },
+    );
+  };
+
+  const createWorktreeWithMergedConfig = async (repoPath: string, rawBranch?: string): Promise<CreateWorktreeResult> => {
+    const merged = await loadMergedWorktreeConfig(repoPath);
+    const { branch, worktreePath } = predictWorktreePath(repoPath, rawBranch);
+    const portOffset = await allocateWorktreePortOffset(platform.globalState, worktreePath, merged.portOffsetStep);
+    const httpProxy = platform.settings.getHttpProxy();
+    try {
+      const result = await createProjectWorktree({
+        repoPath,
+        branch,
+        config: merged,
+        log,
+        portOffset,
+        ...(httpProxy !== undefined ? { httpProxy } : {}),
+        ...(merged.setupAgentStartupPolicy ? { startupPolicy: merged.setupAgentStartupPolicy } : {}),
+      });
+      attachParallelSetupToasts(result);
+      return result;
+    } catch (error) {
+      await releaseWorktreePortOffset(platform.globalState, worktreePath).catch(() => false);
+      throw error;
+    }
+  };
+
+  const activateWorktreeSession = async (result: CreateWorktreeResult): Promise<void> => {
+    await deps.enqueueBackendTransition(async () => {
+      await deps.saveRecentProjectPath(result.worktreePath);
+      deps.setWorkspacePath(result.worktreePath);
+      await platform.workspaceState.update(deps.folderKey, result.worktreePath);
+      deps.startIfNeeded();
+      const curActive = deps.getActive();
+      deps.ensureUnifiedTabsRestored(curActive);
+      const backendId = curActive?.backend.profile.id ?? deps.getTargetBackendId();
+      unifiedTabs.openNew(backendId, {
+        projectPath: result.worktreePath,
+        worktree: { path: result.worktreePath, branch: result.branch },
+      });
+      const profile = curActive?.backend.profile ?? deps.getProfiles().find((p) => p.id === backendId) ?? DSH_PROFILE;
+      const normWt = normalizeProjectPath(result.worktreePath) || result.worktreePath;
+      const activeOtherWorkspace =
+        !curActive || (normalizeProjectPath(curActive.workspacePath) || curActive.workspacePath) !== normWt;
+      if (activeOtherWorkspace) {
+        const poolKey = deps.worktreePoolKey(backendId, result.worktreePath);
+        let pooled = deps.worktreeBackends.get(poolKey);
+        if (!pooled) {
+          pooled = deps.createPooledEntry(poolKey, profile, result.worktreePath);
+          pooled.backend.start();
+        }
+        deps.setActive(pooled);
+        deps.setTargetBackendId(profile.id);
+        await deps.withSuppressedTabSync(async () => {
+          pooled.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
+          await pooled.backend.controller.handle({ type: 'newSession', payload: {} });
+        });
+        deps.updateStatusBar();
+        if (deps.isAnyClientVisible()) {
+          const snap = deps.withUnifiedTabs(pooled.backend.controller.snapshot());
+          deps.setLastPostedTabsJson(JSON.stringify(snap.tabs));
+          post({ type: 'snapshot', payload: snap });
+        }
+      } else if (curActive) {
+        curActive.workspacePath = result.worktreePath;
+        await deps.withSuppressedTabSync(async () => {
+          curActive.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
+          await curActive.backend.controller.handle({ type: 'newSession', payload: {} });
+        });
+      }
+      deps.pushProjects();
+      deps.pushUnifiedTabs(true);
+      void deps.getHub()?.refreshSourceControl();
+    });
+  };
+
   return (message: WebviewToHost): boolean => {
     const workspacePath = deps.getWorkspacePath();
 
@@ -117,6 +251,12 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           copyFiles: message.payload.copyFiles,
           setupCommands: message.payload.setupCommands,
           verifyCommands: message.payload.verifyCommands,
+          ...(message.payload.archiveCommands !== undefined ? { archiveCommands: message.payload.archiveCommands } : {}),
+          ...(message.payload.setupAgentStartupPolicy !== undefined
+            ? { setupAgentStartupPolicy: message.payload.setupAgentStartupPolicy }
+            : {}),
+          ...(message.payload.defaultTabs !== undefined ? { defaultTabs: message.payload.defaultTabs } : {}),
+          ...(message.payload.portOffsetStep !== undefined ? { portOffsetStep: message.payload.portOffsetStep } : {}),
         });
         await deps.writeSetting(undefined, 'projects', Object.keys(next).length > 0 ? next : undefined);
         deps.pushProjects();
@@ -222,8 +362,6 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           return;
         }
         const repoPath = normalizeProjectPath(message.payload.path ?? workspacePath) || (message.payload.path ?? workspacePath);
-        const configs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
-        const config = configs[repoPath] ?? EMPTY_WORKTREE_CONFIG;
         const branch =
           message.payload.branch ??
           (await mobileAwareWorkbench.input({
@@ -234,59 +372,51 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           }));
         if (branch === undefined && message.payload.branch === undefined) return;
         try {
-          const result = await createProjectWorktree({
-            repoPath,
-            ...(branch ? { branch } : {}),
-            config,
-            log,
+          const result = await createWorktreeWithMergedConfig(repoPath, branch);
+          await activateWorktreeSession(result);
+          post({ type: 'toast', payload: { level: 'info', text: t('project.worktreeSessionCreated', result.worktreePath) } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          post({ type: 'toast', payload: { level: 'error', text: t('project.worktreeFailed', msg) } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'createWorktreeFromIssueOrPr') {
+      void (async () => {
+        if (!platform.isWorkspaceTrusted()) {
+          post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+          return;
+        }
+        const repoPath = normalizeProjectPath(message.payload.path ?? workspacePath) || (message.payload.path ?? workspacePath);
+        const httpProxy = platform.settings.getHttpProxy();
+        const gitlabToken = (await platform.secrets.get('harnessDeck.circle.gitlabToken'))?.trim();
+        try {
+          const ctx = await fetchIssueOrPrContext({
+            cwd: repoPath,
+            reference: message.payload.reference,
+            ...(httpProxy !== undefined ? { httpProxy } : {}),
+            ...(gitlabToken ? { gitlabToken } : {}),
           });
-          await deps.enqueueBackendTransition(async () => {
-            await deps.saveRecentProjectPath(result.worktreePath);
-            deps.setWorkspacePath(result.worktreePath);
-            await platform.workspaceState.update(deps.folderKey, result.worktreePath);
-            deps.startIfNeeded();
-            const curActive = deps.getActive();
-            deps.ensureUnifiedTabsRestored(curActive);
-            const backendId = curActive?.backend.profile.id ?? deps.getTargetBackendId();
-            unifiedTabs.openNew(backendId, {
-              projectPath: result.worktreePath,
-              worktree: { path: result.worktreePath, branch: result.branch },
+          const targetBranch = message.payload.branch?.trim() || ctx.suggestedBranch;
+          const result = await createWorktreeWithMergedConfig(repoPath, targetBranch);
+          await activateWorktreeSession(result);
+          post({ type: 'switchWorkbenchModule', payload: { module: 'sessions' } });
+          post({
+            type: 'toast',
+            payload: { level: 'info', text: t('projects.worktreeFromIssueCreated', ctx.number, result.branch) },
+          });
+          if (message.payload.autoStartAgent !== false) {
+            const activeAfter = deps.getActive();
+            await activeAfter?.backend.controller.handle({
+              type: 'sendMessage',
+              payload: { text: ctx.formattedPrompt },
             });
-            const profile = curActive?.backend.profile ?? deps.getProfiles().find((p) => p.id === backendId) ?? DSH_PROFILE;
-            const normWt = normalizeProjectPath(result.worktreePath) || result.worktreePath;
-            const activeOtherWorkspace =
-              !curActive || (normalizeProjectPath(curActive.workspacePath) || curActive.workspacePath) !== normWt;
-            if (activeOtherWorkspace) {
-              const poolKey = deps.worktreePoolKey(backendId, result.worktreePath);
-              let pooled = deps.worktreeBackends.get(poolKey);
-              if (!pooled) {
-                pooled = deps.createPooledEntry(poolKey, profile, result.worktreePath);
-                pooled.backend.start();
-              }
-              deps.setActive(pooled);
-              deps.setTargetBackendId(profile.id);
-              await deps.withSuppressedTabSync(async () => {
-                pooled.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
-                await pooled.backend.controller.handle({ type: 'newSession', payload: {} });
-              });
-              deps.updateStatusBar();
-              if (deps.isAnyClientVisible()) {
-                const snap = deps.withUnifiedTabs(pooled.backend.controller.snapshot());
-                deps.setLastPostedTabsJson(JSON.stringify(snap.tabs));
-                post({ type: 'snapshot', payload: snap });
-              }
-            } else if (curActive) {
-              curActive.workspacePath = result.worktreePath;
-              await deps.withSuppressedTabSync(async () => {
-                curActive.backend.controller.setWorkspace(result.worktreePath, { skipAutoOpen: true });
-                await curActive.backend.controller.handle({ type: 'newSession', payload: {} });
-              });
-            }
-            deps.pushProjects();
-            deps.pushUnifiedTabs(true);
-            void deps.getHub()?.refreshSourceControl();
-            post({ type: 'toast', payload: { level: 'info', text: t('project.worktreeSessionCreated', result.worktreePath) } });
-          });
+          } else {
+            post({ type: 'restoreDraft', payload: { text: ctx.formattedPrompt } });
+            post({ type: 'focusComposer', payload: {} });
+          }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           post({ type: 'toast', payload: { level: 'error', text: t('project.worktreeFailed', msg) } });
@@ -302,6 +432,7 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           return;
         }
         const target = normalizeProjectPath(message.payload.path) || message.payload.path;
+        const force = Boolean(message.payload.force);
         const runningOnTarget =
           deps.buildUnifiedTabsState().items.some(
             (tab) => tab.running && tab.worktreePath && (normalizeProjectPath(tab.worktreePath) || tab.worktreePath) === target,
@@ -324,8 +455,36 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           ));
         if (!confirmed) return;
         try {
-          await deps.stopAndDeleteWorktreeBackendsForPath(target);
-          const { mainRepoPath } = await removeProjectWorktree({ worktreePath: target, log });
+          const worktrees = await listGitWorktrees(target).catch(() => []);
+          const mainPath = worktrees[0]?.path ?? target;
+          const mainRepoSummary = await loadRepoWorktreeConfig(mainPath).catch(() => undefined);
+          const fallbackSummary = mainRepoSummary ? undefined : await loadRepoWorktreeConfig(target).catch(() => undefined);
+          const configs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
+          const normMain = normalizeProjectPath(mainPath) || mainPath;
+          const localConfig = configs[normMain] ?? configs[target] ?? EMPTY_WORKTREE_CONFIG;
+          const merged = mergeWorktreeConfigs((mainRepoSummary ?? fallbackSummary)?.config, localConfig);
+          const archiveCommands = merged.archiveCommands ?? [];
+          const portOffset = getWorktreePortOffset(platform.globalState, target);
+          const httpProxy = platform.settings.getHttpProxy();
+
+          let archiveToastShown = false;
+          const removeLog = (line: string) => {
+            log(line);
+            if (!archiveToastShown && archiveCommands.length > 0 && line.startsWith('执行归档命令')) {
+              archiveToastShown = true;
+              post({ type: 'toast', payload: { level: 'info', text: t('projects.worktreeArchiveRunning') } });
+            }
+          };
+          const { mainRepoPath } = await removeProjectWorktree({
+            worktreePath: target,
+            log: removeLog,
+            force,
+            ...(archiveCommands.length > 0 ? { archiveCommands } : {}),
+            ...(portOffset !== undefined ? { portOffset } : {}),
+            ...(httpProxy !== undefined ? { httpProxy } : {}),
+            onBeforeRemove: () => deps.stopAndDeleteWorktreeBackendsForPath(target),
+          });
+          await releaseWorktreePortOffset(platform.globalState, target);
           const nextRecent = removeRecentProjectFromList(deps.readRecentProjects(), target);
           await platform.globalState.update(deps.recentProjectsKey, nextRecent);
           deps.getHub()?.removeProjectSessions(target);
@@ -337,8 +496,27 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           } else {
             deps.pushProjects();
           }
-          post({ type: 'toast', payload: { level: 'info', text: t('project.worktreeRemoved', target) } });
+          post({
+            type: 'toast',
+            payload: {
+              level: 'info',
+              text: force ? t('projects.worktreeForceRemoved', target) : t('project.worktreeRemoved', target),
+            },
+          });
         } catch (error) {
+          if (error instanceof WorktreeDirtyError) {
+            post({
+              type: 'worktreeRemoveBlocked',
+              payload: {
+                path: target,
+                dirtyFilesCount: error.dirtyFilesCount,
+                unmergedCommitsCount: error.unmergedCommitsCount,
+                reason: error.reason,
+              },
+            });
+            post({ type: 'toast', payload: { level: 'error', text: t('projects.worktreeDirtyBlocked') } });
+            return;
+          }
           const msg = error instanceof Error ? error.message : String(error);
           post({ type: 'toast', payload: { level: 'error', text: t('project.worktreeRemoveFailed', msg) } });
         }
@@ -352,9 +530,6 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
           return;
         }
-        const targetPath = normalizeProjectPath(message.payload.path) || message.payload.path;
-        const configs = parseProjectConfigs(platform.settings.get<unknown>('projects', {}));
-        const config = configs[targetPath] ?? EMPTY_WORKTREE_CONFIG;
         const branch =
           message.payload.branch ??
           (await mobileAwareWorkbench.input({
@@ -365,12 +540,7 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
           }));
         if (branch === undefined && message.payload.branch === undefined) return;
         try {
-          const result = await createProjectWorktree({
-            repoPath: message.payload.path,
-            ...(branch ? { branch } : {}),
-            config,
-            log,
-          });
+          const result = await createWorktreeWithMergedConfig(message.payload.path, branch);
           await deps.saveRecentProjectPath(result.worktreePath);
           deps.pushProjects();
           post({ type: 'toast', payload: { level: 'info', text: t('project.worktreeCreated', result.worktreePath) } });

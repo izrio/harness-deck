@@ -26,7 +26,7 @@ import {
 } from '../runtime/browserBridge.ts';
 import { extraSearchDirsForCommand, locateExecutable } from '../runtime/locate.ts';
 import { commandSpecForProfile } from './envCache.ts';
-import type { BackendHost } from './host.ts';
+import { isCustomIsolatedAccountTarget, type BackendHost } from './host.ts';
 import {
   createBackendStateBindings,
   createBackendTraceLogger,
@@ -200,7 +200,12 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
           }
         }
       } catch (error) {
-        host.log(`准备 ${profile.name} 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`);
+        const message = `准备 ${profile.name} 官方账号环境失败：${error instanceof Error ? error.message : String(error)}`;
+        host.log(message);
+        if (isCustomIsolatedAccountTarget(host, profile.id)) {
+          if (current === generation) setStatus({ kind: 'failed', message });
+          return;
+        }
       }
     }
     if (disableProcessPerSession) {

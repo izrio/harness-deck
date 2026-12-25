@@ -30,6 +30,8 @@ export interface BackendAccountCapability {
   readonly supportsRegion?: boolean;
   /** 是否支持按账号查询官方订阅额度。 */
   readonly supportsQuota?: boolean;
+  /** 是否支持每日签到领取免费积分（如 CodeBuddy）。 */
+  readonly supportsCheckin?: boolean;
   /** 是否支持为该账号独立隔离会话历史（config-dir 隔离时可选）。 */
   readonly supportsSessionIsolation?: boolean;
 }

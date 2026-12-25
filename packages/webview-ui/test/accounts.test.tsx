@@ -192,15 +192,16 @@ describe('AccountSettings & ModelPicker channel switching', () => {
       },
     });
 
-    // 删除独立账号弹出二次确认
+    // 删除独立账号弹出二次确认（快速双击只发送一次 deleteAccount）
     openActionsMenu('account-actions-claude-work');
     fireEvent.click(screen.getByTestId('account-delete-claude-work'));
     expect(screen.getByTestId('account-delete-dialog')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('account-delete-confirm'));
-    expect(vscodeMock.posted).toContainEqual({
-      type: 'deleteAccount',
-      payload: { id: 'claude-work' },
-    });
+    const confirmDeleteBtn = screen.getByTestId('account-delete-confirm');
+    fireEvent.click(confirmDeleteBtn);
+    fireEvent.click(confirmDeleteBtn);
+    expect(vscodeMock.posted.filter((m) => m.type === 'deleteAccount')).toEqual([
+      { type: 'deleteAccount', payload: { id: 'claude-work' } },
+    ]);
   });
 
   it('supports quick official/provider channel switching inside ModelPicker', () => {
@@ -401,5 +402,378 @@ describe('AccountSettings & ModelPicker channel switching', () => {
         accountId: 'system:antigravity',
       },
     });
+  });
+
+  it('sends checkAccountLogin on Check Now click and shows inline feedback when not yet detected', () => {
+    render(<AccountSettings />);
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'codebuddy-3',
+          backendId: 'codebuddy',
+          phase: 'waiting-terminal',
+          command: 'CODEBUDDY_CONFIG_DIR=/tmp/cb codebuddy',
+        },
+      });
+    });
+
+    vscodeMock.reset();
+    const checkBtn = screen.getByTestId('account-login-check-now') as HTMLButtonElement;
+    expect(checkBtn.disabled).toBe(false);
+    fireEvent.click(checkBtn);
+
+    expect(vscodeMock.posted).toContainEqual({
+      type: 'checkAccountLogin',
+      payload: { id: 'codebuddy-3' },
+    });
+    expect(checkBtn.disabled).toBe(true);
+
+    // 宿主返回未检测到新凭据时，恢复按钮并在弹窗内展示提示
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'codebuddy-3',
+          backendId: 'codebuddy',
+          phase: 'waiting-terminal',
+          command: 'CODEBUDDY_CONFIG_DIR=/tmp/cb codebuddy',
+          notDetectedCount: 1,
+        },
+      });
+    });
+
+    expect((screen.getByTestId('account-login-check-now') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByTestId('account-login-not-detected').textContent).toContain('暂未检测到新的登录凭据');
+  });
+
+  it('requires confirmation dialog before logout with warnings for system default and active accounts', () => {
+    render(<AccountSettings />);
+    vscodeMock.reset();
+
+    // 系统默认且当前激活账号：弹出确认框并显示系统凭据警示与激活警告；取消不发消息
+    openActionsMenu('account-actions-system:claude');
+    fireEvent.click(screen.getByTestId('account-logout-system:claude'));
+    const dialog = screen.getByTestId('account-logout-dialog');
+    expect(dialog.textContent).toContain('系统 CLI');
+    expect(screen.getByTestId('account-logout-active-warning')).toBeTruthy();
+    expect(vscodeMock.posted.some((m) => m.type === 'logoutAccount')).toBe(false);
+
+    fireEvent.click(screen.getByTestId('account-logout-cancel'));
+    expect(screen.queryByTestId('account-logout-dialog')).toBeNull();
+    expect(vscodeMock.posted.some((m) => m.type === 'logoutAccount')).toBe(false);
+
+    // 确认后仅发送一次 logoutAccount
+    openActionsMenu('account-actions-system:claude');
+    fireEvent.click(screen.getByTestId('account-logout-system:claude'));
+    const confirmBtn = screen.getByTestId('account-logout-confirm');
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    expect(vscodeMock.posted.filter((m) => m.type === 'logoutAccount')).toEqual([
+      { type: 'logoutAccount', payload: { id: 'system:claude' } },
+    ]);
+  });
+
+  it('shows active and logging-in warnings in delete confirmation and skips delete on cancel', () => {
+    applyHostMessage({
+      type: 'snapshot',
+      payload: {
+        ...makeSnapshot(),
+        accounts: {
+          items: [
+            ...makeSnapshot().accounts!.items,
+            {
+              id: 'claude-login',
+              backendId: 'claude',
+              label: '登录中号',
+              status: 'logging-in',
+            },
+          ],
+          channels: makeSnapshot().accounts!.channels,
+        },
+      },
+    });
+    render(<AccountSettings />);
+    vscodeMock.reset();
+
+    // 删除当前激活账号显示警告，取消不发消息
+    openActionsMenu('account-actions-system:claude');
+    fireEvent.click(screen.getByTestId('account-delete-system:claude'));
+    expect(screen.getByTestId('account-delete-active-warning')).toBeTruthy();
+    fireEvent.click(screen.getByText('取消'));
+    expect(vscodeMock.posted.some((m) => m.type === 'deleteAccount')).toBe(false);
+
+    // 删除 logging-in 账号显示中止登录警告
+    openActionsMenu('account-actions-claude-login');
+    fireEvent.click(screen.getByTestId('account-delete-claude-login'));
+    expect(screen.getByTestId('account-delete-logging-in-warning')).toBeTruthy();
+    fireEvent.click(screen.getByText('取消'));
+    expect(vscodeMock.posted.some((m) => m.type === 'deleteAccount')).toBe(false);
+  });
+
+  it('keeps login dialog stable across new object refs, preserves authCode until verifying, and handles copy/failed copy', async () => {
+    render(<AccountSettings />);
+
+    // 1. 失败且 message 为空时不显示悬空冒号
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-fail',
+          backendId: 'claude',
+          phase: 'failed',
+        },
+      });
+    });
+    expect(screen.getByTestId('account-login-dialog').textContent).toContain('登录失败，请重试。');
+    expect(screen.getByTestId('account-login-dialog').textContent).not.toContain('登录失败：');
+
+    // 关闭弹窗后，推送新引用但签名相同的 progress 不应重新弹开
+    fireEvent.click(screen.getByText('关闭'));
+    expect(screen.queryByTestId('account-login-dialog')).toBeNull();
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-fail',
+          backendId: 'claude',
+          phase: 'failed',
+        },
+      });
+    });
+    expect(screen.queryByTestId('account-login-dialog')).toBeNull();
+
+    // 2. waiting-terminal 时无关新引用不清除 checkingLogin loading 态
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-term',
+          backendId: 'codebuddy',
+          phase: 'waiting-terminal',
+          command: 'cb',
+        },
+      });
+    });
+    fireEvent.click(screen.getByTestId('account-login-check-now'));
+    expect((screen.getByTestId('account-login-check-now') as HTMLButtonElement).disabled).toBe(true);
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-term',
+          backendId: 'codebuddy',
+          phase: 'waiting-terminal',
+          command: 'cb',
+        },
+      });
+    });
+    expect((screen.getByTestId('account-login-check-now') as HTMLButtonElement).disabled).toBe(true);
+
+    // 3. 设备码复制文案独立，授权码提交时保留输入，切换账号清空 authCode
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-oauth-1',
+          backendId: 'antigravity',
+          phase: 'waiting-browser',
+          needsAuthCode: true,
+          deviceCode: 'ABCD-1234',
+        },
+      });
+    });
+    expect(screen.getByTestId('account-login-copy-code').textContent).toContain('复制设备码');
+    const codeInput = screen.getByTestId('account-login-code-input') as HTMLInputElement;
+    fireEvent.change(codeInput, { target: { value: 'code-123' } });
+    fireEvent.submit(screen.getByTestId('account-login-code-form'));
+    expect(codeInput.value).toBe('code-123');
+    expect((screen.getByTestId('account-login-code-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // 宿主拒绝授权码（codeRejectedCount 递增）后立即解锁提交按钮，同时保留已输入授权码便于修正
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-oauth-1',
+          backendId: 'antigravity',
+          phase: 'waiting-browser',
+          needsAuthCode: true,
+          deviceCode: 'ABCD-1234',
+          codeRejectedCount: 1,
+        },
+      });
+    });
+    expect((screen.getByTestId('account-login-code-submit') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('account-login-code-input') as HTMLInputElement).value).toBe('code-123');
+
+    // 切换 accountId 无条件清空 authCode
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-oauth-2',
+          backendId: 'antigravity',
+          phase: 'waiting-browser',
+          needsAuthCode: true,
+        },
+      });
+    });
+    expect((screen.getByTestId('account-login-code-input') as HTMLInputElement).value).toBe('');
+
+    // 进入 verifying 后清空 authCode（再回到 waiting-browser 依然为空）
+    fireEvent.change(screen.getByTestId('account-login-code-input'), { target: { value: 'code-456' } });
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-oauth-2',
+          backendId: 'antigravity',
+          phase: 'verifying',
+        },
+      });
+    });
+    act(() => {
+      applyHostMessage({
+        type: 'accountLoginProgress',
+        payload: {
+          accountId: 'acc-oauth-2',
+          backendId: 'antigravity',
+          phase: 'waiting-browser',
+          needsAuthCode: true,
+        },
+      });
+    });
+    expect((screen.getByTestId('account-login-code-input') as HTMLInputElement).value).toBe('');
+  });
+
+  it('clears backend-specific fields when switching agent in AccountEditorDialog, validates tags/lengths, hides empty sectionApiKey, and supports clearing secrets', () => {
+    const snap = makeSnapshot();
+    applyHostMessage({
+      type: 'snapshot',
+      payload: {
+        ...snap,
+        backends: {
+          active: 'claude',
+          items: [
+            ...snap.backends!.items,
+            {
+              id: 'codebuddy',
+              name: 'CodeBuddy',
+              kind: 'codebuddy',
+              capabilities: backendCapabilities({ id: 'codebuddy', kind: 'codebuddy' }),
+              activeChannel: { mode: 'official', accountId: 'cb-1' },
+            },
+          ],
+        },
+        accounts: {
+          items: [
+            ...snap.accounts!.items,
+            {
+              id: 'cb-1',
+              backendId: 'codebuddy',
+              label: 'CB 工作号',
+              status: 'authenticated',
+              hasSecret: true,
+              hasUsageCookie: true,
+              region: 'cn',
+            },
+          ],
+          channels: {
+            ...snap.accounts!.channels,
+            codebuddy: { mode: 'official', accountId: 'cb-1' },
+          },
+        },
+      },
+    });
+    render(<AccountSettings />);
+    vscodeMock.reset();
+
+    // 搜索无 API Key 底层时隐藏 sectionApiKey 分组标题
+    fireEvent.click(screen.getByTestId('add-account-codebuddy'));
+    fireEvent.change(screen.getByTestId('account-picker-search'), { target: { value: 'claude' } });
+    expect(screen.queryByTestId('account-picker-section-apikey')).toBeNull();
+    // 点 Cancel 关闭后重开，pickerQuery 必须被清空
+    fireEvent.click(screen.getByText('取消'));
+    fireEvent.click(screen.getByTestId('add-account-codebuddy'));
+    expect((screen.getByTestId('account-picker-search') as HTMLInputElement).value).toBe('');
+    expect(screen.getByTestId('account-picker-section-apikey')).toBeTruthy();
+
+    // 在支持 region/apiKey 的 codebuddy 填写密钥后切到 claude，清空 apiKey 并恢复「保存并去官方登录」按钮
+    fireEvent.change(screen.getByTestId('account-form-apikey'), { target: { value: 'sk-secret' } });
+    expect(screen.queryByTestId('account-form-save-login')).toBeNull();
+    fireEvent.click(screen.getByTestId('account-picker-card-claude'));
+    expect(screen.getByTestId('account-form-save-login')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('account-picker-card-codebuddy'));
+    expect((screen.getByTestId('account-form-apikey') as HTMLInputElement).value).toBe('');
+
+    // 标签总数 > 12 与单标签 > 40 前端校验报错并保持弹窗打开
+    fireEvent.change(screen.getByTestId('account-form-tags'), {
+      target: { value: Array.from({ length: 13 }, (_, i) => `t${i}`).join(',') },
+    });
+    fireEvent.click(screen.getByTestId('account-form-save-login'));
+    expect(screen.getByTestId('account-form-error').textContent).toContain('12');
+    expect(screen.getByTestId('account-editor-dialog')).toBeTruthy();
+    expect(vscodeMock.posted.some((m) => m.type === 'upsertAccount')).toBe(false);
+
+    fireEvent.change(screen.getByTestId('account-form-tags'), { target: { value: 'a'.repeat(41) } });
+    fireEvent.click(screen.getByTestId('account-form-save-login'));
+    expect(screen.getByTestId('account-form-error').textContent).toContain('40');
+    expect(screen.getByTestId('account-editor-dialog')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('取消'));
+
+    // 编辑模式清除已存 API Key 与 Cookie，并将 region 重置回「默认（自动）」（提交空串）
+    openActionsMenu('account-actions-cb-1');
+    fireEvent.click(screen.getByTestId('account-edit-cb-1'));
+    fireEvent.keyDown(screen.getByTestId('account-form-region'), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: '默认（自动）' }));
+    fireEvent.click(screen.getByTestId('account-form-clear-apikey'));
+    fireEvent.click(screen.getByTestId('account-form-clear-cookie'));
+    fireEvent.click(screen.getByTestId('account-form-save'));
+    expect(vscodeMock.posted).toContainEqual(
+      expect.objectContaining({
+        type: 'upsertAccount',
+        payload: expect.objectContaining({
+          id: 'cb-1',
+          region: '',
+          apiKey: '',
+          usageCookie: '',
+        }),
+      }),
+    );
+  });
+
+  it('disables disabled accounts and shows expired/unauthenticated badges in ModelPicker channel switcher', () => {
+    const snap = makeSnapshot();
+    applyHostMessage({
+      type: 'snapshot',
+      payload: {
+        ...snap,
+        accounts: {
+          items: [
+            { id: 'system:claude', backendId: 'claude', label: '主号', isSystemDefault: true, status: 'authenticated' },
+            { id: 'claude-dis', backendId: 'claude', label: '禁用号', status: 'authenticated', disabled: true },
+            { id: 'claude-exp', backendId: 'claude', label: '过期号', status: 'expired' },
+            { id: 'claude-un', backendId: 'claude', label: '未登录号', status: 'unauthenticated' },
+          ],
+          channels: { claude: { mode: 'official', accountId: 'system:claude' } },
+        },
+      },
+    });
+    render(<ModelPicker disabled={false} />);
+    vscodeMock.reset();
+
+    fireEvent.click(screen.getByTestId('model-picker'));
+    fireEvent.click(screen.getByTestId('model-channel-toggle'));
+
+    const disabledBtn = screen.getByTestId('quick-channel-official-claude-dis') as HTMLButtonElement;
+    expect(disabledBtn.disabled).toBe(true);
+    expect(screen.getByTestId('quick-channel-official-status-claude-dis').textContent).toContain('已禁用');
+    fireEvent.click(disabledBtn);
+    expect(vscodeMock.posted.some((m) => m.type === 'setBackendChannel')).toBe(false);
+
+    expect(screen.getByTestId('quick-channel-official-status-claude-exp').textContent).toContain('已过期');
+    expect(screen.getByTestId('quick-channel-official-status-claude-un').textContent).toContain('未登录');
   });
 });

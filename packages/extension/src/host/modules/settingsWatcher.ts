@@ -80,6 +80,7 @@ const UI_APPEARANCE_KEYS = [
   'ui.theme',
   'ui.preset',
   'ui.highContrast',
+  'ui.motion',
   'ui.fontSize',
   'ui.fontFamily',
   'ui.lineHeight',

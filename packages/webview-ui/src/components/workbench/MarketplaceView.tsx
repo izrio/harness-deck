@@ -6,6 +6,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  HaloPluginTemplateId,
   InstalledPluginView,
   InstalledSkillView,
   McpImportCandidate,
@@ -15,7 +16,16 @@ import type {
   SkillMarketDetail,
   SkillMarketSort,
 } from '@harness-deck/shared';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -25,6 +35,8 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Textarea } from '@/components/ui/textarea';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import {
@@ -36,12 +48,18 @@ import {
   setExtensionsLocal,
   useView,
 } from '../../store.ts';
+import { set as setStoreState } from '../../store/core.ts';
 import { postToHost } from '../../vscode.ts';
 import {
+  CheckCircleIcon,
   DownloadIcon,
+  FolderOpenIcon,
   GitBranchIcon,
+  GitPullRequestOpenIcon,
+  LayersIcon,
   LinkIcon,
   PlusIcon,
+  PuzzleIcon,
   RefreshIcon,
   SearchIcon,
 } from '../icons.tsx';
@@ -74,6 +92,8 @@ export function MarketplaceView() {
   const extensions = useView((s) => s.extensions);
   const skillMarketDetail = useView((s) => s.skillMarketDetail);
   const mcpMarketDetail = useView((s) => s.mcpMarketDetail);
+  const pickedPluginDir = useView((s) => s.pickedPluginDir);
+  const pluginActionResult = useView((s) => s.pluginActionResult);
   const { skills, mcp } = extensions;
   const plugins = extensions.plugins?.items ?? [];
 
@@ -83,6 +103,15 @@ export function MarketplaceView() {
   const [selectedPluginId, setSelectedPluginId] = useState<string | undefined>();
   const [discoverQuery, setDiscoverQuery] = useState('');
   const [installedQuery, setInstalledQuery] = useState('');
+
+  // 安装第三方插件弹窗状态（模板 / 本地目录 / 清单 JSON）
+  const [installPluginOpen, setInstallPluginOpen] = useState(false);
+  const [installPluginTab, setInstallPluginTab] = useState<'templates' | 'local' | 'json'>('templates');
+  const [pluginDirPath, setPluginDirPath] = useState('');
+  const [pluginManifestJson, setPluginManifestJson] = useState('');
+  const [installPluginError, setInstallPluginError] = useState<string | undefined>();
+  const lastPickedDirNRef = useRef<number>(pickedPluginDir?.n ?? 0);
+  const lastPluginActionNRef = useRef<number>(pluginActionResult?.n ?? 0);
 
   // 技能市场筛选与安装态
   const [skillSort, setSkillSort] = useState<SkillMarketSort>('all-time');
@@ -146,6 +175,29 @@ export function MarketplaceView() {
       setInstallingSkillId(undefined);
     }
   }, [skills.installing]);
+
+  useEffect(() => {
+    if (!pickedPluginDir || pickedPluginDir.n === lastPickedDirNRef.current) return;
+    lastPickedDirNRef.current = pickedPluginDir.n;
+    if (pickedPluginDir.dirPath) {
+      setPluginDirPath(pickedPluginDir.dirPath);
+      setInstallPluginError(undefined);
+    }
+  }, [pickedPluginDir]);
+
+  useEffect(() => {
+    if (!pluginActionResult || pluginActionResult.n === lastPluginActionNRef.current) return;
+    lastPluginActionNRef.current = pluginActionResult.n;
+    if (pluginActionResult.action !== 'install') return;
+    if (pluginActionResult.ok) {
+      setInstallPluginOpen(false);
+      setInstallPluginError(undefined);
+      setPluginDirPath('');
+      setPluginManifestJson('');
+    } else if (pluginActionResult.message) {
+      setInstallPluginError(pluginActionResult.message);
+    }
+  }, [pluginActionResult]);
 
   // ---- 在线市场数据拉取与搜索防抖（按通道独立去重，避免两路回包互相触发重复请求与闪烁） ----
   const skillMarketRequestedRef = useRef(false);
@@ -361,16 +413,18 @@ export function MarketplaceView() {
     });
   }, [plugins, discoverQuery]);
 
-  const enabledPlugins = useMemo(() => plugins.filter((p) => p.enabled), [plugins]);
+  const installedPlugins = useMemo(() => plugins.filter((p) => p.enabled || !p.official), [plugins]);
 
   const filteredInstalledPlugins = useMemo(() => {
     const q = installedQuery.trim().toLowerCase();
-    if (!q) return enabledPlugins;
-    return enabledPlugins.filter((p) => {
-      const hay = [p.id, p.name, p.nameZh, p.nameEn, p.taglineZh, p.taglineEn].join(' ').toLowerCase();
+    if (!q) return installedPlugins;
+    return installedPlugins.filter((p) => {
+      const hay = [p.id, p.name, p.nameZh, p.nameEn, p.taglineZh, p.taglineEn, p.author ?? '']
+        .join(' ')
+        .toLowerCase();
       return hay.includes(q);
     });
-  }, [enabledPlugins, installedQuery]);
+  }, [installedPlugins, installedQuery]);
 
   const selectedPlugin = useMemo(
     () => (selectedPluginId ? plugins.find((p) => p.id === selectedPluginId) : undefined),
@@ -389,7 +443,58 @@ export function MarketplaceView() {
     }
   };
 
-  const totalInstalled = enabledPlugins.length + skills.items.length + mcp.servers.length;
+  const openPluginPanel = (plugin: InstalledPluginView) => {
+    setStoreState({ activePluginPanelId: plugin.id });
+  };
+
+  const uninstallPlugin = (plugin: InstalledPluginView) => {
+    if (plugin.official) return;
+    postToHost({ type: 'uninstallPlugin', payload: { id: plugin.id } });
+  };
+
+  const refreshPlugins = () => {
+    postToHost({ type: 'refreshPlugins', payload: {} });
+  };
+
+  const openInstallPluginDialog = (tab: 'templates' | 'local' | 'json' = 'templates') => {
+    setInstallPluginError(undefined);
+    setInstallPluginTab(tab);
+    setInstallPluginOpen(true);
+  };
+
+  const handleInstallTemplate = (templateId: HaloPluginTemplateId) => {
+    setInstallPluginError(undefined);
+    postToHost({ type: 'installLocalPlugin', payload: { templateId } });
+  };
+
+  const handleInstallLocalDir = () => {
+    const trimmed = pluginDirPath.trim();
+    if (!trimmed) {
+      setInstallPluginError(t('wb.market.installPlugin.localRequired'));
+      return;
+    }
+    setInstallPluginError(undefined);
+    postToHost({ type: 'installLocalPlugin', payload: { dirPath: trimmed } });
+  };
+
+  const handleInstallManifestJson = () => {
+    const trimmed = pluginManifestJson.trim();
+    if (!trimmed) {
+      setInstallPluginError(t('wb.market.installPlugin.jsonRequired'));
+      return;
+    }
+    try {
+      JSON.parse(trimmed);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setInstallPluginError(t('wb.market.installPlugin.jsonInvalid', msg));
+      return;
+    }
+    setInstallPluginError(undefined);
+    postToHost({ type: 'installLocalPlugin', payload: { manifestJson: trimmed } });
+  };
+
+  const totalInstalled = installedPlugins.length + skills.items.length + mcp.servers.length;
   const attentionCount = useMemo(
     () =>
       mcp.servers.filter((s) => {
@@ -808,6 +913,17 @@ export function MarketplaceView() {
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuItem
+          data-testid="market-add-plugin"
+          onSelect={() => openInstallPluginDialog('templates')}
+          className="items-start gap-2.5 py-2"
+        >
+          <PuzzleIcon className="mt-0.5 size-4 shrink-0 text-ink-2" />
+          <div className="flex min-w-0 flex-col">
+            <span className="text-body-sm font-medium text-ink">{t('wb.market.pluginInstallMenu')}</span>
+            <span className="text-caption text-ink-3">{t('wb.market.pluginInstallMenuDesc')}</span>
+          </div>
+        </DropdownMenuItem>
         <DropdownMenuItem data-testid="market-add-mcp" onSelect={openAddMcp} className="items-start gap-2.5 py-2">
           <LinkIcon className="mt-0.5 size-4 shrink-0 text-ink-2" />
           <div className="flex min-w-0 flex-col">
@@ -1040,6 +1156,8 @@ export function MarketplaceView() {
               onInstallMcp={installMcpFromMarket}
               onOpenPluginDetail={(plugin) => setSelectedPluginId(plugin.id)}
               onTogglePlugin={togglePluginEnabled}
+              onOpenInstallPlugin={() => openInstallPluginDialog('templates')}
+              onRefreshPlugins={refreshPlugins}
               onClearSearch={() => setDiscoverQuery('')}
               onOpenAddMcp={openAddMcp}
               onOpenAddSkill={openSkillInstallDialog}
@@ -1049,7 +1167,7 @@ export function MarketplaceView() {
               locale={locale}
               kind={installedKind}
               onKindChange={setInstalledKind}
-              totalPlugins={enabledPlugins.length}
+              totalPlugins={installedPlugins.length}
               totalSkills={skills.items.length}
               totalMcp={mcp.servers.length}
               filteredPlugins={filteredInstalledPlugins}
@@ -1064,6 +1182,10 @@ export function MarketplaceView() {
               onOpenPluginDetail={(plugin) => setSelectedPluginId(plugin.id)}
               onTogglePluginEnabled={togglePluginEnabled}
               onOpenPluginWorkbench={openPluginWorkbench}
+              onOpenPluginPanel={openPluginPanel}
+              onUninstallPlugin={uninstallPlugin}
+              onOpenInstallPlugin={() => openInstallPluginDialog('templates')}
+              onRefreshPlugins={refreshPlugins}
               onOpenImportSkills={openSkillImportDialog}
               onOpenImportMcp={openMcpImportDialog}
               onToggleSkillEnabled={(skill, enabled) => updateSkillLocalAndHost(skill, { enabled })}
@@ -1168,7 +1290,189 @@ export function MarketplaceView() {
         onClose={() => setSelectedPluginId(undefined)}
         onToggleEnabled={togglePluginEnabled}
         onOpenWorkbench={openPluginWorkbench}
+        onOpenPanel={openPluginPanel}
+        onUninstall={uninstallPlugin}
       />
+
+      {/* 安装第三方插件弹窗（内置连接器模板 / 本地目录 / 清单 JSON） */}
+      <Dialog
+        open={installPluginOpen}
+        onOpenChange={(open) => {
+          setInstallPluginOpen(open);
+          if (!open) setInstallPluginError(undefined);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg" data-testid="install-plugin-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('wb.market.installPlugin.title')}</DialogTitle>
+            <DialogDescription>{t('wb.market.installPlugin.desc')}</DialogDescription>
+          </DialogHeader>
+
+          <Tabs
+            value={installPluginTab}
+            onValueChange={(value) => {
+              setInstallPluginTab(value as 'templates' | 'local' | 'json');
+              setInstallPluginError(undefined);
+            }}
+            className="gap-3"
+          >
+            <TabsList className="grid w-full grid-cols-3">
+              <TabsTrigger value="templates" data-testid="install-plugin-tab-templates">
+                {t('wb.market.installPlugin.tabTemplates')}
+              </TabsTrigger>
+              <TabsTrigger value="local" data-testid="install-plugin-tab-local">
+                {t('wb.market.installPlugin.tabLocal')}
+              </TabsTrigger>
+              <TabsTrigger value="json" data-testid="install-plugin-tab-json">
+                {t('wb.market.installPlugin.tabJson')}
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="templates" className="flex flex-col gap-2.5 pt-1">
+              {(
+                [
+                  {
+                    templateId: 'linear' as const,
+                    pluginId: 'connector.linear',
+                    name: 'Linear',
+                    desc: t('wb.market.installPlugin.templateLinearDesc'),
+                    icon: <LayersIcon className="size-4 text-ink-2" />,
+                  },
+                  {
+                    templateId: 'github-issues' as const,
+                    pluginId: 'connector.github-issues',
+                    name: 'GitHub Issues',
+                    desc: t('wb.market.installPlugin.templateGithubDesc'),
+                    icon: <GitPullRequestOpenIcon className="size-4 text-ink-2" />,
+                  },
+                ] as const
+              ).map((tpl) => {
+                const isInstalled = plugins.some((p) => p.id === tpl.pluginId);
+                return (
+                  <div
+                    key={tpl.templateId}
+                    data-testid={`install-template-card-${tpl.templateId}`}
+                    className="flex items-start justify-between gap-3 rounded-2xl bg-field/55 p-3.5 dark:bg-surface/65"
+                  >
+                    <div className="flex min-w-0 items-start gap-3">
+                      <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-canvas/80 dark:bg-page/60">
+                        {tpl.icon}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[13px] font-semibold text-ink">{tpl.name}</span>
+                          {isInstalled ? (
+                            <Badge variant="secondary" className="gap-1 text-micro font-normal">
+                              <CheckCircleIcon className="size-2.5 text-green" />
+                              <span>{t('wb.market.installPlugin.templateInstalled')}</span>
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 mb-0 text-caption leading-4.5 text-ink-2">{tpl.desc}</p>
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={isInstalled ? 'outline' : 'default'}
+                      data-testid={`install-template-btn-${tpl.templateId}`}
+                      onClick={() => handleInstallTemplate(tpl.templateId)}
+                      className="shrink-0"
+                    >
+                      {t('wb.market.installPlugin.templateInstall')}
+                    </Button>
+                  </div>
+                );
+              })}
+            </TabsContent>
+
+            <TabsContent value="local" className="flex flex-col gap-3 pt-1">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="plugin-dir-path" className="text-[13px] font-medium text-ink">
+                  {t('wb.market.installPlugin.localLabel')}
+                </label>
+                <p className="m-0 text-caption text-ink-3">{t('wb.market.installPlugin.localHint')}</p>
+                <div className="flex items-center gap-2 pt-1">
+                  <Input
+                    id="plugin-dir-path"
+                    size="sm"
+                    value={pluginDirPath}
+                    onChange={(e) => {
+                      setPluginDirPath(e.target.value);
+                      if (installPluginError) setInstallPluginError(undefined);
+                    }}
+                    placeholder={t('wb.market.installPlugin.localPlaceholder')}
+                    data-testid="install-plugin-dir-input"
+                    className="min-w-0 flex-1"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    data-testid="install-plugin-pick-dir"
+                    onClick={() => postToHost({ type: 'pickPluginDir', payload: {} })}
+                    className="shrink-0 gap-1"
+                  >
+                    <FolderOpenIcon className="size-3.5" />
+                    <span>{t('wb.market.installPlugin.localPick')}</span>
+                  </Button>
+                </div>
+              </div>
+              <DialogFooter className="pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="install-plugin-dir-submit"
+                  onClick={handleInstallLocalDir}
+                >
+                  {t('wb.market.installPlugin.localSubmit')}
+                </Button>
+              </DialogFooter>
+            </TabsContent>
+
+            <TabsContent value="json" className="flex flex-col gap-3 pt-1">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="plugin-manifest-json" className="text-[13px] font-medium text-ink">
+                  {t('wb.market.installPlugin.jsonLabel')}
+                </label>
+                <p className="m-0 text-caption text-ink-3">{t('wb.market.installPlugin.jsonHint')}</p>
+                <Textarea
+                  id="plugin-manifest-json"
+                  rows={8}
+                  value={pluginManifestJson}
+                  onChange={(e) => {
+                    setPluginManifestJson(e.target.value);
+                    if (installPluginError) setInstallPluginError(undefined);
+                  }}
+                  placeholder={'{\n  "id": "my.plugin",\n  "name": "My Plugin",\n  "version": "1.0.0",\n  "description": "...",\n  "category": "workflow",\n  "permissions": ["sidebar"]\n}'}
+                  data-testid="install-plugin-json-input"
+                  className="font-mono text-xs"
+                />
+              </div>
+              <DialogFooter className="pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="install-plugin-json-submit"
+                  onClick={handleInstallManifestJson}
+                >
+                  {t('wb.market.installPlugin.jsonSubmit')}
+                </Button>
+              </DialogFooter>
+            </TabsContent>
+          </Tabs>
+
+          {installPluginError ? (
+            <div
+              className="rounded-xl bg-destructive/10 px-3 py-2 text-caption text-destructive"
+              role="alert"
+              data-testid="install-plugin-error"
+            >
+              {installPluginError}
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </ScrollArea>
   );
 }

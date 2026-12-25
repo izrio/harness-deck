@@ -3,7 +3,7 @@
  * 去线留白：四个独立区块通过间距自然分层，移除冗余「默认」胶囊与行间分割线。
  */
 import { useEffect, useState } from 'react';
-import type { AppearanceState, PreferencesState, ThemePreset } from '@harness-deck/shared';
+import type { AppearanceState, MotionMode, PreferencesState, ThemePreset } from '@harness-deck/shared';
 import { useT, type MessageKey } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { setAppearanceLocal, setPreferencesLocal, useView } from '../../store.ts';
@@ -69,6 +69,7 @@ export function AppearanceSettings() {
   const currentTheme: ThemeMode = appearance.theme ?? 'dark';
   const currentPreset: ThemePreset = appearance.preset ?? 'default';
   const highContrast = Boolean(appearance.highContrast);
+  const currentMotion: MotionMode = appearance.motion ?? 'system';
 
   const termSize = appearance.terminalFontSize ?? DEFAULT_TERM_SIZE;
   const termLineHeight = appearance.terminalLineHeight ?? DEFAULT_TERM_LH;
@@ -94,6 +95,14 @@ export function AppearanceSettings() {
     const next: Record<string, unknown> = { ...appearance, highContrast: enabled };
     setAppearanceLocal(next as AppearanceState);
     postToHost({ type: 'setAppearance', payload: { highContrast: enabled } });
+  };
+
+  const selectMotion = (motion: MotionMode) => {
+    const next: Record<string, unknown> = { ...appearance };
+    if (motion === 'system') delete next.motion;
+    else next.motion = motion;
+    setAppearanceLocal(next as AppearanceState);
+    postToHost({ type: 'setAppearance', payload: { motion } });
   };
 
   const updateTerminal = (patch: {
@@ -205,6 +214,30 @@ export function AppearanceSettings() {
               aria-label={t('settings.appearance.highContrast')}
               onCheckedChange={toggleHighContrast}
             />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-body leading-5 text-ink">{t('settings.appearance.motion')}</div>
+              <div className="mt-1 text-body-sm leading-relaxed text-ink-3">{t('settings.appearance.motionDesc')}</div>
+            </div>
+            <div className="w-44 shrink-0">
+              <Select value={currentMotion} onValueChange={(value) => selectMotion(value as MotionMode)}>
+                <SelectTrigger
+                  size="sm"
+                  className="w-full"
+                  data-testid="theme-motion-select"
+                  aria-label={t('settings.appearance.motion')}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="system">{t('settings.appearance.motion.system')}</SelectItem>
+                  <SelectItem value="on">{t('settings.appearance.motion.on')}</SelectItem>
+                  <SelectItem value="reduced">{t('settings.appearance.motion.reduced')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
         </div>
       </SettingsSection>

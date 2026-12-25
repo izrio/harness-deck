@@ -10,6 +10,10 @@ import { clearAntigravityQuotaCache } from '../src/quota/antigravity.ts';
 import type { BackendHost } from '../src/backend/host.ts';
 import type { BackendProfile, ChatBackendController, RunningBackend } from '../src/backend/types.ts';
 import { createHarnessHostRuntime, type HarnessHostRuntime } from '../src/host/HarnessHostRuntime.ts';
+import { RemoteBridgeServer } from '../src/remote/RemoteBridgeServer.ts';
+import { DeviceAuthStore } from '../src/remote/DeviceAuthStore.ts';
+import { PushService } from '../src/remote/PushService.ts';
+import { ClientHub } from '../src/host/ClientHub.ts';
 import type {
   HostPlatform,
   KeyValueStore,
@@ -2573,5 +2577,303 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     expect(restored?.type === 'restoreDraft' ? restored.payload.text : undefined).toBe('失败时需回填的草稿');
     const latestSnap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
     expect(latestSnap?.type === 'snapshot' ? latestSnap.payload.session.running : true).toBe(false);
+  });
+
+  it('includes ports and cliStatus on HostSnapshot and handles getCliStatus', async () => {
+    const env = createFakePlatform();
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    const snap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+    expect(snap?.type).toBe('snapshot');
+    if (snap?.type === 'snapshot') {
+      expect(snap.payload.ports).toBeDefined();
+      expect(Array.isArray(snap.payload.ports?.items)).toBe(true);
+    }
+
+    env.posted.length = 0;
+    runtime.handleWebviewMessage({ type: 'getCliStatus', payload: {} });
+    await vi.waitFor(() => {
+      expect(env.posted.some((m) => m.type === 'cliStatus')).toBe(true);
+    });
+    const cliMsg = env.posted.find((m) => m.type === 'cliStatus');
+    expect(cliMsg?.type === 'cliStatus' ? cliMsg.payload.platform : undefined).toBeDefined();
+  });
+
+  it('merges enabled workspace plugin commands into HostSnapshot.commands and broadcasts updates', async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'halo-w4-ws-'));
+    try {
+      const pluginDir = join(workspaceDir, '.halo', 'plugins', 'acme.review');
+      await mkdir(pluginDir, { recursive: true });
+      await writeFile(
+        join(pluginDir, 'halo-plugin.json'),
+        JSON.stringify({
+          id: 'acme.review',
+          name: 'Acme Review',
+          version: '1.0.0',
+          description: 'Review plugin',
+          category: 'quality',
+          permissions: ['commands'],
+          commands: [
+            {
+              name: 'acme-review',
+              description: 'Run Acme review',
+              prompt: 'Review the latest changes.',
+              hint: '[scope]',
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const env = createFakePlatform({
+        initialGlobalState: {
+          'harnessDeck.plugins.enabled': { 'acme.review': true },
+        },
+        initialWorkspaceState: {
+          'harnessDeck.folder': workspaceDir,
+        },
+      });
+      const platformWithWorkspace: HostPlatform = {
+        ...env.platform,
+        workspaceFolders: () => [{ path: workspaceDir, name: 'ws' }],
+      };
+      const factory = createFakeBackendFactory();
+      const runtime = createHarnessHostRuntime(platformWithWorkspace, {
+        createBackend: factory.createBackend,
+      });
+      runtimes.push(runtime);
+
+      await vi.waitFor(() => {
+        expect(
+          env.posted.some(
+            (m) => m.type === 'commands' && m.payload.some((c) => c.name === 'acme-review' && c.source === 'plugin'),
+          ),
+        ).toBe(true);
+      });
+
+      const backend = factory.created[0];
+      expect(backend).toBeDefined();
+      backend!.postDirect({
+        type: 'snapshot',
+        payload: makeSnapshot(backend!.profile.id, {
+          commands: [{ name: 'agent-cmd', description: 'Built-in agent command', source: 'agent' }],
+        }),
+      });
+      await flushAsync();
+      const snap = [...env.posted].reverse().find((m) => m.type === 'snapshot');
+      expect(snap?.type).toBe('snapshot');
+      if (snap?.type === 'snapshot') {
+        expect(snap.payload.commands).toEqual([
+          { name: 'agent-cmd', description: 'Built-in agent command', source: 'agent' },
+          {
+            name: 'acme-review',
+            description: 'Run Acme review',
+            hint: '[scope]',
+            source: 'plugin',
+          },
+        ]);
+      }
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes new sourceControl and automation messages through WORKBENCH_MESSAGE_TYPES', async () => {
+    const env = createFakePlatform();
+    const factory = createFakeBackendFactory();
+    const runtime = createHarnessHostRuntime(env.platform, { createBackend: factory.createBackend });
+    runtimes.push(runtime);
+
+    runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+    await flushAsync();
+
+    // Ensure these new messages are accepted cleanly by hub routing without throwing or unknown-dropping
+    runtime.handleWebviewMessage({ type: 'sourceControlSetDiffMode', payload: { mode: 'branch' } });
+    runtime.handleWebviewMessage({ type: 'sourceControlSetDiffBaseRef', payload: { baseRef: 'origin/main' } });
+    runtime.handleWebviewMessage({ type: 'sourceControlFetchCiLogs', payload: { requestId: 1 } });
+    runtime.handleWebviewMessage({ type: 'sourceControlFetchPrReviews', payload: { requestId: 2 } });
+    runtime.handleWebviewMessage({ type: 'testAutomationEvent', payload: { id: 'missing-rule' } });
+    await flushAsync();
+
+    // testAutomationEvent for a missing rule should emit an error toast from WorkbenchHub
+    await vi.waitFor(() => {
+      const toasts = env.posted.filter((m) => m.type === 'toast');
+      expect(toasts.length).toBeGreaterThan(0);
+    });
+  });
+
+  it('forwards POST /api/webhooks/:ruleId on RemoteBridgeServer before host auth and enforces body limit', async () => {
+    const kv = new MemoryKVStore();
+    const secrets = new MemorySecretStore();
+    const deviceAuth = new DeviceAuthStore(kv, undefined, secrets);
+    const pushService = new PushService(kv, deviceAuth, {
+      isWindowFocused: () => true,
+      log: () => undefined,
+    });
+    const clientHub = new ClientHub({
+      hostKind: 'vscode',
+      postToIde: () => undefined,
+      isIdeVisible: () => true,
+    });
+    const calls: { ruleId: string; rawBody: string; headers: Readonly<Record<string, string | undefined>> }[] = [];
+    const bridge = new RemoteBridgeServer({
+      hostKind: 'vscode',
+      globalState: kv,
+      secrets,
+      clientHub,
+      deviceAuth,
+      pushService,
+      port: 0,
+      bindHost: '127.0.0.1',
+      staticAuthToken: 'serve-static-secret-token',
+      staticAuthScope: 'owner',
+      locale: () => 'en',
+      onWebviewMessage: () => undefined,
+      onStateChange: () => undefined,
+      onWebhook: async (params) => {
+        calls.push(params);
+        return { ok: true, statusCode: 200, triggered: true };
+      },
+      log: () => undefined,
+    });
+
+    await bridge.start();
+    try {
+      const port = bridge.port!;
+      // Static bearer token authenticates /api/auth/session (200 authenticated) and rejects wrong token
+      const authOkRes = await fetch(`http://127.0.0.1:${port}/api/auth/session`, {
+        headers: { Authorization: 'Bearer serve-static-secret-token' },
+      });
+      expect(authOkRes.status).toBe(200);
+      expect(await authOkRes.json()).toMatchObject({ authenticated: true, scope: 'owner' });
+
+      const authBadRes = await fetch(`http://127.0.0.1:${port}/api/auth/session`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      expect(authBadRes.status).toBe(200);
+      expect(await authBadRes.json()).toMatchObject({ authenticated: false });
+
+      const body = JSON.stringify({ event: 'push' });
+      const res = await fetch(`http://127.0.0.1:${port}/api/webhooks/rule-1`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Halo-Webhook-Secret': 'test-secret',
+        },
+        body,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, statusCode: 200, triggered: true });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.ruleId).toBe('rule-1');
+      expect(calls[0]!.rawBody).toBe(body);
+      expect(calls[0]!.headers['x-halo-webhook-secret']).toBe('test-secret');
+
+      // Oversized body (> 256KB) should be rejected with 413
+      const huge = 'x'.repeat(260 * 1024);
+      const resHuge = await fetch(`http://127.0.0.1:${port}/api/webhooks/rule-1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: huge,
+      }).catch(() => undefined);
+      if (resHuge) {
+        expect(resHuge.status).toBe(413);
+      }
+    } finally {
+      await bridge.stop();
+      clientHub.dispose();
+    }
+  });
+
+  it('expands enabled plugin slash command prompts (with and without $ARGUMENTS) before backend dispatch', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'halo-plugin-cmd-expand-'));
+    try {
+      const pluginDir = join(tmpRoot, '.halo', 'plugins', 'demo.linear');
+      await mkdir(pluginDir, { recursive: true });
+      await writeFile(
+        join(pluginDir, 'halo-plugin.json'),
+        JSON.stringify({
+          id: 'demo.linear',
+          name: 'Linear Helper',
+          version: '1.0.0',
+          description: 'Linear triage commands',
+          category: 'workflow',
+          permissions: ['commands'],
+          commands: [
+            {
+              name: 'linear-triage',
+              description: 'Triage issue',
+              prompt: 'Triage this Linear issue and summarize root cause:',
+            },
+            {
+              name: 'linear-find',
+              description: 'Find issue',
+              prompt: 'Search Linear for [$ARGUMENTS] and list matches.',
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const env = createFakePlatform({
+        initialGlobalState: {
+          'harnessDeck.plugins.enabled': { 'demo.linear': true },
+        },
+        initialWorkspaceState: {
+          'harnessDeck.folder': tmpRoot,
+        },
+      });
+      const platformWithWorkspace: HostPlatform = {
+        ...env.platform,
+        workspaceFolders: () => [{ path: tmpRoot, name: 'ws' }],
+      };
+      const factory = createFakeBackendFactory();
+      const sentTexts: string[] = [];
+      const runtime = createHarnessHostRuntime(platformWithWorkspace, {
+        createBackend: (profile, host) => {
+          const running = factory.createBackend(profile, host);
+          const origHandle = running.controller.handle.bind(running.controller);
+          return {
+            ...running,
+            controller: {
+              ...running.controller,
+              handle: async (msg) => {
+                if (msg.type === 'sendMessage') sentTexts.push(msg.payload.text);
+                return origHandle(msg);
+              },
+            },
+          };
+        },
+      });
+      runtimes.push(runtime);
+
+      runtime.handleWebviewMessage({ type: 'ready', payload: {} });
+      await vi.waitFor(() => {
+        const cmdMsg = env.posted.find(
+          (m) => m.type === 'commands' && m.payload.some((c) => c.name === 'linear-triage'),
+        );
+        expect(cmdMsg).toBeTruthy();
+      });
+
+      const inst = factory.created[0]!;
+      inst.status = { kind: 'connected', version: '1.0.0', newerThanTested: false };
+      inst.emitSnapshot({ connection: 'connected', runtime: inst.status });
+      await flushAsync();
+
+      runtime.handleWebviewMessage({ type: 'sendMessage', payload: { text: '/linear-triage LIN-42 crash' } });
+      runtime.handleWebviewMessage({ type: 'sendMessage', payload: { text: '/linear-find auth timeout' } });
+      await flushAsync();
+
+      expect(sentTexts).toEqual([
+        'Triage this Linear issue and summarize root cause:\n\nLIN-42 crash',
+        'Search Linear for [auth timeout] and list matches.',
+      ]);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

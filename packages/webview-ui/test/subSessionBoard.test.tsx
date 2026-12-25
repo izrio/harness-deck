@@ -201,7 +201,7 @@ describe('Single-session multi-agent collaboration UI', () => {
     );
   });
 
-  it('renders nested child sub-session rows under parent session in WorkbenchSidebar', () => {
+  it('collapses child sub-session rows by default in WorkbenchSidebar and toggles expand/collapse', () => {
     const groups: readonly ProjectSessionGroup[] = [
       {
         projectPath: '/repo/demo',
@@ -239,6 +239,16 @@ describe('Single-session multi-agent collaboration UI', () => {
     });
 
     fireEvent.click(screen.getByTestId('sidebar-projects-toggle'));
+
+    // 默认收起，不渲染子会话列表，只展示折叠开关行
+    const toggle = screen.getByTestId('sidebar-subsessions-toggle-sess-1');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.textContent).toContain('2');
+    expect(screen.queryByTestId('sidebar-subsession-sub-1')).toBeNull();
+
+    // 点击展开后可见子会话，点击子会话可跳转到父会话并聚焦该子会话
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
     const childRow = screen.getByTestId('sidebar-subsession-sub-1');
     expect(childRow.textContent).toContain('Inspect auth guards');
     fireEvent.click(childRow);
@@ -251,6 +261,75 @@ describe('Single-session multi-agent collaboration UI', () => {
         },
       ]),
     );
+
+    // 再次点击收起
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('sidebar-subsession-sub-1')).toBeNull();
+  });
+
+  it('shows bottom collapse button when expanding more than 5 child sub-sessions in WorkbenchSidebar', () => {
+    const manySubSessions: readonly SubSessionView[] = Array.from({ length: 6 }, (_, i) => ({
+      id: `sub-many-${i + 1}`,
+      parentKey: 'dsh:sess-1',
+      parentBackendId: 'dsh',
+      parentSessionId: 'sess-1',
+      parentTabKey: 'tab-1',
+      backendId: 'claude',
+      backendName: 'Claude Code',
+      title: `Iter ${i + 1}`,
+      prompt: `Task ${i + 1}`,
+      projectPath: '/repo/demo',
+      permission: 'workspace-write',
+      origin: 'agent-mcp',
+      status: 'succeeded',
+      createdAt: 1_000 + i,
+    }));
+    const groups: readonly ProjectSessionGroup[] = [
+      {
+        projectPath: '/repo/demo',
+        projectName: 'demo',
+        isCurrent: true,
+        sessions: [
+          {
+            id: 'sess-1',
+            title: 'Main workspace',
+            projectPath: '/repo/demo',
+            backendId: 'dsh',
+            backendName: 'DeepSeek',
+            updatedAt: Date.now(),
+            running: false,
+          },
+        ],
+      },
+    ];
+
+    render(
+      <SidebarProvider keyboardShortcut={false} persistCookie={false}>
+        <WorkbenchSidebar />
+      </SidebarProvider>,
+    );
+    applyBaseSnapshot({
+      workbench: {
+        overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+        artifacts: [],
+        deletedArtifacts: [],
+        schedules: [],
+        agents: SAMPLE_AGENTS,
+        sessionGroups: groups,
+      },
+      subSessions: { items: manySubSessions },
+    });
+
+    fireEvent.click(screen.getByTestId('sidebar-projects-toggle'));
+    expect(screen.queryByTestId('sidebar-subsession-sub-many-1')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('sidebar-subsessions-toggle-sess-1'));
+    expect(screen.getByTestId('sidebar-subsession-sub-many-6')).toBeTruthy();
+
+    const bottomCollapse = screen.getByTestId('sidebar-subsessions-collapse-sess-1');
+    fireEvent.click(bottomCollapse);
+    expect(screen.queryByTestId('sidebar-subsession-sub-many-1')).toBeNull();
   });
 
   it('renders AgentSettings orchestration controls and persists setPreferences updates', () => {

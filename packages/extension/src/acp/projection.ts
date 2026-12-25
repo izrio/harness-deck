@@ -12,7 +12,15 @@
 import { joinLabel, type Item, type LineStats } from '@harness-deck/shared';
 import { splitContext } from '../vm/context.ts';
 import { countLines, lineStats, sumStats } from '../vm/diffs.ts';
-import { activityLabel, summarizeExplore, toolVariant } from '../vm/toolRows.ts';
+import {
+  activityLabel,
+  FILE_KEYS,
+  normalizeFilePathValue,
+  parseArguments,
+  stringList,
+  summarizeExplore,
+  toolVariant,
+} from '../vm/toolRows.ts';
 import { displayPath } from '../vm/paths.ts';
 import { canonicalTool } from '../vm/toolNames.ts';
 import { normalizeUsage, UsageTracker } from '../vm/usage.ts';
@@ -73,13 +81,30 @@ export interface AcpSessionMeta {
   } | null;
 }
 
-/** 从工具调用的原始参数里提取目标文件路径（兼容 omp 的 path、Claude 的 file_path、OpenCode 的 filePath、Antigravity 的 Path）。 */
+/** 从工具调用的原始参数里提取目标文件路径（兼容 omp 的 path、Claude 的 file_path、OpenCode 的 filePath、Antigravity 的 Path / FilePath）。 */
 export function inputFilePath(rawInput: unknown): string | undefined {
-  if (!rawInput || typeof rawInput !== 'object') return undefined;
-  const args = rawInput as Record<string, unknown>;
-  for (const key of ['path', 'Path', 'file_path', 'filePath', 'notebook_path', 'AbsolutePath', 'TargetFile']) {
+  const args = parseArguments(rawInput);
+  for (const key of ['path', ...FILE_KEYS]) {
     const val = args[key];
-    if (typeof val === 'string' && val.trim()) return val;
+    if (typeof val === 'string' && val.trim()) return normalizeFilePathValue(val);
+  }
+  for (const key of ['file_uri', 'fileUri', 'uri', 'Uri']) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim().startsWith('file://')) return normalizeFilePathValue(val);
+  }
+  const files = stringList(args, 'paths', 'files', 'file_paths', 'filePaths');
+  if (files.length > 0) return normalizeFilePathValue(files[0]!);
+  return undefined;
+}
+
+function firstLocationPath(locations: AcpToolCall['locations']): string | undefined {
+  if (!Array.isArray(locations)) return undefined;
+  for (const loc of locations) {
+    if (!loc || typeof loc !== 'object') continue;
+    const rawPath = (loc as { path?: unknown }).path;
+    if (typeof rawPath === 'string' && rawPath.trim()) return normalizeFilePathValue(rawPath);
+    const rawUri = (loc as { uri?: unknown }).uri;
+    if (typeof rawUri === 'string' && rawUri.trim().startsWith('file://')) return normalizeFilePathValue(rawUri);
   }
   return undefined;
 }
@@ -477,11 +502,7 @@ export class AcpSessionProjection {
       this.addTool(update);
       return;
     }
-    const merged: AcpToolCall = {
-      ...previous,
-      ...Object.fromEntries(Object.entries(update).filter(([, v]) => v !== undefined && v !== null)),
-      ...keepDiffs(previous.content, update.content),
-    } as AcpToolCall;
+    const merged: AcpToolCall = mergeAcpToolCall(previous, update);
     this.tools.set(update.toolCallId, merged);
     const at = this.toolIndex.get(update.toolCallId);
     if (!at) return;
@@ -516,19 +537,19 @@ export class AcpSessionProjection {
   /** 浏览行里的一步；读文件的那一步带上路径，点它打开文件。 */
   private exploreEntry(call: AcpToolCall): Explore['entries'][number] {
     const isRead = call.kind === 'read' || (call.name !== undefined && canonicalTool(call.name) === 'read');
-    const path = isRead ? (call.locations?.[0]?.path ?? inputFilePath(call.rawInput)) : undefined;
+    const path = isRead ? (firstLocationPath(call.locations) ?? inputFilePath(call.rawInput)) : undefined;
     return { id: call.toolCallId, label: this.label(call), status: statusOf(call.status), ...(path ? { path: displayPath(path, this.workspacePath) } : {}) };
   }
 
   private label(call: AcpToolCall): string {
     const name = call.name ?? call.kind ?? 'tool';
-    const args = call.rawInput && typeof call.rawInput === 'object' ? (call.rawInput as Record<string, unknown>) : {};
+    const args = parseArguments(call.rawInput);
     const fromArgs = activityLabel(name, args, this.workspacePath);
     if (fromArgs !== name) return fromArgs;
-    const path = call.locations?.[0]?.path;
+    const path = firstLocationPath(call.locations) ?? inputFilePath(call.rawInput);
     if (path) return joinLabel(name, displayPath(path, this.workspacePath));
-    // 标题里常带着工具名（「read: README.md」），去掉重复的前缀
-    const title = (call.title ?? '').replace(new RegExp(`^${escapeRegExp(name)}:?\\s*`, 'u'), '');
+    // 标题里常带着工具名（「read: README.md」或「Read README.md」），去掉重复的前缀
+    const title = (call.title ?? '').replace(new RegExp(`^${escapeRegExp(name)}:?\\s*`, 'iu'), '');
     return joinLabel(name, title);
   }
 
@@ -595,6 +616,74 @@ function blockText(content: unknown): string {
   }
   if (block.type === 'resource_link') return block.uri ? `@${block.uri}` : '';
   return '';
+}
+
+/**
+ * 合并 ACP `tool_call_update`：
+ * 代理在完成帧常带空 `rawInput: {}`、空 `locations: []`、空 `content: []` 或退化的泛化 `title`（如 `"Read"`），
+ * 不能覆盖先前帧已给出的文件路径与参数。
+ */
+function mergeAcpToolCall(previous: AcpToolCall, update: AcpToolCall): AcpToolCall {
+  const mergedName = typeof update.name === 'string' && update.name.trim() ? update.name : previous.name;
+  const mergedKind =
+    typeof update.kind === 'string' && update.kind.trim()
+      ? update.kind === 'other' && previous.kind && previous.kind !== 'other'
+        ? previous.kind
+        : update.kind
+      : previous.kind;
+
+  const nextTitle = typeof update.title === 'string' && update.title.trim() ? update.title : undefined;
+  let mergedTitle = previous.title;
+  if (nextTitle) {
+    const prevTitle = previous.title?.trim() ?? '';
+    const refName = mergedName ?? mergedKind ?? '';
+    const isDowngradeToBareName =
+      Boolean(prevTitle) &&
+      Boolean(refName) &&
+      nextTitle.trim().toLowerCase() === refName.toLowerCase() &&
+      prevTitle.toLowerCase() !== refName.toLowerCase();
+    if (!isDowngradeToBareName) mergedTitle = nextTitle;
+  }
+
+  const mergedRawInput = mergeRawInput(previous.rawInput, update.rawInput);
+  const mergedLocations =
+    Array.isArray(update.locations) && update.locations.length > 0 ? update.locations : previous.locations;
+  const mergedMeta =
+    previous._meta && update._meta
+      ? { ...previous._meta, ...update._meta }
+      : (update._meta ?? previous._meta);
+  const nextContent =
+    Array.isArray(update.content) && update.content.length > 0 ? update.content : undefined;
+  const mergedContent = nextContent
+    ? (keepDiffs(previous.content, nextContent).content ?? nextContent)
+    : previous.content;
+
+  return {
+    ...previous,
+    ...Object.fromEntries(Object.entries(update).filter(([, v]) => v !== undefined && v !== null)),
+    ...(mergedName !== undefined ? { name: mergedName } : {}),
+    ...(mergedKind !== undefined ? { kind: mergedKind } : {}),
+    ...(mergedTitle !== undefined ? { title: mergedTitle } : {}),
+    ...(mergedRawInput !== undefined ? { rawInput: mergedRawInput } : {}),
+    ...(mergedLocations !== undefined ? { locations: mergedLocations } : {}),
+    ...(mergedMeta !== undefined ? { _meta: mergedMeta } : {}),
+    ...(mergedContent !== undefined ? { content: mergedContent } : {}),
+  } as AcpToolCall;
+}
+
+function mergeRawInput(previous: unknown, next: unknown): unknown {
+  if (next === undefined || next === null) return previous;
+  if (typeof next === 'string') return next.trim() ? next : previous;
+  if (typeof next === 'object' && !Array.isArray(next)) {
+    const nextEntries = Object.entries(next as Record<string, unknown>).filter(([, v]) => v !== undefined);
+    if (nextEntries.length === 0) return previous;
+    const prevObj = parseArguments(previous);
+    if (Object.keys(prevObj).length > 0) {
+      return { ...prevObj, ...Object.fromEntries(nextEntries) };
+    }
+    return next;
+  }
+  return next;
 }
 
 /** 新内容替换旧内容，但之前的修改内容（diff）保留：CodeBuddy 完成时只发「已写入」这样的文字。 */

@@ -48,24 +48,28 @@ import {
 import { useIsMobile } from '../../hooks/use-mobile.ts';
 import { usePanelPresence } from '../../hooks/usePanelPresence.ts';
 import { useT, type MessageKey } from '../../i18n.ts';
+import { getDesktopPlatform, getDesktopWindowApi } from '../../lib/desktopShell.ts';
 import { relativeTime } from '../../lib/time.ts';
 import { cn } from '../../lib/utils.ts';
 import {
   openWorkbenchTab,
   requestCreateSchedule,
   setActiveModule,
+  setActivePluginPanel,
   setFocusedSubSessionId,
   toggleSettingsPage,
   useView,
 } from '../../store.ts';
 import { loadState, postToHost, saveState } from '../../vscode.ts';
 import { BackendLogo } from '../BackendLogo.tsx';
+import { HarnessDeckLogo } from '../HarnessDeckLogo.tsx';
 import { WorkbenchModuleIcon } from './moduleIcon.tsx';
 import { LoaderGrid } from '../beautifului/LoaderGrid.tsx';
 import { CloudEnvironmentDialog } from '../CloudEnvironmentDialog.tsx';
 import {
   CheckCircleIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
@@ -75,6 +79,7 @@ import {
   FolderOpenIcon,
   GitBranchIcon,
   PlusIcon,
+  PuzzleIcon,
   SearchIcon,
   SettingsIcon,
   SlidersVerticalIcon,
@@ -210,16 +215,22 @@ function CollapsedFolderStatusMark({
 export function WorkbenchSidebar({
   open = true,
   mobileOpen = false,
+  desktopImmersive = false,
   onMobileOpenChange,
   onNewWorktree,
+  onOpenCommandPalette,
 }: {
   readonly open?: boolean;
   readonly mobileOpen?: boolean;
+  readonly desktopImmersive?: boolean;
   readonly onMobileOpenChange?: (open: boolean) => void;
   readonly onNewWorktree?: () => void;
+  readonly onOpenCommandPalette?: () => void;
 }) {
   const t = useT();
   const isMobile = useIsMobile();
+  const desktopPlatform = desktopImmersive ? getDesktopPlatform() : undefined;
+  const isMacDesktop = desktopPlatform === 'darwin';
   const panelPresence = usePanelPresence(open);
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
@@ -228,6 +239,8 @@ export function WorkbenchSidebar({
   const canManageCloud = !remoteReadOnly;
 
   const activeModule = useView((s) => s.activeModule);
+  const activePluginPanelId = useView((s) => s.activePluginPanelId);
+  const locale = useView((s) => s.locale);
   const settingsOpen = useView((s) => s.settingsOpen);
   const session = useView((s) => s.session);
   const sessions = useView((s) => s.sessions);
@@ -245,7 +258,15 @@ export function WorkbenchSidebar({
     () => SIDEBAR_MODULES.filter((mod) => mod !== 'circle' || circlePluginEnabled),
     [circlePluginEnabled],
   );
+  const enabledPanelPlugins = useMemo(
+    () =>
+      (pluginsState?.items ?? []).filter(
+        (p) => p.enabled && Boolean(p.panel) && p.id !== 'halo.circle' && p.permissions?.includes('sidebar'),
+      ),
+    [pluginsState?.items],
+  );
   const sessionGroups = useView((s) => s.workbench.sessionGroups);
+  const projectsState = useView((s) => s.projects);
   const sourceControl = useView((s) => s.workbench.sourceControl);
   const subSessions = useView((s) => s.subSessions.items);
   const focusedSubSessionId = useView((s) => s.focusedSubSessionId);
@@ -261,6 +282,7 @@ export function WorkbenchSidebar({
     () => loadState().collapsedProjectPaths ?? {},
   );
   const [allRowsShown, setAllRowsShown] = useState<Readonly<Record<string, boolean>>>({});
+  const [expandedSubSessions, setExpandedSubSessions] = useState<Readonly<Record<string, boolean>>>({});
   const [pendingDelete, setPendingDelete] = useState<GroupedSessionItem | undefined>(undefined);
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
@@ -391,6 +413,10 @@ export function WorkbenchSidebar({
     setAllRowsShown((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
   };
 
+  const toggleSubSessions = (parentKey: string) => {
+    setExpandedSubSessions((prev) => ({ ...prev, [parentKey]: !prev[parentKey] }));
+  };
+
   const onNavKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const idx = visibleModules.indexOf(activeModule as SidebarModule);
     if (idx < 0) return;
@@ -417,28 +443,157 @@ export function WorkbenchSidebar({
     unread: 'wb.sessions.filterUnread',
   };
 
+  const currentProjectItem = useMemo(() => {
+    const curPath = projectsState.currentPath;
+    const matched = projectsState.recent.find((p) => p.isCurrent || (curPath && p.path === curPath));
+    if (matched) return matched;
+    if (curPath) {
+      const name = curPath.split(/[\\/]/u).filter(Boolean).pop() ?? curPath;
+      return { path: curPath, name, isCurrent: true };
+    }
+    return undefined;
+  }, [projectsState]);
+  const desktopBranch = sourceControl?.available ? sourceControl.branch : undefined;
+
   const renderSidebarInner = (onPicked?: () => void) => (
     <div className="flex h-full min-h-0 flex-1 flex-col">
-      {/* 顶部工作台导航：对齐 Kettu，总览上方固定「新建会话」按钮 */}
-      <div className="flex shrink-0 flex-col gap-0.5 px-2.5 pt-2.5 pb-1">
-        <button
-          type="button"
-          data-testid="sidebar-top-new-session-btn"
-          disabled={remoteReadOnly}
-          aria-label={t('wb.nav.newSession')}
-          title={t('header.newTab')}
-          className="flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-body leading-5 text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-45"
-          onClick={() => {
-            setActiveModule('sessions');
-            postToHost({ type: 'newSession', payload: {} });
-            onPicked?.();
-          }}
-        >
-          <span className="inline-flex size-4 shrink-0 items-center justify-center text-ink-2">
-            <SquarePenIcon className="size-4 shrink-0" />
-          </span>
-          <span className="truncate font-normal">{t('wb.nav.newSession')}</span>
-        </button>
+      {/* 方案二独立桌面端：通顶沉浸式品牌栏 + 快捷项目切换胶囊 */}
+      {desktopImmersive ? (
+        <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-1.5 pb-1">
+          <div
+            data-testid="desktop-sidebar-topbar"
+            onDoubleClick={(event) => {
+              const target = event.target as HTMLElement | null;
+              if (target?.closest('button, a, input, [role="button"]')) return;
+              getDesktopWindowApi()?.toggleMaximize();
+            }}
+            className={cn(
+              'desktop-drag-region flex h-[34px] items-center justify-between gap-2 px-1',
+              isMacDesktop && 'pl-[68px]',
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {!isMacDesktop ? <HarnessDeckLogo className="size-4 shrink-0 rounded-sm" /> : null}
+              <span className="truncate text-body font-semibold tracking-tight text-ink">Halo</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {onOpenCommandPalette ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  data-testid="desktop-sidebar-command-btn"
+                  aria-label={t('cmdPalette.trigger')}
+                  title={t('cmdPalette.trigger')}
+                  className="text-ink-2 hover:bg-hover hover:text-ink"
+                  onClick={onOpenCommandPalette}
+                >
+                  <SearchIcon className="size-3.5" />
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                disabled={remoteReadOnly}
+                data-testid="sidebar-top-new-session-btn"
+                aria-label={t('wb.nav.newSession')}
+                title={t('header.newTab')}
+                className="text-ink-2 hover:bg-hover hover:text-ink"
+                onClick={() => {
+                  setActiveModule('sessions');
+                  postToHost({ type: 'newSession', payload: {} });
+                  onPicked?.();
+                }}
+              >
+                <SquarePenIcon className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                data-testid="desktop-project-switcher"
+                aria-label={t('desktop.switchProject')}
+                title={currentProjectItem?.path ?? t('desktop.openFolder')}
+                className="flex w-full items-center gap-2 rounded-xl border border-line/65 bg-surface/85 px-2.5 py-2 text-left transition-colors hover:bg-surface dark:border-white/[0.06] dark:bg-surface/65 dark:hover:bg-surface"
+              >
+                <FolderOpenIcon className="size-3.5 shrink-0 text-ink-2" />
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="truncate text-body-sm font-medium text-ink">
+                    {currentProjectItem?.name ?? t('wb.sessions.noProject')}
+                  </span>
+                  {desktopBranch ? (
+                    <span className="shrink-0 truncate rounded-md bg-field px-1.5 py-0 font-mono text-micro text-ink-3 dark:bg-page/70">
+                      {desktopBranch}
+                    </span>
+                  ) : null}
+                </div>
+                <ChevronDownIcon className="size-3.5 shrink-0 text-ink-3" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-60">
+              {projectsState.recent.map((proj) => {
+                const isCurrent = Boolean(proj.isCurrent || proj.path === projectsState.currentPath);
+                return (
+                  <DropdownMenuItem
+                    key={proj.path}
+                    data-testid={`desktop-project-item-${proj.name}`}
+                    className="gap-2 text-body-sm"
+                    onSelect={() => {
+                      if (!isCurrent) {
+                        postToHost({ type: 'openProject', payload: { path: proj.path, inPlace: true } });
+                      }
+                      onPicked?.();
+                    }}
+                  >
+                    <FolderIcon className="size-3.5 shrink-0 text-ink-2" />
+                    <span className="min-w-0 flex-1 truncate">{proj.name}</span>
+                    {isCurrent ? <CheckIcon className="size-3.5 shrink-0 text-accent-ink" /> : null}
+                  </DropdownMenuItem>
+                );
+              })}
+              {projectsState.recent.length > 0 ? <DropdownMenuSeparator /> : null}
+              <DropdownMenuItem
+                data-testid="desktop-open-folder-item"
+                className="gap-2 text-body-sm"
+                onSelect={() => {
+                  postToHost({ type: 'addRecentProject', payload: {} });
+                  onPicked?.();
+                }}
+              >
+                <PlusIcon className="size-3.5 shrink-0 text-accent-ink" />
+                <span>{t('desktop.openFolder')}</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      ) : null}
+
+      {/* 顶部工作台导航：非桌面端时总览上方固定「新建会话」按钮 */}
+      <div className={cn('flex shrink-0 flex-col gap-0.5 px-2.5 pb-1', desktopImmersive ? 'pt-1' : 'pt-2.5')}>
+        {!desktopImmersive ? (
+          <button
+            type="button"
+            data-testid="sidebar-top-new-session-btn"
+            disabled={remoteReadOnly}
+            aria-label={t('wb.nav.newSession')}
+            title={t('header.newTab')}
+            className="flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-body leading-5 text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-45"
+            onClick={() => {
+              setActiveModule('sessions');
+              postToHost({ type: 'newSession', payload: {} });
+              onPicked?.();
+            }}
+          >
+            <span className="inline-flex size-4 shrink-0 items-center justify-center text-ink-2">
+              <SquarePenIcon className="size-4 shrink-0" />
+            </span>
+            <span className="truncate font-normal">{t('wb.nav.newSession')}</span>
+          </button>
+        ) : null}
 
         <div
           role="tablist"
@@ -449,7 +604,7 @@ export function WorkbenchSidebar({
           className="flex flex-col gap-0.5"
         >
         {visibleModules.map((mod, index) => {
-          const active = !settingsOpen && activeModule === mod;
+          const active = !settingsOpen && !activePluginPanelId && activeModule === mod;
           return (
             <div
               key={mod}
@@ -739,6 +894,40 @@ export function WorkbenchSidebar({
             </div>
           );
         })}
+        {enabledPanelPlugins.map((plugin) => {
+          const active = !settingsOpen && activePluginPanelId === plugin.id;
+          const label =
+            plugin.panel?.title || (locale === 'zh' ? plugin.nameZh : plugin.nameEn) || plugin.name;
+          return (
+            <div
+              key={plugin.id}
+              className={cn(
+                'group/nav-row flex items-center rounded-control transition-colors duration-100',
+                active
+                  ? 'bg-surface text-ink shadow-hairline'
+                  : 'text-ink-2 hover:bg-hover hover:text-ink',
+              )}
+            >
+              <button
+                type="button"
+                data-testid={`sidebar-plugin-panel-${plugin.id}`}
+                aria-current={active ? 'page' : undefined}
+                className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left text-body leading-5"
+                onClick={() => {
+                  setActivePluginPanel(plugin.id);
+                  onPicked?.();
+                }}
+              >
+                <span className={cn('inline-flex size-4 shrink-0 items-center justify-center', active ? 'text-ink' : 'text-ink-2')}>
+                  <PuzzleIcon className="size-4 shrink-0" />
+                </span>
+                <span className={cn('truncate', active ? 'font-medium text-ink' : 'font-normal')}>
+                  {label}
+                </span>
+              </button>
+            </div>
+          );
+        })}
         </div>
       </div>
 
@@ -919,9 +1108,16 @@ export function WorkbenchSidebar({
                               group.isCurrent &&
                               sess.id === currentSessionId &&
                               sess.backendId === activeBackendId;
-                            const children = subSessionsByParent.get(`${sess.backendId}:${sess.id}`) ?? [];
+                            const parentKey = `${sess.backendId}:${sess.id}`;
+                            const children = subSessionsByParent.get(parentKey) ?? [];
+                            const subExpanded = Boolean(expandedSubSessions[parentKey]);
+                            const hasRunningSub = children.some((c) => c.status === 'running');
+                            const hasQueuedSub = children.some((c) => c.status === 'queued');
+                            const hasFailedSub = children.some((c) => c.status === 'failed');
+                            const allSucceededSub =
+                              children.length > 0 && children.every((c) => c.status === 'succeeded');
                             return (
-                              <Fragment key={`${sess.backendId}:${sess.id}`}>
+                              <Fragment key={parentKey}>
                                 <SessionListItemRow
                                   session={sess}
                                   projectName={group.projectName}
@@ -932,57 +1128,109 @@ export function WorkbenchSidebar({
                                   onRequestDelete={setPendingDelete}
                                   {...(onPicked ? { onPicked } : {})}
                                 />
-                                {children.map((sub) => {
-                                  const isFocusedSub = focusedSubSessionId === sub.id;
-                                  return (
-                                    <SidebarMenuItem key={sub.id} className="min-w-0 w-full pl-5">
-                                      <SidebarMenuButton
-                                        type="button"
-                                        isActive={isFocusedSub}
-                                        data-testid={`sidebar-subsession-${sub.id}`}
-                                        title={`${sub.title} · ${sub.agentName || sub.backendName}`}
+                                {children.length > 0 ? (
+                                  <SidebarMenuItem className="min-w-0 w-full pl-4">
+                                    <button
+                                      type="button"
+                                      data-testid={`sidebar-subsessions-toggle-${sess.id}`}
+                                      aria-expanded={subExpanded}
+                                      title={
+                                        subExpanded
+                                          ? t('wb.sessions.collapseSubSessions', children.length)
+                                          : t('wb.sessions.expandSubSessions', children.length)
+                                      }
+                                      onClick={() => toggleSubSessions(parentKey)}
+                                      className="flex w-full min-w-0 items-center gap-1.5 rounded-control px-2 py-1 text-left text-caption text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
+                                    >
+                                      <ChevronRightIcon
+                                        aria-hidden="true"
                                         className={cn(
-                                          'items-center gap-1.5 rounded-control px-2 py-1 text-body-sm transition-colors duration-100',
-                                          isFocusedSub
-                                            ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.07]'
-                                            : 'text-ink-3 hover:bg-hover hover:text-ink',
+                                          'size-3 shrink-0 text-ink-4 transition-transform duration-150',
+                                          subExpanded && 'rotate-90',
                                         )}
-                                        onClick={() => {
-                                          setActiveModule('sessions');
-                                          setFocusedSubSessionId(sub.id);
-                                          if (group.isFallback) {
-                                            postToHost({ type: 'switchSession', payload: { sessionId: sess.id } });
-                                          } else {
-                                            postToHost({
-                                              type: 'openProjectSession',
-                                              payload: {
-                                                projectPath: sess.projectPath,
-                                                sessionId: sess.id,
-                                                backendId: sess.backendId,
-                                              },
-                                            });
-                                          }
-                                          onPicked?.();
-                                        }}
-                                      >
-                                        <BackendLogo
-                                          backend={{ id: sub.backendId, name: sub.backendName }}
-                                          size="sm"
-                                        />
-                                        <span className="min-w-0 flex-1 truncate">{sub.title}</span>
-                                        {sub.status === 'running' ? (
-                                          <LoaderGrid size="sm" className="shrink-0 text-orange" />
-                                        ) : sub.status === 'queued' ? (
-                                          <ClockIcon className="size-3 shrink-0 text-ink-3" />
-                                        ) : sub.status === 'succeeded' ? (
-                                          <CheckCircleIcon className="size-3 shrink-0 text-green" />
-                                        ) : sub.status === 'failed' ? (
-                                          <ErrorIcon className="size-3 shrink-0 text-red" />
-                                        ) : null}
-                                      </SidebarMenuButton>
-                                    </SidebarMenuItem>
-                                  );
-                                })}
+                                      />
+                                      <span className="min-w-0 flex-1 truncate">
+                                        {t('wb.sessions.subSessionCount', children.length)}
+                                      </span>
+                                      {subExpanded ? (
+                                        <span className="shrink-0 text-ink-4">{t('wb.sessions.showLess')}</span>
+                                      ) : hasRunningSub ? (
+                                        <LoaderGrid size="sm" className="shrink-0 text-orange" />
+                                      ) : hasQueuedSub ? (
+                                        <ClockIcon className="size-3 shrink-0 text-ink-3" />
+                                      ) : hasFailedSub ? (
+                                        <ErrorIcon className="size-3 shrink-0 text-red" />
+                                      ) : allSucceededSub ? (
+                                        <CheckCircleIcon className="size-3 shrink-0 text-green" />
+                                      ) : null}
+                                    </button>
+                                  </SidebarMenuItem>
+                                ) : null}
+                                {subExpanded
+                                  ? children.map((sub) => {
+                                      const isFocusedSub = focusedSubSessionId === sub.id;
+                                      return (
+                                        <SidebarMenuItem key={sub.id} className="min-w-0 w-full pl-6">
+                                          <SidebarMenuButton
+                                            type="button"
+                                            isActive={isFocusedSub}
+                                            data-testid={`sidebar-subsession-${sub.id}`}
+                                            title={`${sub.title} · ${sub.agentName || sub.backendName}`}
+                                            className={cn(
+                                              'items-center gap-1.5 rounded-control px-2 py-1 text-body-sm transition-colors duration-100',
+                                              isFocusedSub
+                                                ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.07]'
+                                                : 'text-ink-3 hover:bg-hover hover:text-ink',
+                                            )}
+                                            onClick={() => {
+                                              setActiveModule('sessions');
+                                              setFocusedSubSessionId(sub.id);
+                                              if (group.isFallback) {
+                                                postToHost({ type: 'switchSession', payload: { sessionId: sess.id } });
+                                              } else {
+                                                postToHost({
+                                                  type: 'openProjectSession',
+                                                  payload: {
+                                                    projectPath: sess.projectPath,
+                                                    sessionId: sess.id,
+                                                    backendId: sess.backendId,
+                                                  },
+                                                });
+                                              }
+                                              onPicked?.();
+                                            }}
+                                          >
+                                            <BackendLogo
+                                              backend={{ id: sub.backendId, name: sub.backendName }}
+                                              size="sm"
+                                            />
+                                            <span className="min-w-0 flex-1 truncate">{sub.title}</span>
+                                            {sub.status === 'running' ? (
+                                              <LoaderGrid size="sm" className="shrink-0 text-orange" />
+                                            ) : sub.status === 'queued' ? (
+                                              <ClockIcon className="size-3 shrink-0 text-ink-3" />
+                                            ) : sub.status === 'succeeded' ? (
+                                              <CheckCircleIcon className="size-3 shrink-0 text-green" />
+                                            ) : sub.status === 'failed' ? (
+                                              <ErrorIcon className="size-3 shrink-0 text-red" />
+                                            ) : null}
+                                          </SidebarMenuButton>
+                                        </SidebarMenuItem>
+                                      );
+                                    })
+                                  : null}
+                                {subExpanded && children.length > PROJECT_ROWS_SHOWN ? (
+                                  <SidebarMenuItem className="min-w-0 w-full pl-6">
+                                    <button
+                                      type="button"
+                                      data-testid={`sidebar-subsessions-collapse-${sess.id}`}
+                                      onClick={() => toggleSubSessions(parentKey)}
+                                      className="w-full rounded-control px-2 py-1 text-left text-caption text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
+                                    >
+                                      {t('wb.sessions.showLess')}
+                                    </button>
+                                  </SidebarMenuItem>
+                                ) : null}
                               </Fragment>
                             );
                           })}
@@ -1020,30 +1268,66 @@ export function WorkbenchSidebar({
         ) : null}
       </SidebarContent>
 
-      {/* 左下角固定设置入口 */}
-      <SidebarFooter className="mt-auto shrink-0 border-t border-sidebar-border px-2.5 py-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          data-testid="settings-button"
-          aria-label={t('header.settings')}
-          title={t('header.settings')}
-          aria-pressed={settingsOpen}
-          onClick={() => {
-            toggleSettingsPage();
-            onPicked?.();
-          }}
-          className={cn(
-            'w-full justify-start gap-2.5 rounded-control px-2.5 text-body font-normal',
-            settingsOpen
-              ? 'bg-surface font-medium text-ink shadow-hairline hover:bg-surface dark:bg-white/[0.07]'
-              : 'text-ink-2 hover:bg-hover hover:text-ink',
-          )}
-        >
-          <SettingsIcon className="size-4 shrink-0" />
-          <span className="truncate">{t('header.settings')}</span>
-        </Button>
+      {/* 左下角固定设置入口（桌面独立端附带本地内核就绪状态） */}
+      <SidebarFooter
+        className={cn(
+          'mt-auto shrink-0 px-2.5 py-2',
+          desktopImmersive ? 'border-t border-line/45' : 'border-t border-sidebar-border',
+        )}
+      >
+        {desktopImmersive ? (
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span
+              data-testid="desktop-local-ready-indicator"
+              className="inline-flex min-w-0 items-center gap-1.5 text-caption text-ink-3"
+            >
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-green" />
+              <span className="truncate">{t('desktop.localReady')}</span>
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              data-testid="settings-button"
+              aria-label={t('header.settings')}
+              title={t('header.settings')}
+              aria-pressed={settingsOpen}
+              onClick={() => {
+                toggleSettingsPage();
+                onPicked?.();
+              }}
+              className={cn(
+                'shrink-0 text-ink-2 hover:bg-hover hover:text-ink',
+                settingsOpen && 'bg-surface text-ink shadow-hairline dark:bg-white/[0.07]',
+              )}
+            >
+              <SettingsIcon className="size-3.5" />
+            </Button>
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="settings-button"
+            aria-label={t('header.settings')}
+            title={t('header.settings')}
+            aria-pressed={settingsOpen}
+            onClick={() => {
+              toggleSettingsPage();
+              onPicked?.();
+            }}
+            className={cn(
+              'w-full justify-start gap-2.5 rounded-control px-2.5 text-body font-normal',
+              settingsOpen
+                ? 'bg-surface font-medium text-ink shadow-hairline hover:bg-surface dark:bg-white/[0.07]'
+                : 'text-ink-2 hover:bg-hover hover:text-ink',
+            )}
+          >
+            <SettingsIcon className="size-4 shrink-0" />
+            <span className="truncate">{t('header.settings')}</span>
+          </Button>
+        )}
       </SidebarFooter>
     </div>
   );
@@ -1076,8 +1360,12 @@ export function WorkbenchSidebar({
             } as CSSProperties
           }
           className={cn(
-            'h-full shrink-0 overflow-hidden border-r transition-[width,border-color] duration-[260ms] ease-[var(--ease-drawer)] will-change-[width]',
-            panelPresence.shown ? 'border-sidebar-border' : 'border-transparent',
+            'h-full shrink-0 overflow-hidden transition-[width,border-color] duration-[260ms] ease-[var(--ease-drawer)] will-change-[width]',
+            desktopImmersive
+              ? 'border-r-0 bg-transparent'
+              : panelPresence.shown
+                ? 'border-r border-sidebar-border'
+                : 'border-r border-transparent',
           )}
         >
           <div

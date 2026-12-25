@@ -14,7 +14,13 @@ import {
 import { emptyBrowser } from '../initialState.ts';
 import type { FileReviewNote, OpenFileTab, RightPanelTab, RightPanelTabItem } from '../types.ts';
 
-export const VALID_RIGHT_PANEL_TABS: ReadonlySet<RightPanelTab> = new Set(['files', 'git', 'terminal', 'browser']);
+export const VALID_RIGHT_PANEL_TABS: ReadonlySet<RightPanelTab> = new Set([
+  'files',
+  'git',
+  'terminal',
+  'browser',
+  'canvas',
+]);
 
 export function allocateRightPanelTabId(existing: readonly RightPanelTabItem[], kind: RightPanelTab): string {
   const used = new Set(existing.map((item) => item.id));

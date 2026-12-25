@@ -25,6 +25,7 @@ export type {
   SettingsTab,
   Toast,
   ViewState,
+  WorkflowDraftState,
   WorkbenchTabItem,
   WorkbenchTabModule,
 } from './store/types.ts';
@@ -49,6 +50,8 @@ export {
 export {
   activateSessionTab,
   activateWorkbenchTab,
+  beginAccountsExportRequest,
+  clearAccountsExportResult,
   clearInspectScheduleRuleId,
   closeMarkdownPreview,
   closeMcpMarketDetail,
@@ -70,6 +73,7 @@ export {
   requestMcpMarketDetail,
   requestSkillMarketDetail,
   setActiveModule,
+  setActivePluginPanel,
   setAppearanceLocal,
   setExtensionsLocal,
   setOverviewSelectedId,
@@ -116,15 +120,18 @@ export {
   closeSplitPane,
   diffKey,
   dismissToast,
+  dockToSplitPane,
   imageKey,
   openDiff,
   pushLocalToast,
   registerLocalImage,
   requestImage,
   requestMarkdownImage,
+  revalidateMarkdownImage,
   requestPrefill,
   setFocusedSubSessionId,
   setSplitLayout,
+  setSplitSlotKind,
   setSplitSlotTab,
   showToast,
 } from './store/actions/chat.ts';
@@ -142,5 +149,21 @@ export {
   setActiveBrowserSelection,
   toggleActiveBrowserSelectionExcluded,
 } from './store/actions/browserAnnotations.ts';
+
+export {
+  activeWorkflowSessionScope,
+  addWorkflowDraftStep,
+  clearWorkflowDraft,
+  computeWorkflowDraftScopePatch,
+  deleteWorkflowRecipe,
+  loadWorkflowRecipe,
+  removeWorkflowDraftStep,
+  resolveWorkflowSessionScope,
+  saveWorkflowRecipe,
+  selectWorkflowDraftStep,
+  setWorkflowDraft,
+  setWorkflowDraftMode,
+  updateWorkflowDraftStep,
+} from './store/actions/workflowDraft.ts';
 
 export { applyHostMessage } from './store/handlers/index.ts';

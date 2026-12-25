@@ -1,4 +1,4 @@
-import type { HostSnapshot, HostToWebview, RemoteState, WebviewToHost } from '@harness-deck/shared';
+import type { HostSnapshot, HostToWebview, RemoteScope, RemoteState, WebviewToHost } from '@harness-deck/shared';
 import { getLocale, t } from '../../i18n.ts';
 import { createProxyAwareFetch, createProxyAwareWebSocket } from '../../providers/proxyFetch.ts';
 import { DeviceAuthStore } from '../../remote/DeviceAuthStore.ts';
@@ -20,6 +20,8 @@ export interface RemoteAccessModuleDeps {
   readonly handleWebviewMessage: (message: WebviewToHost, clientId?: string) => void;
   readonly remotePort?: number;
   readonly remoteBindHost?: string;
+  readonly remoteStaticToken?: string;
+  readonly remoteStaticScope?: RemoteScope;
   readonly tailscaleExec?: TailscaleExec;
   readonly fetchImpl?: typeof fetch;
 }
@@ -70,6 +72,8 @@ export function createRemoteAccessModule(deps: RemoteAccessModuleDeps): RemoteAc
     ...(platform.webviewDistRoot ? { webviewDistRoot: platform.webviewDistRoot } : {}),
     ...(deps.remotePort !== undefined ? { port: deps.remotePort } : {}),
     ...(deps.remoteBindHost ? { bindHost: deps.remoteBindHost } : {}),
+    ...(deps.remoteStaticToken ? { staticAuthToken: deps.remoteStaticToken } : {}),
+    ...(deps.remoteStaticScope ? { staticAuthScope: deps.remoteStaticScope } : {}),
     locale: getLocale,
     onWebviewMessage: (msg, clientId) => deps.handleWebviewMessage(msg, clientId),
     onStateChange: () => push(),

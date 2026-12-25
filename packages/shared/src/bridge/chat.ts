@@ -44,7 +44,14 @@ export const chatMessages = [
   /** 读取历史消息里的图片（dsh 的 session/attachment），结果用 imageData 回传。 */
   z.object({ type: z.literal('loadImage'), payload: z.object({ attachmentId: z.string().min(1).max(512) }) }),
   /** 读取会话 Markdown 中引用的本地或外部图片，Host 校验后用 markdownImageData 回传 data URL。 */
-  z.object({ type: z.literal('loadMarkdownImage'), payload: z.object({ src: z.string().min(1).max(4_096) }) }),
+  z.object({
+    type: z.literal('loadMarkdownImage'),
+    payload: z.object({
+      src: z.string().min(1).max(4_096),
+      /** 可选：Webview 已缓存的本地文件版本指纹（mtimeMs:ctimeMs:size），未变更时 Host 可免传 dataUrl。 */
+      ifVersion: z.string().min(1).max(128).optional(),
+    }),
+  }),
   z.object({ type: z.literal('searchFiles'), payload: z.object({ requestId: z.number().int(), query: z.string().max(1_000) }) }),
   z.object({ type: z.literal('removeAttachment'), payload: z.object({ id: z.string().min(1) }) }),
   z.object({

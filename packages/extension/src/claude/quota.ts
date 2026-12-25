@@ -23,6 +23,22 @@ export type { QuotaServiceOptions };
 
 /** 成功结果按 token 缓存（token 只作内存 key，不出现在返回值里）。 */
 const cache = new Map<string, { readonly at: number; readonly value: QuotaView }>();
+const MAX_CACHE_ENTRIES = 64;
+
+function setCacheEntry(key: string, value: QuotaView, at: number): void {
+  for (const [entryKey, entry] of cache) {
+    if (at - entry.at >= QUOTA_CACHE_MS) {
+      cache.delete(entryKey);
+    }
+  }
+  cache.delete(key);
+  while (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, { at, value });
+}
 
 export function clearQuotaCache(): void {
   cache.clear();
@@ -134,7 +150,10 @@ export async function queryClaudeQuota(options: QuotaServiceOptions = {}): Promi
   if (!token) return undefined;
 
   const cached = cache.get(token);
-  if (cached && now() - cached.at < QUOTA_CACHE_MS) return cached.value;
+  if (cached) {
+    if (now() - cached.at < QUOTA_CACHE_MS) return cached.value;
+    cache.delete(token);
+  }
 
   const fetchFn = options.fetchImpl ?? createProxyAwareFetch(options.getHttpProxy);
   let response: Response;
@@ -176,6 +195,6 @@ export async function queryClaudeQuota(options: QuotaServiceOptions = {}): Promi
       : {}),
     queriedAt: now(),
   };
-  cache.set(token, { at: now(), value: view });
+  setCacheEntry(token, view, now());
   return view;
 }

@@ -13,7 +13,16 @@ import {
   type PointerEvent,
   type ReactNode,
 } from 'react';
-import type { CommandView, ModelOption, PromptImage, SubSessionPermissionPreset } from '@harness-deck/shared';
+import type {
+  AgentProfile,
+  BackendView,
+  CommandView,
+  ModelOption,
+  PromptImage,
+  SubSessionPermissionPreset,
+  WorkflowRecipe,
+  WorkflowStepSpec,
+} from '@harness-deck/shared';
 import { MAX_IMAGES } from '@harness-deck/shared/limits';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -23,11 +32,20 @@ import {
   addBrowserAnnotation,
   clearActiveBrowserSelection,
   clearBrowserAnnotations,
+  clearWorkflowDraft,
   hydrateBrowserAnnotations,
+  loadWorkflowRecipe,
   removeBrowserAnnotation,
+  setRightPanelOpen,
+  setWorkflowDraft,
   toggleActiveBrowserSelectionExcluded,
   useView,
 } from '../store.ts';
+import {
+  compileGuidedOrchestrationPrompt,
+  getBuiltinWorkflowRecipes,
+  parseFlowShorthand,
+} from '../lib/workflowOrchestration.ts';
 import {
   browserAnnotationKey,
   dedupeBrowserAnnotations,
@@ -35,7 +53,7 @@ import {
 } from '../lib/browserAnnotations.ts';
 import { extractImageFiles, extractPastedImages, preparePromptImages } from '../lib/imageInput.ts';
 import { canBackendCompact } from '../lib/contextCompact.ts';
-import { ImageThumb } from './Images.tsx';
+import { ImageThumbGroup } from './Images.tsx';
 import { collectSkillNames, extractFileTrigger, formatFileMention, splitMentions, type ActiveAtToken } from '../mentions.ts';
 import { loadState, MAX_PERSISTED_DRAFT_CHARS, postToHost, saveState } from '../vscode.ts';
 import { cn } from '../lib/utils.ts';
@@ -56,6 +74,7 @@ import {
   FileIcon,
   ImageIcon,
   PlanIcon,
+  RefreshIcon,
   ShieldIcon,
   StopIcon,
 } from './icons.tsx';
@@ -63,6 +82,7 @@ import { ModelPicker, type ModelPickerSelection } from './ModelPicker.tsx';
 import { PermissionPicker } from './PermissionPicker.tsx';
 import { StatusDock } from './StatusDock.tsx';
 import { ComposerFooter } from './ComposerFooter.tsx';
+import { WorkflowPipelineBar } from './WorkflowPipelineBar.tsx';
 import { useT } from '../i18n.ts';
 
 /** 粘贴超过此字符数或行数时折叠为轻量附件胶囊，避免巨量文本塞入 textarea 导致 Chromium 排版与拼写检查卡死。 */
@@ -255,7 +275,20 @@ export function Composer({
   const installedSkills = useView((s) => s.extensions.skills.items);
   const chatCommands = useView((s) => s.preferences.chatCommands);
   const candidates = useView((s) => s.fileCandidates);
+  const workflowDraft = useView((s) => s.workflowDraft);
+  const locale = useView((s) => s.locale);
+  const savedRecipes = useView((s) => s.preferences.orchestration?.recipes);
+  const agents = useView((s) => s.workbench.agents);
+  const orchestrationEnabled = useView((s) => s.preferences.orchestration?.enabled !== false);
   const t = useT();
+  const allRecipes = useMemo<readonly WorkflowRecipe[]>(() => {
+    const saved = savedRecipes ?? [];
+    const savedNames = new Set(saved.map((r) => r.name.toLowerCase()));
+    const builtins = getBuiltinWorkflowRecipes(locale).filter(
+      (b) => !savedNames.has(b.name.toLowerCase()),
+    );
+    return [...saved, ...builtins];
+  }, [savedRecipes, locale]);
   const skillNames = useMemo(() => collectSkillNames(backendCommands, installedSkills), [backendCommands, installedSkills]);
   const commands = useMemo<readonly CommandView[]>(() => {
     const custom: CommandView[] = (chatCommands ?? []).map((c) => ({
@@ -303,7 +336,6 @@ export function Composer({
   const providers = useView((s) => s.providers.items);
   const backendModelsCache = useView((s) => s.backendModelsCache);
   const [delegateOpen, setDelegateOpen] = useState(false);
-  const [backendMenuOpen, setBackendMenuOpen] = useState(false);
   const [delegateTarget, setDelegateTarget] = useState<DelegateTarget | undefined>();
   const [delegateModel, setDelegateModel] = useState<ModelPickerSelection | undefined>();
   const [delegateModelFetch, setDelegateModelFetch] = useState<
@@ -314,6 +346,9 @@ export function Composer({
   const delegateStash = useRef(new Map<string, DelegateTarget | undefined>());
   const delegateModelStash = useRef(new Map<string, ModelPickerSelection | undefined>());
   const selectDelegateTarget = (target: DelegateTarget | undefined) => {
+    if (target) {
+      clearWorkflowDraft();
+    }
     setDelegateTarget(target);
     setDelegateModel(
       target?.defaultModel
@@ -404,12 +439,13 @@ export function Composer({
     [text, skillNames],
   );
   const highlightSegments = useMemo(() => {
+    const segments: { readonly part: (typeof highlightParts)[number]; readonly start: number }[] = [];
     let offset = 0;
-    return highlightParts.map((part) => {
-      const start = offset;
+    for (const part of highlightParts) {
+      segments.push({ part, start: offset });
       offset += part.text.length;
-      return { part, start };
-    });
+    }
+    return segments;
   }, [highlightParts]);
   const composingRange = useMemo(
     () => resolveCompositionRange(text, caret, composition),
@@ -645,19 +681,63 @@ export function Composer({
     return () => clearTimeout(timer);
   }, [fileQuery, composerInteractive]);
 
-  const items: CompletionItem[] = useMemo(() => {
-    if (trigger?.kind === 'command') {
-      return matchCommands(commands, trigger.query).map((c) => {
-        const name = c.name.replace(/^\/+/u, '');
-        return {
+  type SlashEntry =
+    | { readonly kind: 'command'; readonly command: CommandView; readonly item: CompletionItem }
+    | { readonly kind: 'recipe'; readonly recipe: WorkflowRecipe; readonly item: CompletionItem }
+    | { readonly kind: 'flow-shorthand'; readonly item: CompletionItem };
+
+  const commandEntries = useMemo<readonly SlashEntry[]>(() => {
+    if (trigger?.kind !== 'command') return [];
+    const entries: SlashEntry[] = matchCommands(commands, trigger.query).map((c) => {
+      const name = c.name.replace(/^\/+/u, '');
+      return {
+        kind: 'command',
+        command: c,
+        item: {
           key: `${c.source}:${c.name}`,
           icon: 'command',
           label: `/${name}`,
           ...(c.source === 'skill' ? { tag: 'skill' } : c.source === 'custom' ? { tag: t('settings.commands.badge') } : {}),
           ...(c.hint ? { hint: c.hint } : {}),
           detail: c.description,
-        };
-      });
+        },
+      };
+    });
+    if (orchestrationEnabled) {
+      for (const recipe of matchCommands(allRecipes, trigger.query)) {
+        entries.push({
+          kind: 'recipe',
+          recipe,
+          item: {
+            key: `recipe:${recipe.id}`,
+            icon: 'command',
+            label: `/${recipe.name}`,
+            tag: t('composer.flowBadge'),
+            detail: recipe.title,
+          },
+        });
+      }
+      const q = trigger.query.toLowerCase();
+      if (q === '' || 'flow'.startsWith(q) || q.startsWith('flow')) {
+        entries.push({
+          kind: 'flow-shorthand',
+          item: {
+            key: 'flow:shorthand',
+            icon: 'command',
+            label: '/flow',
+            tag: t('composer.flowBadge'),
+            hint: 'claude > codex',
+            detail: t('composer.flowShorthandHint'),
+          },
+        });
+      }
+    }
+    return entries;
+  }, [trigger?.kind, trigger?.kind === 'command' ? trigger.query : undefined, commands, allRecipes, orchestrationEnabled, t]);
+
+  const items: CompletionItem[] = useMemo(() => {
+    if (trigger?.kind === 'command') {
+      return commandEntries.map((entry) => entry.item);
     }
     if (trigger?.kind === 'file' && candidates.requestId >= 0) {
       return candidates.items.map((c) => {
@@ -671,7 +751,7 @@ export function Composer({
       });
     }
     return [];
-  }, [trigger?.kind, trigger?.kind === 'command' ? trigger.query : undefined, commands, candidates, t]);
+  }, [trigger?.kind, commandEntries, candidates]);
 
   useEffect(() => setSelected(0), [items.length, trigger?.kind, fileQuery]);
 
@@ -686,20 +766,33 @@ export function Composer({
     const position = start + insertion.length;
     setText(next);
     setCaret(position);
-    requestAnimationFrame(() => ref.current?.setSelectionRange(position, position));
+    requestAnimationFrame(() => {
+      ref.current?.focus();
+      ref.current?.setSelectionRange(position, position);
+    });
   };
 
   const accept = (index: number) => {
     if (!trigger) return;
     if (trigger.kind === 'command') {
-      const command = matchCommands(commands, trigger.query)[index];
-      if (command) {
-        replaceRange(
-          0,
-          caret,
-          command.prompt !== undefined ? command.prompt : `/${command.name.replace(/^\/+/u, '')} `,
-        );
+      const entry = commandEntries[index];
+      if (!entry) return;
+      if (entry.kind === 'recipe') {
+        selectDelegateTarget(undefined);
+        loadWorkflowRecipe(entry.recipe);
+        replaceRange(0, caret, '');
+        return;
       }
+      if (entry.kind === 'flow-shorthand') {
+        replaceRange(0, caret, '/flow ');
+        return;
+      }
+      const command = entry.command;
+      replaceRange(
+        0,
+        caret,
+        command.prompt !== undefined ? command.prompt : `/${command.name.replace(/^\/+/u, '')} `,
+      );
       return;
     }
     const candidate = candidates.items[index];
@@ -726,15 +819,95 @@ export function Composer({
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
   const readOnly = session.subagentOf !== undefined || remoteReadOnly;
   const hasText = text.length > 0 && /\S/u.test(text);
+  const hasWorkflowDraft = Boolean(workflowDraft && workflowDraft.steps.length > 0 && !delegateTarget);
   const canSend =
     composerInteractive &&
     !readOnly &&
-    (delegateTarget
+    (delegateTarget || hasWorkflowDraft
       ? hasText || pastedTexts.length > 0 || effectiveBrowserAnnotations.length > 0
       : hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0);
+  const dispatchWorkflow = (
+    goalText: string,
+    draft: {
+      readonly mode: 'guided' | 'direct';
+      readonly steps: readonly WorkflowStepSpec[];
+      readonly recipeName?: string;
+    },
+  ) => {
+    if (draft.mode === 'direct') {
+      if (!goalText.trim()) return;
+      postToHost({
+        type: 'startSubSessionWorkflow',
+        payload: {
+          goal: goalText,
+          steps: draft.steps.map((s) => ({
+            ...s,
+            label: s.label.trim() || s.backendId,
+            ...(s.after ? { after: [...s.after] } : {}),
+          })),
+          ...(session.id ? { parentSessionId: session.id } : {}),
+          ...(tabKey ? { parentTabKey: tabKey } : {}),
+        },
+      });
+      setRightPanelOpen(true, 'canvas');
+      setText('');
+      setComposition(undefined);
+      setPastedTexts([]);
+      setCaret(0);
+      setToggledKey(undefined);
+      clearWorkflowDraft();
+      clearBrowserAnnotations(draftAnnotationKey);
+      return;
+    }
+    const enriched = compileGuidedOrchestrationPrompt(goalText, draft, backends.items);
+    postToHost({
+      type: 'sendMessage',
+      payload: { text: enriched, includeActive, ...(images.length ? { images } : {}) },
+    });
+    setText('');
+    setComposition(undefined);
+    setPastedTexts([]);
+    setCaret(0);
+    setImages([]);
+    setToggledKey(undefined);
+    clearWorkflowDraft();
+    clearBrowserAnnotations(draftAnnotationKey);
+  };
   const send = () => {
     if (!canSend) return;
     const trimmed = hasText ? text.trim() : '';
+    if (orchestrationEnabled && !delegateTarget && /^\/(?:flow|workflow)\s+/iu.test(trimmed)) {
+      const flowMatch = /^\/(?:flow|workflow)\s+([^\n]+)(?:\n([\s\S]*))?$/iu.exec(trimmed);
+      if (flowMatch) {
+        const parsedSteps = parseFlowShorthand(flowMatch[1]!, backends.items, agents);
+        if (parsedSteps && parsedSteps.length > 0) {
+          const trailingTask = flowMatch[2]?.trim() ?? '';
+          if (!trailingTask) {
+            selectDelegateTarget(undefined);
+            setWorkflowDraft({
+              steps: parsedSteps,
+              mode: workflowDraft?.mode ?? 'guided',
+              ...(parsedSteps[0] ? { selectedStepId: parsedSteps[0].id } : {}),
+            });
+            setText('');
+            setComposition(undefined);
+            setCaret(0);
+            requestAnimationFrame(() => ref.current?.focus());
+            return;
+          }
+          const inlineParts = [...pastedTexts.map((p) => p.text), trailingTask];
+          const inlineGoal = formatBrowserAnnotationsPrompt(
+            inlineParts.join('\n\n'),
+            effectiveBrowserAnnotations,
+          );
+          dispatchWorkflow(inlineGoal, {
+            mode: workflowDraft?.mode ?? 'guided',
+            steps: parsedSteps,
+          });
+          return;
+        }
+      }
+    }
     const outgoingParts = [...pastedTexts.map((p) => p.text), ...(trimmed ? [trimmed] : [])];
     const baseText = outgoingParts.join('\n\n');
     const outgoingText = formatBrowserAnnotationsPrompt(baseText, effectiveBrowserAnnotations);
@@ -764,6 +937,10 @@ export function Composer({
       clearBrowserAnnotations(draftAnnotationKey);
       return;
     }
+    if (hasWorkflowDraft && workflowDraft) {
+      dispatchWorkflow(outgoingText, workflowDraft);
+      return;
+    }
     postToHost({ type: 'sendMessage', payload: { text: outgoingText, includeActive, ...(images.length ? { images } : {}) } });
     setText('');
     setComposition(undefined);
@@ -772,6 +949,27 @@ export function Composer({
     setImages([]);
     setToggledKey(undefined);
     clearBrowserAnnotations(draftAnnotationKey);
+  };
+  const handleOpenOrchestrate = () => {
+    selectDelegateTarget(undefined);
+    if (!workflowDraft || workflowDraft.steps.length === 0) {
+      const starter = allRecipes[0];
+      if (starter) {
+        loadWorkflowRecipe(starter);
+      } else {
+        const first = backends.items[0]?.id ?? 'claude';
+        const second = backends.items[1]?.id ?? first;
+        setWorkflowDraft({
+          mode: 'guided',
+          steps: [
+            { id: 'step-1', label: backends.items[0]?.name ?? first, backendId: first },
+            { id: 'step-2', label: backends.items[1]?.name ?? second, backendId: second, after: ['step-1'] },
+          ],
+          selectedStepId: 'step-1',
+        });
+      }
+    }
+    setRightPanelOpen(true, 'canvas');
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -839,7 +1037,8 @@ export function Composer({
   const showStop = session.running && !readOnly;
   const showSend =
     !showStop || hasText || pastedTexts.length > 0 || images.length > 0 || pinnedBrowserAnnotations.length > 0;
-  const isQueueSend = showStop && showSend && canSend && !delegateTarget;
+  const isQueueSend =
+    showStop && showSend && canSend && !delegateTarget && !(hasWorkflowDraft && workflowDraft?.mode === 'direct');
   const isHero = variant === 'hero';
 
   const isMobileRemote = useView((s) => s.clientSurface === 'mobile-web');
@@ -963,7 +1162,9 @@ export function Composer({
             onKeyDown={resizeByKey}
             data-testid="composer-resize"
           />
-          {delegateTarget ? (
+          {hasWorkflowDraft ? (
+            <WorkflowPipelineBar onClearDelegate={() => selectDelegateTarget(undefined)} />
+          ) : delegateTarget ? (
             <div
               className="mx-1 mb-1.5 flex flex-wrap items-center gap-1.5 rounded-xl bg-accent-tint/55 px-2.5 py-1 text-caption"
               data-testid="composer-delegate-bar"
@@ -1140,11 +1341,13 @@ export function Composer({
             </div>
           ) : null}
           {images.length ? (
-            <div className="composer__images flex flex-wrap gap-1.5 px-1 pb-1.5" data-testid="composer-images">
-              {images.map((image) => (
-                <ImageThumb key={image.localId} image={image} size="small" onRemove={() => setImages((current) => current.filter((i) => i.localId !== image.localId))} />
-              ))}
-            </div>
+            <ImageThumbGroup
+              images={images}
+              size="small"
+              className="composer__images flex flex-wrap gap-1.5 px-1 pb-1.5"
+              testId="composer-images"
+              onRemove={(image) => setImages((current) => current.filter((i) => i.localId !== image.localId))}
+            />
           ) : null}
           <div className="composer__editor relative w-full">
             {showBackdrop ? (
@@ -1261,6 +1464,7 @@ export function Composer({
                   onPickImage={() => imageInputRef.current?.click()}
                   onInsertTrigger={insertMobileTrigger}
                   onOpenDelegate={() => setDelegateOpen(true)}
+                  {...(orchestrationEnabled ? { onOpenOrchestrate: handleOpenOrchestrate } : {})}
                 />
               </AgentDelegatePicker>
               <input
@@ -1279,98 +1483,19 @@ export function Composer({
             </div>
             {activeBackend ? (
               <>
-                {installedBackends.length > 0 && !readOnly ? (
-                  <Popover open={backendMenuOpen} onOpenChange={setBackendMenuOpen}>
-                    <PopoverTrigger asChild>
-                      <button
-                        type="button"
-                        className="toolbar-button home__chip flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
-                        data-testid="home-backend"
-                        title={t('home.switchBackend')}
-                      >
-                        <BackendLogo backend={activeBackend} size="sm" />
-                        <span className="max-w-28 truncate leading-4 @max-[480px]/composer:hidden">
-                          {activeBackend.name}
-                        </span>
-                        {activeBackend.available === false ? (
-                          <span className="size-1.5 shrink-0 rounded-full bg-orange" title={t('backend.missing')} />
-                        ) : null}
-                        <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" />
-                      </button>
-                    </PopoverTrigger>
-                    <PopoverContent
-                      side="top"
-                      align="start"
-                      sideOffset={6}
-                      aria-label={t('home.switchBackend')}
-                      onOpenAutoFocus={focusActiveMenuRow}
-                      className="w-52 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-1.5 shadow-overlay"
-                    >
-                      <div role="menu">
-                        <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
-                          {installedBackends.map((backend) => {
-                            const isActive = backend.id === backends.active;
-                            const isRunning = Boolean(backend.running || (isActive && session.running));
-                            const isWarm = Boolean(backend.alive || (isActive && connected));
-                            return (
-                              <button
-                                key={backend.id}
-                                type="button"
-                                role="menuitem"
-                                data-menu-row
-                                aria-current={isActive ? 'true' : undefined}
-                                data-testid={`home-backend-${backend.id}`}
-                                onClick={() => {
-                                  setBackendMenuOpen(false);
-                                  if (!isActive) {
-                                    postToHost({ type: 'selectBackend', payload: { id: backend.id } });
-                                  }
-                                }}
-                                className={cn(
-                                  'menu-item relative z-10 flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
-                                  isActive
-                                    ? 'menu-item--active bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
-                                    : 'text-ink-2 hover:text-ink',
-                                )}
-                              >
-                                <BackendLogo backend={backend} size="sm" />
-                                <span className="min-w-0 flex-1 truncate leading-4">{backend.name}</span>
-                                {isRunning ? (
-                                  <span
-                                    aria-hidden="true"
-                                    title={t('header.runtime.running', backend.name)}
-                                    className="size-1.5 shrink-0 animate-pulse rounded-full bg-brand"
-                                  />
-                                ) : isWarm ? (
-                                  <span
-                                    aria-hidden="true"
-                                    title={t('header.runtime.idle', backend.name)}
-                                    className="size-1.5 shrink-0 rounded-full bg-green/80"
-                                  />
-                                ) : null}
-                                {isActive ? <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
-                              </button>
-                            );
-                          })}
-                        </GlideMenu>
-                      </div>
-                    </PopoverContent>
-                  </Popover>
-                ) : (
-                  <span
-                    className="toolbar-button home__chip flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
-                    data-testid="home-backend"
-                    title={activeBackend.name}
-                  >
-                    <BackendLogo backend={activeBackend} size="sm" />
-                    <span className="max-w-28 truncate leading-4 @max-[480px]/composer:hidden">
-                      {activeBackend.name}
-                    </span>
-                    {activeBackend.available === false ? (
-                      <span className="size-1.5 shrink-0 rounded-full bg-orange" title={t('backend.missing')} />
-                    ) : null}
-                  </span>
-                )}
+                <ComposerBackendPicker
+                  backends={installedBackends}
+                  activeBackend={activeBackend}
+                  activeBackendId={backends.active}
+                  sessionRunning={session.running}
+                  connected={connected}
+                  readOnly={readOnly}
+                  onSelectBackend={(id) => {
+                    if (id !== backends.active) {
+                      postToHost({ type: 'selectBackend', payload: { id } });
+                    }
+                  }}
+                />
                 <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-line/70 @max-[440px]/composer:hidden" />
               </>
             ) : null}
@@ -1457,6 +1582,653 @@ export function Composer({
         </div>
       ) : null}
       <ComposerFooter onNewWorktree={onNewWorktree} />
+    </div>
+  );
+}
+
+export interface ComposerBackendPickerProps {
+  readonly backends: readonly BackendView[];
+  readonly activeBackend: { readonly id: string; readonly name: string; readonly available?: boolean };
+  readonly activeBackendId: string;
+  readonly selectedBackendId?: string;
+  readonly agents?: readonly AgentProfile[];
+  readonly selectedAgentId?: string;
+  readonly sessionRunning?: boolean;
+  readonly connected?: boolean;
+  readonly readOnly?: boolean;
+  readonly testId?: string;
+  readonly itemTestIdPrefix?: string;
+  readonly onSelectBackend: (id: string) => void;
+  readonly onSelectAgent?: (agent: AgentProfile) => void;
+}
+
+/** 复用的会话框底层智能体选择器（GlideMenu 浮层），供主对话 Composer 与编排画布节点配置框共享。 */
+export function ComposerBackendPicker({
+  backends,
+  activeBackend,
+  activeBackendId,
+  selectedBackendId,
+  agents = [],
+  selectedAgentId,
+  sessionRunning = false,
+  connected = false,
+  readOnly = false,
+  testId = 'home-backend',
+  itemTestIdPrefix = 'home-backend',
+  onSelectBackend,
+  onSelectAgent,
+}: ComposerBackendPickerProps) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const currentBackendId = selectedBackendId ?? activeBackendId;
+  const selectedAgent = selectedAgentId ? agents.find((a) => a.id === selectedAgentId) : undefined;
+  const displayName = selectedAgent ? selectedAgent.name : activeBackend.name;
+  const canOpen = (backends.length > 0 || agents.length > 0) && !readOnly;
+
+  if (!canOpen) {
+    return (
+      <span
+        className="toolbar-button home__chip flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
+        data-testid={testId}
+        title={displayName}
+      >
+        <BackendLogo backend={activeBackend} size="sm" />
+        <span className="max-w-28 truncate leading-4 @max-[480px]/composer:hidden">{displayName}</span>
+        {activeBackend.available === false ? (
+          <span className="size-1.5 shrink-0 rounded-full bg-orange" title={t('backend.missing')} />
+        ) : null}
+      </span>
+    );
+  }
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="toolbar-button home__chip flex h-ctl-xs items-center gap-1.5 rounded-control px-2 text-body-sm leading-4 font-medium text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink @max-[480px]/composer:gap-1 @max-[480px]/composer:px-1.5"
+          data-testid={testId}
+          title={t('home.switchBackend')}
+        >
+          <BackendLogo backend={activeBackend} size="sm" />
+          <span className="max-w-28 truncate leading-4 @max-[480px]/composer:hidden">{displayName}</span>
+          {activeBackend.available === false ? (
+            <span className="size-1.5 shrink-0 rounded-full bg-orange" title={t('backend.missing')} />
+          ) : null}
+          <ChevronDownIcon className="-ml-0.5 size-3 shrink-0 text-ink-3" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={6}
+        aria-label={t('home.switchBackend')}
+        onOpenAutoFocus={focusActiveMenuRow}
+        className="w-56 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl p-1.5 shadow-overlay"
+      >
+        <ScrollArea className="max-h-[min(22rem,60dvh)]">
+          <div role="menu">
+            <GlideMenu className="flex flex-col gap-0.5" highlightClassName="inset-x-0 rounded-lg bg-hover/85">
+              {backends.map((backend) => {
+                const isSelected = !selectedAgentId && backend.id === currentBackendId;
+                const isActive = backend.id === activeBackendId;
+                const isRunning = Boolean(backend.running || (isActive && sessionRunning));
+                const isWarm = Boolean(backend.alive || (isActive && connected));
+                return (
+                  <button
+                    key={backend.id}
+                    type="button"
+                    role="menuitem"
+                    data-menu-row
+                    aria-current={isSelected ? 'true' : undefined}
+                    data-testid={`${itemTestIdPrefix}-${backend.id}`}
+                    onClick={() => {
+                      setOpen(false);
+                      onSelectBackend(backend.id);
+                    }}
+                    className={cn(
+                      'menu-item relative z-10 flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
+                      isSelected
+                        ? 'menu-item--active bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+                        : 'text-ink-2 hover:text-ink',
+                    )}
+                  >
+                    <BackendLogo backend={backend} size="sm" />
+                    <span className="min-w-0 flex-1 truncate leading-4">{backend.name}</span>
+                    {isRunning ? (
+                      <span
+                        aria-hidden="true"
+                        title={t('header.runtime.running', backend.name)}
+                        className="size-1.5 shrink-0 animate-pulse rounded-full bg-brand"
+                      />
+                    ) : isWarm ? (
+                      <span
+                        aria-hidden="true"
+                        title={t('header.runtime.idle', backend.name)}
+                        className="size-1.5 shrink-0 rounded-full bg-green/80"
+                      />
+                    ) : null}
+                    {isSelected ? <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
+                  </button>
+                );
+              })}
+              {agents.length > 0 && onSelectAgent ? (
+                <>
+                  <div className="my-1 border-t border-line/65 px-2 pt-1.5 text-micro font-medium text-ink-3">
+                    {t('wb.canvas.draftAgentsGroup')}
+                  </div>
+                  {agents.map((agent) => {
+                    const isSelected = selectedAgentId === agent.id;
+                    return (
+                      <button
+                        key={`agent:${agent.id}`}
+                        type="button"
+                        role="menuitem"
+                        data-menu-row
+                        aria-current={isSelected ? 'true' : undefined}
+                        data-testid={`${itemTestIdPrefix}-agent-${agent.id}`}
+                        onClick={() => {
+                          setOpen(false);
+                          onSelectAgent(agent);
+                        }}
+                        className={cn(
+                          'menu-item relative z-10 flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body-sm leading-4 transition-colors duration-100',
+                          isSelected
+                            ? 'menu-item--active bg-field/80 font-medium text-ink group-data-[gliding=true]/glide-menu:bg-transparent'
+                            : 'text-ink-2 hover:text-ink',
+                        )}
+                      >
+                        <BackendLogo backend={{ id: agent.backendId, name: agent.name }} size="sm" />
+                        <span className="min-w-0 flex-1 truncate leading-4">{agent.name}</span>
+                        {isSelected ? <CheckIcon className="size-3.5 shrink-0 text-ink" strokeWidth={2} /> : null}
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+            </GlideMenu>
+          </div>
+        </ScrollArea>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+const STEP_PERMISSION_PRESETS: readonly SubSessionPermissionPreset[] = [
+  'read-only',
+  'workspace-write',
+  'danger-full-access',
+];
+
+export interface WorkflowStepComposerProps {
+  readonly value: string;
+  readonly onChange: (next: string) => void;
+  readonly placeholder: string;
+  readonly ariaLabel: string;
+  readonly backendId: string;
+  readonly agentId?: string;
+  readonly modelValue?: ModelPickerSelection | undefined;
+  readonly modelOptions: readonly ModelOption[];
+  readonly loadingModels?: boolean;
+  readonly onRefreshModels?: () => void;
+  readonly permission: SubSessionPermissionPreset;
+  readonly onSelectBackend: (backendId: string) => void;
+  readonly onSelectAgent?: (agent: AgentProfile) => void;
+  readonly onSelectModel: (selection: {
+    readonly provider: string;
+    readonly model: string;
+    readonly reasoningEffort?: string;
+  }) => void;
+  readonly onSelectPermission: (preset: SubSessionPermissionPreset) => void;
+  readonly onRun?: () => void;
+  readonly canRun?: boolean;
+  readonly runLabel?: string;
+  readonly runTitle?: string;
+  readonly minEditorHeight?: number;
+  readonly maxEditorHeight?: number;
+  readonly fillHeight?: boolean;
+  readonly topSlot?: ReactNode;
+}
+
+/**
+ * 复用主对话 Composer 样式、@ 文件补全、/ 命令补全、底层智能体/模型/权限工具栏与流光边框，
+ * 用于编排画布节点配置等嵌入式提示词编辑场景。
+ */
+export function WorkflowStepComposer({
+  value,
+  onChange,
+  placeholder,
+  ariaLabel,
+  backendId,
+  agentId,
+  modelValue,
+  modelOptions,
+  loadingModels = false,
+  onRefreshModels,
+  permission,
+  onSelectBackend,
+  onSelectAgent,
+  onSelectModel,
+  onSelectPermission,
+  onRun,
+  canRun = false,
+  runLabel,
+  runTitle,
+  minEditorHeight = 64,
+  maxEditorHeight = 180,
+  fillHeight = false,
+  topSlot,
+}: WorkflowStepComposerProps) {
+  const t = useT();
+  const backends = useView((s) => s.backends);
+  const agents = useView((s) => s.workbench.agents);
+  const session = useView((s) => s.session);
+  const connected = useView((s) => s.connection === 'connected');
+  const backendCommands = useView((s) => s.commands);
+  const installedSkills = useView((s) => s.extensions.skills.items);
+  const chatCommands = useView((s) => s.preferences.chatCommands);
+  const candidates = useView((s) => s.fileCandidates);
+
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const [caret, setCaret] = useState(value.length);
+  const [selected, setSelected] = useState(0);
+  const [dismissedFor, setDismissedFor] = useState<string | undefined>();
+  const [requestId, setRequestId] = useState(-1);
+  const [composition, setComposition] = useState<CompositionState | undefined>(undefined);
+
+  const skillNames = useMemo(
+    () => collectSkillNames(backendCommands, installedSkills),
+    [backendCommands, installedSkills],
+  );
+  const commands = useMemo<readonly CommandView[]>(() => {
+    const custom: CommandView[] = (chatCommands ?? []).map((c) => ({
+      name: c.name,
+      description: c.description?.trim() || c.prompt.replace(/\s+/gu, ' ').trim(),
+      source: 'custom',
+      prompt: c.prompt,
+    }));
+    return [...backendCommands, ...custom];
+  }, [backendCommands, chatCommands]);
+
+  const highlightParts = useMemo(
+    () => (value && value.length <= HIGHLIGHT_MAX_CHARS ? splitMentions(value, skillNames) : []),
+    [value, skillNames],
+  );
+  const highlightSegments = useMemo(() => {
+    const segments: { readonly part: (typeof highlightParts)[number]; readonly start: number }[] = [];
+    let offset = 0;
+    for (const part of highlightParts) {
+      segments.push({ part, start: offset });
+      offset += part.text.length;
+    }
+    return segments;
+  }, [highlightParts]);
+  const composingRange = useMemo(
+    () => resolveCompositionRange(value, caret, composition),
+    [value, caret, composition],
+  );
+  const showBackdrop = useMemo(
+    () => highlightParts.some((part) => part.kind !== 'text'),
+    [highlightParts],
+  );
+
+  const syncBackdropScroll = () => {
+    const el = ref.current;
+    const backdrop = backdropRef.current;
+    if (!el || !backdrop) return;
+    backdrop.scrollTop = el.scrollTop;
+    backdrop.scrollLeft = el.scrollLeft;
+  };
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (fillHeight) {
+      el.style.height = '100%';
+      el.style.maxHeight = 'none';
+      syncBackdropScroll();
+      return;
+    }
+    const clampedMax = Math.max(minEditorHeight, maxEditorHeight);
+    el.style.maxHeight = `${clampedMax}px`;
+    if (exceedsMaxHeightFast(value, clampedMax)) {
+      el.style.height = `${clampedMax}px`;
+      syncBackdropScroll();
+      return;
+    }
+    el.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(el.scrollHeight, minEditorHeight), clampedMax);
+    el.style.height = `${nextHeight}px`;
+    syncBackdropScroll();
+  }, [value, minEditorHeight, maxEditorHeight, showBackdrop, fillHeight]);
+
+  const trigger = dismissedFor === value ? undefined : triggerAt(value, caret);
+  const fileQuery = trigger?.kind === 'file' ? trigger.token.query : undefined;
+
+  useEffect(() => {
+    if (fileQuery === undefined) return;
+    const id = ++nextRequestId;
+    setRequestId(id);
+    const timer = setTimeout(() => {
+      postToHost({ type: 'searchFiles', payload: { requestId: id, query: fileQuery } });
+    }, SEARCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [fileQuery]);
+
+  const matchedCommands = useMemo(
+    () => (trigger?.kind === 'command' ? matchCommands(commands, trigger.query) : []),
+    [trigger?.kind, trigger?.kind === 'command' ? trigger.query : undefined, commands],
+  );
+
+  const items: CompletionItem[] = useMemo(() => {
+    if (trigger?.kind === 'command') {
+      return matchedCommands.map((c) => {
+        const name = c.name.replace(/^\/+/u, '');
+        return {
+          key: `${c.source}:${c.name}`,
+          icon: 'command',
+          label: `/${name}`,
+          ...(c.source === 'skill'
+            ? { tag: 'skill' }
+            : c.source === 'custom'
+              ? { tag: t('settings.commands.badge') }
+              : {}),
+          ...(c.hint ? { hint: c.hint } : {}),
+          detail: c.description,
+        };
+      });
+    }
+    if (trigger?.kind === 'file' && candidates.requestId >= 0) {
+      return candidates.items.map((c) => {
+        const slash = c.path.lastIndexOf('/');
+        return {
+          key: `${c.kind}:${c.path}`,
+          icon: c.kind,
+          label: slash >= 0 ? c.path.slice(slash + 1) : c.path,
+          ...(slash >= 0 ? { detail: c.path.slice(0, slash) } : {}),
+        };
+      });
+    }
+    return [];
+  }, [trigger?.kind, matchedCommands, candidates, t]);
+
+  useEffect(() => setSelected(0), [items.length, trigger?.kind, fileQuery]);
+
+  const complete =
+    trigger?.kind === 'file'
+      ? candidates.items.some((c) => c.kind === 'file' && c.path === trigger.token.query)
+      : trigger?.kind === 'command' &&
+        commands.some(
+          (c) =>
+            c.source !== 'custom' &&
+            c.name.replace(/^\/+/u, '').toLowerCase() === trigger.query.toLowerCase(),
+        );
+  const menuOpen = trigger !== undefined && !complete && (items.length > 0 || trigger.kind === 'file');
+
+  const replaceRange = (start: number, end: number, insertion: string) => {
+    const next = value.slice(0, start) + insertion + value.slice(end);
+    const position = start + insertion.length;
+    onChange(next);
+    setCaret(position);
+    requestAnimationFrame(() => {
+      ref.current?.focus();
+      ref.current?.setSelectionRange(position, position);
+    });
+  };
+
+  const accept = (index: number) => {
+    if (!trigger) return;
+    if (trigger.kind === 'command') {
+      const command = matchedCommands[index];
+      if (!command) return;
+      replaceRange(
+        0,
+        caret,
+        command.prompt !== undefined ? command.prompt : `/${command.name.replace(/^\/+/u, '')} `,
+      );
+      return;
+    }
+    const candidate = candidates.items[index];
+    if (!candidate) return;
+    const mention = formatFileMention(candidate, trigger.token.quoted);
+    if (!mention) return;
+    replaceRange(trigger.start, caret, candidate.kind === 'file' ? `${mention} ` : mention);
+  };
+
+  const insertTrigger = (symbol: '@' | '/') => {
+    const el = ref.current;
+    const pos = el?.selectionStart ?? value.length;
+    const before = value.slice(0, pos);
+    const after = value.slice(el?.selectionEnd ?? pos);
+    const needsSpaceBefore = symbol === '@' && before.length > 0 && !/\s$/u.test(before);
+    const nextText =
+      symbol === '/' && before.trim().length === 0
+        ? `/${after}`
+        : `${before}${needsSpaceBefore ? ' ' : ''}${symbol}${after}`;
+    const nextCaret =
+      symbol === '/' && before.trim().length === 0
+        ? 1
+        : before.length + (needsSpaceBefore ? 1 : 0) + 1;
+    setDismissedFor(undefined);
+    onChange(nextText);
+    setCaret(nextCaret);
+    requestAnimationFrame(() => {
+      const target = ref.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const composing = event.nativeEvent.isComposing || event.keyCode === 229;
+    if (menuOpen && !composing) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (items.length) {
+          setSelected((selected + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
+        }
+        return;
+      }
+      if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+        if (items.length) {
+          event.preventDefault();
+          accept(selected);
+          return;
+        }
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setDismissedFor(value);
+        return;
+      }
+    }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !composing && onRun && canRun) {
+      event.preventDefault();
+      onRun();
+    }
+  };
+
+  const syncCaret = () => setCaret(ref.current?.selectionStart ?? 0);
+  const currentBackend =
+    backends.items.find((b) => b.id === backendId) ?? { id: backendId, name: backendId };
+  const selectableBackends = useMemo(
+    () => backends.items.filter((b) => b.available !== false || b.id === backendId),
+    [backends.items, backendId],
+  );
+
+  return (
+    <div
+      className={cn('relative', fillHeight && 'flex min-h-0 flex-1 flex-col')}
+      data-testid="canvas-draft-mini-composer"
+    >
+      {menuOpen && trigger ? (
+        <Completion
+          items={items}
+          selected={selected}
+          onSelect={accept}
+          onHover={setSelected}
+          label={trigger.kind === 'command' ? t('completion.commands') : t('completion.files')}
+          {...(trigger.kind === 'file' ? { empty: t('completion.noFiles') } : {})}
+          {...(trigger.kind === 'file' && requestId !== candidates.requestId
+            ? { loading: t('completion.searching') }
+            : {})}
+        />
+      ) : null}
+      <div
+        className={cn(
+          'composer @container/composer surface-glass relative flex flex-col rounded-2xl border border-black/8 px-2.5 pt-2 pb-1.5 shadow-[var(--shadow-composer)] transition-[border-color,box-shadow,background-color] duration-150 dark:border-white/[0.07] dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]',
+          fillHeight && 'min-h-0 flex-1',
+        )}
+      >
+        {topSlot}
+        <div className={cn('composer__editor relative w-full', fillHeight && 'min-h-0 flex-1')}>
+          {showBackdrop ? (
+            <div
+              ref={backdropRef}
+              aria-hidden="true"
+              className="composer__backdrop pointer-events-none absolute inset-0 overflow-y-auto overflow-x-hidden border-0 px-1.5 pt-1 pb-1 leading-[1.5] whitespace-pre-wrap break-words text-ink"
+            >
+              {highlightSegments.map(({ part, start }, index) =>
+                part.kind === 'text' ? (
+                  <Fragment key={index}>{renderSegmentWithComposing(part.text, start, composingRange)}</Fragment>
+                ) : (
+                  <span
+                    key={index}
+                    data-token={part.kind}
+                    className={cn(
+                      'composer__token',
+                      part.kind === 'skill' ? 'composer__token--skill' : 'composer__token--mention',
+                    )}
+                  >
+                    {renderSegmentWithComposing(part.text, start, composingRange)}
+                  </span>
+                ),
+              )}
+              {value.endsWith('\n') ? '\u200B' : null}
+            </div>
+          ) : null}
+          <textarea
+            ref={ref}
+            data-testid="canvas-draft-step-role"
+            className={cn(
+              'composer__input relative z-[1] block w-full resize-none border-0 bg-transparent px-1.5 pt-1 pb-1 leading-[1.5] whitespace-pre-wrap break-words outline-none placeholder:truncate placeholder:text-ink-3',
+              fillHeight && 'h-full overflow-y-auto',
+              showBackdrop
+                ? 'text-transparent caret-ink selection:bg-brand/25 selection:text-transparent'
+                : 'text-ink',
+            )}
+            style={fillHeight ? undefined : { minHeight: `${minEditorHeight}px` }}
+            value={value}
+            spellCheck={value.length < SPELLCHECK_MAX_CHARS}
+            onChange={(event) => {
+              onChange(event.target.value);
+              setCaret(event.target.selectionStart);
+            }}
+            onCompositionStart={(event) =>
+              setComposition({ start: event.currentTarget.selectionStart ?? value.length, data: event.data ?? '' })
+            }
+            onCompositionUpdate={(event) => {
+              const data = event.data ?? '';
+              const sel = event.currentTarget.selectionStart ?? value.length;
+              setComposition((prev) => ({
+                start: prev?.start ?? Math.max(0, sel - data.length),
+                data,
+              }));
+            }}
+            onCompositionEnd={() => setComposition(undefined)}
+            onBlur={() => setComposition(undefined)}
+            onScroll={syncBackdropScroll}
+            onSelect={syncCaret}
+            onClick={syncCaret}
+            onKeyDown={onKeyDown}
+            placeholder={placeholder}
+            rows={2}
+            aria-label={ariaLabel}
+            aria-autocomplete="list"
+            aria-expanded={menuOpen}
+          />
+        </div>
+        <div className="composer__toolbar flex min-w-0 items-center gap-1 pt-1.5 @max-[440px]/composer:gap-0.5 [&>*]:flex-none [&>.model-picker]:min-w-0 [&>.model-picker]:flex-[0_1_auto]">
+          <AttachMenuButton
+            mode="prompt"
+            testId="canvas-draft-attach-btn"
+            menuTestId="canvas-draft-attach-menu"
+            onInsertTrigger={insertTrigger}
+          />
+          <ComposerBackendPicker
+            backends={selectableBackends}
+            activeBackend={currentBackend}
+            activeBackendId={backends.active}
+            selectedBackendId={backendId}
+            agents={agents}
+            {...(agentId ? { selectedAgentId: agentId } : {})}
+            sessionRunning={session.running}
+            connected={connected}
+            testId="canvas-draft-step-backend"
+            itemTestIdPrefix="canvas-draft-step-backend"
+            onSelectBackend={onSelectBackend}
+            {...(onSelectAgent ? { onSelectAgent } : {})}
+          />
+          <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-line/70 @max-[440px]/composer:hidden" />
+          <div className="model-picker flex min-w-0 items-center gap-0.5">
+            <ModelPicker
+              disabled={false}
+              hideChannelSwitcher
+              loading={loadingModels}
+              value={modelValue}
+              options={modelOptions}
+              placeholder={t('model.default')}
+              testId="canvas-draft-step-model"
+              onSelect={onSelectModel}
+            />
+            {!loadingModels && modelOptions.length === 0 && onRefreshModels ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                data-testid="canvas-draft-refresh-models"
+                aria-label={t('wb.changes.refresh')}
+                title={t('wb.changes.refresh')}
+                className="text-ink-3 hover:text-ink"
+                onClick={onRefreshModels}
+              >
+                <RefreshIcon className="size-3" />
+              </Button>
+            ) : null}
+          </div>
+          <span className="composer__spacer min-w-0 flex-1!" />
+          <PermissionPicker
+            disabled={false}
+            value={permission}
+            options={STEP_PERMISSION_PRESETS}
+            testId="canvas-draft-step-permission"
+            onSelect={(preset) => onSelectPermission(preset as SubSessionPermissionPreset)}
+          />
+          {onRun ? (
+            <button
+              type="button"
+              data-testid="canvas-draft-run"
+              className={cn(
+                'send-button flex h-ctl-xs items-center justify-center gap-1 rounded-full px-2.5 transition-[background-color,color,box-shadow,transform,opacity] duration-150 enabled:active:scale-[0.94] disabled:cursor-default',
+                canRun
+                  ? 'bg-brand text-brand-foreground shadow-xs inset-shadow-[0_1px_rgb(255_255_255/16%)] hover:bg-brand/90'
+                  : 'bg-field text-ink-3 shadow-hairline',
+              )}
+              disabled={!canRun}
+              onClick={onRun}
+              aria-label={runLabel ?? t('wb.canvas.draftRun')}
+              title={runTitle ?? t('wb.canvas.draftRunTitle')}
+            >
+              <ArrowUpIcon className="size-3" strokeWidth={2.25} />
+              <span className="text-caption leading-none font-medium @max-[380px]/composer:hidden">
+                {runLabel ?? t('wb.canvas.draftRun')}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      </div>
     </div>
   );
 }

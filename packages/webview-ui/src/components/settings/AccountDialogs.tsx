@@ -19,15 +19,30 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { useT } from '../../i18n.ts';
-import { showToast, useView } from '../../store.ts';
+import {
+  beginAccountsExportRequest,
+  clearAccountsExportResult,
+  showToast,
+  useView,
+} from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { BackendLogo } from '../BackendLogo.tsx';
-import { CheckIcon, CopyIcon, FileIcon, RefreshIcon, ZapIcon } from '../icons.tsx';
+import {
+  CalendarCheckIcon,
+  CheckIcon,
+  CopyIcon,
+  ErrorIcon,
+  FileIcon,
+  RefreshIcon,
+  SpinnerIcon,
+  ZapIcon,
+} from '../icons.tsx';
 
 const DEFAULT_AUTOMATION: AccountAutomationConfig = {
   autoSwitchEnabled: false,
@@ -35,6 +50,7 @@ const DEFAULT_AUTOMATION: AccountAutomationConfig = {
   autoSwitchStrategy: 'highest-quota',
   cacheStickySession: false,
   autoRefreshIntervalMin: 0,
+  codebuddyAutoCheckin: false,
 };
 
 const THRESHOLD_OPTIONS = [5, 10, 15, 20, 30] as const;
@@ -45,13 +61,25 @@ export function AccountAutomationDialog({
   open,
   onOpenChange,
   automation,
+  checkingIn = false,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly automation?: AccountAutomationConfig;
+  readonly checkingIn?: boolean;
 }) {
   const t = useT();
   const cfg = automation ?? DEFAULT_AUTOMATION;
+  const thresholdOptions = THRESHOLD_OPTIONS.includes(
+    cfg.autoSwitchThresholdPercent as (typeof THRESHOLD_OPTIONS)[number],
+  )
+    ? THRESHOLD_OPTIONS
+    : [...THRESHOLD_OPTIONS, cfg.autoSwitchThresholdPercent].sort((a, b) => a - b);
+  const refreshOptions = REFRESH_INTERVAL_OPTIONS.includes(
+    cfg.autoRefreshIntervalMin as (typeof REFRESH_INTERVAL_OPTIONS)[number],
+  )
+    ? REFRESH_INTERVAL_OPTIONS
+    : [...REFRESH_INTERVAL_OPTIONS, cfg.autoRefreshIntervalMin].sort((a, b) => a - b);
 
   const update = (patch: Partial<AccountAutomationConfig>) => {
     postToHost({
@@ -65,6 +93,9 @@ export function AccountAutomationDialog({
         ...(patch.cacheStickySession !== undefined ? { cacheStickySession: patch.cacheStickySession } : {}),
         ...(patch.autoRefreshIntervalMin !== undefined
           ? { autoRefreshIntervalMin: patch.autoRefreshIntervalMin }
+          : {}),
+        ...(patch.codebuddyAutoCheckin !== undefined
+          ? { codebuddyAutoCheckin: patch.codebuddyAutoCheckin }
           : {}),
       },
     });
@@ -96,18 +127,23 @@ export function AccountAutomationDialog({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
-              <span className="text-body-sm font-medium text-ink-2">
+              <Label htmlFor="account-auto-threshold-select" className="text-body-sm font-medium text-ink-2">
                 {t('settings.accounts.automation.threshold')}
-              </span>
+              </Label>
               <Select
                 value={String(cfg.autoSwitchThresholdPercent)}
                 onValueChange={(val) => update({ autoSwitchThresholdPercent: Number(val) })}
               >
-                <SelectTrigger size="sm" className="w-full" data-testid="account-auto-threshold">
+                <SelectTrigger
+                  id="account-auto-threshold-select"
+                  size="sm"
+                  className="w-full"
+                  data-testid="account-auto-threshold"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {THRESHOLD_OPTIONS.map((pct) => (
+                  {thresholdOptions.map((pct) => (
                     <SelectItem key={pct} value={String(pct)}>
                       ≤ {pct}%
                     </SelectItem>
@@ -117,14 +153,19 @@ export function AccountAutomationDialog({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <span className="text-body-sm font-medium text-ink-2">
+              <Label htmlFor="account-auto-strategy-select" className="text-body-sm font-medium text-ink-2">
                 {t('settings.accounts.automation.strategy')}
-              </span>
+              </Label>
               <Select
                 value={cfg.autoSwitchStrategy}
                 onValueChange={(val) => update({ autoSwitchStrategy: val as AccountAutoSwitchStrategy })}
               >
-                <SelectTrigger size="sm" className="w-full" data-testid="account-auto-strategy">
+                <SelectTrigger
+                  id="account-auto-strategy-select"
+                  size="sm"
+                  className="w-full"
+                  data-testid="account-auto-strategy"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -160,18 +201,23 @@ export function AccountAutomationDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <span className="text-body-sm font-medium text-ink-2">
+            <Label htmlFor="account-auto-refresh-select" className="text-body-sm font-medium text-ink-2">
               {t('settings.accounts.automation.refreshInterval')}
-            </span>
+            </Label>
             <Select
               value={String(cfg.autoRefreshIntervalMin)}
               onValueChange={(val) => update({ autoRefreshIntervalMin: Number(val) })}
             >
-              <SelectTrigger size="sm" className="w-full" data-testid="account-auto-refresh-interval">
+              <SelectTrigger
+                id="account-auto-refresh-select"
+                size="sm"
+                className="w-full"
+                data-testid="account-auto-refresh-interval"
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {REFRESH_INTERVAL_OPTIONS.map((mins) => (
+                {refreshOptions.map((mins) => (
                   <SelectItem key={mins} value={String(mins)}>
                     {mins === 0
                       ? t('settings.accounts.automation.refreshOff')
@@ -180,6 +226,44 @@ export function AccountAutomationDialog({
                 ))}
               </SelectContent>
             </Select>
+          </div>
+
+          <div className="flex items-start justify-between gap-4 rounded-xl bg-field/60 px-3.5 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-body font-medium text-ink">
+                {t('settings.accounts.automation.codebuddyCheckin')}
+              </div>
+              <div className="mt-0.5 text-caption leading-relaxed text-ink-3">
+                {t('settings.accounts.automation.codebuddyCheckinHint')}
+              </div>
+              <div className="mt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={checkingIn}
+                  data-testid="account-codebuddy-checkin-now"
+                  onClick={() => postToHost({ type: 'checkinAccount', payload: {} })}
+                >
+                  {checkingIn ? (
+                    <SpinnerIcon className="size-3" />
+                  ) : (
+                    <CalendarCheckIcon className="size-3" />
+                  )}
+                  <span>
+                    {checkingIn
+                      ? t('settings.accounts.checkin.checking')
+                      : t('settings.accounts.automation.checkinNow')}
+                  </span>
+                </Button>
+              </div>
+            </div>
+            <Switch
+              data-testid="account-codebuddy-auto-checkin-toggle"
+              aria-label={t('settings.accounts.automation.codebuddyCheckin')}
+              checked={cfg.codebuddyAutoCheckin === true}
+              onCheckedChange={(checked) => update({ codebuddyAutoCheckin: checked })}
+            />
           </div>
 
           {cfg.lastAutoSwitch ? (
@@ -210,6 +294,8 @@ export function AccountAutomationDialog({
 
 let exportReqSeq = 1;
 
+const MAX_IMPORT_JSON_LENGTH = 500_000;
+
 export function AccountPortabilityDialog({
   open,
   onOpenChange,
@@ -222,20 +308,50 @@ export function AccountPortabilityDialog({
   const t = useT();
   const exportResult = useView((s) => s.accountsExportResult);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingReqRef = useRef<number | undefined>(undefined);
 
   const [tab, setTab] = useState<'import' | 'export'>('import');
   const [rawJson, setRawJson] = useState('');
+  const [importError, setImportError] = useState<string | undefined>();
   const [defaultBackendId, setDefaultBackendId] = useState<string>(backends[0]?.id ?? 'antigravity');
   const [exportBackendId, setExportBackendId] = useState<string>(EXPORT_ALL_VALUE);
   const [includeSecrets, setIncludeSecrets] = useState(false);
   const [pendingRequestId, setPendingRequestId] = useState<number | undefined>();
   const [copied, setCopied] = useState(false);
 
+  const activeExport =
+    pendingRequestId !== undefined && exportResult?.requestId === pendingRequestId ? exportResult : undefined;
+  const exporting = open && pendingRequestId !== undefined && !activeExport;
+
+  useEffect(() => {
+    pendingReqRef.current = pendingRequestId;
+  }, [pendingRequestId]);
+
   useEffect(() => {
     if (!open) {
       setCopied(false);
+      setImportError(undefined);
+      clearAccountsExportResult(pendingReqRef.current);
+      pendingReqRef.current = undefined;
+      setPendingRequestId(undefined);
     }
   }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingReqRef.current !== undefined) {
+        clearAccountsExportResult(pendingReqRef.current);
+      } else {
+        clearAccountsExportResult();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!exporting) return;
+    const timer = setTimeout(() => setPendingRequestId(undefined), 15_000);
+    return () => clearTimeout(timer);
+  }, [exporting]);
 
   useEffect(() => {
     if (backends.length > 0 && !backends.some((b) => b.id === defaultBackendId)) {
@@ -243,12 +359,18 @@ export function AccountPortabilityDialog({
     }
   }, [backends, defaultBackendId]);
 
-  const activeExport =
-    pendingRequestId !== undefined && exportResult?.requestId === pendingRequestId ? exportResult : undefined;
+  const resetExportResult = () => {
+    clearAccountsExportResult(pendingReqRef.current);
+    pendingReqRef.current = undefined;
+    setPendingRequestId(undefined);
+    setCopied(false);
+  };
 
   const triggerExport = () => {
     const reqId = ++exportReqSeq;
+    pendingReqRef.current = reqId;
     setPendingRequestId(reqId);
+    beginAccountsExportRequest(reqId);
     postToHost({
       type: 'exportAccounts',
       payload: {
@@ -264,14 +386,26 @@ export function AccountPortabilityDialog({
     try {
       const text = await file.text();
       setRawJson(text);
+      setImportError(undefined);
     } catch {
-      // ignore file read error
+      setImportError(t('settings.accounts.portability.fileReadError'));
     }
   };
 
   const submitImport = () => {
     const trimmed = rawJson.trim();
     if (!trimmed) return;
+    if (trimmed.length > MAX_IMPORT_JSON_LENGTH) {
+      setImportError(t('settings.accounts.portability.importTooLarge'));
+      return;
+    }
+    try {
+      JSON.parse(trimmed);
+    } catch {
+      setImportError(t('settings.accounts.portability.invalidJson'));
+      return;
+    }
+    setImportError(undefined);
     postToHost({
       type: 'importAccounts',
       payload: {
@@ -300,7 +434,7 @@ export function AccountPortabilityDialog({
     a.href = url;
     a.download = `halo-accounts-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
   };
 
   return (
@@ -311,7 +445,13 @@ export function AccountPortabilityDialog({
           <DialogDescription>{t('settings.accounts.portability.desc')}</DialogDescription>
         </DialogHeader>
 
-        <Tabs value={tab} onValueChange={(v) => setTab(v as 'import' | 'export')}>
+        <Tabs
+          value={tab}
+          onValueChange={(v) => {
+            setImportError(undefined);
+            setTab(v as 'import' | 'export');
+          }}
+        >
           <TabsList className="w-full">
             <TabsTrigger value="import" className="flex-1" data-testid="account-portability-tab-import">
               {t('settings.accounts.portability.tabImport')}
@@ -324,11 +464,16 @@ export function AccountPortabilityDialog({
           <TabsContent value="import" className="mt-3 flex flex-col gap-3">
             <div className="flex items-end justify-between gap-2">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <span className="text-body-sm font-medium text-ink-2">
+                <Label htmlFor="account-import-backend-select" className="text-body-sm font-medium text-ink-2">
                   {t('settings.accounts.portability.defaultBackend')}
-                </span>
+                </Label>
                 <Select value={defaultBackendId} onValueChange={setDefaultBackendId}>
-                  <SelectTrigger size="sm" className="w-full" data-testid="account-import-backend">
+                  <SelectTrigger
+                    id="account-import-backend-select"
+                    size="sm"
+                    className="w-full"
+                    data-testid="account-import-backend"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -369,10 +514,25 @@ export function AccountPortabilityDialog({
               rows={7}
               data-testid="account-import-textarea"
               className="font-mono text-body-sm"
+              aria-invalid={Boolean(importError)}
               placeholder={t('settings.accounts.portability.importPlaceholder')}
               value={rawJson}
-              onChange={(e) => setRawJson(e.target.value)}
+              onChange={(e) => {
+                setRawJson(e.target.value);
+                if (importError) setImportError(undefined);
+              }}
             />
+
+            {importError ? (
+              <div
+                role="alert"
+                data-testid="account-import-error"
+                className="flex items-center gap-1.5 rounded-lg bg-red-tint px-3 py-2 text-caption text-red"
+              >
+                <ErrorIcon className="size-3.5 shrink-0" />
+                <span>{importError}</span>
+              </div>
+            ) : null}
 
             <DialogFooter className="gap-1.5">
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
@@ -392,11 +552,23 @@ export function AccountPortabilityDialog({
 
           <TabsContent value="export" className="mt-3 flex flex-col gap-3">
             <div className="flex flex-col gap-1">
-              <span className="text-body-sm font-medium text-ink-2">
+              <Label htmlFor="account-export-scope-select" className="text-body-sm font-medium text-ink-2">
                 {t('settings.accounts.portability.exportScope')}
-              </span>
-              <Select value={exportBackendId} onValueChange={setExportBackendId}>
-                <SelectTrigger size="sm" className="w-full" data-testid="account-export-scope">
+              </Label>
+              <Select
+                value={exportBackendId}
+                onValueChange={(next) => {
+                  if (next === exportBackendId) return;
+                  resetExportResult();
+                  setExportBackendId(next);
+                }}
+              >
+                <SelectTrigger
+                  id="account-export-scope-select"
+                  size="sm"
+                  className="w-full"
+                  data-testid="account-export-scope"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -413,13 +585,22 @@ export function AccountPortabilityDialog({
             </div>
 
             <div className="flex items-center justify-between gap-4 rounded-xl bg-field/60 px-3.5 py-2.5">
-              <span className="text-body-sm leading-5 text-ink">
+              <Label
+                htmlFor="account-export-secrets-switch"
+                className="cursor-pointer text-body-sm leading-5 font-normal text-ink"
+              >
                 {t('settings.accounts.portability.includeSecrets')}
-              </span>
+              </Label>
               <Switch
+                id="account-export-secrets-switch"
+                aria-label={t('settings.accounts.portability.includeSecrets')}
                 data-testid="account-export-secrets"
                 checked={includeSecrets}
-                onCheckedChange={setIncludeSecrets}
+                onCheckedChange={(checked) => {
+                  if (checked === includeSecrets) return;
+                  resetExportResult();
+                  setIncludeSecrets(checked);
+                }}
               />
             </div>
 
@@ -428,10 +609,11 @@ export function AccountPortabilityDialog({
                 type="button"
                 variant="outline"
                 size="sm"
+                disabled={exporting}
                 data-testid="account-export-generate"
                 onClick={triggerExport}
               >
-                <RefreshIcon className="size-3.5" />
+                {exporting ? <SpinnerIcon className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
                 <span>{t('settings.accounts.portability.exportGenerate')}</span>
               </Button>
               {activeExport ? (

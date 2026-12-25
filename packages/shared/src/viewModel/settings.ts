@@ -49,11 +49,45 @@ export interface PreferencesState {
   readonly chatCommands?: readonly ChatCommand[];
 }
 
-/** 单个项目新建 worktree 时的配置。 */
+export type WorktreeStartupPolicy = 'wait-for-setup' | 'parallel';
+
+export interface WorktreeDefaultTabSpec {
+  readonly kind: 'terminal' | 'browser' | 'chat';
+  readonly title?: string;
+  readonly command?: string;
+  readonly url?: string;
+}
+
+/** 单个项目新建/清理 worktree 时的配置（支持 repo 级 halo.yaml / orca.yaml / .worktreeinclude 与本地配置合并）。 */
 export interface WorktreeProjectConfig {
   readonly copyFiles: readonly string[];
   readonly setupCommands: readonly string[];
   readonly verifyCommands: readonly string[];
+  readonly archiveCommands?: readonly string[];
+  readonly setupAgentStartupPolicy?: WorktreeStartupPolicy;
+  readonly defaultTabs?: readonly WorktreeDefaultTabSpec[];
+  readonly portOffsetStep?: number;
+}
+
+/** 仓库根目录声明式 worktree 配置的解析摘要。 */
+export interface RepoWorktreeConfigSummary {
+  readonly sourceFile?: '.halo/worktree.yaml' | 'halo.yaml' | 'orca.yaml';
+  readonly hasWorktreeInclude?: boolean;
+  readonly config: WorktreeProjectConfig;
+  readonly error?: string;
+}
+
+/** `halo` CLI 安装到系统 PATH 的状态（F2）。 */
+export interface CliInstallStatus {
+  readonly installed: boolean;
+  readonly installPath?: string;
+  readonly cliScriptPath?: string;
+  readonly onPath: boolean;
+  readonly version?: string;
+  readonly platform: 'darwin' | 'linux' | 'win32' | 'other';
+  readonly isWsl?: boolean;
+  readonly hint?: string;
+  readonly error?: string;
 }
 
 /** 最近使用的项目。 */
@@ -116,6 +150,8 @@ export interface ProjectsState {
   readonly currentPath?: string;
   readonly recent: readonly RecentProject[];
   readonly configs: Readonly<Record<string, WorktreeProjectConfig>>;
+  /** 各项目仓库内发现的声明式 worktree 配置摘要（`.halo/worktree.yaml` / `halo.yaml` / `orca.yaml` / `.worktreeinclude`）。 */
+  readonly repoConfigs?: Readonly<Record<string, RepoWorktreeConfigSummary>>;
   /** 已配置的云端开发环境列表（Google Colab / 远端 Linux / 自定义 Halo Server）。 */
   readonly cloudEnvironments?: readonly CloudEnvironmentView[];
   /** 当前激活的环境（缺省视为本地）。 */

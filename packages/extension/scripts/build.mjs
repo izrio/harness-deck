@@ -1,4 +1,4 @@
-// 用 esbuild 分别打包 VS Code 扩展入口（dist/extension.cjs）与无 vscode 依赖的独立守护入口（dist/sidecar.cjs）。
+// 用 esbuild 分别打包 VS Code 扩展入口（dist/extension.cjs）、无 vscode 依赖的独立守护入口（dist/sidecar.cjs）与 halo CLI（dist/halo-cli.mjs）。
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,15 +66,55 @@ const circleBotRunnerOptions = {
   external: ['node:sqlite', 'bufferutil', 'utf-8-validate'],
 };
 
+const cliOutPath = join(extRoot, 'dist', 'halo-cli.mjs');
+
+function makeCliExecutable() {
+  if (process.platform === 'win32') return;
+  try {
+    chmodSync(cliOutPath, 0o755);
+  } catch {
+    // 忽略 Windows / 不支持 chmod 的文件系统
+  }
+}
+
+function chmodCliPlugin() {
+  return {
+    name: 'chmod-halo-cli',
+    setup(buildApi) {
+      buildApi.onEnd((result) => {
+        if (result.errors.length === 0) makeCliExecutable();
+      });
+    },
+  };
+}
+
+const haloCliOptions = {
+  ...common,
+  format: 'esm',
+  entryPoints: ['src/cli/haloCli.ts'],
+  outfile: 'dist/halo-cli.mjs',
+  external: ['vscode', 'node-pty', 'node:sqlite', 'bufferutil', 'utf-8-validate'],
+  banner: {
+    js: "#!/usr/bin/env node\nimport { createRequire as __haloCreateRequire } from 'node:module'; const require = __haloCreateRequire(import.meta.url);",
+  },
+  plugins: [chmodCliPlugin()],
+};
+
 if (watch) {
-  const [extCtx, sidecarCtx] = await Promise.all([context(extensionOptions), context(sidecarOptions)]);
-  await Promise.all([extCtx.watch(), sidecarCtx.watch()]);
+  const [extCtx, sidecarCtx, cliCtx] = await Promise.all([
+    context(extensionOptions),
+    context(sidecarOptions),
+    context(haloCliOptions),
+  ]);
+  await Promise.all([extCtx.watch(), sidecarCtx.watch(), cliCtx.watch()]);
 } else {
   await Promise.all([
     build(extensionOptions),
     build(sidecarOptions),
     build(circleHubOptions),
     build(circleBotRunnerOptions),
+    build(haloCliOptions),
   ]);
+  makeCliExecutable();
   stageDaemonBinary();
 }

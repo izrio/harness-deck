@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import type {
   SourceControlActionResult,
   SourceControlBranchView,
+  SourceControlDiffMode,
   SourceControlFileStatus,
   SourceControlFileView,
   SourceControlGhStatus,
@@ -19,6 +20,7 @@ import type {
   SourceControlStashView,
   SourceControlState,
 } from '@harness-deck/shared';
+import { readBranchCombinedDiff } from './gitBranchDiff.ts';
 import { parseStashList } from './gitStash.ts';
 
 const execFileAsync = promisify(execFile);
@@ -39,6 +41,7 @@ async function git(args: readonly string[], cwd: string, timeoutMs = TIMEOUT_MS)
 
 /** 供 `gitWrite.ts` / `gitLog.ts` / `gitStash.ts` 复用的命令执行器。 */
 export const runGit = git;
+export { readBranchCombinedDiff };
 
 function statusOf(x: string, y: string): SourceControlFileStatus | undefined {
   if (x === '?' && y === '?') return 'untracked';
@@ -362,7 +365,12 @@ function messageOf(error: unknown): string {
  */
 export async function readGitStatus(
   cwd: string,
-  options?: { readonly lastAction?: SourceControlActionResult; readonly checkGh?: boolean },
+  options?: {
+    readonly lastAction?: SourceControlActionResult;
+    readonly checkGh?: boolean;
+    readonly diffMode?: SourceControlDiffMode;
+    readonly baseRef?: string;
+  },
 ): Promise<SourceControlState> {
   const updatedAt = Date.now();
   let root: string;
@@ -395,6 +403,7 @@ export async function readGitStatus(
       lastCommitMsgOut,
       remoteOut,
       gh,
+      branchDiff,
     ] = await Promise.all([
       git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], root),
       git(['diff', '--cached', '--numstat', '-z'], root).catch(() => ''),
@@ -410,6 +419,9 @@ export async function readGitStatus(
       git(['log', '-1', '--pretty=%B'], root).catch(() => ''),
       git(['remote', 'get-url', 'origin'], root).catch(() => ''),
       options?.checkGh === false ? Promise.resolve(undefined) : detectGhStatus(root),
+      options?.diffMode === 'branch'
+        ? readBranchCombinedDiff(root, options.baseRef).catch(() => undefined)
+        : Promise.resolve(undefined),
     ]);
     const pr = gh?.authenticated ? await readCurrentPrStatus(root) : undefined;
 
@@ -477,6 +489,8 @@ export async function readGitStatus(
       additions,
       deletions,
       ...(allFiles.length > MAX_FILES ? { truncated: true } : {}),
+      ...(options?.diffMode ? { diffMode: options.diffMode } : {}),
+      ...(branchDiff ? { branchDiff } : {}),
       ...(gh ? { gh } : {}),
       ...(pr ? { pr } : {}),
       ...(options?.lastAction ? { lastAction: options.lastAction } : {}),

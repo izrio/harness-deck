@@ -3,14 +3,22 @@
  * macOS 设置风格：无外框浅底圆角卡片 + 卡片内缩极细横线分割 + 宽松行距呼吸感。
  */
 import { useEffect, useRef, useState } from 'react';
-import type { CloudEnvironmentStatus, CloudEnvironmentView, WorktreeProjectConfig } from '@harness-deck/shared';
+import type {
+  CloudEnvironmentStatus,
+  CloudEnvironmentView,
+  WorktreeProjectConfig,
+  WorktreeStartupPolicy,
+} from '@harness-deck/shared';
 import { SettingsSection } from './SettingsSection.tsx';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { setProjectsLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import {
+  AlertTriangleIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CloudIcon,
   CloudOffIcon,
   PencilIcon,
@@ -25,6 +33,7 @@ import {
 } from '../icons.tsx';
 import { CloudEnvironmentDialog } from '../CloudEnvironmentDialog.tsx';
 import { SessionRelocationDialog } from './SessionRelocationDialog.tsx';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -42,6 +51,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 
 const EMPTY_CONFIG: WorktreeProjectConfig = {
@@ -61,9 +71,29 @@ function fromLines(raw: string): string[] {
     .filter(Boolean);
 }
 
+function mergeOrderedUnique(first: readonly string[], second: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of [...first, ...second]) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function parsePortOffsetStep(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(num) || num < 1) return undefined;
+  return Math.min(num, 10_000);
+}
+
 export function ProjectSettings() {
   const t = useT();
   const projects = useView((s) => s.projects);
+  const worktreeRemoveBlocked = useView((s) => s.worktreeRemoveBlocked);
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
   const isMobileRemote = clientSurface === 'mobile-web';
@@ -75,6 +105,8 @@ export function ProjectSettings() {
   const [createWtOpen, setCreateWtOpen] = useState(false);
   const [createWtBranch, setCreateWtBranch] = useState('');
   const [removeWtOpen, setRemoveWtOpen] = useState(false);
+  const [dismissedBlockedN, setDismissedBlockedN] = useState<number | undefined>(undefined);
+  const [repoPreviewOpen, setRepoPreviewOpen] = useState(false);
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false);
   const [editingCloudEnv, setEditingCloudEnv] = useState<CloudEnvironmentView | null>(null);
   const [relocationOpen, setRelocationOpen] = useState(false);
@@ -103,9 +135,17 @@ export function ProjectSettings() {
   const activeProject = projects.recent.find((r) => r.path === activePath);
 
   const savedConfig = (activePath ? projects.configs[activePath] : undefined) ?? EMPTY_CONFIG;
+  const repoConfigSummary = activePath ? projects.repoConfigs?.[activePath] : undefined;
   const [copyFilesText, setCopyFilesText] = useState(() => toLines(savedConfig.copyFiles));
   const [setupText, setSetupText] = useState(() => toLines(savedConfig.setupCommands));
   const [verifyText, setVerifyText] = useState(() => toLines(savedConfig.verifyCommands));
+  const [archiveText, setArchiveText] = useState(() => toLines(savedConfig.archiveCommands ?? []));
+  const [startupPolicy, setStartupPolicy] = useState<WorktreeStartupPolicy>(
+    () => savedConfig.setupAgentStartupPolicy ?? 'wait-for-setup',
+  );
+  const [portOffsetStepText, setPortOffsetStepText] = useState(() =>
+    savedConfig.portOffsetStep !== undefined ? String(savedConfig.portOffsetStep) : '',
+  );
   const [justSaved, setJustSaved] = useState(false);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -116,22 +156,74 @@ export function ProjectSettings() {
     setCopyFilesText(toLines(cfg.copyFiles));
     setSetupText(toLines(cfg.setupCommands));
     setVerifyText(toLines(cfg.verifyCommands));
+    setArchiveText(toLines(cfg.archiveCommands ?? []));
+    setStartupPolicy(cfg.setupAgentStartupPolicy ?? 'wait-for-setup');
+    setPortOffsetStepText(cfg.portOffsetStep !== undefined ? String(cfg.portOffsetStep) : '');
     setJustSaved(false);
   }, [activePath, projects.configs]);
+
+  const forceRemoveOpen = Boolean(worktreeRemoveBlocked && worktreeRemoveBlocked.n !== dismissedBlockedN);
+
+  const dismissForceRemove = () => {
+    if (worktreeRemoveBlocked) {
+      setDismissedBlockedN(worktreeRemoveBlocked.n);
+    }
+  };
+
+  const mergedPreview = repoConfigSummary
+    ? {
+        copyFiles: mergeOrderedUnique(repoConfigSummary.config.copyFiles, fromLines(copyFilesText)),
+        setupCommands: mergeOrderedUnique(repoConfigSummary.config.setupCommands, fromLines(setupText)),
+        verifyCommands: mergeOrderedUnique(repoConfigSummary.config.verifyCommands, fromLines(verifyText)),
+        archiveCommands: mergeOrderedUnique(
+          repoConfigSummary.config.archiveCommands ?? [],
+          fromLines(archiveText),
+        ),
+        setupAgentStartupPolicy:
+          startupPolicy !== 'wait-for-setup' || savedConfig.setupAgentStartupPolicy !== undefined
+            ? startupPolicy
+            : (repoConfigSummary.config.setupAgentStartupPolicy ?? 'wait-for-setup'),
+        portOffsetStep:
+          parsePortOffsetStep(portOffsetStepText) ?? repoConfigSummary.config.portOffsetStep ?? 100,
+      }
+    : undefined;
 
   const saveConfig = () => {
     if (!activePath) return;
     const copyFiles = fromLines(copyFilesText);
     const setupCommands = fromLines(setupText);
     const verifyCommands = fromLines(verifyText);
-    const nextConfig: WorktreeProjectConfig = { copyFiles, setupCommands, verifyCommands };
+    const archiveCommands = fromLines(archiveText);
+    const portOffsetStep = parsePortOffsetStep(portOffsetStepText);
+    const includeArchive = archiveCommands.length > 0 || savedConfig.archiveCommands !== undefined;
+    const includePolicy =
+      startupPolicy !== 'wait-for-setup' || savedConfig.setupAgentStartupPolicy !== undefined;
+    const includePortStep = portOffsetStep !== undefined;
+
+    const nextConfig: WorktreeProjectConfig = {
+      copyFiles,
+      setupCommands,
+      verifyCommands,
+      ...(includeArchive ? { archiveCommands } : {}),
+      ...(includePolicy ? { setupAgentStartupPolicy: startupPolicy } : {}),
+      ...(includePortStep ? { portOffsetStep } : {}),
+      ...(savedConfig.defaultTabs !== undefined ? { defaultTabs: savedConfig.defaultTabs } : {}),
+    };
     setProjectsLocal({
       ...projects,
       configs: { ...projects.configs, [activePath]: nextConfig },
     });
     postToHost({
       type: 'setProjectWorktreeConfig',
-      payload: { path: activePath, copyFiles, setupCommands, verifyCommands },
+      payload: {
+        path: activePath,
+        copyFiles,
+        setupCommands,
+        verifyCommands,
+        ...(includeArchive ? { archiveCommands } : {}),
+        ...(includePolicy ? { setupAgentStartupPolicy: startupPolicy } : {}),
+        ...(includePortStep ? { portOffsetStep } : {}),
+      },
     });
     setJustSaved(true);
     clearTimeout(savedTimerRef.current);
@@ -534,6 +626,110 @@ export function ProjectSettings() {
           }
         >
           <div className="flex flex-col divide-y divide-line/55 px-4">
+            {repoConfigSummary ? (
+              <div className="flex flex-col gap-2.5 py-3.5" data-testid="project-repo-config">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {repoConfigSummary.sourceFile ? (
+                      <Badge variant="secondary" data-testid="project-repo-config-badge">
+                        {t('settings.projects.repoConfigBadge', repoConfigSummary.sourceFile)}
+                      </Badge>
+                    ) : null}
+                    {repoConfigSummary.hasWorktreeInclude ? (
+                      <Badge variant="outline" data-testid="project-repo-config-include">
+                        {t('settings.projects.repoConfigInclude')}
+                      </Badge>
+                    ) : null}
+                  </div>
+                  {!repoConfigSummary.error ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="text-ink-2 hover:text-ink"
+                      data-testid="project-repo-config-toggle"
+                      onClick={() => setRepoPreviewOpen((open) => !open)}
+                    >
+                      {repoPreviewOpen ? (
+                        <ChevronDownIcon className="size-3" />
+                      ) : (
+                        <ChevronRightIcon className="size-3" />
+                      )}
+                      <span>
+                        {repoPreviewOpen
+                          ? t('settings.projects.repoConfigHide')
+                          : t('settings.projects.repoConfigPreview')}
+                      </span>
+                    </Button>
+                  ) : null}
+                </div>
+
+                {repoConfigSummary.error ? (
+                  <div
+                    role="alert"
+                    data-testid="project-repo-config-error"
+                    className="flex items-start gap-2 rounded-xl bg-err/10 px-3 py-2 text-body-sm text-err"
+                  >
+                    <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <span className="min-w-0 break-words">
+                      {t('settings.projects.repoConfigError', repoConfigSummary.error)}
+                    </span>
+                  </div>
+                ) : null}
+
+                {repoPreviewOpen && mergedPreview && !repoConfigSummary.error ? (
+                  <div
+                    data-testid="project-repo-config-preview"
+                    className="flex flex-col gap-2 rounded-xl bg-canvas/70 px-3 py-2.5 text-caption text-ink-2 dark:bg-page/45"
+                  >
+                    <div className="text-ink-3">{t('settings.projects.repoConfigMergedNote')}</div>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      <div>
+                        <span className="font-medium text-ink">{t('settings.projects.copyFiles')}: </span>
+                        <span className="font-mono">
+                          {mergedPreview.copyFiles.length > 0
+                            ? mergedPreview.copyFiles.join(', ')
+                            : t('settings.projects.repoConfigEmpty')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-medium text-ink">{t('settings.projects.setupCommands')}: </span>
+                        <span className="font-mono">
+                          {mergedPreview.setupCommands.length > 0
+                            ? mergedPreview.setupCommands.join(' && ')
+                            : t('settings.projects.repoConfigEmpty')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-medium text-ink">{t('settings.projects.verifyCommands')}: </span>
+                        <span className="font-mono">
+                          {mergedPreview.verifyCommands.length > 0
+                            ? mergedPreview.verifyCommands.join(' && ')
+                            : t('settings.projects.repoConfigEmpty')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-medium text-ink">{t('settings.projects.archiveCommands')}: </span>
+                        <span className="font-mono">
+                          {mergedPreview.archiveCommands.length > 0
+                            ? mergedPreview.archiveCommands.join(' && ')
+                            : t('settings.projects.repoConfigEmpty')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-medium text-ink">{t('settings.projects.startupPolicy')}: </span>
+                        <span className="font-mono">{mergedPreview.setupAgentStartupPolicy}</span>
+                      </div>
+                      <div>
+                        <span className="font-medium text-ink">{t('settings.projects.portOffsetStep')}: </span>
+                        <span className="font-mono tabular-nums">{mergedPreview.portOffsetStep}</span>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             <label className="flex flex-col gap-2 py-4">
               <span className="text-body leading-5 font-medium text-ink">{t('settings.projects.copyFiles')}</span>
               <Textarea
@@ -572,6 +768,73 @@ export function ProjectSettings() {
                 onChange={(e) => setVerifyText(e.target.value)}
               />
             </label>
+
+            <label className="flex flex-col gap-2 py-4">
+              <span className="text-body leading-5 font-medium text-ink">{t('settings.projects.archiveCommands')}</span>
+              <Textarea
+                data-testid="project-archive-commands"
+                rows={2}
+                className="min-h-14 resize-none rounded-xl border-line/60 bg-canvas/70 px-3 py-2.5 font-mono text-body-sm leading-relaxed shadow-none dark:bg-page/45"
+                disabled={remoteReadOnly}
+                value={archiveText}
+                placeholder={t('settings.projects.archiveCommandsPlaceholder')}
+                onChange={(e) => setArchiveText(e.target.value)}
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-body leading-5 text-ink">{t('settings.projects.startupPolicy')}</div>
+                <div className="mt-1 text-body-sm leading-relaxed text-ink-3">
+                  {t('settings.projects.startupPolicyHint')}
+                </div>
+              </div>
+              <div className="w-48 shrink-0">
+                <Select
+                  value={startupPolicy}
+                  disabled={remoteReadOnly}
+                  onValueChange={(value) => setStartupPolicy(value as WorktreeStartupPolicy)}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-full"
+                    data-testid="project-startup-policy"
+                    aria-label={t('settings.projects.startupPolicy')}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="wait-for-setup">{t('settings.projects.startupPolicyWait')}</SelectItem>
+                    <SelectItem value="parallel">{t('settings.projects.startupPolicyParallel')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-body leading-5 text-ink">{t('settings.projects.portOffsetStep')}</div>
+                <div className="mt-1 text-body-sm leading-relaxed text-ink-3">
+                  {t('settings.projects.portOffsetStepHint')}
+                </div>
+              </div>
+              <div className="w-28 shrink-0">
+                <Input
+                  type="number"
+                  size="sm"
+                  min={1}
+                  max={10000}
+                  step={1}
+                  className="font-mono tabular-nums"
+                  data-testid="project-port-offset-step"
+                  aria-label={t('settings.projects.portOffsetStep')}
+                  disabled={remoteReadOnly}
+                  value={portOffsetStepText}
+                  placeholder={t('settings.projects.portOffsetStepPlaceholder')}
+                  onChange={(e) => setPortOffsetStepText(e.target.value)}
+                />
+              </div>
+            </div>
 
             {!remoteReadOnly ? (
               <div className="flex items-center justify-between gap-4 py-3.5">
@@ -704,6 +967,57 @@ export function ProjectSettings() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <Dialog open={forceRemoveOpen} onOpenChange={(open) => !open && dismissForceRemove()}>
+        <DialogContent data-testid="force-remove-worktree-dialog">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangleIcon className="size-4 text-err" />
+              <span>{t('settings.projects.forceRemoveTitle')}</span>
+            </DialogTitle>
+            <DialogDescription>
+              {t('settings.projects.forceRemoveDesc', worktreeRemoveBlocked?.path ?? '')}
+            </DialogDescription>
+          </DialogHeader>
+          {worktreeRemoveBlocked ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline" className="border-err/35 bg-err/10 text-err tabular-nums" data-testid="force-remove-dirty-count">
+                {t('settings.projects.forceRemoveDirtyCount', worktreeRemoveBlocked.dirtyFilesCount)}
+              </Badge>
+              <Badge variant="outline" className="border-warn/35 bg-warn/10 text-warn tabular-nums" data-testid="force-remove-unmerged-count">
+                {t('settings.projects.forceRemoveUnmergedCount', worktreeRemoveBlocked.unmergedCommitsCount)}
+              </Badge>
+            </div>
+          ) : null}
+          {worktreeRemoveBlocked?.reason ? (
+            <div className="rounded-xl bg-canvas/70 px-3 py-2 font-mono text-caption text-ink-2 dark:bg-page/45">
+              {worktreeRemoveBlocked.reason}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" data-testid="force-remove-worktree-cancel" onClick={dismissForceRemove}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              data-testid="force-remove-worktree-confirm"
+              onClick={() => {
+                if (!worktreeRemoveBlocked) return;
+                postToHost({
+                  type: 'removeWorktree',
+                  payload: { path: worktreeRemoveBlocked.path, confirmed: true, force: true },
+                });
+                dismissForceRemove();
+              }}
+            >
+              <TrashIcon className="size-3.5" />
+              <span>{t('settings.projects.forceRemoveAction')}</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <CloudEnvironmentDialog
         open={cloudDialogOpen}
         onOpenChange={setCloudDialogOpen}

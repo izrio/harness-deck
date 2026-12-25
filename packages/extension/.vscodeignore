@@ -1,5 +1,6 @@
 **
 !dist/extension.cjs
+!dist/halo-cli.mjs
 !dist/bin/**
 !dist/webview/index.js
 !dist/webview/chunks/*.js

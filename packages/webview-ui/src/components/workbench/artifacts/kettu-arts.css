@@ -640,13 +640,16 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .k-arts__cell,
-  .k-arts__line,
-  .k-arts__bin-body,
-  .k-arts__bulk-bar {
-    animation: none;
+  :root:not([data-motion='on']) {
+    & .k-arts__cell,
+    & .k-arts__line,
+    & .k-arts__bin-body,
+    & .k-arts__bulk-bar {
+      animation: none;
+    }
   }
 }
+:root[data-motion='reduced'],
 :root[data-reduce-motion='always'] {
   & .k-arts__cell,
   & .k-arts__line,

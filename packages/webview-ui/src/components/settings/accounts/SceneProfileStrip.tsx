@@ -10,6 +10,14 @@ import type {
 } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -54,6 +62,7 @@ export function SceneProfileStrip({
   const [inspectedProfileId, setInspectedProfileId] = useState<string | undefined>();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<SceneProfile | undefined>();
+  const [pendingDeleteProfile, setPendingDeleteProfile] = useState<SceneProfile | undefined>();
 
   const items = profiles?.items ?? [];
   const activeProfileId = profiles?.activeProfileId;
@@ -124,22 +133,37 @@ export function SceneProfileStrip({
     postToHost({ type: 'applySceneProfile', payload: { id: previousProfileId } });
   };
 
-  const handleDelete = (profile: SceneProfile) => {
-    postToHost({ type: 'deleteSceneProfile', payload: { id: profile.id } });
-    if (inspectedProfileId === profile.id) setInspectedProfileId(undefined);
+  const confirmDelete = () => {
+    if (!pendingDeleteProfile) return;
+    postToHost({ type: 'deleteSceneProfile', payload: { id: pendingDeleteProfile.id } });
+    if (inspectedProfileId === pendingDeleteProfile.id) setInspectedProfileId(undefined);
     setDrawerOpen(false);
+    setPendingDeleteProfile(undefined);
   };
 
-  const formatEntryChannel = (entry: SceneProfileBackendEntry): string => {
+  const formatEntryChannel = (
+    entry: SceneProfileBackendEntry,
+  ): { readonly label: string; readonly missing: boolean } => {
     if (entry.channel.mode === 'provider') {
-      const providerName =
-        providerMap.get(entry.channel.providerId)?.name ?? entry.channel.providerId;
-      return t('settings.profiles.channelProvider', providerName);
+      const provider = providerMap.get(entry.channel.providerId);
+      if (!provider) {
+        return {
+          label: t('settings.profiles.missingProvider'),
+          missing: true,
+        };
+      }
+      return {
+        label: t('settings.profiles.channelProvider', provider.name),
+        missing: false,
+      };
     }
     const accountLabel =
       (entry.channel.accountId ? accountMap.get(entry.channel.accountId)?.label : undefined) ??
       t('settings.accounts.systemBadge');
-    return t('settings.profiles.channelOfficial', accountLabel);
+    return {
+      label: t('settings.profiles.channelOfficial', accountLabel),
+      missing: false,
+    };
   };
 
   return (
@@ -337,7 +361,7 @@ export function SceneProfileStrip({
                   size="xs"
                   className="text-destructive hover:bg-red-tint hover:text-destructive"
                   data-testid={`scene-profile-delete-${drawerProfile.id}`}
-                  onClick={() => handleDelete(drawerProfile)}
+                  onClick={() => setPendingDeleteProfile(drawerProfile)}
                 >
                   <TrashIcon className="size-3" />
                   <span>{t('settings.profiles.deleteBtn')}</span>
@@ -373,12 +397,28 @@ export function SceneProfileStrip({
                       </div>
 
                       <div className="flex min-w-0 shrink-0 items-center gap-1.5">
-                        <ValuePill
-                          tone={entry.channel.mode === 'provider' ? 'accent' : 'green'}
-                          className="max-w-36 truncate"
-                        >
-                          <span className="truncate">{formatEntryChannel(entry)}</span>
-                        </ValuePill>
+                        {(() => {
+                          const channelInfo = formatEntryChannel(entry);
+                          return (
+                            <ValuePill
+                              tone={
+                                channelInfo.missing
+                                  ? 'red'
+                                  : entry.channel.mode === 'provider'
+                                    ? 'accent'
+                                    : 'green'
+                              }
+                              data-testid={
+                                channelInfo.missing
+                                  ? `scene-profile-drawer-missing-provider-${entry.backendId}`
+                                  : undefined
+                              }
+                              className="max-w-36 truncate"
+                            >
+                              <span className="truncate">{channelInfo.label}</span>
+                            </ValuePill>
+                          );
+                        })()}
                         {entry.model ? (
                           <span
                             className="max-w-28 truncate rounded-md bg-field px-1.5 py-0.5 font-mono text-micro text-ink-2 dark:bg-hover/80"
@@ -415,6 +455,40 @@ export function SceneProfileStrip({
           if (!next) setEditingProfile(undefined);
         }}
       />
+
+      <Dialog
+        open={Boolean(pendingDeleteProfile)}
+        onOpenChange={(open) => (!open ? setPendingDeleteProfile(undefined) : undefined)}
+      >
+        <DialogContent className="sm:max-w-sm" data-testid="scene-profile-delete-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('settings.profiles.deleteConfirmTitle')}</DialogTitle>
+            <DialogDescription>
+              {t('settings.profiles.deleteConfirmDesc', pendingDeleteProfile?.name ?? '')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="scene-profile-delete-cancel"
+              onClick={() => setPendingDeleteProfile(undefined)}
+            >
+              {t('settings.accounts.form.cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              data-testid="scene-profile-delete-confirm"
+              onClick={confirmDelete}
+            >
+              {t('settings.profiles.deleteConfirmAction')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

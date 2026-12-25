@@ -1,49 +1,87 @@
 /**
  * Halo 团队协作圈（Halo Circle）三栏主工作台：
- * - 左栏：Linear 风格「待拍板」总入口 + 频道空间主导航（含进化资产）+ 底部紧凑「最近待拍板」分组卡
- * - 中栏：单行顶栏（含全部/待拍板分段筛选与右栏折叠）+ Bot→AI 因果连线时间线与四大决策卡片 + 悬浮毛玻璃输入框
- * - 右栏：macOS 风格分组列表（成员与个人 AI / 快环云端 Bot / 慢环进化 Bot，可读定时文案 + 极简圆形运行按钮），窄屏自动折叠为侧滑抽屉
+ * - 左栏：Linear 风格「待拍板」总入口 + 频道空间主导航（含新建/删除自定义频道与进化资产）+ 底部紧凑「最近待拍板」分组卡 + 重连横幅
+ * - 中栏：单行顶栏（含频道搜索、全部/待拍板分段筛选与右栏折叠）+ Bot→AI 因果连线时间线与四大决策卡片 + 智能悬浮毛玻璃输入框（CircleComposer）+ 全功能 Thread 详情抽屉
+ * - 右栏：macOS 风格分组列表（成员与个人 AI 含绑定仓/今日配额 / 快环云端 Bot / 慢环进化 Bot，含启停开关与运行历史 Popover），窄屏自动折叠为侧滑抽屉
  */
 import { useMemo, useRef, useState } from 'react';
-import type { CircleBotView, CircleMemberView, CircleTaskView } from '@harness-deck/shared';
+import type {
+  CircleBotView,
+  CircleMemberView,
+  CircleRepoRoute,
+  CircleSharedMcpServer,
+  CircleSharedSkill,
+  CircleTaskView,
+} from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import { useT } from '../../i18n.ts';
+import { Switch } from '@/components/ui/switch';
+import { useT, type Translate } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { HaloCircleLogo } from '../HaloCircleLogo.tsx';
 import {
   AlertTriangleIcon,
+  BanIcon,
   BellIcon,
   BookIcon,
+  CheckIcon,
   CloseIcon,
   CopyIcon,
+  GitBranchIcon,
+  GitMergeIcon,
+  HistoryIcon,
   MoonIcon,
   PanelRightIcon,
   PlayIcon,
   PlusIcon,
-  SendIcon,
+  RefreshIcon,
+  RotateCcwIcon,
+  SearchIcon,
   SettingsIcon,
+  ShieldAlertIcon,
+  TrashIcon,
 } from '../icons.tsx';
 import { CircleAssetsView } from './circle/CircleAssetsView.tsx';
 import { CircleAvatar } from './circle/CircleAvatar.tsx';
+import { CircleComposer } from './circle/CircleComposer.tsx';
 import {
   CreateBotDialog,
+  CreateChannelDialog,
   RecordLessonDialog,
   RejectLessonDialog,
   RepoRouteDialog,
   SharedMcpDialog,
   SharedSkillDialog,
 } from './circle/CircleDialogs.tsx';
-import { CircleMessageCard, CircleTimelineBlockView } from './circle/CircleMessageCards.tsx';
+import { CircleDiffPreview, CircleProbeResultsBar } from './circle/CircleDiffPreview.tsx';
+import {
+  CircleMessageCard,
+  CircleTimelineBlockView,
+  TaskStatusBadge,
+} from './circle/CircleMessageCards.tsx';
 import { CircleSetupPanel } from './circle/CircleSetupPanel.tsx';
 import { buildTimelineBlocks, formatBotMeta, isDecisionMessage } from './circle/circleFormat.ts';
 
 type CircleSpaceMode = 'channel' | 'inbox' | 'assets' | 'setup';
 type ChannelFilterMode = 'all' | 'decisions';
+
+function formatRunDuration(run: { readonly startedAt: number; readonly finishedAt?: number }): string | undefined {
+  if (run.finishedAt === undefined) return undefined;
+  const ms = Math.max(0, run.finishedAt - run.startedAt);
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+}
+
+function formatShortTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
 
 function CircleRadarPanel({
   members,
@@ -53,6 +91,7 @@ function CircleRadarPanel({
   onOpenCreateBot,
   onEditBot,
   onTriggerBot,
+  onToggleBot,
 }: {
   readonly members: readonly CircleMemberView[];
   readonly fastBots: readonly CircleBotView[];
@@ -61,6 +100,7 @@ function CircleRadarPanel({
   readonly onOpenCreateBot: () => void;
   readonly onEditBot: (bot: CircleBotView) => void;
   readonly onTriggerBot: (botId: string) => void;
+  readonly onToggleBot: (botId: string, enabled: boolean) => void;
 }) {
   const t = useT();
 
@@ -87,6 +127,77 @@ function CircleRadarPanel({
             <div className="mt-0.5 truncate text-micro text-ink-3">{formatBotMeta(bot, t)}</div>
           </button>
           <div className="flex shrink-0 items-center gap-1">
+            <Switch
+              size="sm"
+              data-testid={`circle-toggle-bot-${bot.handle}`}
+              aria-label={`${t('circle.radar.toggleBot')} ${bot.name}`}
+              title={t('circle.radar.toggleBot')}
+              checked={bot.enabled}
+              onCheckedChange={(checked) => onToggleBot(bot.id, checked)}
+            />
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  data-testid={`circle-bot-history-${bot.handle}`}
+                  aria-label={`${t('circle.radar.runHistory')} ${bot.name}`}
+                  title={t('circle.radar.runHistory')}
+                  className="text-ink-3 hover:text-ink"
+                >
+                  <HistoryIcon className="size-3" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 p-2">
+                <div className="mb-1.5 px-1 text-micro font-medium text-ink-3">
+                  {t('circle.radar.runHistory')}
+                </div>
+                {bot.recentRuns && bot.recentRuns.length > 0 ? (
+                  <div className="flex max-h-60 flex-col gap-1 overflow-auto">
+                    {bot.recentRuns.map((run) => {
+                      const duration = formatRunDuration(run);
+                      return (
+                        <div
+                          key={run.id}
+                          data-testid={`circle-bot-run-${run.id}`}
+                          className="flex flex-col gap-0.5 rounded-lg bg-field/55 px-2 py-1.5 text-micro dark:bg-inset/70"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                'size-1.5 shrink-0 rounded-full',
+                                run.status === 'succeeded'
+                                  ? 'bg-green'
+                                  : run.status === 'failed'
+                                    ? 'bg-red'
+                                    : 'animate-pulse bg-brand',
+                              )}
+                            />
+                            <span className="font-medium text-ink">{t(`circle.radar.runStatus.${run.status}`)}</span>
+                            <span className="text-ink-3">{run.triggerKind}</span>
+                            <span className="ml-auto shrink-0 text-ink-3 tabular-nums">
+                              {formatShortTime(run.startedAt)}
+                              {duration ? ` · ${duration}` : ''}
+                            </span>
+                          </div>
+                          {run.executedBackend || run.model ? (
+                            <div className="truncate font-mono text-ink-3">
+                              {[run.executedBackend, run.model].filter(Boolean).join(' · ')}
+                            </div>
+                          ) : null}
+                          {run.summary ? <div className="text-ink-2">{run.summary}</div> : null}
+                          {run.error ? <div className="text-red">{run.error}</div> : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="px-1 py-1.5 text-caption text-ink-3">{t('circle.radar.noRuns')}</div>
+                )}
+              </PopoverContent>
+            </Popover>
             <Button
               type="button"
               variant="ghost"
@@ -95,7 +206,7 @@ function CircleRadarPanel({
               aria-label={`${t('circle.radar.editBot')} ${bot.name}`}
               title={t('circle.radar.editBot')}
               onClick={() => onEditBot(bot)}
-              className="text-ink-3 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-ink"
+              className="text-ink-3 hover:text-ink"
             >
               <SettingsIcon className="size-3" />
             </Button>
@@ -161,6 +272,21 @@ function CircleRadarPanel({
                   <div className="truncate text-micro text-ink-3">
                     @{m.handle} · {m.roleTag}
                   </div>
+                  {m.boundRepos.length > 0 || m.dailyQuotaLimit !== undefined ? (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1 text-micro text-ink-3">
+                      {m.boundRepos.length > 0 ? (
+                        <span className="inline-flex items-center gap-0.5">
+                          <GitBranchIcon className="size-2.5 shrink-0" />
+                          {t('circle.radar.reposCount', m.boundRepos.length)}
+                        </span>
+                      ) : null}
+                      {m.dailyQuotaLimit !== undefined ? (
+                        <span className="tabular-nums">
+                          {t('circle.radar.quota', m.dailyQuotaUsed ?? 0, m.dailyQuotaLimit)}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </div>
               <span className="shrink-0 rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro font-medium text-ink-2 ring-1 ring-inset ring-line/55 tabular-nums dark:bg-inset/90">
@@ -202,6 +328,204 @@ function CircleRadarPanel({
   );
 }
 
+const CANCELABLE_STATUSES = ['running', 'pending_approval', 'queued_offline'] as const;
+const RETRYABLE_STATUSES = ['failed', 'cancelled', 'circuit_broken', 'rejected'] as const;
+const CLEANABLE_STATUSES = ['approved', 'rejected', 'cancelled', 'failed'] as const;
+
+/** Thread 抽屉内任务摘要头部 + 直接 HOTL 操作栏。 */
+function ThreadTaskSummary({
+  task,
+  t,
+  onApproveTask,
+  onOpenRejectTask,
+  onTakeoverTask,
+  onCancelTask,
+  onRetryTask,
+  onCleanupWorktree,
+  onCopyText,
+}: {
+  readonly task: CircleTaskView;
+  readonly t: Translate;
+  readonly onApproveTask: (task: CircleTaskView, action: 'accept' | 'create_mr' | 'run_now') => void;
+  readonly onOpenRejectTask: (task: CircleTaskView) => void;
+  readonly onTakeoverTask: (task: CircleTaskView) => void;
+  readonly onCancelTask: (task: CircleTaskView) => void;
+  readonly onRetryTask: (task: CircleTaskView) => void;
+  readonly onCleanupWorktree: (task: CircleTaskView) => void;
+  readonly onCopyText: (text: string) => void;
+}) {
+  const proof = task.proof;
+  const isAwaitingDecision = task.status === 'awaiting_decision';
+  const isPendingApproval = task.status === 'pending_approval' || task.status === 'queued_offline';
+  const blockedByGuard = Boolean(proof?.guardrailTouched || proof?.redGreenStatus === 'fake_green');
+  const showProbeBar = Boolean(
+    proof &&
+      ((proof.probeResults?.length ?? 0) > 0 ||
+        proof.redExitCode !== undefined ||
+        (proof.touchedProtectedPaths?.length ?? 0) > 0),
+  );
+  const hasDiffPreview = Boolean(task.diffPreview && task.diffPreview.trim());
+
+  return (
+    <div className="flex flex-col gap-2.5 rounded-xl bg-field/55 p-3 ring-1 ring-inset ring-line/45 dark:bg-surface/65">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 text-caption font-semibold text-ink">
+          @{task.targetHandle}
+        </span>
+        <span className="rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro font-medium text-ink-2 ring-1 ring-inset ring-line/55 tabular-nums dark:bg-inset/90">
+          {task.appliedLevel}
+        </span>
+        {task.repoKey ? (
+          <span className="inline-flex items-center gap-1 rounded-md bg-canvas/85 px-1.5 py-0.5 text-micro font-medium text-ink-2 ring-1 ring-inset ring-line/55 dark:bg-inset/90">
+            <GitBranchIcon className="size-2.5 text-ink-3" />
+            {task.repoKey}
+          </span>
+        ) : null}
+        {task.worktreeBranch ? (
+          <span className="inline-flex min-w-0 items-center gap-1 font-mono text-micro text-ink-3">
+            <GitBranchIcon className="size-2.5 shrink-0" />
+            <span className="truncate">{task.worktreeBranch}</span>
+          </span>
+        ) : null}
+        <TaskStatusBadge task={task} t={t} />
+      </div>
+
+      {task.summary ? <p className="m-0 text-body-sm leading-relaxed text-ink">{task.summary}</p> : null}
+
+      {showProbeBar && proof ? <CircleProbeResultsBar proof={proof} /> : null}
+
+      {hasDiffPreview ? (
+        <CircleDiffPreview
+          diffPreview={task.diffPreview!}
+          changedFiles={task.changedFiles}
+          onCopy={() => onCopyText(task.diffPreview!)}
+        />
+      ) : null}
+
+      {task.linkedMrs && task.linkedMrs.length > 0 ? (
+        <div className="flex flex-col divide-y divide-line/50 overflow-hidden rounded-xl bg-canvas/80 ring-1 ring-inset ring-line/55 dark:bg-page/60">
+          {task.linkedMrs.map((mr) => (
+            <div key={`${mr.repoKey}-${mr.iid}`} className="flex items-center gap-1.5 px-2.5 py-1.5 text-caption">
+              <GitMergeIcon className="size-3 shrink-0 text-accent-ink" />
+              <span className="truncate font-medium text-ink">
+                {mr.repoKey} !{mr.iid}
+              </span>
+              <span className="truncate text-ink-3">{mr.title}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {/* 直接 HOTL 操作栏 */}
+      <div className="flex flex-wrap items-center gap-1 border-t border-line/55 pt-2.5">
+        {isPendingApproval ? (
+          <Button
+            type="button"
+            variant="default"
+            size="xs"
+            data-testid={`thread-task-run-now-${task.id}`}
+            onClick={() => onApproveTask(task, 'run_now')}
+            className="gap-1"
+          >
+            <PlayIcon className="size-2.5" />
+            <span>{t('circle.card.runNow')}</span>
+          </Button>
+        ) : null}
+        {isAwaitingDecision ? (
+          <>
+            <Button
+              type="button"
+              variant="default"
+              size="xs"
+              data-testid={`thread-task-accept-${task.id}`}
+              onClick={() => onApproveTask(task, 'accept')}
+              className="gap-1"
+            >
+              <CheckIcon className="size-3" />
+              <span>{t('circle.card.accept')}</span>
+            </Button>
+            {!blockedByGuard ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid={`thread-task-create-mr-${task.id}`}
+                onClick={() => onApproveTask(task, 'create_mr')}
+                className="gap-1"
+              >
+                <GitMergeIcon className="size-3" />
+                <span>{t('circle.card.createMr')}</span>
+              </Button>
+            ) : null}
+          </>
+        ) : null}
+        {CANCELABLE_STATUSES.includes(task.status as (typeof CANCELABLE_STATUSES)[number]) ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid={`thread-task-cancel-${task.id}`}
+            onClick={() => onCancelTask(task)}
+            className="gap-1 text-orange hover:bg-orange-tint"
+          >
+            <BanIcon className="size-3" />
+            <span>{t('circle.card.cancel')}</span>
+          </Button>
+        ) : null}
+        {RETRYABLE_STATUSES.includes(task.status as (typeof RETRYABLE_STATUSES)[number]) ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid={`thread-task-retry-${task.id}`}
+            onClick={() => onRetryTask(task)}
+            className="gap-1 text-ink-2"
+          >
+            <RotateCcwIcon className="size-3" />
+            <span>{t('circle.card.retry')}</span>
+          </Button>
+        ) : null}
+        {CLEANABLE_STATUSES.includes(task.status as (typeof CLEANABLE_STATUSES)[number]) && task.worktreePath ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid={`thread-task-cleanup-${task.id}`}
+            onClick={() => onCleanupWorktree(task)}
+            className="gap-1 text-ink-2"
+          >
+            <TrashIcon className="size-3" />
+            <span>{t('circle.card.cleanupWorktree')}</span>
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          data-testid={`thread-task-takeover-${task.id}`}
+          onClick={() => onTakeoverTask(task)}
+          className="px-1.5 text-ink-2 hover:text-ink"
+        >
+          {t('circle.card.takeover')}
+        </Button>
+        {isAwaitingDecision ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid={`thread-task-reject-${task.id}`}
+            onClick={() => onOpenRejectTask(task)}
+            className="px-1.5 text-ink-3 hover:bg-red-tint hover:text-red"
+          >
+            <ShieldAlertIcon className="size-3" />
+            <span>{t('circle.card.reject')}</span>
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function CircleView() {
   const t = useT();
   const circle = useView((s) => s.circle);
@@ -211,6 +535,8 @@ export function CircleView() {
   const [radarOpen, setRadarOpen] = useState(true);
   const [mobileRadarOpen, setMobileRadarOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
+  const [composerRepoKey, setComposerRepoKey] = useState<string | undefined>();
+  const [searchQuery, setSearchQuery] = useState('');
   const [threadMessageId, setThreadMessageId] = useState<string | undefined>();
   const [threadReplyText, setThreadReplyText] = useState('');
   const [rejectingTask, setRejectingTask] = useState<CircleTaskView | undefined>();
@@ -220,6 +546,10 @@ export function CircleView() {
   const [addRouteOpen, setAddRouteOpen] = useState(false);
   const [addSkillOpen, setAddSkillOpen] = useState(false);
   const [addMcpOpen, setAddMcpOpen] = useState(false);
+  const [editingRoute, setEditingRoute] = useState<CircleRepoRoute | undefined>();
+  const [editingSkill, setEditingSkill] = useState<CircleSharedSkill | undefined>();
+  const [editingMcp, setEditingMcp] = useState<CircleSharedMcpServer | undefined>();
+  const [createChannelOpen, setCreateChannelOpen] = useState(false);
 
   const connected = circle?.status === 'connected';
   const connecting = circle?.status === 'connecting';
@@ -252,10 +582,27 @@ export function CircleView() {
 
   const activeChannelDecisionCount = channelDecisionCounts.get(activeChannelId) ?? 0;
 
-  const visibleChannelMessages = useMemo(
-    () => (channelFilter === 'decisions' ? channelMessages.filter(isDecisionMessage) : channelMessages),
-    [channelMessages, channelFilter],
-  );
+  const trimmedSearch = searchQuery.trim().toLowerCase();
+
+  const visibleChannelMessages = useMemo(() => {
+    const filtered = channelFilter === 'decisions' ? channelMessages.filter(isDecisionMessage) : channelMessages;
+    if (!trimmedSearch) return filtered;
+    return filtered.filter((m) => {
+      const haystack: string = [
+        m.content,
+        m.senderName,
+        m.senderHandle,
+        m.task?.summary,
+        m.task?.repoKey,
+        m.radarAlert?.title,
+        m.promotion?.pattern,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(trimmedSearch);
+    });
+  }, [channelMessages, channelFilter, trimmedSearch]);
 
   const timelineBlocks = useMemo(
     () => buildTimelineBlocks(visibleChannelMessages),
@@ -278,6 +625,24 @@ export function CircleView() {
 
   const fastBots = useMemo(() => (circle?.bots ?? []).filter((b) => b.loopKind === 'fast'), [circle?.bots]);
   const slowBots = useMemo(() => (circle?.bots ?? []).filter((b) => b.loopKind === 'slow'), [circle?.bots]);
+
+  const repoKeyOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const keys: string[] = [];
+    for (const r of circle?.repoRoutes ?? []) {
+      if (!seen.has(r.repoKey)) {
+        seen.add(r.repoKey);
+        keys.push(r.repoKey);
+      }
+    }
+    for (const r of circle?.config.boundRepos ?? []) {
+      if (!seen.has(r.repoKey)) {
+        seen.add(r.repoKey);
+        keys.push(r.repoKey);
+      }
+    }
+    return keys;
+  }, [circle?.repoRoutes, circle?.config.boundRepos]);
 
   const quickMentionHandles = useMemo(() => {
     const seen = new Set<string>();
@@ -312,19 +677,22 @@ export function CircleView() {
         {...(circle.webhookUrl ? { webhookUrl: circle.webhookUrl } : {})}
         {...(circle.serverSettings ? { serverSettings: circle.serverSettings } : {})}
         {...(circle.availableCircles ? { availableCircles: circle.availableCircles } : {})}
+        repoRoutes={circle.repoRoutes}
+        {...(circle.connectionTest ? { connectionTest: circle.connectionTest } : {})}
         {...(connected ? { onBack: () => setSpaceMode('channel') } : {})}
       />
     );
   }
 
-  const sendChannelMessage = () => {
-    const clean = composerText.trim();
+  const sendChannelMessage = (content: string, repoKey?: string) => {
+    const clean = content.trim();
     if (!clean) return;
     postToHost({
       type: 'circleSendMessage',
       payload: {
         channelId: activeChannelId,
         content: clean,
+        ...(repoKey ? { repoKey } : {}),
       },
     });
     setComposerText('');
@@ -339,6 +707,13 @@ export function CircleView() {
       setSpaceMode('channel');
     }
     setMobileRadarOpen(false);
+  };
+
+  const insertThreadMention = (handle: string) => {
+    setThreadReplyText((prev) => {
+      const prefix = prev && !prev.endsWith(' ') ? `${prev} ` : prev;
+      return `${prefix}@${handle} `;
+    });
   };
 
   const toggleRadar = () => {
@@ -377,18 +752,57 @@ export function CircleView() {
     );
   };
 
+  const onCancelTask = (task: CircleTaskView) =>
+    postToHost({ type: 'circleCancelTask', payload: { taskId: task.id } });
+  const onRetryTask = (task: CircleTaskView) =>
+    postToHost({ type: 'circleRetryTask', payload: { taskId: task.id } });
+  const onCleanupWorktree = (task: CircleTaskView) =>
+    postToHost({ type: 'circleCleanupWorktree', payload: { taskId: task.id } });
+  const onCopyText = (text: string) =>
+    postToHost({ type: 'copyToClipboard', payload: { text } });
+  const onApproveTask = (task: CircleTaskView, action: 'accept' | 'create_mr' | 'run_now') =>
+    postToHost({ type: 'circleApproveTask', payload: { taskId: task.id, action } });
+  const onOpenRejectTask = (task: CircleTaskView) => setRejectingTask(task);
+  const onTakeoverTask = (task: CircleTaskView) =>
+    postToHost({ type: 'circleTakeoverTask', payload: { taskId: task.id } });
+
   const cardActionHandlers = {
     onOpenThread: (m: { readonly id: string }) => setThreadMessageId(m.id),
-    onApproveTask: (task: CircleTaskView, action: 'accept' | 'create_mr' | 'run_now') =>
-      postToHost({ type: 'circleApproveTask', payload: { taskId: task.id, action } }),
-    onOpenRejectTask: (task: CircleTaskView) => setRejectingTask(task),
-    onTakeoverTask: (task: CircleTaskView) =>
-      postToHost({ type: 'circleTakeoverTask', payload: { taskId: task.id } }),
+    onApproveTask,
+    onOpenRejectTask,
+    onTakeoverTask,
     onIgnoreAlert: (alertId: string) =>
       postToHost({ type: 'circleIgnoreAlert', payload: { alertId, days: 30 } }),
-    onApprovePromotion: (lessonId: string) =>
-      postToHost({ type: 'circleApprovePromotion', payload: { lessonId } }),
+    onApprovePromotion: (lessonId: string, dispatchGuardTask?: boolean) =>
+      postToHost({
+        type: 'circleApprovePromotion',
+        payload: { lessonId, ...(dispatchGuardTask ? { dispatchGuardTask: true } : {}) },
+      }),
     onOpenExternal: (url: string) => postToHost({ type: 'openExternal', payload: { url } }),
+    onCancelTask,
+    onRetryTask,
+    onCleanupWorktree,
+    onCopyText,
+  };
+
+  const radarPanelProps = {
+    members: circle.members,
+    fastBots,
+    slowBots,
+    onMention: insertMention,
+    onOpenCreateBot: () => {
+      setMobileRadarOpen(false);
+      setEditingBot(undefined);
+      setCreateBotOpen(true);
+    },
+    onEditBot: (b: CircleBotView) => {
+      setMobileRadarOpen(false);
+      setEditingBot(b);
+      setCreateBotOpen(true);
+    },
+    onTriggerBot: (botId: string) => postToHost({ type: 'circleTriggerBot', payload: { botId } }),
+    onToggleBot: (botId: string, enabled: boolean) =>
+      postToHost({ type: 'circleToggleBot', payload: { botId, enabled } }),
   };
 
   return (
@@ -421,6 +835,29 @@ export function CircleView() {
             <SettingsIcon className="size-3.5 text-ink-2" />
           </Button>
         </div>
+
+        {circle.reconnecting ? (
+          <div
+            data-testid="circle-reconnecting-banner"
+            className="flex items-center justify-between gap-2 border-b border-line/55 bg-orange-tint/55 px-3 py-2 text-micro"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-orange">
+              <RefreshIcon className="size-3 shrink-0 animate-spin" />
+              <span className="truncate">
+                {t('circle.status.reconnecting', circle.reconnectAttempt ?? 0)}
+              </span>
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-testid="circle-reconnect-btn"
+              onClick={() => postToHost({ type: 'circleSyncNow', payload: {} })}
+            >
+              {t('circle.status.reconnectNow')}
+            </Button>
+          </div>
+        ) : null}
 
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex flex-col gap-5 p-2.5">
@@ -459,37 +896,68 @@ export function CircleView() {
 
             {/* 频道空间主导航（含进化资产） */}
             <section className="flex flex-col gap-0.5">
-              <div className="px-2 pb-1 text-micro font-medium text-ink-3">{t('circle.channels.title')}</div>
+              <div className="flex items-center justify-between gap-1 px-2 pb-1">
+                <span className="text-micro font-medium text-ink-3">{t('circle.channels.title')}</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  data-testid="circle-add-channel-btn"
+                  aria-label={t('circle.channels.add')}
+                  title={t('circle.channels.add')}
+                  onClick={() => setCreateChannelOpen(true)}
+                >
+                  <PlusIcon className="size-3.5 text-ink-3" />
+                </Button>
+              </div>
               {circle.channels.map((ch) => {
                 const active = spaceMode === 'channel' && ch.id === activeChannelId;
                 const badgeCount = Math.max(channelDecisionCounts.get(ch.id) ?? 0, ch.unreadCount);
                 return (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    data-testid={`circle-channel-${ch.slug}`}
-                    onClick={() => {
-                      setSpaceMode('channel');
-                      setChannelFilter('all');
-                      postToHost({ type: 'circleSelectChannel', payload: { channelId: ch.id } });
-                    }}
-                    className={cn(
-                      'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-body-sm transition-colors',
-                      active
-                        ? 'bg-surface font-medium text-ink shadow-xs ring-1 ring-inset ring-line/60 dark:bg-surface/90'
-                        : 'text-ink-2 hover:bg-hover/75 hover:text-ink',
-                    )}
-                  >
-                    <span className="inline-flex min-w-0 items-center gap-2">
-                      {renderChannelIcon(ch.kind)}
-                      <span className="truncate">{ch.name}</span>
-                    </span>
-                    {badgeCount > 0 ? (
-                      <span className="inline-flex min-w-4.5 items-center justify-center rounded-full bg-field px-1.5 py-0.5 text-micro font-medium text-ink-2 tabular-nums dark:bg-hover/85">
-                        {badgeCount}
+                  <div key={ch.id} className="group relative flex items-center">
+                    <button
+                      type="button"
+                      data-testid={`circle-channel-${ch.slug}`}
+                      onClick={() => {
+                        setSpaceMode('channel');
+                        setChannelFilter('all');
+                        postToHost({ type: 'circleSelectChannel', payload: { channelId: ch.id } });
+                      }}
+                      className={cn(
+                        'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-body-sm transition-colors',
+                        ch.kind === 'custom' ? 'pr-8' : '',
+                        active
+                          ? 'bg-surface font-medium text-ink shadow-xs ring-1 ring-inset ring-line/60 dark:bg-surface/90'
+                          : 'text-ink-2 hover:bg-hover/75 hover:text-ink',
+                      )}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        {renderChannelIcon(ch.kind)}
+                        <span className="truncate">{ch.name}</span>
                       </span>
+                      {badgeCount > 0 ? (
+                        <span className="inline-flex min-w-4.5 items-center justify-center rounded-full bg-field px-1.5 py-0.5 text-micro font-medium text-ink-2 tabular-nums dark:bg-hover/85">
+                          {badgeCount}
+                        </span>
+                      ) : null}
+                    </button>
+                    {ch.kind === 'custom' ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        data-testid={`circle-delete-channel-${ch.slug}`}
+                        aria-label={t('circle.channels.delete')}
+                        title={t('circle.channels.delete')}
+                        onClick={() =>
+                          postToHost({ type: 'circleDeleteChannel', payload: { channelId: ch.id } })
+                        }
+                        className="absolute right-1 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+                      >
+                        <TrashIcon className="size-3 text-ink-3" />
+                      </Button>
                     ) : null}
-                  </button>
+                  </div>
                 );
               })}
 
@@ -610,9 +1078,34 @@ export function CircleView() {
             radarOpen={radarOpen}
             onToggleRadar={toggleRadar}
             onOpenAddLesson={() => setRecordLessonOpen(true)}
-            onOpenAddRoute={() => setAddRouteOpen(true)}
-            onOpenAddSkill={() => setAddSkillOpen(true)}
-            onOpenAddMcp={() => setAddMcpOpen(true)}
+            onOpenAddRoute={() => {
+              setEditingRoute(undefined);
+              setAddRouteOpen(true);
+            }}
+            onOpenAddSkill={() => {
+              setEditingSkill(undefined);
+              setAddSkillOpen(true);
+            }}
+            onOpenAddMcp={() => {
+              setEditingMcp(undefined);
+              setAddMcpOpen(true);
+            }}
+            onEditRoute={(route) => {
+              setEditingRoute(route);
+              setAddRouteOpen(true);
+            }}
+            onEditSkill={(skill) => {
+              setEditingSkill(skill);
+              setAddSkillOpen(true);
+            }}
+            onEditMcp={(server) => {
+              setEditingMcp(server);
+              setAddMcpOpen(true);
+            }}
+            {...(circle.lastExportPath ? { lastExportPath: circle.lastExportPath } : {})}
+            onExportBackup={() =>
+              postToHost({ type: 'circleExportBackup', payload: {} })
+            }
             onImportLocalSkill={(localSkillId) =>
               postToHost({ type: 'circleImportLocalSkill', payload: { localSkillId } })
             }
@@ -699,7 +1192,7 @@ export function CircleView() {
           </>
         ) : (
           <>
-            {/* 精简单行频道顶栏：标题 + 「全部 / 待拍板」分段胶囊 + 托管等级 + 主操作 + 折叠右栏 */}
+            {/* 精简单行频道顶栏：标题 + 「全部 / 待拍板」分段胶囊 + 频道搜索 + 托管等级 + 主操作 + 折叠右栏 */}
             <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line/55 bg-canvas/85 px-5">
               <div className="flex min-w-0 items-center gap-3">
                 <h2
@@ -753,6 +1246,33 @@ export function CircleView() {
                     ) : null}
                   </button>
                 </div>
+
+                {/* 频道消息搜索 */}
+                <div className="relative hidden min-w-0 items-center md:flex">
+                  <SearchIcon className="pointer-events-none absolute left-2 size-3 text-ink-3" aria-hidden="true" />
+                  <Input
+                    size="xs"
+                    type="search"
+                    data-testid="circle-channel-search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t('circle.search.placeholder')}
+                    aria-label={t('circle.search.placeholder')}
+                    className="w-48 border-line/55 bg-field/55 pr-6 pl-6 text-caption dark:bg-inset/55"
+                  />
+                  {searchQuery ? (
+                    <button
+                      type="button"
+                      data-testid="circle-channel-search-clear"
+                      aria-label={t('circle.search.clear')}
+                      title={t('circle.search.clear')}
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded text-ink-3 hover:text-ink"
+                    >
+                      <CloseIcon className="size-3" />
+                    </button>
+                  ) : null}
+                </div>
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
@@ -797,7 +1317,11 @@ export function CircleView() {
               <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 pt-4 pb-32">
                 {timelineBlocks.length === 0 ? (
                   <div className="rounded-2xl bg-field/45 px-5 py-12 text-center text-body-sm text-ink-3 dark:bg-surface/45">
-                    {channelFilter === 'decisions' ? t('circle.filter.emptyDecisions') : t('circle.composer.empty')}
+                    {trimmedSearch
+                      ? t('circle.search.empty', searchQuery.trim())
+                      : channelFilter === 'decisions'
+                        ? t('circle.filter.emptyDecisions')
+                        : t('circle.composer.empty')}
                   </div>
                 ) : (
                   timelineBlocks.map((block) => (
@@ -807,63 +1331,21 @@ export function CircleView() {
               </div>
             </ScrollArea>
 
-            {/* 底部悬浮毛玻璃输入框（对齐 Halo ComposerSurface 规范） */}
+            {/* 底部悬浮毛玻璃智能输入框（CircleComposer） */}
             <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-canvas via-canvas/90 to-transparent px-5 pt-6 pb-3.5">
               <div className="pointer-events-auto mx-auto w-full max-w-3xl">
-                <div
-                  data-testid="circle-floating-composer"
-                  className="composer surface-glass relative flex flex-col gap-1.5 rounded-2xl border border-black/8 px-3 py-2 shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] duration-150 dark:border-white/[0.08] dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
-                >
-                  {quickMentionHandles.length > 0 ? (
-                    <div
-                      data-testid="circle-quick-mentions"
-                      className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                    >
-                      {quickMentionHandles.map((handle) => (
-                        <Button
-                          key={handle}
-                          type="button"
-                          variant="secondary"
-                          size="xs"
-                          onClick={() => insertMention(handle)}
-                          className="shrink-0 rounded-lg bg-field/85 px-2 text-micro font-normal text-ink-2 ring-1 ring-inset ring-line/50 hover:bg-hover hover:text-ink dark:bg-inset/85"
-                        >
-                          @{handle}
-                        </Button>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  <div className="flex items-center gap-2">
-                    <Input
-                      size="sm"
-                      data-testid="circle-composer-input"
-                      value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          sendChannelMessage();
-                        }
-                      }}
-                      placeholder={t('circle.composer.placeholder')}
-                      className="border-0 bg-transparent px-1 shadow-none focus-visible:border-transparent focus-visible:ring-0 dark:bg-transparent"
-                    />
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="icon-sm"
-                      disabled={!composerText.trim()}
-                      data-testid="circle-composer-send"
-                      aria-label={t('circle.composer.send')}
-                      title={t('circle.composer.send')}
-                      onClick={sendChannelMessage}
-                      className="shrink-0 rounded-xl"
-                    >
-                      <SendIcon className="size-3.5" />
-                    </Button>
-                  </div>
-                </div>
+                <CircleComposer
+                  value={composerText}
+                  onChange={setComposerText}
+                  onSend={sendChannelMessage}
+                  members={circle.members}
+                  bots={circle.bots}
+                  repoKeys={repoKeyOptions}
+                  quickMentionHandles={quickMentionHandles}
+                  onInsertQuickMention={insertMention}
+                  {...(composerRepoKey ? { selectedRepoKey: composerRepoKey } : {})}
+                  onSelectRepoKey={setComposerRepoKey}
+                />
               </div>
             </div>
           </>
@@ -877,21 +1359,7 @@ export function CircleView() {
           className="hidden w-64 shrink-0 flex-col border-l border-line/55 bg-inset/65 @[900px]/circle:flex"
         >
           <ScrollArea className="min-h-0 flex-1">
-            <CircleRadarPanel
-              members={circle.members}
-              fastBots={fastBots}
-              slowBots={slowBots}
-              onMention={insertMention}
-              onOpenCreateBot={() => {
-                setEditingBot(undefined);
-                setCreateBotOpen(true);
-              }}
-              onEditBot={(b) => {
-                setEditingBot(b);
-                setCreateBotOpen(true);
-              }}
-              onTriggerBot={(botId) => postToHost({ type: 'circleTriggerBot', payload: { botId } })}
-            />
+            <CircleRadarPanel {...radarPanelProps} />
           </ScrollArea>
         </aside>
       ) : null}
@@ -904,23 +1372,7 @@ export function CircleView() {
             <SheetDescription>{t('circle.subtitle')}</SheetDescription>
           </SheetHeader>
           <ScrollArea className="min-h-0 flex-1">
-            <CircleRadarPanel
-              members={circle.members}
-              fastBots={fastBots}
-              slowBots={slowBots}
-              onMention={insertMention}
-              onOpenCreateBot={() => {
-                setMobileRadarOpen(false);
-                setEditingBot(undefined);
-                setCreateBotOpen(true);
-              }}
-              onEditBot={(b) => {
-                setMobileRadarOpen(false);
-                setEditingBot(b);
-                setCreateBotOpen(true);
-              }}
-              onTriggerBot={(botId) => postToHost({ type: 'circleTriggerBot', payload: { botId } })}
-            />
+            <CircleRadarPanel {...radarPanelProps} />
           </ScrollArea>
         </SheetContent>
       </Sheet>
@@ -936,14 +1388,23 @@ export function CircleView() {
           </SheetHeader>
           {activeThreadMessage ? (
             <div className="flex min-h-0 flex-1 flex-col gap-3 pt-2">
-              <div className="rounded-xl bg-field/55 p-3 text-body leading-relaxed text-ink ring-1 ring-inset ring-line/45 dark:bg-surface/65">
-                {activeThreadMessage.content}
-              </div>
-              {activeThreadMessage.task?.diffPreview ? (
-                <pre className="m-0 max-h-44 overflow-auto rounded-xl bg-page p-2.5 font-mono text-micro leading-4.5 text-ink-2 ring-1 ring-inset ring-line/45">
-                  {activeThreadMessage.task.diffPreview}
-                </pre>
-              ) : null}
+              {activeThreadMessage.task ? (
+                <ThreadTaskSummary
+                  task={activeThreadMessage.task}
+                  t={t}
+                  onApproveTask={onApproveTask}
+                  onOpenRejectTask={onOpenRejectTask}
+                  onTakeoverTask={onTakeoverTask}
+                  onCancelTask={onCancelTask}
+                  onRetryTask={onRetryTask}
+                  onCleanupWorktree={onCleanupWorktree}
+                  onCopyText={onCopyText}
+                />
+              ) : (
+                <div className="rounded-xl bg-field/55 p-3 text-body leading-relaxed text-ink ring-1 ring-inset ring-line/45 dark:bg-surface/65">
+                  {activeThreadMessage.content}
+                </div>
+              )}
               <ScrollArea className="min-h-0 flex-1">
                 {activeThreadMessage.replies.length > 0 ? (
                   <div className="flex flex-col divide-y divide-line/50 overflow-hidden rounded-xl bg-field/45 ring-1 ring-inset ring-line/45 dark:bg-surface/45">
@@ -961,13 +1422,30 @@ export function CircleView() {
                           <div className="text-caption font-medium text-ink">
                             {rep.senderName} <span className="font-normal text-ink-3">@{rep.senderHandle}</span>
                           </div>
-                          <div className="mt-0.5 text-body-sm text-ink-2">{rep.content}</div>
+                          <div className="mt-0.5 whitespace-pre-wrap text-body-sm text-ink-2">{rep.content}</div>
                         </div>
                       </div>
                     ))}
                   </div>
                 ) : null}
               </ScrollArea>
+              {quickMentionHandles.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1">
+                  {quickMentionHandles.map((handle) => (
+                    <Button
+                      key={handle}
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      data-testid={`circle-thread-mention-${handle}`}
+                      onClick={() => insertThreadMention(handle)}
+                      className="rounded-lg bg-field/85 px-2 text-micro font-normal text-ink-2 ring-1 ring-inset ring-line/50 hover:bg-hover hover:text-ink dark:bg-inset/85"
+                    >
+                      @{handle}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
               <div className="flex items-center gap-2 border-t border-line/55 pt-3">
                 <Input
                   size="sm"
@@ -975,6 +1453,7 @@ export function CircleView() {
                   value={threadReplyText}
                   onChange={(e) => setThreadReplyText(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       sendThreadReply();
@@ -1010,9 +1489,31 @@ export function CircleView() {
         }}
       />
       <RecordLessonDialog open={recordLessonOpen} onClose={() => setRecordLessonOpen(false)} />
-      <RepoRouteDialog open={addRouteOpen} onClose={() => setAddRouteOpen(false)} />
-      <SharedSkillDialog open={addSkillOpen} onClose={() => setAddSkillOpen(false)} />
-      <SharedMcpDialog open={addMcpOpen} onClose={() => setAddMcpOpen(false)} />
+      <RepoRouteDialog
+        open={addRouteOpen}
+        {...(editingRoute ? { route: editingRoute } : {})}
+        onClose={() => {
+          setAddRouteOpen(false);
+          setEditingRoute(undefined);
+        }}
+      />
+      <SharedSkillDialog
+        open={addSkillOpen}
+        {...(editingSkill ? { skill: editingSkill } : {})}
+        onClose={() => {
+          setAddSkillOpen(false);
+          setEditingSkill(undefined);
+        }}
+      />
+      <SharedMcpDialog
+        open={addMcpOpen}
+        {...(editingMcp ? { server: editingMcp } : {})}
+        onClose={() => {
+          setAddMcpOpen(false);
+          setEditingMcp(undefined);
+        }}
+      />
+      <CreateChannelDialog open={createChannelOpen} onClose={() => setCreateChannelOpen(false)} />
     </div>
   );
 }

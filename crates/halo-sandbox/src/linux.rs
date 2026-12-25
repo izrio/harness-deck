@@ -325,20 +325,29 @@ fn ensure_mount_target(source: &Path, target: &Path) -> Result<(), SandboxError>
             source: source_err,
         })?;
     } else {
+        use std::os::unix::fs::OpenOptionsExt;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|source_err| SandboxError::PreparePath {
                 path: parent.display().to_string(),
                 source: source_err,
             })?;
         }
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .mode(0o600)
             .open(target)
             .map_err(|source_err| SandboxError::PreparePath {
                 path: target.display().to_string(),
                 source: source_err,
             })?;
+        drop(file);
+        fs::set_permissions(target, fs::Permissions::from_mode(0o600)).map_err(|source_err| {
+            SandboxError::PreparePath {
+                path: target.display().to_string(),
+                source: source_err,
+            }
+        })?;
     }
     Ok(())
 }
@@ -364,7 +373,7 @@ unsafe fn write_proc_file(path: &[u8], content: &[u8]) -> Result<(), i32> {
 
 pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, SandboxError> {
     let mut prepared_mounts: Vec<PreparedMount> = Vec::new();
-    let mut cleanup_dirs: Vec<PathBuf> = Vec::new();
+    let mut cleanup = crate::CleanupGuard(Vec::new());
 
     let can_mount_ns = (!req.isolation.bind_mounts.is_empty()
         || !req.isolation.deny_read_paths.is_empty())
@@ -405,7 +414,7 @@ pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, Sandbo
                     None => {
                         let created = create_empty_mask_dir()?;
                         let c = path_to_cstring(&created)?;
-                        cleanup_dirs.push(created);
+                        cleanup.0.push(created);
                         empty_mask_dir = Some(c.clone());
                         c
                     }
@@ -502,13 +511,16 @@ pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, Sandbo
                         return Err(std::io::Error::last_os_error());
                     }
                     if m.read_only {
-                        let _ = libc::mount(
+                        if libc::mount(
                             std::ptr::null(),
                             m.target.as_ptr(),
                             std::ptr::null(),
                             libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | m.remount_flags,
                             std::ptr::null(),
-                        );
+                        ) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
                     }
                 }
             }
@@ -555,7 +567,7 @@ pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, Sandbo
         child,
         pid,
         report,
-        cleanup: crate::CleanupGuard(cleanup_dirs),
+        cleanup,
     })
 }
 
@@ -703,5 +715,22 @@ mod tests {
         assert!(!outside_file.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_mount_target_creates_placeholder_file_with_0600_mode() {
+        let base = std::env::temp_dir().join(format!("halo-mount-target-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let source = base.join("source.token");
+        let target = base.join("nested").join("target.token");
+        fs::write(&source, "secret").unwrap();
+
+        ensure_mount_target(&source, &target).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -83,6 +83,19 @@ export interface BrowserDomBox {
   readonly height: number;
 }
 
+export interface BrowserDomGapRect extends BrowserDomBox {
+  readonly axis: 'row' | 'column';
+}
+
+export interface BrowserDomBoxModel {
+  readonly margin: readonly [number, number, number, number];
+  readonly border: readonly [number, number, number, number];
+  readonly padding: readonly [number, number, number, number];
+  readonly rowGap?: number;
+  readonly columnGap?: number;
+  readonly gapRects?: readonly BrowserDomGapRect[];
+}
+
 export interface BrowserDomBreadcrumb {
   readonly label: string;
   readonly selector: string;
@@ -152,6 +165,8 @@ export interface BrowserElementAnnotation {
   readonly sourceCss?: string;
   readonly rect: BrowserDomBox;
   readonly viewport: { readonly width: number; readonly height: number };
+  /** 仅用于页面视口选中态叠层展示 margin / padding / gap，不写入发送文本。 */
+  readonly boxModel?: BrowserDomBoxModel;
 }
 
 export interface BrowserDomElement {
@@ -165,11 +180,7 @@ export interface BrowserDomElement {
   readonly role?: string;
   readonly accessibleName?: string;
   readonly rect: BrowserDomBox;
-  readonly boxModel?: {
-    readonly margin: readonly [number, number, number, number];
-    readonly border: readonly [number, number, number, number];
-    readonly padding: readonly [number, number, number, number];
-  };
+  readonly boxModel?: BrowserDomBoxModel;
   readonly attributes: readonly { readonly name: string; readonly value: string }[];
   /** 经敏感字段脱敏后的关键交互属性（href / alt / placeholder / title / type / value）。 */
   readonly safeAttributes?: BrowserElementAttributes;

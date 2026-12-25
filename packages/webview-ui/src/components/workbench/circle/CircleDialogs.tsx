@@ -3,7 +3,10 @@
  * 1. `RejectLessonDialog`：打回交付并沉淀错题 + Eval 成对样本
  * 2. `CreateBotDialog`：新建云端 Docker Bot（6 大双环预置模板 + 托管 / BYO-Docker）
  * 3. `RecordLessonDialog`：手动录错题（支持填写事故日期验证三振晋升）
- * 4. `RepoRouteDialog`：配置私有 GitLab 多仓路由、门禁路径与验证探针
+ * 4. `RepoRouteDialog`：配置私有 GitLab 多仓路由、门禁路径与验证探针（支持编辑）
+ * 5. `SharedSkillDialog`：新建或编辑圈子共享规则包 / Skill
+ * 6. `SharedMcpDialog`：新建或编辑圈子共享 MCP 服务器
+ * 7. `CreateChannelDialog`：新建自定义协作频道
  */
 import { useEffect, useState } from 'react';
 import type {
@@ -12,6 +15,7 @@ import type {
   CircleBotReasoningEffort,
   CircleBotTemplateId,
   CircleBotView,
+  CircleRepoRoute,
   CircleSharedMcpServer,
   CircleSharedSkill,
   CircleTaskView,
@@ -352,19 +356,20 @@ export function CreateBotDialog({
         runtimeMode,
         enabled: bot ? bot.enabled : true,
         triggers: cron.trim() ? ['cron', 'mention'] : ['gitlab_webhook', 'mention'],
-        ...(cron.trim() ? { cronExpression: cron.trim() } : {}),
+        // 编辑已有 Bot 时显式下发空串，确保用户清空字段能真正清除 Hub 端旧值。
+        ...(bot ? { cronExpression: cron.trim() } : cron.trim() ? { cronExpression: cron.trim() } : {}),
         targetRepos: repos,
         prompt: prompt.trim(),
         backendKind,
         ...(backendKind === 'acp' && acpCommand.trim() ? { acpCommand: acpCommand.trim() } : {}),
         ...(backendKind === 'acp' && parsedAcpArgs.length > 0 ? { acpArgs: parsedAcpArgs } : {}),
-        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(bot ? { model: model.trim() } : model.trim() ? { model: model.trim() } : {}),
         ...(reasoningEffort !== 'default' ? { reasoningEffort } : {}),
         permission,
         useRepoRules,
         useCircleLessons,
         skillIds: selectedSkillIds,
-        ...(customRules.trim() ? { customRules: customRules.trim() } : {}),
+        ...(bot ? { customRules: customRules.trim() } : customRules.trim() ? { customRules: customRules.trim() } : {}),
         builtinMcpCircle,
         builtinMcpGitlab,
         mcpServerIds: selectedMcpIds,
@@ -742,6 +747,11 @@ export function RecordLessonDialog({
   const [summary, setSummary] = useState('');
   const [dateKey, setDateKey] = useState(() => new Date().toISOString().slice(0, 10));
 
+  // 每次打开弹窗时刷新为当天日期，避免跨天打开仍沿用旧日期。
+  useEffect(() => {
+    if (open) setDateKey(new Date().toISOString().slice(0, 10));
+  }, [open]);
+
   const submit = () => {
     if (!pattern.trim() || !trigger.trim()) return;
     postToHost({
@@ -825,12 +835,15 @@ export function RecordLessonDialog({
 
 export function RepoRouteDialog({
   open,
+  route,
   onClose,
 }: {
   readonly open: boolean;
+  readonly route?: CircleRepoRoute;
   readonly onClose: () => void;
 }) {
   const t = useT();
+  const isEditing = Boolean(route);
   const [repoKey, setRepoKey] = useState('');
   const [gitlabPath, setGitlabPath] = useState('');
   const [roleTag, setRoleTag] = useState('frontend');
@@ -840,6 +853,29 @@ export function RepoRouteDialog({
   const [typecheck, setTypecheck] = useState('pnpm typecheck');
   const [lint, setLint] = useState('pnpm lint');
 
+  useEffect(() => {
+    if (!open) return;
+    if (route) {
+      setRepoKey(route.repoKey);
+      setGitlabPath(route.gitlabProjectPath);
+      setRoleTag(route.roleTag);
+      setOwners(route.ownerHandles.join(', '));
+      setProtectedPaths(route.protectedPaths.join(', '));
+      setSingleTest(route.probes.singleTest ?? '');
+      setTypecheck(route.probes.typecheck ?? '');
+      setLint(route.probes.lint ?? '');
+    } else {
+      setRepoKey('');
+      setGitlabPath('');
+      setRoleTag('frontend');
+      setOwners('');
+      setProtectedPaths('.oxlintrc.json, tsconfig.json, .gitlab-ci.yml');
+      setSingleTest('pnpm vitest run {testFile}');
+      setTypecheck('pnpm typecheck');
+      setLint('pnpm lint');
+    }
+  }, [open, route]);
+
   const submit = () => {
     if (!repoKey.trim() || !gitlabPath.trim()) return;
     postToHost({
@@ -847,7 +883,7 @@ export function RepoRouteDialog({
       payload: {
         repoKey: repoKey.trim(),
         gitlabProjectPath: gitlabPath.trim(),
-        defaultBranch: 'main',
+        defaultBranch: route?.defaultBranch ?? 'main',
         roleTag: roleTag.trim() || 'fullstack',
         ownerHandles: owners
           .split(',')
@@ -861,6 +897,8 @@ export function RepoRouteDialog({
           ...(singleTest.trim() ? { singleTest: singleTest.trim() } : {}),
           ...(typecheck.trim() ? { typecheck: typecheck.trim() } : {}),
           ...(lint.trim() ? { lint: lint.trim() } : {}),
+          ...(route?.probes.build ? { build: route.probes.build } : {}),
+          ...(route?.probes.fullTest ? { fullTest: route.probes.fullTest } : {}),
         },
       },
     });
@@ -873,8 +911,12 @@ export function RepoRouteDialog({
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-lg" data-testid="circle-route-dialog">
         <DialogHeader>
-          <DialogTitle>{t('circle.routeDialog.title')}</DialogTitle>
-          <DialogDescription className="sr-only">{t('circle.routeDialog.title')}</DialogDescription>
+          <DialogTitle>
+            {isEditing ? t('circle.routeDialog.editTitle') : t('circle.routeDialog.title')}
+          </DialogTitle>
+          <DialogDescription className="sr-only">
+            {isEditing ? t('circle.routeDialog.editTitle') : t('circle.routeDialog.title')}
+          </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3 py-1">
           <div className="grid grid-cols-2 gap-3">
@@ -966,28 +1008,47 @@ function parseKeyValueLines(raw: string): Record<string, string> {
 
 export function SharedSkillDialog({
   open,
+  skill,
   onClose,
 }: {
   readonly open: boolean;
+  readonly skill?: CircleSharedSkill;
   readonly onClose: () => void;
 }) {
   const t = useT();
+  const isEditing = Boolean(skill);
   const [name, setName] = useState('');
   const [scope, setScope] = useState('');
   const [description, setDescription] = useState('');
   const [content, setContent] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    if (skill) {
+      setName(skill.name);
+      setScope(skill.scope ?? '');
+      setDescription(skill.description);
+      setContent(skill.content);
+    } else {
+      setName('');
+      setScope('');
+      setDescription('');
+      setContent('');
+    }
+  }, [open, skill]);
 
   const submit = () => {
     if (!name.trim() || !content.trim()) return;
     postToHost({
       type: 'circleUpsertSharedSkill',
       payload: {
+        ...(skill ? { id: skill.id } : {}),
         name: name.trim(),
         ...(description.trim() ? { description: description.trim() } : {}),
         content: content.trim(),
         ...(scope.trim() ? { scope: scope.trim() } : {}),
-        sourceKind: 'manual',
-        enabled: true,
+        sourceKind: skill?.sourceKind ?? 'manual',
+        enabled: skill ? skill.enabled : true,
       },
     });
     setName('');
@@ -1001,7 +1062,9 @@ export function SharedSkillDialog({
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-lg" data-testid="circle-shared-skill-dialog">
         <DialogHeader>
-          <DialogTitle>{t('circle.skillDialog.title')}</DialogTitle>
+          <DialogTitle>
+            {isEditing ? t('circle.skillDialog.editTitle') : t('circle.skillDialog.title')}
+          </DialogTitle>
           <DialogDescription>{t('circle.skillDialog.desc')}</DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3 py-1">
@@ -1069,20 +1132,50 @@ export function SharedSkillDialog({
   );
 }
 
+function formatKeyValueLines(entries: Readonly<Record<string, string>> | undefined): string {
+  if (!entries) return '';
+  return Object.entries(entries)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n');
+}
+
 export function SharedMcpDialog({
   open,
+  server,
   onClose,
 }: {
   readonly open: boolean;
+  readonly server?: CircleSharedMcpServer;
   readonly onClose: () => void;
 }) {
   const t = useT();
+  const isEditing = Boolean(server);
   const [name, setName] = useState('');
   const [transport, setTransport] = useState<'http' | 'sse' | 'stdio'>('http');
   const [url, setUrl] = useState('');
   const [command, setCommand] = useState('');
   const [args, setArgs] = useState('');
   const [kvLines, setKvLines] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    if (server) {
+      setName(server.name);
+      setTransport(server.transport);
+      setUrl(server.url ?? '');
+      setCommand(server.command ?? '');
+      setArgs((server.args ?? []).join(' '));
+      // 仅回显非敏感请求头；stdio 的密钥环境变量仅存于 Hub，不再在界面伪造空值占位。
+      setKvLines(server.transport === 'stdio' ? '' : formatKeyValueLines(server.headers));
+    } else {
+      setName('');
+      setTransport('http');
+      setUrl('');
+      setCommand('');
+      setArgs('');
+      setKvLines('');
+    }
+  }, [open, server]);
 
   const submit = () => {
     if (!name.trim()) return;
@@ -1093,18 +1186,22 @@ export function SharedMcpDialog({
       .split(/\s+/u)
       .map((s) => s.trim())
       .filter(Boolean);
+    // 编辑既有服务时若用户未填写键值行，则不下发 headers/env（空对象或 undefined），
+    // 由 Hub 端合并并保留已有的隐藏密钥；仅在确实有键值输入时才下发。
+    const hasKv = Object.keys(kv).length > 0;
     postToHost({
       type: 'circleUpsertSharedMcp',
       payload: {
+        ...(server ? { id: server.id } : {}),
         name: name.trim(),
         transport,
         ...(transport !== 'stdio' ? { url: url.trim() } : {}),
-        ...(transport !== 'stdio' && Object.keys(kv).length > 0 ? { headers: kv } : {}),
+        ...(transport !== 'stdio' && hasKv ? { headers: kv } : {}),
         ...(transport === 'stdio' ? { command: command.trim() } : {}),
         ...(transport === 'stdio' && parsedArgs.length > 0 ? { args: parsedArgs } : {}),
-        ...(transport === 'stdio' && Object.keys(kv).length > 0 ? { env: kv } : {}),
-        enabled: true,
-        readOnlyHint: true,
+        ...(transport === 'stdio' && hasKv ? { env: kv } : {}),
+        enabled: server ? server.enabled : true,
+        readOnlyHint: server ? (server.readOnlyHint ?? true) : true,
       },
     });
     setName('');
@@ -1119,7 +1216,9 @@ export function SharedMcpDialog({
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-lg" data-testid="circle-shared-mcp-dialog">
         <DialogHeader>
-          <DialogTitle>{t('circle.mcpDialog.title')}</DialogTitle>
+          <DialogTitle>
+            {isEditing ? t('circle.mcpDialog.editTitle') : t('circle.mcpDialog.title')}
+          </DialogTitle>
           <DialogDescription>{t('circle.mcpDialog.desc')}</DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3 py-1">
@@ -1211,6 +1310,106 @@ export function SharedMcpDialog({
             onClick={submit}
           >
             {t('circle.mcpDialog.submit')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function CreateChannelDialog({
+  open,
+  onClose,
+}: {
+  readonly open: boolean;
+  readonly onClose: () => void;
+}) {
+  const t = useT();
+  const [name, setName] = useState('');
+  const [slug, setSlug] = useState('');
+  const [description, setDescription] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setName('');
+    setSlug('');
+    setDescription('');
+  }, [open]);
+
+  const submit = () => {
+    if (!name.trim()) return;
+    const cleanSlug = slug.trim().toLowerCase().replace(/[^a-z0-9-]+/gu, '-').replace(/^-+|-+$/gu, '');
+    const cleanDesc = description.trim();
+    postToHost({
+      type: 'circleCreateChannel',
+      payload: {
+        name: name.trim(),
+        ...(cleanSlug ? { slug: cleanSlug } : {}),
+        ...(cleanDesc ? { description: cleanDesc } : {}),
+      },
+    });
+    setName('');
+    setSlug('');
+    setDescription('');
+    onClose();
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-lg" data-testid="circle-create-channel-dialog">
+        <DialogHeader>
+          <DialogTitle>{t('circle.channelDialog.title')}</DialogTitle>
+          <DialogDescription>{t('circle.channelDialog.desc')}</DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-3 py-1">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="ch-name">{t('circle.channelDialog.name')}</Label>
+              <Input
+                id="ch-name"
+                size="sm"
+                data-testid="circle-channel-name-input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={t('circle.channelDialog.namePlaceholder')}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="ch-slug">{t('circle.channelDialog.slug')}</Label>
+              <Input
+                id="ch-slug"
+                size="sm"
+                data-testid="circle-channel-slug-input"
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+                placeholder="release-sync"
+              />
+            </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="ch-desc">{t('circle.channelDialog.description')}</Label>
+            <Input
+              id="ch-desc"
+              size="sm"
+              data-testid="circle-channel-description-input"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" size="sm" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            data-testid="circle-create-channel-submit"
+            disabled={!name.trim()}
+            onClick={submit}
+          >
+            {t('circle.channelDialog.submit')}
           </Button>
         </DialogFooter>
       </DialogContent>

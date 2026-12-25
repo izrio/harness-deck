@@ -125,6 +125,36 @@
   --dom-comment: oklch(0.48 0.13 148);
   --dom-box-border: oklch(0.74 0.14 88);
   --dom-box-border-tint: oklch(0.95 0.04 92);
+  --dom-box-gap: oklch(0.56 0.22 302);
+  --dom-box-gap-tint: oklch(0.56 0.22 302 / 0.14);
+  --dom-box-margin-badge: oklch(0.55 0.17 48);
+  --dom-box-padding-badge: oklch(0.49 0.15 152);
+  --dom-box-gap-badge: oklch(0.50 0.20 302);
+
+  /* Agent Orchestration Canvas tokens (Light) */
+  --agent-canvas-bg: var(--canvas);
+  --agent-canvas-dot: color-mix(in oklch, var(--ink) 14%, transparent);
+  --agent-canvas-main: oklch(0.51 0.21 290);
+  --agent-canvas-main-bg: oklch(0.962 0.024 290);
+  --agent-canvas-main-border: oklch(0.56 0.19 290 / 0.65);
+  --agent-canvas-running: oklch(0.50 0.21 258);
+  --agent-canvas-running-bg: oklch(0.962 0.024 258);
+  --agent-canvas-running-border: oklch(0.55 0.19 258 / 0.68);
+  --agent-canvas-succeeded: oklch(0.54 0.16 154);
+  --agent-canvas-succeeded-bg: oklch(0.962 0.022 154);
+  --agent-canvas-succeeded-border: oklch(0.56 0.15 154 / 0.62);
+  --agent-canvas-queued: var(--ink-2);
+  --agent-canvas-queued-bg: color-mix(in oklch, var(--surface) 95%, var(--field));
+  --agent-canvas-queued-border: color-mix(in oklch, var(--line-strong) 92%, transparent);
+  --agent-canvas-failed: oklch(0.56 0.20 22);
+  --agent-canvas-failed-bg: oklch(0.964 0.024 22);
+  --agent-canvas-failed-border: oklch(0.58 0.18 22 / 0.65);
+  --agent-canvas-draft: var(--accent);
+  --agent-canvas-draft-bg: color-mix(in oklch, var(--surface) 95%, var(--accent-tint));
+  --agent-canvas-draft-border: color-mix(in oklch, var(--accent) 56%, var(--line-strong));
+  --agent-canvas-retry: oklch(0.62 0.17 52);
+  --agent-canvas-edge-label-bg: var(--surface);
+  --agent-canvas-edge-label-border: var(--line-strong);
 
   /* Layered shadows */
   --shadow-hairline: 0 0 0 1px var(--line);
@@ -268,6 +298,36 @@
   --dom-comment: oklch(0.67 0.12 148);
   --dom-box-border: oklch(0.78 0.14 88);
   --dom-box-border-tint: oklch(0.78 0.14 88 / 0.16);
+  --dom-box-gap: oklch(0.72 0.19 302);
+  --dom-box-gap-tint: oklch(0.72 0.19 302 / 0.18);
+  --dom-box-margin-badge: oklch(0.55 0.17 48);
+  --dom-box-padding-badge: oklch(0.49 0.15 152);
+  --dom-box-gap-badge: oklch(0.50 0.20 302);
+
+  /* Agent Orchestration Canvas tokens (Dark) */
+  --agent-canvas-bg: oklch(0.165 0.015 264);
+  --agent-canvas-dot: oklch(0.58 0.025 264 / 0.24);
+  --agent-canvas-main: oklch(0.75 0.17 292);
+  --agent-canvas-main-bg: oklch(0.245 0.044 292);
+  --agent-canvas-main-border: oklch(0.64 0.18 292 / 0.72);
+  --agent-canvas-running: oklch(0.74 0.16 254);
+  --agent-canvas-running-bg: oklch(0.24 0.045 256);
+  --agent-canvas-running-border: oklch(0.64 0.18 256 / 0.78);
+  --agent-canvas-succeeded: oklch(0.75 0.15 154);
+  --agent-canvas-succeeded-bg: oklch(0.238 0.042 156);
+  --agent-canvas-succeeded-border: oklch(0.64 0.15 154 / 0.68);
+  --agent-canvas-queued: oklch(0.78 0.015 262);
+  --agent-canvas-queued-bg: oklch(0.23 0.012 264);
+  --agent-canvas-queued-border: oklch(0.45 0.016 264 / 0.82);
+  --agent-canvas-failed: oklch(0.74 0.17 22);
+  --agent-canvas-failed-bg: oklch(0.245 0.045 22);
+  --agent-canvas-failed-border: oklch(0.64 0.18 22 / 0.72);
+  --agent-canvas-draft: var(--accent-ink);
+  --agent-canvas-draft-bg: oklch(0.232 0.02 264);
+  --agent-canvas-draft-border: oklch(0.58 0.13 264 / 0.76);
+  --agent-canvas-retry: oklch(0.78 0.15 58);
+  --agent-canvas-edge-label-bg: oklch(0.205 0.015 264);
+  --agent-canvas-edge-label-border: oklch(0.40 0.02 264 / 0.88);
 
   --shadow-hairline: 0 0 0 1px var(--line);
   --shadow-btn: 0 0 0 1px var(--line-strong), 0 1px 2px oklch(0 0 0 / 0.3);
@@ -430,6 +490,8 @@
   --color-dom-comment: var(--dom-comment);
   --color-dom-box-border: var(--dom-box-border);
   --color-dom-box-border-tint: var(--dom-box-border-tint);
+  --color-dom-box-gap: var(--dom-box-gap);
+  --color-dom-box-gap-tint: var(--dom-box-gap-tint);
   --color-syntax-keyword: var(--syntax-keyword);
   --color-syntax-string: var(--syntax-string);
   --color-syntax-number: var(--syntax-number);
@@ -533,6 +595,23 @@ body,
   height: 100dvh;
   min-height: 0;
   overflow: hidden;
+}
+
+/* 独立桌面端沉浸式窗口：无边框标题栏拖拽区与交互子元素豁免 */
+.desktop-drag-region {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.desktop-no-drag,
+.desktop-drag-region button,
+.desktop-drag-region a,
+.desktop-drag-region input,
+.desktop-drag-region textarea,
+.desktop-drag-region select,
+.desktop-drag-region [role="button"],
+.desktop-drag-region [role="tab"] {
+  -webkit-app-region: no-drag;
 }
 
 html {
@@ -1406,37 +1485,76 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  :root:not([data-motion='on']),
+  :root:not([data-motion='on']) *,
+  :root:not([data-motion='on']) *::before,
+  :root:not([data-motion='on']) *::after {
     transition-duration: 0.01ms !important;
   }
 
   /* 关闭入场/装饰性空间动画与光标闪烁（全部用稳定类名选择，不依赖内联 style 字符串）。
-   * 进行中的工作指示（spin / pulse / shimmer-text）保留，仅放慢。 */
-  .animate-fade-up,
-  .animate-fade-up-lg,
-  .animate-fade-up-strong,
-  .animate-fade-in,
-  .animate-fade-in-slow,
-  .animate-session-loading,
-  .animate-pop-in,
-  .animate-pop-in-slow,
-  .animate-to-bottom-in,
-  .animate-quota-tick-down,
-  .animate-quota-tick-up,
-  .composer::before,
-  .timeline-dot__halo,
-  .effort-slider__fill,
-  .effort-slider__fill::after,
-  .effort-slider__thumb-halo,
-  .skeleton,
-  .cursor,
-  .xterm-rows .xterm-cursor {
+   * 进行中的工作指示（spin / pulse / shimmer-text）保留，仅放慢。
+   * 当用户在设置中选择「始终开启」（data-motion="on"）时跳过本限制（适配云桌面 / RDP 环境）。 */
+  :root:not([data-motion='on']) {
+    & .animate-fade-up,
+    & .animate-fade-up-lg,
+    & .animate-fade-up-strong,
+    & .animate-fade-in,
+    & .animate-fade-in-slow,
+    & .animate-session-loading,
+    & .animate-pop-in,
+    & .animate-pop-in-slow,
+    & .animate-to-bottom-in,
+    & .animate-quota-tick-down,
+    & .animate-quota-tick-up,
+    & .composer::before,
+    & .timeline-dot__halo,
+    & .effort-slider__fill,
+    & .effort-slider__fill::after,
+    & .effort-slider__thumb-halo,
+    & .skeleton,
+    & .cursor,
+    & .xterm-rows .xterm-cursor {
+      animation: none !important;
+    }
+
+    & .spin {
+      animation-duration: 1.5s !important;
+    }
+  }
+}
+
+:root[data-motion='reduced'],
+:root[data-motion='reduced'] *,
+:root[data-motion='reduced'] *::before,
+:root[data-motion='reduced'] *::after {
+  transition-duration: 0.01ms !important;
+}
+
+:root[data-motion='reduced'] {
+  & .animate-fade-up,
+  & .animate-fade-up-lg,
+  & .animate-fade-up-strong,
+  & .animate-fade-in,
+  & .animate-fade-in-slow,
+  & .animate-session-loading,
+  & .animate-pop-in,
+  & .animate-pop-in-slow,
+  & .animate-to-bottom-in,
+  & .animate-quota-tick-down,
+  & .animate-quota-tick-up,
+  & .composer::before,
+  & .timeline-dot__halo,
+  & .effort-slider__fill,
+  & .effort-slider__fill::after,
+  & .effort-slider__thumb-halo,
+  & .skeleton,
+  & .cursor,
+  & .xterm-rows .xterm-cursor {
     animation: none !important;
   }
 
-  .spin {
+  & .spin {
     animation-duration: 1.5s !important;
   }
 }
@@ -1592,12 +1710,263 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
     halo-browser-selection-pulse 1.8s ease-in-out infinite;
 }
 
+.halo-browser-selection-ring--outlined {
+  background-color: transparent;
+}
+
+.halo-browser-box-margin {
+  background-color: color-mix(in oklch, var(--orange) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--orange) 52%, transparent);
+}
+
+.halo-browser-box-border {
+  background-color: color-mix(in oklch, var(--dom-box-border) 34%, transparent);
+}
+
+.halo-browser-box-padding {
+  background-color: color-mix(in oklch, var(--green) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--green) 48%, transparent);
+}
+
+.halo-browser-box-content {
+  background-color: color-mix(in oklch, var(--brand) 10%, transparent);
+}
+
+.halo-browser-box-gap {
+  background-color: color-mix(in oklch, var(--dom-box-gap) 18%, transparent);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in oklch, var(--dom-box-gap) 42%, transparent) 0 1.5px,
+    transparent 1.5px 6px
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--dom-box-gap) 46%, transparent);
+}
+
+.halo-browser-box-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 2px;
+  padding: 1px 3px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--brand-foreground);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 22%);
+}
+
+.halo-browser-box-label--margin {
+  background-color: var(--dom-box-margin-badge);
+}
+
+.halo-browser-box-label--padding {
+  background-color: var(--dom-box-padding-badge);
+}
+
+.halo-browser-box-label--gap {
+  background-color: var(--dom-box-gap-badge);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .halo-browser-selection-ring {
+  :root:not([data-motion='on']) .halo-browser-selection-ring {
     animation: none;
     outline: 2px solid var(--brand);
     outline-offset: -2px;
   }
+  :root:not([data-motion='on']) .agent-canvas-edge-flow,
+  :root:not([data-motion='on']) .agent-canvas-node--running::after {
+    animation: none;
+  }
+}
+
+:root[data-motion='reduced'] .halo-browser-selection-ring {
+  animation: none;
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+
+:root[data-motion='reduced'] .agent-canvas-edge-flow,
+:root[data-motion='reduced'] .agent-canvas-node--running::after {
+  animation: none;
+}
+
+/* ── Agent Orchestration Canvas (编排画布胶囊节点与光导连线) ── */
+@keyframes agent-canvas-dash-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes agent-canvas-running-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+.agent-canvas-surface {
+  background-color: var(--agent-canvas-bg);
+  background-image: radial-gradient(var(--agent-canvas-dot) 1.25px, transparent 1.25px);
+  background-size: 22px 22px;
+}
+
+.agent-canvas-node {
+  border-radius: 9999px;
+  border-width: 1.5px;
+  border-style: solid;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    0 6px 20px -10px rgb(0 0 0 / 35%);
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.agent-canvas-node--main {
+  background-color: var(--agent-canvas-main-bg);
+  border-color: var(--agent-canvas-main-border);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 14%),
+    0 0 24px -8px color-mix(in oklch, var(--agent-canvas-main) 40%, transparent);
+}
+
+.agent-canvas-node--running {
+  background-color: var(--agent-canvas-running-bg);
+  border-color: var(--agent-canvas-running-border);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 14%),
+    0 0 22px -6px color-mix(in oklch, var(--agent-canvas-running) 45%, transparent);
+}
+
+.agent-canvas-node--running::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 1.5px color-mix(in oklch, var(--agent-canvas-running) 48%, transparent),
+    0 0 24px -2px color-mix(in oklch, var(--agent-canvas-running) 46%, transparent);
+  animation: agent-canvas-running-pulse 2.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.agent-canvas-node--succeeded {
+  background-color: var(--agent-canvas-succeeded-bg);
+  border-color: var(--agent-canvas-succeeded-border);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    0 0 20px -8px color-mix(in oklch, var(--agent-canvas-succeeded) 34%, transparent);
+}
+
+.agent-canvas-node--queued,
+.agent-canvas-node--cancelled {
+  background-color: var(--agent-canvas-queued-bg);
+  border-color: var(--agent-canvas-queued-border);
+}
+
+.agent-canvas-node--failed {
+  background-color: var(--agent-canvas-failed-bg);
+  border-color: var(--agent-canvas-failed-border);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    0 0 20px -8px color-mix(in oklch, var(--agent-canvas-failed) 38%, transparent);
+}
+
+.agent-canvas-node--draft {
+  border-style: dashed;
+  background-color: var(--agent-canvas-draft-bg);
+  border-color: var(--agent-canvas-draft-border);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    0 6px 20px -10px color-mix(in oklch, var(--agent-canvas-draft) 26%, transparent);
+}
+
+.agent-canvas-node--draft:hover {
+  border-color: color-mix(in oklch, var(--agent-canvas-draft) 82%, transparent);
+}
+
+.agent-canvas-node--selected {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 18%),
+    0 0 0 2px color-mix(in oklch, var(--accent) 72%, transparent),
+    0 0 26px -6px color-mix(in oklch, var(--accent) 48%, transparent);
+}
+
+.agent-canvas-wave-group {
+  border-radius: 16px;
+  border-style: dashed;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    0 4px 0 -2px var(--surface),
+    0 4px 0 -1px var(--line-strong),
+    0 10px 22px -12px rgb(0 0 0 / 38%);
+}
+
+.agent-canvas-wave-group:hover {
+  border-style: solid;
+}
+
+.agent-canvas-badge {
+  border-radius: 9999px;
+  border-width: 1px;
+  border-style: solid;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-canvas-badge--main {
+  color: var(--agent-canvas-main);
+  border-color: color-mix(in oklch, var(--agent-canvas-main) 40%, transparent);
+  background-color: color-mix(in oklch, var(--agent-canvas-main) 14%, transparent);
+}
+
+.agent-canvas-badge--running {
+  color: var(--agent-canvas-running);
+  border-color: color-mix(in oklch, var(--agent-canvas-running) 45%, transparent);
+  background-color: color-mix(in oklch, var(--agent-canvas-running) 16%, transparent);
+}
+
+.agent-canvas-badge--succeeded {
+  color: var(--agent-canvas-succeeded);
+  border-color: color-mix(in oklch, var(--agent-canvas-succeeded) 42%, transparent);
+  background-color: color-mix(in oklch, var(--agent-canvas-succeeded) 14%, transparent);
+}
+
+.agent-canvas-badge--queued,
+.agent-canvas-badge--cancelled {
+  color: var(--agent-canvas-queued);
+  border-color: color-mix(in oklch, var(--agent-canvas-queued) 32%, transparent);
+  background-color: color-mix(in oklch, var(--agent-canvas-queued) 10%, transparent);
+}
+
+.agent-canvas-badge--failed {
+  color: var(--agent-canvas-failed);
+  border-color: color-mix(in oklch, var(--agent-canvas-failed) 42%, transparent);
+  background-color: color-mix(in oklch, var(--agent-canvas-failed) 14%, transparent);
+}
+
+.agent-canvas-badge--draft {
+  color: var(--agent-canvas-draft);
+  border-style: dashed;
+  border-color: color-mix(in oklch, var(--agent-canvas-draft) 48%, transparent);
+  background-color: color-mix(in oklch, var(--agent-canvas-draft) 12%, transparent);
+}
+
+.agent-canvas-edge-flow {
+  animation: agent-canvas-dash-flow 1.2s linear infinite;
+}
+
+.agent-canvas-edge-pill {
+  background-color: var(--agent-canvas-edge-label-bg);
+  border: 1px solid var(--agent-canvas-edge-label-border);
 }
 
 /* ── Mobile / Touch Ergonomics: 保留原生文本长按选择与复制弹窗，并确保悬停操作按钮在触屏下可点击 ── */

@@ -7,7 +7,9 @@
  * - 三振晋升触发与每周约束 GC 园丁
  * - GitLab MR Review 纠偏评论自动打捞
  */
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import type {
   CircleHardeningKind,
   CircleLessonOccurrence,
@@ -413,6 +415,120 @@ export function extractLessonsFromGitlabReviews(notes: readonly GitlabReviewNote
     });
   }
   return out;
+}
+
+const REWORK_SUBJECT_RE = /^(?:fix|hotfix|bugfix|revert)\b|修复|回滚|返工|兜底/iu;
+const EXPLICIT_REWORK_RE = /^(?:revert|hotfix)\b/iu;
+const execFileAsync = promisify(execFile);
+
+interface ParsedGitCommit {
+  readonly hash: string;
+  readonly authorDateIso: string;
+  readonly authorName: string;
+  readonly subject: string;
+  readonly files: readonly string[];
+}
+
+/**
+ * 从本地真实 Git 历史中打捞返工提交（修复/回滚/兜底类且重复触碰近期已改动文件，或显式 revert/hotfix），
+ * 生成可供夜间复盘官消费的可执行错题候选；非 Git 目录或命令失败一律静默返回空数组。
+ */
+export async function scanLocalGitReworks(
+  repoPath: string,
+  repoKey: string,
+  options?: { readonly sinceHours?: number; readonly maxCommits?: number },
+): Promise<readonly CandidateLessonInput[]> {
+  try {
+    const sinceHours = Math.max(1, Math.min(24 * 365, Math.floor(options?.sinceHours ?? 24)));
+    const maxCommits = Math.max(1, Math.min(1000, Math.floor(options?.maxCommits ?? 120)));
+    const { stdout } = await execFileAsync(
+      'git',
+      [
+        'log',
+        `--since=${sinceHours} hours ago`,
+        `--max-count=${maxCommits}`,
+        '--name-only',
+        '--format=COMMIT:%H%x1f%aI%x1f%an%x1f%s',
+      ],
+      { cwd: repoPath, timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
+    );
+
+    const commits: ParsedGitCommit[] = [];
+    let current: {
+      hash: string;
+      authorDateIso: string;
+      authorName: string;
+      subject: string;
+      files: string[];
+    } | undefined;
+    for (const rawLine of stdout.split(/\r?\n/u)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith('COMMIT:')) {
+        const [hash, authorDateIso, authorName, ...subjectParts] = line.slice('COMMIT:'.length).split('\x1f');
+        if (hash && authorDateIso && authorName) {
+          current = {
+            hash,
+            authorDateIso,
+            authorName,
+            subject: subjectParts.join('\x1f').trim(),
+            files: [],
+          };
+          commits.push(current);
+        } else {
+          current = undefined;
+        }
+      } else if (current) {
+        current.files.push(line);
+      }
+    }
+
+    // git log 按时间倒序输出；反转为从旧到新，以便追踪窗口内更早提交触碰过的文件
+    const chronological = commits.reverse();
+    const seenFiles = new Set<string>();
+    const candidates: CandidateLessonInput[] = [];
+    const seenCommits = new Set<string>();
+
+    for (const commit of chronological) {
+      if (seenCommits.has(commit.hash)) continue;
+      seenCommits.add(commit.hash);
+      const isReworkSubject = REWORK_SUBJECT_RE.test(commit.subject);
+      const isChurn = commit.files.some((f) => seenFiles.has(f));
+      if (isReworkSubject && (isChurn || EXPLICIT_REWORK_RE.test(commit.subject))) {
+        const firstFile = commit.files[0];
+        const cleanSubject = commit.subject
+          .replace(/^(?:fix|hotfix|bugfix|revert)(?:\([^)]*\))?!?:\s*/iu, '')
+          .replace(/\s+/gu, ' ')
+          .trim()
+          .slice(0, 120) || commit.subject.slice(0, 120);
+        const topDir = firstFile?.includes('/') ? firstFile.split('/')[0] : undefined;
+        const scope = topDir ? `${repoKey}:${topDir}/**` : repoKey;
+        const triggerCondition = firstFile ? `修改 ${firstFile} 相关逻辑时` : `在 ${repoKey} 提交改动时`;
+        const pattern = firstFile
+          ? `在 ${firstFile} 中处理「${cleanSubject}」相关改动时必须补齐边界条件与回归校验，避免后续返工`
+          : `在 ${repoKey} 提交「${cleanSubject}」相关改动时必须补齐前置检查与回归验证，避免重复回滚`;
+        const parsedTime = Date.parse(commit.authorDateIso);
+        const dateKey = Number.isFinite(parsedTime) ? formatDateKey(parsedTime) : undefined;
+        candidates.push({
+          scope,
+          pattern,
+          triggerCondition,
+          summary: `Git 返工 (${commit.hash.slice(0, 8)}): ${commit.subject}`,
+          source: 'git_rework',
+          ...(dateKey ? { dateKey } : {}),
+          repoKey,
+          commitHash: commit.hash,
+          authorHandle: commit.authorName,
+        });
+        if (candidates.length >= 10) break;
+      }
+      for (const f of commit.files) seenFiles.add(f);
+    }
+
+    return candidates;
+  } catch {
+    return [];
+  }
 }
 
 /** 将结构化错题本导出为团队可读的 `LESSONS.md` 备份文档。 */

@@ -47,12 +47,17 @@ export interface SessionChangesView {
  */
 export type ThemePreset = 'default' | 'grove' | 'ocean' | 'ember' | 'iris';
 
+/** 界面动效模式：system（跟随系统）、on（始终开启，适配云桌面 / 远程桌面）、reduced（减弱动效）。 */
+export type MotionMode = 'system' | 'on' | 'reduced';
+
 export interface AppearanceState {
   readonly theme?: 'system' | 'light' | 'dark';
   /** 精选 OKLCH 配色预设（default 为 Quiet Zinc / Cool Slate）。 */
   readonly preset?: ThemePreset;
   /** 高对比度增强模式（提升边框与文本对比度）。 */
   readonly highContrast?: boolean;
+  /** 界面动效模式（默认跟随系统 prefers-reduced-motion）。 */
+  readonly motion?: MotionMode;
   readonly fontSize?: number;
   readonly fontFamily?: string;
   readonly lineHeight?: number;
@@ -91,9 +96,16 @@ export interface DiffContentData {
   readonly startLine?: number;
   /** 当前文件内容的 SHA-256 指纹，用于保存时的乐观并发冲突检测。 */
   readonly version?: string;
-  /** 图片/SVG 媒体的内联 data URL（用于缩放预览）。 */
+  /** 图片/SVG 媒体的内联 data URL（用于缩放预览，表示 after / 当前工作区版本）。 */
   readonly mediaDataUrl?: string;
   readonly mediaMimeType?: string;
+  /** 变更前图片/SVG 媒体的内联 data URL（用于并排 / 滑块 / 叠层对比）。 */
+  readonly beforeMediaDataUrl?: string;
+  readonly beforeMediaMimeType?: string;
+  /** 当前 Diff 的比较模式：working（相对 HEAD/暂存区）或 branch（相对 merge-base）。 */
+  readonly diffMode?: 'working' | 'branch';
+  /** 分支合并 Diff 所基于的基线引用名（如 `origin/main`）。 */
+  readonly baseRef?: string;
   /** 文件原始字节数（用于媒体与大文件提示）。 */
   readonly fileSize?: number;
   /** 若来自 Git 工作区改动，记录相对路径与暂存态以支持按 Hunk 暂存/撤销。 */

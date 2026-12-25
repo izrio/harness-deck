@@ -1,29 +1,30 @@
 /**
- * 设置 -> 远程互通（HD-23 / HD-26 / HD-27）：
- * 按「手机网页 / IM 机器人 / 消息推送」三大独立能力分栏，每个分栏内部遵循严格的线性操作顺序：
- * - 手机网页：桥接开关 → 1. 选择访问入口（LAN / 公网临时隧道 / Tailscale / 自定义隧道）→ 2. 扫码配对（含权限选择）→ 3. 已授权设备
- * - IM 机器人：1. 配置并启用机器人通道 → 2. 生成配对码并管理已绑定用户
- * - 消息推送：推送策略（前台静默 + 测试）→ 推送渠道（Web Push + Webhook）
- * - 手机端（mobile-web）：当前设备权限、Web Push 订阅、免重扫跨入口切换（Handoff 票据）与安全退出
+ * 设置 -> 手机互通（方案 A：统一顶栏 + 3 列全局状态条 + 左右分栏工作台）：
+ * - 顶部统一页头：标题 + 实时桥接状态徽章 | 三子页切换（手机网页 / IM 机器人 / 消息推送）| 全部断开 + 桥接总开关
+ * - 3 列状态总览条（对齐账号页 SummaryStrip）：一屏掌握手机网页、IM 机器人、消息推送实时状态，点击可快捷跳转
+ * - 手机网页：左 60% 分组访问入口（同网直连 LAN + 外网穿透 2×2 + 选中入口配置） / 右 40% 常驻扫码配对卡 + 底部已授权设备
+ * - IM 机器人：2×2 平台 Bento 网格 + 单平台内联配置抽屉 + 配对码与已绑定用户
+ * - 消息推送：推送策略 + Web Push + 3×3 品牌图标可视化 Webhook 渠道选择器
+ * - 手机端（mobile-web）：保留当前设备会话面板（权限、Web Push 订阅、跨入口切换、安全退出）
  */
 import { useEffect, useRef, useState } from 'react';
 import type { RemoteRouteKind, RemoteWebhookPreset } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useT } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
+import { ValuePill } from '../beautifului/index.ts';
 import { BellIcon, ChatIcon, ShieldOffIcon, SmartphoneIcon } from '../icons.tsx';
 import { ImBotSettingsSection } from './ImBotSettingsSection.tsx';
-import { SettingsSection } from './SettingsSection.tsx';
 import { isWebhookChannelConfigured } from './webhookChannels.ts';
 import { MobileRemoteSelfPanel } from './remote/MobileRemoteSelfPanel.tsx';
 import { RemoteDevicesSection } from './remote/RemoteDevicesSection.tsx';
 import { RemotePairingSection } from './remote/RemotePairingSection.tsx';
 import { RemotePushTab, type WebhookDraftState } from './remote/RemotePushTab.tsx';
 import { RemoteRouteSection } from './remote/RemoteRouteSection.tsx';
+import { RemoteSummaryStrip } from './remote/RemoteSummaryStrip.tsx';
 import {
   detectPreferredRoute,
   IM_BOT_PLATFORMS,
@@ -39,7 +40,7 @@ export function RemoteSettings() {
       return <MobileRemoteSelfPanel />;
     }
     return (
-      <div className="flex flex-col gap-8">
+      <div className="flex flex-col gap-6">
         <MobileRemoteSelfPanel />
         <IdeRemoteSettingsPanel />
       </div>
@@ -126,9 +127,10 @@ function IdeRemoteSettingsPanel() {
 
   // Tab 状态摘要
   const botChannels = remote?.bots?.channels;
-  const connectedBotCount = botChannels
-    ? IM_BOT_PLATFORMS.filter((p) => botChannels[p]?.status === 'connected').length
-    : 0;
+  const connectedBotPlatforms = botChannels
+    ? IM_BOT_PLATFORMS.filter((p) => botChannels[p]?.status === 'connected')
+    : [];
+  const connectedBotCount = connectedBotPlatforms.length;
   const busyBotCount = botChannels
     ? IM_BOT_PLATFORMS.filter(
         (p) => botChannels[p]?.status === 'connecting' || botChannels[p]?.status === 'reconnecting',
@@ -152,40 +154,73 @@ function IdeRemoteSettingsPanel() {
 
   return (
     <div className="flex flex-col gap-5" data-testid="settings-remote">
-      {/* 顶部标题与三大独立模块分栏 */}
-      <div className="flex flex-col gap-1 px-1">
-        <h3 className="m-0 truncate text-body font-semibold tracking-tight text-ink">{t('remote.pageTitle')}</h3>
-        <p className="m-0 text-body-sm leading-relaxed text-ink-3">{t('remote.pageDesc')}</p>
-      </div>
+      {/* 顶部统一页头：标题+状态徽章 | 三子页切换 | 全部断开+桥接总开关 */}
+      <div
+        data-testid="remote-bridge-section"
+        className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <h2 className="m-0 flex items-center gap-2 text-heading font-semibold tracking-tight text-ink">
+            <SmartphoneIcon className="size-4 shrink-0 text-ink-2" />
+            <span>{t('remote.pageTitle')}</span>
+          </h2>
+          <ValuePill tone={running ? 'green' : 'neutral'} className="gap-1.5 px-2 py-0.5 text-micro tabular-nums">
+            <span aria-hidden="true" className={cn('size-1.5 rounded-full', running ? 'bg-green' : 'bg-ink-4')} />
+            <span>
+              {running ? t('remote.header.listening', remote?.port ?? 0) : t('remote.header.stopped')}
+            </span>
+          </ValuePill>
+        </div>
 
-      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as RemoteSubTab)} className="gap-6">
-        <TabsList className="h-auto w-fit gap-1 rounded-xl bg-field/65 p-1 dark:bg-surface/65">
-          <TabsTrigger
-            value="web"
+        <div
+          role="tablist"
+          aria-label={t('remote.pageTitle')}
+          className="inline-flex h-ctl-sm max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-line/65 bg-field/65 p-0.5 dark:bg-surface/75"
+        >
+          <Button
+            type="button"
+            role="tab"
+            variant="ghost"
+            size="xs"
+            aria-selected={activeTab === 'web'}
             data-testid="remote-tab-web"
             onClick={() => setActiveTab('web')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className={cn(
+              'gap-1.5 px-2.5',
+              activeTab === 'web'
+                ? 'bg-surface font-medium text-ink shadow-xs hover:bg-surface hover:text-ink dark:bg-hover'
+                : 'text-ink-3 hover:text-ink',
+            )}
           >
             <SmartphoneIcon className="size-3.5 shrink-0" />
             <span>{t('remote.tab.web')}</span>
             {running ? (
-              <span className="inline-flex items-center gap-1 text-caption font-normal text-green tabular-nums">
+              <span className="inline-flex items-center gap-1 text-micro font-normal text-green tabular-nums">
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-green" />
                 {connectedClients > 0 ? <span>{connectedClients}</span> : null}
               </span>
             ) : null}
-          </TabsTrigger>
+          </Button>
 
-          <TabsTrigger
-            value="imbot"
+          <Button
+            type="button"
+            role="tab"
+            variant="ghost"
+            size="xs"
+            aria-selected={activeTab === 'imbot'}
             data-testid="remote-tab-imbot"
             onClick={() => setActiveTab('imbot')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className={cn(
+              'gap-1.5 px-2.5',
+              activeTab === 'imbot'
+                ? 'bg-surface font-medium text-ink shadow-xs hover:bg-surface hover:text-ink dark:bg-hover'
+                : 'text-ink-3 hover:text-ink',
+            )}
           >
             <ChatIcon className="size-3.5 shrink-0" />
             <span>{t('remote.tab.imbot')}</span>
             {connectedBotCount > 0 ? (
-              <span className="inline-flex items-center gap-1 text-caption font-normal text-green tabular-nums">
+              <span className="inline-flex items-center gap-1 text-micro font-normal text-green tabular-nums">
                 <span aria-hidden="true" className="size-1.5 rounded-full bg-green" />
                 <span>{connectedBotCount}</span>
               </span>
@@ -194,104 +229,105 @@ function IdeRemoteSettingsPanel() {
             ) : errorBotCount > 0 ? (
               <span aria-hidden="true" className="size-1.5 rounded-full bg-red" />
             ) : null}
-          </TabsTrigger>
+          </Button>
 
-          <TabsTrigger
-            value="push"
+          <Button
+            type="button"
+            role="tab"
+            variant="ghost"
+            size="xs"
+            aria-selected={activeTab === 'push'}
             data-testid="remote-tab-push"
             onClick={() => setActiveTab('push')}
-            className="flex-none gap-1.5 rounded-lg border-0 px-3 py-1.5 text-body-sm shadow-none data-[state=active]:bg-canvas data-[state=active]:shadow-none dark:data-[state=active]:bg-page/75"
+            className={cn(
+              'gap-1.5 px-2.5',
+              activeTab === 'push'
+                ? 'bg-surface font-medium text-ink shadow-xs hover:bg-surface hover:text-ink dark:bg-hover'
+                : 'text-ink-3 hover:text-ink',
+            )}
           >
             <BellIcon className="size-3.5 shrink-0" />
             <span>{t('remote.tab.push')}</span>
             {pushActive ? <span aria-hidden="true" className="size-1.5 rounded-full bg-green" /> : null}
-          </TabsTrigger>
-        </TabsList>
+          </Button>
+        </div>
 
-        {/* Tab 1：手机网页（桥接开关 → 1. 选择入口 → 2. 扫码配对 → 3. 已授权设备） */}
-        <TabsContent value="web" className="mt-0 flex flex-col gap-8" data-testid="remote-panel-web">
-          {/* 桥接服务总开关与状态 */}
-          <SettingsSection
-            title={t('remote.title')}
-            testId="remote-bridge-section"
-            actions={
-              <div className="flex items-center gap-2">
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1.5 text-caption tabular-nums',
-                    running ? 'text-green' : 'text-ink-3',
-                  )}
-                >
-                  <span className={cn('size-1.5 rounded-full', running ? 'bg-green' : 'bg-ink-4')} />
-                  <span>
-                    {running
-                      ? t('remote.status.running', remote?.port ?? 0, connectedClients)
-                      : t('remote.status.stopped')}
-                  </span>
-                </span>
-                {running && (connectedClients > 0 || Boolean(pairing)) ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    className="text-ink-2 hover:text-ink"
-                    data-testid="remote-disconnect-all-btn"
-                    onClick={() => postToHost({ type: 'disconnectAllRemote', payload: {} })}
-                  >
-                    <ShieldOffIcon className="size-3" />
-                    <span>{t('remote.disconnectAll')}</span>
-                  </Button>
-                ) : null}
-              </div>
-            }
-          >
-            <div className="flex flex-col gap-3 px-4 py-3.5">
-              <div className="flex items-center justify-between gap-6">
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="text-body leading-5 text-ink">{t('remote.enabled')}</span>
-                  <span className="text-caption leading-4 text-ink-3">{t('remote.enabledHint')}</span>
-                </div>
-                <Switch
-                  data-testid="remote-enabled-switch"
-                  aria-label={t('remote.enabled')}
-                  checked={enabled}
-                  onCheckedChange={(checked) => postToHost({ type: 'setRemoteEnabled', payload: { enabled: checked } })}
-                />
-              </div>
-              {remote?.error ? (
-                <p className="m-0 rounded-xl bg-red-tint px-3 py-2 text-body-sm text-red">{remote.error}</p>
-              ) : null}
-            </div>
-          </SettingsSection>
-
-          {/* 步骤 1：选择访问入口 */}
-          <RemoteRouteSection
-            remote={remote}
-            running={running}
-            routeKind={routeKind}
-            onRouteKindChange={setRouteKind}
+        <div className="flex shrink-0 items-center gap-2.5">
+          {running && (connectedClients > 0 || Boolean(pairing)) ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="text-ink-2 hover:text-ink"
+              data-testid="remote-disconnect-all-btn"
+              onClick={() => postToHost({ type: 'disconnectAllRemote', payload: {} })}
+            >
+              <ShieldOffIcon className="size-3.5" />
+              <span>{t('remote.disconnectAll')}</span>
+            </Button>
+          ) : null}
+          <Switch
+            data-testid="remote-enabled-switch"
+            aria-label={t('remote.enabled')}
+            title={t('remote.enabledHint')}
+            checked={enabled}
+            onCheckedChange={(checked) => postToHost({ type: 'setRemoteEnabled', payload: { enabled: checked } })}
           />
+        </div>
+      </div>
 
-          {/* 步骤 2：扫码配对 */}
-          <RemotePairingSection
-            running={running}
-            routeKind={routeKind}
-            selectedRouteReady={selectedRouteReady}
-            defaultScope={remote?.scope}
-            pairing={pairing}
-          />
+      {remote?.error ? (
+        <p className="m-0 rounded-xl bg-red-tint px-3.5 py-2.5 text-body-sm text-red">{remote.error}</p>
+      ) : null}
 
-          {/* 步骤 3：已授权设备列表 */}
+      {/* 3 列全局状态总览条 */}
+      <RemoteSummaryStrip
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        running={running}
+        connectedClients={connectedClients}
+        routeKind={routeKind}
+        connectedBotPlatforms={connectedBotPlatforms}
+        busyBotCount={busyBotCount}
+        errorBotCount={errorBotCount}
+        push={push}
+        pushSubscribedDevices={pushSubscribedDevices}
+        activeWebhookConfigured={activeWebhookConfigured}
+      />
+
+      {/* Tab 1：手机网页（60/40 左右分栏：访问入口 + 常驻扫码配对，下方已授权设备） */}
+      {activeTab === 'web' ? (
+        <div className="flex flex-col gap-6" data-testid="remote-panel-web">
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.45fr)_minmax(290px,1fr)] lg:items-start">
+            <RemoteRouteSection
+              remote={remote}
+              running={running}
+              routeKind={routeKind}
+              onRouteKindChange={setRouteKind}
+            />
+            <RemotePairingSection
+              running={running}
+              routeKind={routeKind}
+              selectedRouteReady={selectedRouteReady}
+              defaultScope={remote?.scope}
+              pairing={pairing}
+            />
+          </div>
+
           <RemoteDevicesSection devices={devices} />
-        </TabsContent>
+        </div>
+      ) : null}
 
-        {/* Tab 2：IM 机器人双向聊天 */}
-        <TabsContent value="imbot" className="mt-0 flex flex-col gap-8" data-testid="remote-panel-imbot">
+      {/* Tab 2：IM 机器人双向聊天 */}
+      {activeTab === 'imbot' ? (
+        <div className="flex flex-col gap-6" data-testid="remote-panel-imbot">
           <ImBotSettingsSection bots={remote?.bots} />
-        </TabsContent>
+        </div>
+      ) : null}
 
-        {/* Tab 3：消息推送 */}
-        <TabsContent value="push" className="mt-0 flex flex-col gap-8" data-testid="remote-panel-push">
+      {/* Tab 3：消息推送 */}
+      {activeTab === 'push' ? (
+        <div className="flex flex-col gap-6" data-testid="remote-panel-push">
           <RemotePushTab
             push={push}
             pushSubscribedDevices={pushSubscribedDevices}
@@ -301,8 +337,8 @@ function IdeRemoteSettingsPanel() {
             onWebhookDraftChange={setWebhookDraft}
             onToggleWebhookConfigExpanded={() => setWebhookConfigExpanded((prev) => !prev)}
           />
-        </TabsContent>
-      </Tabs>
+        </div>
+      ) : null}
     </div>
   );
 }

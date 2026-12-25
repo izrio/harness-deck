@@ -102,6 +102,22 @@ export function basenameOfPath(path: string): string {
   return parts[parts.length - 1] || clean;
 }
 
+/** 将本地图片路径规范化用于去重比较（统一斜杠、移除前导 `./`、Windows 盘符小写）。 */
+export function normalizeLocalImagePath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return '';
+  const slashes = trimmed.replace(/\\/gu, '/');
+  const isUnc = slashes.startsWith('//');
+  const collapsed = isUnc
+    ? `//${slashes.slice(2).replace(/\/{2,}/gu, '/')}`
+    : slashes.replace(/\/{2,}/gu, '/');
+  const withoutDotSlash = collapsed.replace(/^(?:\.\/)+/u, '');
+  if (/^[A-Z]:\//u.test(withoutDotSlash)) {
+    return withoutDotSlash[0]!.toLowerCase() + withoutDotSlash.slice(1);
+  }
+  return withoutDotSlash;
+}
+
 /** 将 Markdown `<a>` 的 `href` 解析为外部链接、本地文件（带行号）或页内锚点。 */
 export function parseMarkdownLink(href: string | undefined): MarkdownLinkTarget | undefined {
   const trimmed = href?.trim();

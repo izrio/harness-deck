@@ -1,9 +1,10 @@
 import { mkdir, open as openFileHandle, readFile, realpath, rename as renameFs, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
-import type { ClientSurface, HostToWebview, WebviewToHost } from '@harness-deck/shared';
+import type { ClientSurface, HostToWebview, SourceControlDiffMode, WebviewToHost } from '@harness-deck/shared';
 import { t } from '../../i18n.ts';
 import { createProxyAwareFetch } from '../../providers/proxyFetch.ts';
 import { buildMobileDiffContent, buildMobileFileContent } from '../../remote/mobileDiff.ts';
+import { buildImageDiffData, isImageFilePath } from '../../sourceControl/gitBranchDiff.ts';
 import type { Workbench } from '../../vm/workbench.ts';
 import {
   computeContentVersion,
@@ -41,7 +42,12 @@ export interface WorkspaceFilesModule {
   readonly sendInlineFile: (rawPath: string, options?: { readonly startLine?: number; readonly asText?: boolean }) => Promise<void>;
   readonly sendInlineDiff: (
     request: Parameters<Workbench['openDiff']>[0],
-    meta?: { readonly sourceControlPath?: string; readonly staged?: boolean },
+    meta?: {
+      readonly sourceControlPath?: string;
+      readonly staged?: boolean;
+      readonly diffMode?: SourceControlDiffMode;
+      readonly baseRef?: string;
+    },
   ) => Promise<void>;
   readonly resolveRealPathInsideWorkspace: (rawPath: string, allowRoot?: boolean) => Promise<string | undefined>;
   readonly handleMessage: (message: WebviewToHost) => boolean;
@@ -145,18 +151,71 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
     post({ type: 'diffContent', payload: fileData });
   };
 
+  const resolveDiffRootAndRel = (
+    requestPath: string,
+    sourceControlPath?: string,
+  ): { readonly root: string; readonly relPath: string } | undefined => {
+    const workspacePath = deps.getActiveWorkspacePath() || deps.getWorkspacePath();
+    if (sourceControlPath) {
+      const normSc = sourceControlPath.replace(/\\/gu, '/');
+      const normReqPosix = resolve(requestPath).replace(/\\/gu, '/');
+      const suffix = `/${normSc}`;
+      if (normReqPosix.endsWith(suffix)) {
+        const root = normReqPosix.slice(0, normReqPosix.length - suffix.length) || workspacePath;
+        return { root, relPath: normSc };
+      }
+      return { root: workspacePath, relPath: normSc };
+    }
+    const absPath = isAbsolute(requestPath) ? resolve(requestPath) : resolve(workspacePath, requestPath);
+    const rel = relative(workspacePath, absPath).replace(/\\/gu, '/');
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+      return { root: workspacePath, relPath: rel };
+    }
+    return undefined;
+  };
+
+  const resolveImageDiffPayload = async (
+    requestPath: string,
+    meta?: {
+      readonly sourceControlPath?: string;
+      readonly diffMode?: SourceControlDiffMode;
+      readonly baseRef?: string;
+    },
+  ) => {
+    const candidatePath = meta?.sourceControlPath ?? requestPath;
+    if (!isImageFilePath(candidatePath)) return undefined;
+    const loc = resolveDiffRootAndRel(requestPath, meta?.sourceControlPath);
+    if (!loc) return undefined;
+    return buildImageDiffData({
+      root: loc.root,
+      relPath: loc.relPath,
+      ...(meta?.baseRef ? { baseRef: meta.baseRef } : {}),
+      ...(meta?.diffMode ? { diffMode: meta.diffMode } : {}),
+    });
+  };
+
   const sendInlineDiff = async (
     request: Parameters<Workbench['openDiff']>[0],
-    meta?: { readonly sourceControlPath?: string; readonly staged?: boolean },
+    meta?: {
+      readonly sourceControlPath?: string;
+      readonly staged?: boolean;
+      readonly diffMode?: SourceControlDiffMode;
+      readonly baseRef?: string;
+    },
   ): Promise<void> => {
-    const diffData = await buildMobileDiffContent(request, platform.workbench.readFile);
+    const imageDiff = await resolveImageDiffPayload(request.path, meta);
+    const diffData = await buildMobileDiffContent(request, platform.workbench.readFile, {
+      ...(imageDiff ?? {}),
+      ...(meta?.sourceControlPath ? { sourceControlPath: meta.sourceControlPath } : {}),
+      ...(meta?.staged !== undefined ? { staged: meta.staged } : {}),
+      ...(meta?.diffMode ? { diffMode: meta.diffMode } : {}),
+      ...(meta?.baseRef ? { baseRef: meta.baseRef } : {}),
+    });
     post({
       type: 'diffContent',
       payload: {
         ...diffData,
         path: displayInlinePath(diffData.path),
-        ...(meta?.sourceControlPath ? { sourceControlPath: meta.sourceControlPath } : {}),
-        ...(meta?.staged !== undefined ? { staged: meta.staged } : {}),
       },
     });
   };
@@ -165,7 +224,8 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
     openDiff: async (request) => {
       const ctx = deps.getClientRequest();
       if (ctx?.surface === 'mobile-web') {
-        const diffData = await buildMobileDiffContent(request, platform.workbench.readFile);
+        const imageDiff = await resolveImageDiffPayload(request.path);
+        const diffData = await buildMobileDiffContent(request, platform.workbench.readFile, imageDiff);
         clientHub.sendTo(ctx.clientId, { type: 'diffContent', payload: diffData });
         return;
       }
@@ -625,17 +685,28 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
 
     if (message.type === 'loadMarkdownImage') {
       void (async () => {
+        const activeRoot = deps.getActiveWorkspacePath() ?? workspacePath;
         const fetchImpl = deps.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy());
         const result = await loadMarkdownImage(message.payload.src, {
-          workspacePath: deps.getActiveWorkspacePath() ?? workspacePath,
+          workspacePath: activeRoot,
           fetchImpl,
+          ...(message.payload.ifVersion ? { ifVersion: message.payload.ifVersion } : {}),
         });
+        if (result.resolvedPath && activeRoot) {
+          const relPath = relative(activeRoot, result.resolvedPath);
+          if (relPath && !relPath.startsWith('..') && !isAbsolute(relPath)) {
+            const relDir = dirname(relPath);
+            if (relDir && relDir !== '.') watcher.trackDirectory(relDir);
+          }
+        }
         post({
           type: 'markdownImageData',
           payload: {
             src: message.payload.src,
             ...(result.dataUrl ? { dataUrl: result.dataUrl } : {}),
             ...(result.resolvedPath ? { resolvedPath: result.resolvedPath } : {}),
+            ...(result.version ? { version: result.version } : {}),
+            ...(result.unchanged ? { unchanged: true } : {}),
             ...(result.error ? { error: result.error } : {}),
           },
         });

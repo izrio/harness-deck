@@ -228,6 +228,19 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     fireEvent.click(screen.getByTestId('theme-card-system'));
     expect(posted).toContainEqual({ type: 'setAppearance', payload: { theme: 'system' } });
 
+    // 切换界面动效模式（云桌面可切为「始终开启」覆盖系统 prefers-reduced-motion）
+    chooseSelectOption('theme-motion-select', '始终开启');
+    expect(posted).toContainEqual({ type: 'setAppearance', payload: { motion: 'on' } });
+    expect(document.documentElement.getAttribute('data-motion')).toBe('on');
+
+    chooseSelectOption('theme-motion-select', '减弱动效');
+    expect(posted).toContainEqual({ type: 'setAppearance', payload: { motion: 'reduced' } });
+    expect(document.documentElement.getAttribute('data-motion')).toBe('reduced');
+
+    chooseSelectOption('theme-motion-select', '跟随系统');
+    expect(posted).toContainEqual({ type: 'setAppearance', payload: { motion: 'system' } });
+    expect(document.documentElement.getAttribute('data-motion')).toBeNull();
+
     // 验证阅读与聊天的字体、字号、行高、段距与内容宽度在主题切换后纹丝未动
     const style = document.documentElement.style;
     expect(style.getPropertyValue('--prose-font-family')).toBe('Georgia, serif');

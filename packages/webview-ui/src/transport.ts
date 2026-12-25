@@ -119,7 +119,11 @@ export function detectDefaultDeviceName(userAgent = typeof navigator !== 'undefi
 }
 
 export function isIdeWebviewEnvironment(): boolean {
-  return typeof (globalThis as { acquireVsCodeApi?: unknown }).acquireVsCodeApi === 'function';
+  const g = globalThis as {
+    acquireVsCodeApi?: unknown;
+    harnessDeckDesktop?: { hostBridge?: unknown };
+  };
+  return typeof g.acquireVsCodeApi === 'function' || Boolean(g.harnessDeckDesktop?.hostBridge);
 }
 
 export interface ConnectionSupervisorDeps {

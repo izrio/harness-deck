@@ -12,6 +12,7 @@ import type {
   BrowserDomTreeNode,
   BrowserState,
   CircleState,
+  CliInstallStatus,
   ClientSurface,
   CommandView,
   ConfigSyncConfig,
@@ -28,6 +29,7 @@ import type {
   PaneSessionSnapshot,
   PendingInteraction,
   PermissionState,
+  PortsState,
   PreferencesState,
   PrivacyPreviewResult,
   ProjectsState,
@@ -48,6 +50,8 @@ import type {
   SourceControlCommitDetailView,
   SourceControlCommitFileView,
   SourceControlCommitView,
+  SourceControlCiLogsResult,
+  SourceControlPrReviewsResult,
   SubSessionsState,
   TabsState,
   TerminalState,
@@ -93,6 +97,8 @@ export interface HostSnapshot {
   readonly terminal?: TerminalState;
   readonly browser?: BrowserState;
   readonly circle?: CircleState;
+  readonly ports?: PortsState;
+  readonly cliStatus?: CliInstallStatus;
 }
 
 /**
@@ -232,6 +238,10 @@ export type HostToWebview =
         readonly src: string;
         readonly dataUrl?: string;
         readonly resolvedPath?: string;
+        /** 本地文件内容版本指纹（mtimeMs:ctimeMs:size），用于条件重验避免展示旧缓存图。 */
+        readonly version?: string;
+        /** 请求携带 `ifVersion` 且磁盘文件未变化时为 true，Webview 保留现有缓存即可。 */
+        readonly unchanged?: boolean;
         readonly error?: string;
       };
     }
@@ -389,4 +399,32 @@ export type HostToWebview =
       readonly type: 'sessionCheckpoints';
       readonly payload: { readonly sessionId: string; readonly turns: readonly number[]; readonly backendId?: string };
     }
-  | { readonly type: 'paneUpdate'; readonly payload: PaneSessionSnapshot };
+  | { readonly type: 'paneUpdate'; readonly payload: PaneSessionSnapshot }
+  | { readonly type: 'portsState'; readonly payload: PortsState }
+  | { readonly type: 'cliStatus'; readonly payload: CliInstallStatus }
+  | { readonly type: 'sourceControlCiLogsResult'; readonly payload: SourceControlCiLogsResult }
+  | { readonly type: 'sourceControlPrReviewsResult'; readonly payload: SourceControlPrReviewsResult }
+  | {
+      readonly type: 'worktreeRemoveBlocked';
+      readonly payload: {
+        readonly path: string;
+        readonly dirtyFilesCount: number;
+        readonly unmergedCommitsCount: number;
+        readonly reason: string;
+      };
+    }
+  | {
+      readonly type: 'pluginActionResult';
+      readonly payload: {
+        readonly pluginId?: string;
+        readonly action: 'install' | 'uninstall' | 'saveSecret' | 'deleteSecret' | 'invoke' | 'refresh';
+        readonly ok: boolean;
+        readonly message?: string;
+      };
+    }
+  | {
+      readonly type: 'pluginDirPicked';
+      readonly payload: {
+        readonly dirPath?: string;
+      };
+    };

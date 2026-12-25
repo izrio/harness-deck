@@ -101,6 +101,7 @@ export interface BackendHostFactoryDeps {
   readonly cachedExecutables: Map<string, CachedExecutableRecord>;
   readonly getManagedExecutable?: (id: string) => string | undefined;
   readonly persistEnvCache: () => void;
+  readonly onBackendIdleAfterTurn?: (backendId: string) => void;
   readonly accountsProviders: AccountsProvidersModule;
 }
 
@@ -252,6 +253,9 @@ export function createBackendHostForProfile(
           deps.lastBackendRunning.set(profile.id, anyRunning);
           deps.pushBackends();
         }
+        if ((prevSessionRunning && !obs.running) || (prevRunning && !anyRunning)) {
+          deps.onBackendIdleAfterTurn?.(profile.id);
+        }
         if (obs.sessionId) {
           const ck = deps.checkpointKey(profile.id, obs.sessionId);
           if (!deps.sessionBoundWorkspace.has(ck)) {
@@ -398,6 +402,8 @@ export function createBackendHostForProfile(
         : accountsProviders.readAccounts().find((a) => a.id === accountId);
       const lowerBackend = backendId.toLowerCase();
       const prevSlotOwner = accountsProviders.currentSlotOwner(backendId);
+      const allAccounts = accountsProviders.readAccounts();
+      const validAccountIds = new Set(allAccounts.map((a) => a.id));
       const patch = await prepareAccountLaunchPatch({
         backendId,
         accountId,
@@ -406,6 +412,7 @@ export function createBackendHostForProfile(
         baseEnv,
         secrets: platform.secrets,
         activateSlot: lowerBackend === 'codebuddy',
+        validAccountIds,
         ...(prevSlotOwner ? { previousAccountId: prevSlotOwner } : {}),
       });
       // WSL2 下若子进程尚未配置 HTTP(S) 代理，自动探测并补注可连通的 Windows 宿主机系统代理，
@@ -422,21 +429,25 @@ export function createBackendHostForProfile(
       }
       if (lowerBackend === 'antigravity') {
         accountsProviders.setLastActiveAntigravityAccountId(accountId);
-      } else if (lowerBackend === 'codebuddy') {
+      } else if (lowerBackend === 'codebuddy' && patch.usedCodebuddyDiskSlot === true) {
         accountsProviders.setLastActiveCodebuddyAccountId(accountId);
       }
-      const siblingAccountIds = accountsProviders
-        .readAccounts()
+      const siblingAccountIds = allAccounts
         .filter((a) => a.backendId.toLowerCase() === lowerBackend)
         .map((a) => a.id);
+      const otherAccountDirs = allAccounts
+        .filter((a) => !(a.backendId.toLowerCase() === lowerBackend && a.id === accountId))
+        .map((a) => accountIsolationDir(storageRoot, a.backendId, a.id));
       const isolation = buildAccountIsolationSpec({
         backendId,
         accountId,
         siblingAccountIds,
+        otherAccountDirs,
         storageRoot,
         workspaceDir: resolveEntry()?.workspacePath ?? deps.getWorkspacePath(),
         ...(patch.configDir ? { configDir: patch.configDir } : {}),
         ...(acc?.isolateSessions ? { isolateSessions: true } : {}),
+        ...(patch.stripEnvKeys ? { stripEnvKeys: patch.stripEnvKeys } : {}),
         baseEnv: launchEnv,
       });
       return {

@@ -11,11 +11,13 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { cn } from '../../lib/utils.ts';
 import { useT } from '../../i18n.ts';
 import { useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import {
+  AlertTriangleIcon,
   CodeIcon,
   EyeIcon,
   EyeOffIcon,
@@ -41,12 +43,15 @@ import {
   isLowQuotaAccount,
   minVisibleQuotaPercent,
   parseTagsInput,
+  sessionQuotaPercent,
   statusSortRank,
   type AccountEditorState,
   type AccountHealthFilter,
   type AccountSortMode,
   type AccountViewMode,
 } from './accounts/accountUtils.ts';
+
+const PENDING_LOGIN_TIMEOUT_MS = 10_000;
 
 const VIEW_MODE_STORAGE_KEY = 'halo.accounts.viewMode';
 const MASK_IDENTITY_STORAGE_KEY = 'halo.accounts.maskIdentity';
@@ -78,8 +83,17 @@ export function AccountSettings() {
   const [editor, setEditor] = useState<AccountEditorState | undefined>();
   const [formError, setFormError] = useState<string | undefined>();
   const [pendingDelete, setPendingDelete] = useState<AccountView | undefined>();
+  const [pendingLogout, setPendingLogout] = useState<AccountView | undefined>();
+  const logoutSubmittingRef = useRef(false);
+  const deleteSubmittingRef = useRef(false);
   const [pendingLoginAfterCreate, setPendingLoginAfterCreate] = useState<
-    { readonly backendId: string; readonly existingIds: ReadonlySet<string> } | undefined
+    | {
+        readonly backendId: string;
+        readonly expectedLabel: string;
+        readonly existingIds: ReadonlySet<string>;
+        readonly createdAt: number;
+      }
+    | undefined
   >();
   const [viewMode, setViewMode] = useState<AccountViewMode>(readStoredViewMode);
   const [maskIdentity, setMaskIdentity] = useState<boolean>(readStoredMaskIdentity);
@@ -120,15 +134,41 @@ export function AccountSettings() {
   }, [fetchQuotaEnabled]);
 
   useEffect(() => {
+    logoutSubmittingRef.current = false;
+  }, [pendingLogout?.id]);
+
+  useEffect(() => {
+    deleteSubmittingRef.current = false;
+  }, [pendingDelete?.id]);
+
+  useEffect(() => {
     if (!pendingLoginAfterCreate) return;
+    const elapsed = Date.now() - pendingLoginAfterCreate.createdAt;
+    if (elapsed >= PENDING_LOGIN_TIMEOUT_MS) {
+      setPendingLoginAfterCreate(undefined);
+      return;
+    }
+    const timer = setTimeout(() => setPendingLoginAfterCreate(undefined), PENDING_LOGIN_TIMEOUT_MS - elapsed);
+    return () => clearTimeout(timer);
+  }, [pendingLoginAfterCreate]);
+
+  useEffect(() => {
+    if (!pendingLoginAfterCreate) return;
+    if (Date.now() - pendingLoginAfterCreate.createdAt >= PENDING_LOGIN_TIMEOUT_MS) {
+      setPendingLoginAfterCreate(undefined);
+      return;
+    }
     const match = [...accountsState.items]
       .reverse()
-      .find(
-        (item) =>
-          !item.isSystemDefault &&
-          item.backendId === pendingLoginAfterCreate.backendId &&
-          !pendingLoginAfterCreate.existingIds.has(item.id),
-      );
+      .find((item) => {
+        if (item.isSystemDefault) return false;
+        if (item.backendId !== pendingLoginAfterCreate.backendId) return false;
+        if (pendingLoginAfterCreate.existingIds.has(item.id)) return false;
+        if (pendingLoginAfterCreate.expectedLabel) {
+          return item.label.trim() === pendingLoginAfterCreate.expectedLabel;
+        }
+        return item.createdAt === undefined || item.createdAt >= pendingLoginAfterCreate.createdAt - 2_000;
+      });
     if (!match) return;
     setPendingLoginAfterCreate(undefined);
     postToHost({ type: 'loginAccount', payload: { id: match.id, backendId: match.backendId } });
@@ -163,6 +203,16 @@ export function AccountSettings() {
       map.set(acc.backendId, (map.get(acc.backendId) ?? 0) + 1);
     }
     return map;
+  }, [accountsState.items]);
+
+  const systemDefaultBackendIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const acc of accountsState.items) {
+      if (acc.isSystemDefault || acc.id === `system:${acc.backendId}`) {
+        set.add(acc.backendId);
+      }
+    }
+    return set;
   }, [accountsState.items]);
 
   const filterableBackends = useMemo(() => {
@@ -220,6 +270,7 @@ export function AccountSettings() {
       for (const list of map.values()) {
         list.sort((a, b) => {
           if (sortMode === 'quota') return minVisibleQuotaPercent(b) - minVisibleQuotaPercent(a);
+          if (sortMode === 'sessionQuota') return sessionQuotaPercent(b) - sessionQuotaPercent(a);
           if (sortMode === 'expiring') return earliestResetAt(a) - earliestResetAt(b);
           return statusSortRank(a) - statusSortRank(b);
         });
@@ -244,7 +295,13 @@ export function AccountSettings() {
         if (list.length === 0 && !backendMatchesQuery) continue;
       }
 
-      rows.push({ backend, accounts: list, totalAccountCount, channel });
+      rows.push({
+        backend,
+        accounts: list,
+        totalAccountCount,
+        hasSystemDefault: systemDefaultBackendIds.has(backend.id),
+        channel,
+      });
     }
 
     const tierOf = (group: TableBackendGroup): number => {
@@ -263,19 +320,35 @@ export function AccountSettings() {
     hasActiveAccountFilter,
     searchQuery,
     selectedBackendFilter,
+    systemDefaultBackendIds,
     totalAccountsByBackend,
     viewMode,
   ]);
 
+  const isAccountActive = (account: AccountView): boolean => {
+    const ch =
+      accountsState.channels[account.backendId] ??
+      backends.find((b) => b.id === account.backendId)?.activeChannel;
+    if (ch?.mode === 'provider') return false;
+    const activeId = ch?.accountId ?? `system:${account.backendId}`;
+    return activeId === account.id;
+  };
+
   const refreshingSet = useMemo(() => new Set(accountsState.refreshingIds ?? []), [accountsState.refreshingIds]);
+  const checkinInFlightSet = useMemo(
+    () => new Set(accountsState.checkinInFlightIds ?? []),
+    [accountsState.checkinInFlightIds],
+  );
 
   const openAdd = (backendId?: string) => {
     const fallback = backendId ?? multiAccountBackends[0]?.id ?? backends[0]?.id ?? 'claude';
+    setPendingLoginAfterCreate(undefined);
     setFormError(undefined);
     setEditor(emptyEditor(fallback));
   };
 
   const openEdit = (account: AccountView) => {
+    setPendingLoginAfterCreate(undefined);
     setFormError(undefined);
     setEditor(editorFromAccount(account));
   };
@@ -293,14 +366,46 @@ export function AccountSettings() {
   const submitEditor = (andLogin: boolean) => {
     if (!editor) return;
     const label = editor.label.trim();
+    const parsedTags = parseTagsInput(editor.tagsText);
+    const trimmedNotes = editor.notes.trim();
+    const trimmedApiKey = editor.apiKey.trim();
+    const trimmedUsageCookie = editor.usageCookie.trim();
+    const editingExisting = !editor.isNew && !editor.isSystemDefault;
+    const showsInlineApiKey =
+      !editor.isSystemDefault &&
+      (editorAccountCap?.loginKind === 'api-key' || editorAccountCap?.supportsRegion);
+    const showsUsageCookie = Boolean(editorAccountCap?.supportsRegion);
+
+    if (label.length > 120) {
+      setFormError(t('settings.accounts.validation.labelTooLong'));
+      return;
+    }
+    if (!editor.isSystemDefault && trimmedNotes.length > 300) {
+      setFormError(t('settings.accounts.validation.notesTooLong'));
+      return;
+    }
+    if (showsInlineApiKey && !editor.clearApiKey && trimmedApiKey.length > 4000) {
+      setFormError(t('settings.accounts.validation.apiKeyTooLong'));
+      return;
+    }
+    if (showsUsageCookie && !editor.clearUsageCookie && trimmedUsageCookie.length > 8000) {
+      setFormError(t('settings.accounts.validation.usageCookieTooLong'));
+      return;
+    }
+    if (!editor.isSystemDefault && parsedTags.length > 12) {
+      setFormError(t('settings.accounts.validation.tooManyTags'));
+      return;
+    }
+    if (!editor.isSystemDefault && parsedTags.some((tag) => tag.length > 40)) {
+      setFormError(t('settings.accounts.validation.tagTooLong'));
+      return;
+    }
+
     const existingIds = new Set(
       accountsState.items
         .filter((item) => !item.isSystemDefault && item.backendId === editor.backendId)
         .map((item) => item.id),
     );
-    const parsedTags = parseTagsInput(editor.tagsText);
-    const trimmedNotes = editor.notes.trim();
-    const editingExisting = !editor.isNew && !editor.isSystemDefault;
 
     postToHost({
       type: 'upsertAccount',
@@ -309,33 +414,60 @@ export function AccountSettings() {
         backendId: editor.backendId,
         label,
         ...(editorAccountCap?.supportsSessionIsolation ? { isolateSessions: editor.isolateSessions } : {}),
-        ...(editorAccountCap?.supportsRegion && editor.region ? { region: editor.region } : {}),
+        ...(editorAccountCap?.supportsRegion && (editor.region || editingExisting) ? { region: editor.region } : {}),
         ...(parsedTags.length > 0 || editingExisting ? { tags: parsedTags } : {}),
         ...(trimmedNotes || editingExisting ? { notes: trimmedNotes } : {}),
-        ...((editorAccountCap?.loginKind === 'api-key' || editorAccountCap?.supportsRegion) && editor.apiKey.trim()
-          ? { apiKey: editor.apiKey.trim() }
+        ...(showsInlineApiKey
+          ? editor.clearApiKey
+            ? { apiKey: '' }
+            : trimmedApiKey
+              ? { apiKey: trimmedApiKey }
+              : {}
           : {}),
-        ...(editorAccountCap?.supportsRegion && editor.usageCookie.trim()
-          ? { usageCookie: editor.usageCookie.trim() }
+        ...(showsUsageCookie
+          ? editor.clearUsageCookie
+            ? { usageCookie: '' }
+            : trimmedUsageCookie
+              ? { usageCookie: trimmedUsageCookie }
+              : {}
           : {}),
         ...(editor.setActive ? { setActive: true } : {}),
       },
     });
-    const hasInlineApiKey = Boolean(editor.apiKey.trim());
+    const hasInlineApiKey = Boolean(showsInlineApiKey && !editor.clearApiKey && trimmedApiKey);
     if (andLogin && editorAccountCap?.loginKind !== 'api-key' && !hasInlineApiKey) {
       if (editor.id) {
         postToHost({ type: 'loginAccount', payload: { id: editor.id, backendId: editor.backendId } });
       } else {
-        setPendingLoginAfterCreate({ backendId: editor.backendId, existingIds });
+        setPendingLoginAfterCreate({
+          backendId: editor.backendId,
+          expectedLabel: label,
+          existingIds,
+          createdAt: Date.now(),
+        });
       }
     }
     closeEditor();
   };
 
+  const confirmLogout = () => {
+    if (!pendingLogout || logoutSubmittingRef.current) return;
+    logoutSubmittingRef.current = true;
+    postToHost({ type: 'logoutAccount', payload: { id: pendingLogout.id } });
+    setPendingLogout(undefined);
+  };
+
+  const confirmDelete = () => {
+    if (!pendingDelete || deleteSubmittingRef.current) return;
+    deleteSubmittingRef.current = true;
+    postToHost({ type: 'deleteAccount', payload: { id: pendingDelete.id } });
+    setPendingDelete(undefined);
+  };
+
   const autoSwitchOn = accountsState.automation?.autoSwitchEnabled === true;
 
   return (
-    <>
+    <TooltipProvider delayDuration={150}>
       <div className="flex flex-col gap-5" data-testid="settings-accounts">
         {/* 顶部统一页头：标题 + 视图切换 + Magpie 风格工具胶囊 + 主操作按钮 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/60 pb-4">
@@ -490,7 +622,7 @@ export function AccountSettings() {
         />
 
         {/* 紧凑单行搜索、快捷筛选与排序条 */}
-        {accountsState.items.length > 1 || filterableBackends.length > 1 ? (
+        {accountsState.items.length > 1 || filterableBackends.length > 1 || hasActiveAccountFilter ? (
           <div className="flex flex-col gap-2" data-testid="accounts-toolbar">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-44 flex-1">
@@ -507,7 +639,7 @@ export function AccountSettings() {
 
               {viewMode === 'grouped' && filterableBackends.length > 1 ? (
                 <div
-                  className="flex flex-wrap items-center gap-1"
+                  className="inline-flex min-h-8 flex-wrap items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 p-0.5 dark:bg-surface/65"
                   data-testid="accounts-backend-tabs"
                 >
                   <Button
@@ -515,7 +647,7 @@ export function AccountSettings() {
                     size="xs"
                     variant={selectedBackendFilter === 'all' ? 'secondary' : 'ghost'}
                     className={cn(
-                      'rounded-full px-2.5',
+                      'rounded-md px-2.5',
                       selectedBackendFilter === 'all'
                         ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
                         : 'text-ink-2 hover:text-ink',
@@ -532,7 +664,7 @@ export function AccountSettings() {
                       size="xs"
                       variant={selectedBackendFilter === b.id ? 'secondary' : 'ghost'}
                       className={cn(
-                        'rounded-full px-2.5',
+                        'rounded-md px-2.5',
                         selectedBackendFilter === b.id
                           ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
                           : 'text-ink-2 hover:text-ink',
@@ -547,7 +679,10 @@ export function AccountSettings() {
               ) : null}
 
               {viewMode === 'table' ? (
-                <div className="flex flex-wrap items-center gap-1" data-testid="accounts-health-filters">
+                <div
+                  className="inline-flex min-h-8 flex-wrap items-center gap-0.5 rounded-lg border border-line/65 bg-field/55 p-0.5 dark:bg-surface/65"
+                  data-testid="accounts-health-filters"
+                >
                   {(
                     [
                       ['all', t('settings.accounts.healthFilter.all'), healthCounts.total],
@@ -562,7 +697,7 @@ export function AccountSettings() {
                       size="xs"
                       variant={healthFilter === key ? 'secondary' : 'ghost'}
                       className={cn(
-                        'rounded-full px-2.5 tabular-nums',
+                        'rounded-md px-2.5 tabular-nums',
                         healthFilter === key
                           ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
                           : 'text-ink-2 hover:text-ink',
@@ -577,13 +712,17 @@ export function AccountSettings() {
                 </div>
               ) : null}
 
-              <Select value={sortMode} onValueChange={(v) => setSortMode(v as AccountSortMode)}>
+              <Select
+                value={sortMode}
+                onValueChange={(v) => setSortMode(v as AccountSortMode)}
+              >
                 <SelectTrigger size="sm" className="w-40" data-testid="accounts-sort-select">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="default">{t('settings.accounts.sortDefault')}</SelectItem>
                   <SelectItem value="quota">{t('settings.accounts.sortQuota')}</SelectItem>
+                  <SelectItem value="sessionQuota">{t('settings.accounts.sortSessionQuota')}</SelectItem>
                   <SelectItem value="expiring">{t('settings.accounts.sortExpiring')}</SelectItem>
                   <SelectItem value="status">{t('settings.accounts.sortStatus')}</SelectItem>
                 </SelectContent>
@@ -623,29 +762,36 @@ export function AccountSettings() {
             groups={orderedGroups}
             providers={providers}
             refreshingSet={refreshingSet}
+            checkinInFlightSet={checkinInFlightSet}
             fetchQuotaEnabled={fetchQuotaEnabled}
             maskIdentity={maskIdentity}
             sortMode={sortMode}
-            onToggleQuotaSort={() => setSortMode((cur) => (cur === 'quota' ? 'default' : 'quota'))}
+            onToggleSessionQuotaSort={() =>
+              setSortMode((cur) => (cur === 'sessionQuota' ? 'default' : 'sessionQuota'))
+            }
             onEdit={openEdit}
+            onLogout={setPendingLogout}
             onDelete={setPendingDelete}
           />
         ) : (
           <section className="flex flex-col gap-3.5" data-testid="accounts-pool-list">
-            {orderedGroups.map(({ backend, accounts, totalAccountCount, channel }) => (
+            {orderedGroups.map(({ backend, accounts, totalAccountCount, hasSystemDefault, channel }) => (
               <AccountPoolGroup
                 key={backend.id}
                 backend={backend}
                 accounts={accounts}
                 totalAccountCount={totalAccountCount}
+                hasSystemDefault={hasSystemDefault}
                 providers={providers}
                 protocolGatewayEnabled={protocolGatewayEnabled}
                 channel={channel}
                 refreshingSet={refreshingSet}
+                checkinInFlightSet={checkinInFlightSet}
                 fetchQuotaEnabled={fetchQuotaEnabled}
                 maskIdentity={maskIdentity}
                 onAdd={() => openAdd(backend.id)}
                 onEdit={openEdit}
+                onLogout={setPendingLogout}
                 onDelete={setPendingDelete}
               />
             ))}
@@ -658,6 +804,7 @@ export function AccountSettings() {
         open={automationOpen}
         onOpenChange={setAutomationOpen}
         automation={accountsState.automation}
+        checkingIn={checkinInFlightSet.size > 0}
       />
 
       {/* 导入 / 导出备份弹窗 */}
@@ -681,6 +828,54 @@ export function AccountSettings() {
         onSubmit={submitEditor}
       />
 
+      {/* 退出登录二次确认弹窗 */}
+      <Dialog
+        open={Boolean(pendingLogout)}
+        onOpenChange={(open) => {
+          if (!open) setPendingLogout(undefined);
+        }}
+      >
+        <DialogContent className="sm:max-w-sm" data-testid="account-logout-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('settings.accounts.logoutConfirmTitle')}</DialogTitle>
+            <DialogDescription>
+              {pendingLogout?.isSystemDefault
+                ? t('settings.accounts.logoutSystemConfirmDesc', pendingLogout.label)
+                : t('settings.accounts.logoutConfirmDesc', pendingLogout?.label ?? '')}
+            </DialogDescription>
+          </DialogHeader>
+          {pendingLogout && isAccountActive(pendingLogout) ? (
+            <div
+              data-testid="account-logout-active-warning"
+              className="flex items-start gap-2 rounded-lg bg-orange-tint/70 px-3 py-2 text-caption text-orange dark:bg-orange/15"
+            >
+              <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+              <span>{t('settings.accounts.logoutActiveWarning')}</span>
+            </div>
+          ) : null}
+          <DialogFooter className="gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="account-logout-cancel"
+              onClick={() => setPendingLogout(undefined)}
+            >
+              {t('settings.accounts.form.cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              data-testid="account-logout-confirm"
+              onClick={confirmLogout}
+            >
+              <span>{t('settings.accounts.logoutConfirmAction')}</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* 删除二次确认弹窗 */}
       <Dialog open={Boolean(pendingDelete)} onOpenChange={(open) => (!open ? setPendingDelete(undefined) : undefined)}>
         <DialogContent className="sm:max-w-sm" data-testid="account-delete-dialog">
@@ -692,6 +887,28 @@ export function AccountSettings() {
                 : t('settings.accounts.deleteConfirmDesc', pendingDelete?.label ?? '')}
             </DialogDescription>
           </DialogHeader>
+          {pendingDelete && (isAccountActive(pendingDelete) || pendingDelete.status === 'logging-in') ? (
+            <div className="flex flex-col gap-1.5">
+              {isAccountActive(pendingDelete) ? (
+                <div
+                  data-testid="account-delete-active-warning"
+                  className="flex items-start gap-2 rounded-lg bg-orange-tint/70 px-3 py-2 text-caption text-orange dark:bg-orange/15"
+                >
+                  <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                  <span>{t('settings.accounts.deleteActiveWarning')}</span>
+                </div>
+              ) : null}
+              {pendingDelete.status === 'logging-in' ? (
+                <div
+                  data-testid="account-delete-logging-in-warning"
+                  className="flex items-start gap-2 rounded-lg bg-orange-tint/70 px-3 py-2 text-caption text-orange dark:bg-orange/15"
+                >
+                  <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                  <span>{t('settings.accounts.deleteLoggingInWarning')}</span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           <DialogFooter className="gap-1.5">
             <Button type="button" variant="outline" size="sm" onClick={() => setPendingDelete(undefined)}>
               {t('settings.accounts.form.cancel')}
@@ -701,12 +918,7 @@ export function AccountSettings() {
               variant="destructive"
               size="sm"
               data-testid="account-delete-confirm"
-              onClick={() => {
-                if (pendingDelete) {
-                  postToHost({ type: 'deleteAccount', payload: { id: pendingDelete.id } });
-                }
-                setPendingDelete(undefined);
-              }}
+              onClick={confirmDelete}
             >
               {t('settings.accounts.deleteConfirmAction')}
             </Button>
@@ -715,7 +927,7 @@ export function AccountSettings() {
       </Dialog>
 
       {/* 官方登录进度弹窗 */}
-      <AccountLoginDialog loginProgress={accountsState.loginProgress} fetchQuotaEnabled={fetchQuotaEnabled} />
-    </>
+      <AccountLoginDialog loginProgress={accountsState.loginProgress} />
+    </TooltipProvider>
   );
 }
