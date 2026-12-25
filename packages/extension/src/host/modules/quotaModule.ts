@@ -72,6 +72,7 @@ export interface QuotaModuleDeps {
   readonly getAccountAutomation: () => AccountAutomationConfig;
   readonly evaluateAutoSwitch: (backendId: string) => Promise<void>;
   readonly runAntigravityUsageCli?: QuotaServiceOptions['runCliUsage'];
+  readonly fetchImpl?: QuotaServiceOptions['fetchImpl'];
 }
 
 export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<WebviewToHost, { type: 'fetchQuota' }>) => void {
@@ -264,6 +265,7 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
         const queryOptions = {
           env: providerId === 'antigravity' && antigravityQuotaEnv ? antigravityQuotaEnv : accPatch.env,
           getHttpProxy: () => platform.settings.getHttpProxy(),
+          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
           ...(rawTokenJson !== undefined ? { rawTokenJson } : {}),
           ...(antigravityCliCommand ? { cliCommand: antigravityCliCommand } : {}),
           ...(providerId === 'antigravity' && deps.runAntigravityUsageCli

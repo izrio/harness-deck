@@ -455,6 +455,7 @@ describe('quotaModule CodeBuddy login guard, revision guard, and Antigravity for
         pushAccounts: () => undefined,
         getAccountAutomation: () => DEFAULT_ACCOUNT_AUTOMATION,
         evaluateAutoSwitch: async () => undefined,
+        fetchImpl: async () => new Response(null, { status: 401 }),
       });
 
       handler({ type: 'fetchQuota', payload: { requestId: 1, backendId: 'codebuddy', accountId: 'system:codebuddy' } });
@@ -675,6 +676,7 @@ describe('quotaModule CodeBuddy login guard, revision guard, and Antigravity for
         pushAccounts: () => undefined,
         getAccountAutomation: () => DEFAULT_ACCOUNT_AUTOMATION,
         evaluateAutoSwitch: async () => undefined,
+        fetchImpl: async () => new Response(null, { status: 401 }),
       });
 
       handler({ type: 'fetchQuota', payload: { requestId: 2, backendId: 'codebuddy', accountId: 'system:codebuddy' } });
