@@ -645,16 +645,25 @@ export async function removeProjectWorktree(params: {
   /** 脏工作区校验通过后、执行归档与删除前回调（用于安全停止绑定在该 worktree 的后端，避免取消强删时误杀）。 */
   readonly onBeforeRemove?: () => Promise<void> | void;
 }): Promise<{ readonly mainRepoPath: string }> {
+  const canonicalPath = async (p: string): Promise<string> => {
+    const resolved = await realpath(p).catch(() => resolve(p));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
   const target = resolve(params.worktreePath);
   const worktrees = await listGitWorktrees(target);
   const mainEntry = worktrees[0];
   if (!mainEntry) throw new Error('not a git worktree');
   const mainRepoPath = mainEntry.path;
-  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  if (norm(mainRepoPath) === norm(target)) {
+  const [canonicalTarget, canonicalMain, ...canonicalEntries] = await Promise.all([
+    canonicalPath(target),
+    canonicalPath(mainRepoPath),
+    ...worktrees.map((entry) => canonicalPath(entry.path)),
+  ]);
+  if (canonicalMain === canonicalTarget) {
     throw new Error('cannot remove the main repository worktree');
   }
-  const targetEntry = worktrees.find((entry) => norm(entry.path) === norm(target));
+  const targetIdx = canonicalEntries.findIndex((p) => p === canonicalTarget);
+  const targetEntry = targetIdx >= 0 ? worktrees[targetIdx] : undefined;
 
   if (!params.force) {
     let dirtyFilesCount = 0;

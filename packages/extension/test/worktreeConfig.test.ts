@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -515,14 +515,13 @@ describe('ProjectService extensions', () => {
       },
     });
     expect(beforeRemoveCalls).toBe(1);
-    expect(removed.mainRepoPath).toBe(repo);
+    const canonicalRepo = await realpath(repo);
+    expect(await realpath(removed.mainRepoPath)).toBe(canonicalRepo);
     const dump = JSON.parse(await readFile(archiveLog, 'utf8')) as Record<string, string>;
-    expect(dump).toEqual({
-      root: repo,
-      wt: created.worktreePath,
-      branch: 'feat/clean-remove',
-      offset: '100',
-    });
+    expect(await realpath(dump.root!)).toBe(canonicalRepo);
+    expect(dump.wt).toBe(created.worktreePath);
+    expect(dump.branch).toBe('feat/clean-remove');
+    expect(dump.offset).toBe('100');
 
     // 5. 干净且已合并的 worktree 可非强制移除并执行归档钩子
     const clean = await createProjectWorktree({

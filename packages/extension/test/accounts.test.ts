@@ -1419,7 +1419,9 @@ describe('AccountIsolation & AccountInspector', () => {
       await assert.rejects(() => stat(join(primaryCbAuth, 'a.info')));
       await assert.rejects(() => stat(join(configCbAuth, 'b.info')));
 
-      await writeFile(join(primaryCbAuth, 'live.info'), 'live-data', 'utf8');
+      const hostCbAuth = codebuddyAuthDir({ HOME: fakeHome });
+      await mkdir(hostCbAuth, { recursive: true });
+      await writeFile(join(hostCbAuth, 'live.info'), 'live-data', 'utf8');
       await clearAccountCredentials({
         backendId: 'codebuddy',
         accountId: 'cb-non-sys',
@@ -1428,7 +1430,7 @@ describe('AccountIsolation & AccountInspector', () => {
         secrets,
         clearDiskAuth: true,
       });
-      await assert.rejects(() => stat(join(primaryCbAuth, 'live.info')));
+      await assert.rejects(() => stat(join(hostCbAuth, 'live.info')));
 
       await writeFile(join(primaryCbAuth, 'owner.info'), 'owner-data', 'utf8');
       await switchCodebuddyCredentialSlot({
