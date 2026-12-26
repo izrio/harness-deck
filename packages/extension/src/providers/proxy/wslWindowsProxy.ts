@@ -10,6 +10,7 @@ export { isWslEnvironment };
 
 const WSL_WINDOWS_PROXY_CACHE_TTL_MS = 15_000;
 const WSL_WINDOWS_PROXY_PROBE_TIMEOUT_MS = 1_500;
+const WSL_UNREACHABLE_AUTO_PROXY_TTL_MS = 30_000;
 
 /** 解析 `/proc/net/route` 中的小端十六进制 IPv4（如 `01A01BAC` -> `172.27.160.1`）。 */
 export function parseProcNetRouteGateway(content: string): string | undefined {
@@ -252,10 +253,26 @@ let cachedWslWindowsProxy:
   | { readonly expiresAt: number; readonly config: WindowsSystemProxyConfig | undefined }
   | undefined;
 let inflightWslWindowsProxyProbe: Promise<WindowsSystemProxyConfig | undefined> | undefined;
+const unreachableWslAutoProxies = new Map<string, number>();
+
+export function isWslAutoProxyMarkedUnreachable(proxyUrl: URL, now = Date.now()): boolean {
+  const expiresAt = unreachableWslAutoProxies.get(proxyUrl.origin);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= now) {
+    unreachableWslAutoProxies.delete(proxyUrl.origin);
+    return false;
+  }
+  return true;
+}
+
+export function markWslAutoProxyUnreachable(proxyUrl: URL, now = Date.now()): void {
+  unreachableWslAutoProxies.set(proxyUrl.origin, now + WSL_UNREACHABLE_AUTO_PROXY_TTL_MS);
+}
 
 export function resetWslWindowsProxyCache(): void {
   cachedWslWindowsProxy = undefined;
   inflightWslWindowsProxyProbe = undefined;
+  unreachableWslAutoProxies.clear();
 }
 
 function queryWindowsInternetSettingsRegistry(): Promise<WindowsSystemProxyConfig | undefined> {

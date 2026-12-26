@@ -1060,7 +1060,7 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
       name: 'Figma',
       brand: 'figma',
       isOfficial: true,
-      url: 'http://127.0.0.1:3845/mcp',
+      url: 'https://mcp.figma.com/mcp',
     });
 
     const detail = await fetchMcpMarketDetail({

@@ -32,6 +32,7 @@ pub struct SandboxSpawnRequest {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub isolation: SessionIsolationSpec,
+    pub windows_verbatim_arguments: bool,
 }
 
 /// RAII guard that removes temporary mask directories when dropped.
@@ -85,12 +86,33 @@ pub fn build_child_env(
     requested: &BTreeMap<String, String>,
     strip_env_keys: &[String],
 ) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
-    for key in strip_env_keys {
-        env.remove(key);
-    }
-    for (k, v) in requested {
-        env.insert(k.clone(), v.clone());
+    build_child_env_from_base(
+        std::env::vars().collect(),
+        requested,
+        strip_env_keys,
+        cfg!(target_os = "windows"),
+    )
+}
+
+fn build_child_env_from_base(
+    mut env: BTreeMap<String, String>,
+    requested: &BTreeMap<String, String>,
+    strip_env_keys: &[String],
+    case_insensitive: bool,
+) -> BTreeMap<String, String> {
+    if case_insensitive {
+        env.retain(|k, _| !strip_env_keys.iter().any(|s| k.eq_ignore_ascii_case(s)));
+        for (k, v) in requested {
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            env.insert(k.clone(), v.clone());
+        }
+    } else {
+        for key in strip_env_keys {
+            env.remove(key);
+        }
+        for (k, v) in requested {
+            env.insert(k.clone(), v.clone());
+        }
     }
     env
 }
@@ -165,5 +187,23 @@ mod tests {
         assert!(!env.contains_key(strip_key));
         assert_eq!(env.get(override_key).map(String::as_str), Some("ephemeral-token"));
         assert_eq!(env.get("HALO_TEST_NEW_KEY_993").map(String::as_str), Some("value"));
+    }
+
+    #[test]
+    fn build_child_env_replaces_and_strips_case_insensitively_on_windows() {
+        let mut base = BTreeMap::new();
+        base.insert("Path".to_string(), "C:\\Windows\\System32".to_string());
+        base.insert("Api_Key".to_string(), "secret".to_string());
+
+        let mut requested = BTreeMap::new();
+        requested.insert("PATH".to_string(), "C:\\Users\\demo\\npm;C:\\Windows\\System32".to_string());
+
+        let env = build_child_env_from_base(base, &requested, &["API_KEY".to_string()], true);
+        assert!(!env.contains_key("Path"));
+        assert!(!env.contains_key("Api_Key"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("C:\\Users\\demo\\npm;C:\\Windows\\System32")
+        );
     }
 }

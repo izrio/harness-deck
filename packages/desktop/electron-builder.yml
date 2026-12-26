@@ -46,6 +46,9 @@ mac:
         - arm64
 
 win:
+  # 避免 Windows GameDVR / Xbox Game Bar 将主程序名 Halo.exe 误判为《光环》游戏并弹出 ms-gamingoverlay 链接提示；
+  # productName 仍保持为 Halo，因此开始菜单/桌面快捷方式、窗口标题与安装包名不受影响。
+  executableName: HaloDesktop
   icon: build/icon.png
   target:
     - nsis

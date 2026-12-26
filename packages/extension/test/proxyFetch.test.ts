@@ -1,7 +1,8 @@
 import http from 'node:http';
+import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
 import zlib from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import {
   createProxyAwareFetch,
@@ -10,6 +11,7 @@ import {
   matchesWindowsProxyOverride,
   parseProcNetRouteGateway,
   parseWindowsInternetSettingsProxy,
+  resetWslWindowsProxyCache,
   selectWindowsSystemProxyUrl,
 } from '../src/providers/proxyFetch.ts';
 
@@ -646,5 +648,67 @@ describe('proxyFetch（WSL2 容错、压缩解压、重定向与错误展开）'
     });
 
     await expect(fetchViaSocks('http://127.0.0.1:1/test')).rejects.toThrow();
+  });
+
+  it('当 VS Code @vscode/proxy-agent 劫持 http.request / https.request 与 fetch 时，WSL2 代理回退直连仍通过 ClientRequest 绕过代理成功', async () => {
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, bypassedProxyAgent: true }));
+    });
+    servers.push(upstream);
+    const upstreamPort = await listenServer(upstream);
+
+    const deadServer = net.createServer();
+    const deadPort = await new Promise<number>((resolve, reject) => {
+      deadServer.once('error', reject);
+      deadServer.listen(0, '127.0.0.1', () => {
+        const port = (deadServer.address() as AddressInfo).port;
+        deadServer.close(() => resolve(port));
+      });
+    });
+
+    // 模拟 VS Code Remote-WSL 下 @vscode/proxy-agent（http.proxySupport = "override"）劫持 http.request / https.request 与 fetch
+    const httpReqSpy = vi.spyOn(http, 'request').mockImplementation(() => {
+      throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' });
+    });
+    const httpsReqSpy = vi.spyOn(https, 'request').mockImplementation(() => {
+      throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' });
+    });
+
+    try {
+      const wslFetch = createProxyAwareFetch(() => undefined, {
+        isElectron: false,
+        isWsl: true,
+        bypassLoopback: false,
+        wslHostIp: () => '0177.0.0.1',
+        detectWslProxy: async () => new URL(`http://127.0.0.1:${deadPort}`),
+        proxyConnectTimeoutMs: 500,
+        baseFetch: async () => {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' }),
+          });
+        },
+      });
+
+      const res = await wslFetch(`http://127.0.0.1:${upstreamPort}/checkin`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, bypassedProxyAgent: true });
+      expect(httpReqSpy).not.toHaveBeenCalled();
+      expect(httpsReqSpy).not.toHaveBeenCalled();
+    } finally {
+      httpReqSpy.mockRestore();
+      httpsReqSpy.mockRestore();
+      resetWslWindowsProxyCache();
+    }
+  });
+
+  it('describeFetchError 在外层消息已包含底层 cause 文本时不重复拼接括号后缀', () => {
+    const cause = new Error('Proxy CONNECT timed out (172.21.144.1:7890)');
+    const outer = new Error(
+      'WSL2 Windows proxy (127.0.0.1:7890 -> 172.21.144.1:7890) failed: Proxy CONNECT timed out (172.21.144.1:7890); direct connection failed: ETIMEDOUT',
+      { cause },
+    );
+    const described = describeFetchError(outer);
+    expect(described).toBe(outer.message);
   });
 });

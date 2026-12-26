@@ -635,6 +635,7 @@ mod tests {
                     deny_read_paths: vec![deny_dir.display().to_string()],
                     ..Default::default()
                 },
+                windows_verbatim_arguments: false,
             })
             .unwrap()
         };
@@ -701,6 +702,7 @@ mod tests {
                 workspace_dir: Some(workspace.display().to_string()),
                 ..Default::default()
             },
+            windows_verbatim_arguments: false,
         })
         .unwrap();
 

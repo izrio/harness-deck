@@ -1769,4 +1769,30 @@ rl.on('line', (line) => {
 
     controller.dispose();
   });
+
+  it('preserves trailing stderr and exit code on ZcodeClosedError when process exits during startup probe', async () => {
+    let exitedStderr = '';
+    const conn = new ZcodeConnection({
+      command: process.execPath,
+      args: ['-e', 'process.stderr.write("fatal zcode startup error"); process.exit(1);'],
+      cwd: process.cwd(),
+      env: process.env,
+      onRequest: async () => ({}),
+      onNotification: () => undefined,
+      onExit: (_code, _signal, stderr) => {
+        exitedStderr = stderr;
+      },
+    });
+    await conn.start();
+    await expect(conn.request('session/list', { limit: 1 }, 5_000)).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ZcodeClosedError);
+      const closed = err as ZcodeClosedError;
+      expect(closed.code).toBe(1);
+      expect(closed.stderr).toContain('fatal zcode startup error');
+      expect(closed.message).toContain('fatal zcode startup error');
+      return true;
+    });
+    expect(exitedStderr).toContain('fatal zcode startup error');
+    await conn.dispose();
+  });
 });

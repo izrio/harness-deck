@@ -137,7 +137,14 @@ export class DaemonChildAdapter extends EventEmitter {
       workspaceDir: options.cwd,
     };
 
-    void this.bootstrap(command, args, options.cwd, toStringEnvRecord(options.env), isolation);
+    void this.bootstrap(
+      command,
+      args,
+      options.cwd,
+      toStringEnvRecord(options.env),
+      isolation,
+      Boolean(options.windowsVerbatimArguments),
+    );
   }
 
   private async bootstrap(
@@ -146,6 +153,7 @@ export class DaemonChildAdapter extends EventEmitter {
     cwd: string,
     env: Record<string, string>,
     isolation: SessionIsolationSpec,
+    windowsVerbatimArguments: boolean,
   ): Promise<void> {
     try {
       const info = await this.client.spawnSession({
@@ -155,6 +163,7 @@ export class DaemonChildAdapter extends EventEmitter {
         cwd,
         env,
         isolation,
+        ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
       this.pid = info.pid;
       this.haloIsolation = info.isolation;

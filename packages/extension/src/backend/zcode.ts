@@ -9,7 +9,7 @@ import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import type { PreparedBackendLaunch } from '../extensions/mcpService.ts';
 import { t } from '../i18n.ts';
 import { prepareZcodeProviderRuntime } from '../providers/ProviderRuntime.ts';
-import { ZcodeConnection, ZcodeTimeoutError } from '../zcode/connection.ts';
+import { ZcodeClosedError, ZcodeConnection, ZcodeTimeoutError } from '../zcode/connection.ts';
 import { locateZcode, verifyZcodeTarget } from '../zcode/locate.ts';
 import { ZcodeController, type ZcodePreferredModel } from '../zcode/ZcodeController.ts';
 import { commandSpecForProfile } from './envCache.ts';
@@ -202,9 +202,11 @@ export function createZcodeBackend(
       const message =
         error instanceof ZcodeTimeoutError
           ? t('zcode.initTimeout', STARTUP_PROBE_TIMEOUT_MS / 1000)
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          : error instanceof ZcodeClosedError && (error.code !== undefined || error.signal !== undefined)
+            ? t('acp.exited', profile.name, formatExitDetail(error.stderr ?? '', error.code ?? null, error.signal ?? null))
+            : error instanceof Error
+              ? error.message
+              : String(error);
       host.log(`启动 ZCode 失败：${message}`);
       connection = undefined;
       await conn.dispose();

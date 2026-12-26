@@ -151,6 +151,7 @@ impl SessionSupervisor {
             cwd: PathBuf::from(&params.cwd),
             env,
             isolation: params.isolation.clone(),
+            windows_verbatim_arguments: params.windows_verbatim_arguments,
         }) {
             Ok(s) => s,
             Err(err) => {

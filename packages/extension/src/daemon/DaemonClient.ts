@@ -145,9 +145,13 @@ function spawnDetachedDaemon(
   timeoutMs: number,
 ): Promise<DaemonReadyInfo> {
   return new Promise((resolveReady, rejectReady) => {
+    const daemonEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete daemonEnv.ELECTRON_RUN_AS_NODE;
     const child = spawn(binaryPath, ['serve', '--socket', socketPath], {
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: daemonEnv,
     });
 
     let settled = false;

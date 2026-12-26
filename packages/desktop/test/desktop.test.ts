@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -288,5 +288,13 @@ describe('Desktop Electron Shell Config & Standalone Runtime (P3-11)', () => {
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('uses a non-Halo Windows executableName in electron-builder.yml to avoid GameDVR ms-gamingoverlay popup', async () => {
+    const builderYml = await readFile(join(import.meta.dirname, '..', 'electron-builder.yml'), 'utf8');
+    const winSection = builderYml.match(/^win:\r?\n((?:[ \t]+.*\r?\n?)*)/mu)?.[1] ?? '';
+    const exeName = winSection.match(/^\s+executableName:\s*(\S+)/mu)?.[1];
+    expect(exeName).toBe('HaloDesktop');
+    expect(exeName?.toLowerCase()).not.toBe('halo');
   });
 });

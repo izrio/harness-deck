@@ -41,7 +41,6 @@ export interface CuratedMcpListing {
   readonly author?: string;
   readonly category?: McpMarketCategory;
   readonly description?: string;
-  readonly localUrl?: string;
 }
 
 /** 对齐 Kettu `src/agent-host/marketplace/catalog.ts` 并补充官方 MCP 参考与主流云服务（共 43 个精选官方条目）。 */
@@ -49,16 +48,7 @@ export const KETTU_MCP_LISTINGS: Readonly<Record<string, CuratedMcpListing>> = {
   'io.github.github/github-mcp-server': { official: true, brand: 'github', title: 'GitHub', author: 'GitHub', category: 'dev' },
   'com.notion/mcp': { official: true, brand: 'notion', title: 'Notion', author: 'Notion', category: 'collab' },
   'app.linear/linear': { official: true, brand: 'linear', title: 'Linear', author: 'Linear', category: 'collab' },
-  'com.figma.mcp/mcp': {
-    official: true,
-    brand: 'figma',
-    title: 'Figma',
-    author: 'Figma',
-    category: 'collab',
-    description:
-      'Connects to Figma Desktop local MCP server (enable Dev Mode and turn on the desktop MCP server in Figma Desktop).',
-    localUrl: 'http://127.0.0.1:3845/mcp',
-  },
+  'com.figma.mcp/mcp': { official: true, brand: 'figma', title: 'Figma', author: 'Figma', category: 'collab' },
   'io.github.microsoft/playwright-mcp': {
     official: true,
     brand: 'playwright',
@@ -274,14 +264,8 @@ export function parseMcpRegistrySingleEntry(
   let envKeys: string[] | undefined;
   let needsConfig = false;
 
-  // 0. 精选本地覆盖（如 Figma Desktop 本地 MCP 端点）
-  if (curated?.localUrl) {
-    transport = 'http';
-    url = curated.localUrl;
-  }
-
   // 1. 优先检查远程 HTTP / SSE 端点（streamable-http 优先，与 Kettu registry.ts 一致）
-  if (!transport && Array.isArray(server.remotes)) {
+  if (Array.isArray(server.remotes)) {
     const orderedRemotes = [...server.remotes].sort((a, b) => {
       const ta = isRecord(a) && typeof a.type === 'string' ? a.type.toLowerCase() : '';
       const tb = isRecord(b) && typeof b.type === 'string' ? b.type.toLowerCase() : '';

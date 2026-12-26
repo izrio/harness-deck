@@ -1,5 +1,19 @@
 # 更新记录 / Changelog
 
+## 0.33.1
+
+### 中文
+
+- **Windows 桌面端与 `halo-daemon` 进程启动修复**：Windows 桌面端可执行文件名调整为 `HaloDesktop`（保持应用显示名、快捷方式与安装包名为 `Halo`），避免被 Windows GameDVR / Xbox Game Bar 误判为《光环》游戏而弹出 `ms-gamingoverlay` 提示；`halo-daemon` / `halo-sandbox` 与托管子进程通道新增 `windowsVerbatimArguments` 透传（Windows 侧使用 `raw_arg`），修复经由 `cmd.exe` 启动 `.cmd` 智能体 CLI 时的参数转义问题，同时统一启用 `CREATE_NO_WINDOW` / `windowsHide: true` 消除黑框闪烁、修复 Windows 环境变量大小写重复覆盖问题，并在子进程环境中默认剥离继承自 Electron Sidecar 的 `ELECTRON_RUN_AS_NODE`。
+- **WSL2 代理容错与 VS Code 代理劫持绕过**：`proxyFetch` 底层直连、HTTP 代理与隧道套接字请求改用 `new http.ClientRequest` 配合独立 Agent，绕过 VS Code Remote-WSL 下 `@vscode/proxy-agent`（`http.proxySupport = "override"`）将回退直连再次劫持到不可达本地代理的问题；不可达的 WSL2 自动探测 Windows 宿主机代理在回退直连成功后缓存 30 秒跳过重复等待超时，并优化 `describeFetchError` 避免重复拼接错误原因。
+- **ZCode 启动诊断与 Figma MCP 市场条目更新**：`ZcodeClosedError` 保留退出码、信号与进程退出时未换行的尾部 `stderr`，便于排查 ZCode 启动阶段提前退出原因；MCP 市场中的官方 Figma 条目切换至远程端点 `https://mcp.figma.com/mcp`（支持 OAuth 登录），移除本地 `127.0.0.1:3845` 硬编码覆盖。
+
+### English
+
+- **Windows Desktop & `halo-daemon` Process Spawning Fixes**: Renamed the Windows desktop executable to `HaloDesktop` (keeping the product name, shortcuts, and installer as `Halo`) to prevent Windows GameDVR / Xbox Game Bar from misidentifying `Halo.exe` as the game Halo and popping up `ms-gamingoverlay`; added `windowsVerbatimArguments` pass-through across `halo-protocol`, `halo-daemon`, `halo-sandbox` (`CommandExt::raw_arg`), and `RuntimeBridge` / `NodeProcessSpawner` to fix `.cmd` CLI argument quoting via `cmd.exe`, enabled `CREATE_NO_WINDOW` / `windowsHide: true` to stop console window flashes, made Windows child environment merging/stripping case-insensitive, and stripped inherited `ELECTRON_RUN_AS_NODE` from spawned child processes and detached daemons.
+- **WSL2 Proxy Fallback & VS Code Proxy-Agent Bypass**: Switched direct, HTTP proxy, and tunneled socket requests in `proxyFetch` to `new http.ClientRequest` with dedicated agents so VS Code Remote-WSL's `@vscode/proxy-agent` (`http.proxySupport = "override"`) cannot hijack fallback connections back to unreachable loopback proxies; cached unreachable auto-detected WSL2 Windows proxies for 30s after successful direct fallback, and deduplicated `describeFetchError` messages.
+- **ZCode Startup Diagnostics & Official Figma Remote MCP**: Preserved exit code, signal, and trailing unflushed `stderr` on `ZcodeClosedError` for clearer startup failure diagnostics; updated the curated/built-in Figma MCP marketplace entry to Figma's official remote endpoint (`https://mcp.figma.com/mcp` with OAuth) and removed the hardcoded `127.0.0.1:3845` local override.
+
 ## 0.33.0
 
 ### 中文

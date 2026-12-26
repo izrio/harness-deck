@@ -58,6 +58,7 @@ export interface SpawnSessionParams {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly isolation?: SessionIsolationSpec;
+  readonly windowsVerbatimArguments?: boolean;
   readonly replayCapacityBytes?: number;
 }
 

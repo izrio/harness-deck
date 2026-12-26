@@ -127,6 +127,8 @@ export function processEnvWithProxy(
   httpProxy?: string,
 ): Record<string, string | undefined> {
   const merged: Record<string, string | undefined> = { ...process.env };
+  // 桌面端 Electron Sidecar 自身以 ELECTRON_RUN_AS_NODE=1 启动，默认不透传给子进程，仅在 extra 显式指定时保留。
+  delete merged.ELECTRON_RUN_AS_NODE;
   for (const [k, v] of Object.entries(extra)) {
     merged[k] = v;
   }

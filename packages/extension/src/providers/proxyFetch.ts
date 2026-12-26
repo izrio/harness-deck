@@ -16,7 +16,7 @@
  */
 import http from 'node:http';
 import https from 'node:https';
-import type net from 'node:net';
+import net from 'node:net';
 import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
 import type { ProviderConfig } from '@harness-deck/shared';
@@ -31,7 +31,9 @@ import {
   detectWslWindowsProxy,
   isLoopbackHost,
   isSocksProxyProtocol,
+  isWslAutoProxyMarkedUnreachable,
   isWslEnvironment,
+  markWslAutoProxyUnreachable,
   parseProxyUrl,
   resolveConfiguredOrEnvProxyRaw,
   resolveHttpProxyUrl,
@@ -69,6 +71,7 @@ export function describeFetchError(error: unknown): string {
   const push = (text: string | undefined) => {
     const clean = text?.trim();
     if (!clean || seen.has(clean)) return;
+    if (parts.some((existing) => existing.includes(clean))) return;
     seen.add(clean);
     parts.push(clean);
   };
@@ -253,6 +256,22 @@ function createSingleSocketAgent(socket: net.Socket, isHttps: boolean): http.Age
   return isHttps ? new SingleHttpsSocketAgent(socket) : new SingleHttpSocketAgent(socket);
 }
 
+const directHttpAgent = new http.Agent({ keepAlive: false });
+const directHttpsAgent = new https.Agent({ keepAlive: false });
+
+/**
+ * 直接通过 `new http.ClientRequest(...)` 发起底层请求，绕过 VS Code `@vscode/proxy-agent`
+ * 对 `http.request` / `https.request` 的猴子补丁（默认 `http.proxySupport = "override"` 下，
+ * 该补丁会强制丢弃 `agent: false` 甚至自定义 `Agent` 并替换为走宿主机代理的 `PacProxyAgent`，
+ * 导致 WSL2 NAT 下代理隧道交接与直连回退全部被重新劫持到不可达的 `127.0.0.1:<port>`）。
+ */
+function createUnproxiedClientRequest(
+  options: https.RequestOptions,
+  callback: (res: http.IncomingMessage) => void,
+): http.ClientRequest {
+  return new http.ClientRequest(options as http.ClientRequestArgs, callback);
+}
+
 function prepareRequestHeadersAndBody(init?: RequestInit): {
   readonly method: string;
   readonly headers: Record<string, string>;
@@ -301,11 +320,15 @@ function requestViaTunnelSocket(
       tunnelSocket.destroy();
       reject(err instanceof Error ? err : new Error(String(err)));
     };
-    // 必须传自定义 http/https.Agent：Node 22 下 `agent: false` 会忽略 `createConnection` 并重新直连目标主机；
-    // 同时可防止 VS Code `@vscode/proxy-agent` 劫持未指定 `agent` 的请求。
-    const req = (isHttps ? https : http).request(
+    // 使用 `new http.ClientRequest` + 自定义单套接字 Agent：
+    // 1. 避开 Node 22 下 `agent: false` 忽略 `createConnection` 的问题；
+    // 2. 绕过 VS Code `@vscode/proxy-agent`（`proxySupport: "override"`）对 `http.request`/`https.request` 的代理劫持。
+    const req = createUnproxiedClientRequest(
       {
+        protocol: isHttps ? 'https:' : 'http:',
+        defaultPort: isHttps ? 443 : 80,
         host: targetHost,
+        hostname: targetHost,
         port: targetPort,
         agent: createSingleSocketAgent(tunnelSocket, isHttps),
         method,
@@ -362,11 +385,16 @@ async function requestViaHttpProxyOnce(
         ...headers,
         ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
       };
-      const req = (proxyUrl.protocol === 'https:' ? https : http).request(
+      const isProxyHttps = proxyUrl.protocol === 'https:';
+      const req = createUnproxiedClientRequest(
         {
+          protocol: isProxyHttps ? 'https:' : 'http:',
+          defaultPort: isProxyHttps ? 443 : 80,
           host: proxyHost,
+          hostname: proxyHost,
           port: proxyPort,
-          agent: false,
+          ...(isProxyHttps && net.isIP(proxyHost) === 0 ? { servername: proxyHost } : {}),
+          agent: isProxyHttps ? directHttpsAgent : directHttpAgent,
           method,
           path: targetUrl.toString(),
           headers: reqHeaders,
@@ -512,11 +540,16 @@ function requestDirectNodeOnce(
       cleanup();
       reject(err instanceof Error ? err : new Error(String(err)));
     };
-    const req = (isHttps ? https : http).request(
+    const targetHost = targetUrl.hostname.replace(/^\[|\]$/gu, '');
+    const req = createUnproxiedClientRequest(
       {
-        host: targetUrl.hostname.replace(/^\[|\]$/gu, ''),
+        protocol: isHttps ? 'https:' : 'http:',
+        defaultPort: isHttps ? 443 : 80,
+        host: targetHost,
+        hostname: targetHost,
         port,
-        agent: false,
+        ...(isHttps && net.isIP(targetHost) === 0 ? { servername: targetHost } : {}),
+        agent: isHttps ? directHttpsAgent : directHttpAgent,
         ...(family ? { family } : {}),
         method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
@@ -593,6 +626,7 @@ export function createProxyAwareFetch(
   const isElectron = options?.isElectron ?? Boolean((process.versions as Record<string, string | undefined>).electron);
   const inWsl = options?.isWsl ?? isWslEnvironment();
   const resolveWslHost = options?.wslHostIp ?? detectWslHostIp;
+  const useDefaultWslProxy = options?.detectWslProxy === undefined;
   const resolveWslProxy = options?.detectWslProxy ?? detectWslWindowsProxy;
   const proxyTimeoutMs = options?.proxyConnectTimeoutMs ?? PROXY_CONNECT_TIMEOUT_MS;
   const baseFetch: FetchLike = options?.baseFetch ?? ((input, init) => fetch(input, init));
@@ -607,6 +641,7 @@ export function createProxyAwareFetch(
 
   return async (input, init) => {
     const targetUrl = input instanceof URL ? input : new URL(String(input));
+    let bypassedUnreachableWslProxy = false;
 
     if (!isElectron && (targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:')) {
       const explicitProxy = resolveExplicitProxy(targetUrl);
@@ -616,7 +651,14 @@ export function createProxyAwareFetch(
       if (!proxyUrl && inWsl && (options?.bypassLoopback === false || !shouldBypassHttpProxy(targetUrl))) {
         try {
           proxyUrl = await resolveWslProxy(targetUrl);
-          if (proxyUrl) resolvedSource = 'wsl-auto';
+          if (proxyUrl) {
+            if (useDefaultWslProxy && isWslAutoProxyMarkedUnreachable(proxyUrl)) {
+              proxyUrl = undefined;
+              bypassedUnreachableWslProxy = true;
+            } else {
+              resolvedSource = 'wsl-auto';
+            }
+          }
         } catch {
           proxyUrl = undefined;
         }
@@ -650,22 +692,46 @@ export function createProxyAwareFetch(
           // 代理不可达（如 WSL2 autoProxy 过期、Windows 代理未开启局域网允许或防火墙拦截）时回退直连，优先 IPv4 避开 WSL2 IPv6 黑洞
           const fallbackInit = withFreshFallbackSignal(init);
           try {
-            return await fetchDirectNode(targetUrl, fallbackInit, 4);
+            const directRes = await fetchDirectNode(targetUrl, fallbackInit, 4);
+            if (resolvedSource === 'wsl-auto' && useDefaultWslProxy) {
+              markWslAutoProxyUnreachable(proxyUrl);
+            }
+            return directRes;
           } catch (directNodeErr) {
             if (isCallerManualAbort(init?.signal, directNodeErr)) throw directNodeErr;
             try {
-              return await baseFetch(input, withFreshFallbackSignal(fallbackInit));
+              const directBaseRes = await baseFetch(input, withFreshFallbackSignal(fallbackInit));
+              if (resolvedSource === 'wsl-auto' && useDefaultWslProxy) {
+                markWslAutoProxyUnreachable(proxyUrl);
+              }
+              return directBaseRes;
             } catch (directBaseErr) {
               if (isCallerManualAbort(init?.signal, directBaseErr)) throw directBaseErr;
               if (resolvedSource === 'wsl-auto') {
+                const directDetail = options?.baseFetch
+                  ? describeFetchError(directBaseErr ?? directNodeErr)
+                  : describeFetchError(directNodeErr);
                 throw new Error(
-                  `WSL2 Windows proxy (${triedProxies.join(' -> ')}) failed: ${describeFetchError(lastProxyErr)}; direct connection failed: ${describeFetchError(directBaseErr ?? directNodeErr)}`,
+                  `WSL2 Windows proxy (${triedProxies.join(' -> ')}) failed: ${describeFetchError(lastProxyErr)}; direct connection failed: ${directDetail}`,
                   { cause: lastProxyErr },
                 );
               }
               throw proxyErr;
             }
           }
+        }
+      }
+    }
+
+    if (bypassedUnreachableWslProxy && (targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:')) {
+      try {
+        return await fetchDirectNode(targetUrl, init, 4);
+      } catch (directNodeErr) {
+        if (isCallerManualAbort(init?.signal, directNodeErr)) throw directNodeErr;
+        try {
+          return await baseFetch(input, withFreshFallbackSignal(init));
+        } catch {
+          throw directNodeErr;
         }
       }
     }

@@ -3,8 +3,9 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildAccountIsolationSpec } from '../src/accounts/AccountIsolation.ts';
+import { processEnvWithProxy } from '../src/backend/host.ts';
 import { HaloDaemonClient, resolveDaemonBinary } from '../src/daemon/DaemonClient.ts';
 import { createProcessSpawner, DaemonProcessSpawner } from '../src/daemon/ProcessSpawner.ts';
 import {
@@ -12,6 +13,7 @@ import {
   registerActiveDaemonClient,
   spawnManagedChild,
 } from '../src/daemon/RuntimeBridge.ts';
+import type { SpawnSessionParams } from '../src/daemon/types.ts';
 import { spawnPtyProcess } from '../src/terminal/ptyTransport.ts';
 
 const tempDirs: string[] = [];
@@ -350,4 +352,78 @@ describe('HaloDaemonClient & ProcessSpawner (Rust isolation bridge)', () => {
       expect(ptyOut).toContain('RUST_PTY_OK');
     },
   );
+
+  it('forwards windowsVerbatimArguments to halo-daemon session.spawn', async () => {
+    const captured: SpawnSessionParams[] = [];
+    const fakeClient = {
+      isConnected: true,
+      spawnSession: vi.fn(async (params: SpawnSessionParams) => {
+        captured.push(params);
+        return {
+          sessionId: params.sessionId,
+          pid: 4321,
+          status: 'running' as const,
+          startedAtMs: Date.now(),
+          isolation: {
+            level: 'off' as const,
+            mountNsApplied: false,
+            landlockApplied: false,
+            seatbeltApplied: false,
+            jobObjectApplied: true,
+            bindMountCount: 0,
+            maskedPathCount: 0,
+            gatewayRouteCount: 0,
+          },
+          lastSeq: 0,
+        };
+      }),
+      attachSession: vi.fn(async () => ({
+        session: {
+          sessionId: 'test',
+          pid: 4321,
+          status: 'exited' as const,
+          exitCode: 0,
+          startedAtMs: Date.now(),
+          exitedAtMs: Date.now(),
+          isolation: {
+            level: 'off' as const,
+            mountNsApplied: false,
+            landlockApplied: false,
+            seatbeltApplied: false,
+            jobObjectApplied: true,
+            bindMountCount: 0,
+            maskedPathCount: 0,
+            gatewayRouteCount: 0,
+          },
+          lastSeq: 0,
+        },
+        replayed: [],
+      })),
+      killSession: vi.fn(async () => undefined),
+    } as unknown as HaloDaemonClient;
+
+    const child = spawnManagedChild('C:\\Windows\\system32\\cmd.exe', ['/d', '/s', '/c', '"zcode.cmd ^"app-server^""'], {
+      cwd: 'C:\\repo',
+      env: { PATH: 'C:\\npm' },
+      windowsVerbatimArguments: true,
+      daemonClient: fakeClient,
+    });
+
+    await new Promise<void>((resolve) => child.once('spawn', () => resolve()));
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.windowsVerbatimArguments).toBe(true);
+    expect(captured[0]?.args).toEqual(['/d', '/s', '/c', '"zcode.cmd ^"app-server^""']);
+  });
+
+  it('strips inherited ELECTRON_RUN_AS_NODE in processEnvWithProxy unless explicitly passed', () => {
+    const prev = process.env.ELECTRON_RUN_AS_NODE;
+    process.env.ELECTRON_RUN_AS_NODE = '1';
+    try {
+      expect(processEnvWithProxy().ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(processEnvWithProxy({ ELECTRON_RUN_AS_NODE: '1' }).ELECTRON_RUN_AS_NODE).toBe('1');
+    } finally {
+      if (prev === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+      else process.env.ELECTRON_RUN_AS_NODE = prev;
+    }
+  });
 });

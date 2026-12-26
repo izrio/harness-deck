@@ -23,7 +23,12 @@ export class ZcodeError extends Error {
 }
 
 export class ZcodeClosedError extends Error {
-  constructor(message = 'ZCode 进程已退出') {
+  constructor(
+    message = 'ZCode 进程已退出',
+    readonly code?: number | null,
+    readonly signal?: NodeJS.Signals | null,
+    readonly stderr?: string,
+  ) {
     super(message);
     this.name = 'ZcodeClosedError';
   }
@@ -120,8 +125,16 @@ export class ZcodeConnection implements ZcodeLink {
       });
 
       child.once('exit', (code, signal) => {
-        this.closeAll(new ZcodeClosedError(`ZCode 进程已退出（${signal ?? code}）`));
-        if (!this.disposed) this.options.onExit(code, signal, this.stderrTail.join('\n'));
+        const trailing = stderrBuffer.replace(/\r$/u, '').trim();
+        stderrBuffer = '';
+        if (trailing) {
+          this.stderrTail = [...this.stderrTail, trailing].slice(-STDERR_TAIL);
+          this.options.onStderr?.(trailing);
+        }
+        const stderr = this.stderrTail.join('\n');
+        const detail = stderr ? `${signal ?? code}：${stderr}` : `${signal ?? code}`;
+        this.closeAll(new ZcodeClosedError(`ZCode 进程已退出（${detail}）`, code, signal, stderr));
+        if (!this.disposed) this.options.onExit(code, signal, stderr);
       });
     });
   }

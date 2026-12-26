@@ -1,6 +1,7 @@
 use crate::{build_child_env, SandboxError, SandboxSpawnRequest, SpawnedProcess};
 use halo_protocol::{IsolationReport, PlatformCapabilities};
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt as _;
 use std::process::Stdio;
 use tokio::process::Command;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -9,6 +10,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub struct JobHandle(HANDLE);
 
@@ -75,10 +77,17 @@ fn attach_job_object(process_handle: HANDLE) -> Option<JobHandle> {
 pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, SandboxError> {
     let env = build_child_env(&req.env, &req.isolation.strip_env_keys);
     let mut cmd = Command::new(&req.command);
-    cmd.args(&req.args)
-        .current_dir(&req.cwd)
+    if req.windows_verbatim_arguments {
+        for arg in &req.args {
+            cmd.raw_arg(arg);
+        }
+    } else {
+        cmd.args(&req.args);
+    }
+    cmd.current_dir(&req.cwd)
         .env_clear()
         .envs(&env)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -119,6 +128,7 @@ pub fn kill_process_tree(pid: u32, force: bool) -> std::io::Result<()> {
     }
     let _ = std::process::Command::new("taskkill")
         .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

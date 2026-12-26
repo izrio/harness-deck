@@ -95,6 +95,8 @@ export class NodeProcessSpawner implements ProcessSpawner {
       cwd: params.cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      ...(params.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
 
     const outputListeners: Array<(stream: OutputStream, data: Buffer) => void> = [];

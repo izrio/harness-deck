@@ -171,6 +171,8 @@ pub struct SpawnSessionParams {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub isolation: SessionIsolationSpec,
+    #[serde(default)]
+    pub windows_verbatim_arguments: bool,
     #[serde(default = "default_replay_capacity")]
     pub replay_capacity_bytes: usize,
 }
@@ -391,4 +393,24 @@ pub struct ResizePtyParams {
 #[serde(rename_all = "camelCase")]
 pub struct KillPtyParams {
     pub pty_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_session_params_round_trips_windows_verbatim_arguments() {
+        let parsed: SpawnSessionParams = serde_json::from_str(
+            r#"{"sessionId":"s1","command":"cmd.exe","args":["/d","/s","/c","\"zcode.cmd\""],"cwd":"C:\\ws","windowsVerbatimArguments":true}"#,
+        )
+        .expect("parse SpawnSessionParams");
+        assert!(parsed.windows_verbatim_arguments);
+
+        let default_parsed: SpawnSessionParams = serde_json::from_str(
+            r#"{"sessionId":"s2","command":"zcode","cwd":"/tmp"}"#,
+        )
+        .expect("parse default SpawnSessionParams");
+        assert!(!default_parsed.windows_verbatim_arguments);
+    }
 }
