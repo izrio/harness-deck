@@ -245,7 +245,7 @@ describe('产物模块（ArtifactsView）', () => {
     expect(vscode.posted).toContainEqual({ type: 'emptyArtifactsTrash', payload: {} });
   });
 
-  it('侧边栏「产物」菜单位于「定时任务」上面并可切换到产物模块', () => {
+  it('侧边栏「产物」菜单位于「定时任务」上面并可切换到产物模块', async () => {
     expect(SIDEBAR_MODULES.indexOf('artifacts')).toBeGreaterThan(SIDEBAR_MODULES.indexOf('overview'));
     expect(SIDEBAR_MODULES.indexOf('artifacts')).toBeLessThan(SIDEBAR_MODULES.indexOf('schedules'));
 
@@ -257,7 +257,7 @@ describe('产物模块（ArtifactsView）', () => {
     const schedulesTab = screen.getByTestId('workbench-tab-schedules');
     expect(artifactsTab.compareDocumentPosition(schedulesTab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(artifactsTab);
-    expect(screen.getByTestId('artifacts-view')).toBeTruthy();
+    expect(await screen.findByTestId('artifacts-view')).toBeTruthy();
   });
 
   it('支持按项目分组折叠、搜索命中高亮、多选与底部批量操作栏', async () => {

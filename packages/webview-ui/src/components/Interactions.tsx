@@ -276,7 +276,7 @@ function ApprovalCard({
     );
   return (
     <section
-      className="interaction interaction--approval animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/90 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
+      className="interaction interaction--approval animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/95 shadow-card dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
       aria-label={t('approval.label')}
       data-testid="approval-card"
     >
@@ -384,7 +384,7 @@ function PlanReviewCard({
   const keep = intent.keepPlanning ?? question.options.find((o) => o.label !== intent.approve)?.label ?? t('plan.keep');
   return (
     <section
-      className="interaction animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/90 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
+      className="interaction animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/95 shadow-card dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
       aria-label={t('plan.label')}
       data-testid="plan-review-card"
     >
@@ -569,7 +569,7 @@ function QuestionCard({
 
   return (
     <section
-      className="interaction interaction--question animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/90 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
+      className="interaction interaction--question animate-fade-up-lg overflow-hidden rounded-xl border border-line/70 bg-surface/95 shadow-card dark:inset-shadow-[0_1px_rgb(255_255_255/5%)]"
       aria-label={t('question.label')}
       data-testid="question-card"
     >

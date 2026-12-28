@@ -88,6 +88,7 @@
   "config.orchestration.permissionPolicy.read": "固定只读（仅允许读取与分析）",
   "config.orchestration.maxConcurrency": "单宿主允许同时运行的最大子会话数（1-8，默认 4）。",
   "config.orchestration.recipes": "保存的可复用多智能体编排配方列表（支持 `/配方名` 唤起与编排画布一键保存）。",
+  "config.power.keepAwakeWhileRunning": "当任意主会话或子会话运行中时阻止系统空闲休眠（仍允许屏幕息屏与合盖休眠）。",,
   "config.projects": "按项目路径索引的 Worktree 配置（复制文件、准备命令与验收命令）。",
   "config.chatCommands": "保存的常用提示词聊天命令：在输入框输入 `/` 即可选用并填入输入框，修改后再发送；所有 Agent 通用。",
   "config.chatCommands.name": "命令名称（无需输入前导 `/` 且不能包含空白字符），例如 `review`。",

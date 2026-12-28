@@ -8,7 +8,8 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { hostname, userInfo } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -194,7 +195,14 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     { abort: () => void; repoPath?: string; worktreePath?: string; branch?: string; cleanedUp?: boolean }
   >();
   let mcpBridgeScriptPath: string | undefined;
-  let offlineCache: OfflineCacheData = loadOfflineCache();
+  let offlineCache: OfflineCacheData = pluginRegistry.isEnabled('halo.circle')
+    ? loadOfflineCache()
+    : { lessons: [], repoRoutes: [], syncedAt: 0 };
+  let offlineCacheLoaded = pluginRegistry.isEnabled('halo.circle');
+  let lastSavedLessonsSig = '';
+  let lastSavedRoutesSig = '';
+  let offlineCacheTimer: ReturnType<typeof setTimeout> | undefined;
+  let offlineCacheWriteChain: Promise<void> = Promise.resolve();
   let lastExportPath: string | undefined;
   let connectionTest: CircleConnectionTestResult | undefined;
 
@@ -228,14 +236,44 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     return { lessons: [], repoRoutes: [], syncedAt: 0 };
   }
 
+  async function ensureOfflineCacheLoadedAsync(): Promise<void> {
+    if (offlineCacheLoaded) return;
+    offlineCacheLoaded = true;
+    try {
+      const raw = await readFile(cacheFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as OfflineCacheData;
+      if (offlineCache.syncedAt === 0 && parsed && typeof parsed === 'object') {
+        offlineCache = parsed;
+      }
+    } catch {
+      // missing or corrupted cache
+    }
+  }
+
   function saveOfflineCache(next: OfflineCacheData): void {
     offlineCache = next;
-    try {
-      mkdirSync(join(storageRoot, 'circle'), { recursive: true });
-      writeFileSync(cacheFilePath, JSON.stringify(next, null, 2), 'utf8');
-    } catch (err) {
-      log(`[circle] save offline cache failed: ${String(err)}`);
+    offlineCacheLoaded = true;
+    const lessonsSig = JSON.stringify(next.lessons);
+    const routesSig = JSON.stringify(next.repoRoutes);
+    if (lessonsSig === lastSavedLessonsSig && routesSig === lastSavedRoutesSig) {
+      return;
     }
+    lastSavedLessonsSig = lessonsSig;
+    lastSavedRoutesSig = routesSig;
+    if (offlineCacheTimer) clearTimeout(offlineCacheTimer);
+    offlineCacheTimer = setTimeout(() => {
+      offlineCacheTimer = undefined;
+      const serialized = JSON.stringify(offlineCache);
+      offlineCacheWriteChain = offlineCacheWriteChain
+        .then(async () => {
+          await mkdir(join(storageRoot, 'circle'), { recursive: true });
+          await writeFile(cacheFilePath, serialized, 'utf8');
+        })
+        .catch((err) => {
+          log(`[circle] save offline cache failed: ${String(err)}`);
+        });
+    }, 250);
+    offlineCacheTimer.unref?.();
   }
 
   const refreshGitlabTokenFlag = async (): Promise<void> => {
@@ -629,9 +667,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       log(`[circle] git worktree remove failed: ${describeGitError(err)}`);
     }
     try {
-      if (existsSync(worktreePath)) {
-        rmSync(worktreePath, { recursive: true, force: true });
-      }
+      await rm(worktreePath, { recursive: true, force: true });
     } catch (err) {
       log(`[circle] remove residual worktree dir failed: ${String(err)}`);
     }
@@ -2166,6 +2202,7 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       void (async () => {
         await refreshGitlabTokenFlag();
         if (pluginRegistry.isEnabled('halo.circle')) {
+          await ensureOfflineCacheLoadedAsync();
           await syncMcpLifecycle();
           deps.onPluginStateChanged();
           push();
@@ -2174,6 +2211,10 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     },
     handleMessage,
     dispose: async () => {
+      if (offlineCacheTimer) {
+        clearTimeout(offlineCacheTimer);
+        offlineCacheTimer = undefined;
+      }
       abortAllActiveTasks();
       await disconnect();
       await mcpServer.stop();

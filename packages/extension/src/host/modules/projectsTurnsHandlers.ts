@@ -102,7 +102,8 @@ export interface ProjectsTurnsHandlersDeps {
   readonly pushProjects: () => void;
   readonly pushUnifiedTabs: (force?: boolean) => void;
   readonly buildUnifiedTabsState: () => TabsState;
-  readonly emitPaneUpdateForTab: (tab: UnifiedTabsModel['items'][number]) => void;
+  readonly emitPaneUpdateForTab: (tab: UnifiedTabsModel['items'][number], force?: boolean) => void;
+  readonly prunePaneUpdateCache?: () => void;
   readonly switchWorkspace: (nextPath: string) => Promise<void>;
   readonly switchBackend: (id: string) => Promise<void>;
   readonly openNewTabInActive: () => Promise<void>;
@@ -315,9 +316,10 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
       for (const k of message.payload.tabKeys) {
         splitTabKeys.add(k);
       }
+      deps.prunePaneUpdateCache?.();
       for (const tab of unifiedTabs.items) {
         if (splitTabKeys.has(tab.key)) {
-          deps.emitPaneUpdateForTab(tab);
+          deps.emitPaneUpdateForTab(tab, true);
         }
       }
       return true;

@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { cachedHighlight, highlight, type HighlightedLines } from './highlighter.ts';
+import { useMarkdownStreaming } from './markdownContext.ts';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { cn } from '../lib/utils.ts';
 import { CheckIcon, ChevronDownIcon, CornerDownLeftIcon, CopyIcon } from './icons.tsx';
@@ -13,12 +14,18 @@ export const CodeBlock = memo(function CodeBlock({
   code,
   lang,
   variant = 'card',
+  streaming: streamingProp,
 }: {
   code: string;
   lang?: string;
   variant?: 'card' | 'plain';
+  streaming?: boolean;
 }) {
-  const [lines, setLines] = useState<HighlightedLines | undefined>(() => cachedHighlight(code, lang));
+  const contextStreaming = useMarkdownStreaming();
+  const isStreaming = streamingProp ?? contextStreaming;
+  const [lines, setLines] = useState<HighlightedLines | undefined>(() =>
+    isStreaming ? undefined : cachedHighlight(code, lang),
+  );
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -27,6 +34,7 @@ export const CodeBlock = memo(function CodeBlock({
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
   useEffect(() => {
+    if (isStreaming) return;
     const cached = cachedHighlight(code, lang);
     if (cached) {
       setLines(cached);
@@ -45,7 +53,7 @@ export const CodeBlock = memo(function CodeBlock({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [code, lang]);
+  }, [code, lang, isStreaming]);
 
   const t = useT();
   const copy = () => {
@@ -57,7 +65,7 @@ export const CodeBlock = memo(function CodeBlock({
     });
   };
 
-  const rawLines = code.split('\n');
+  const rawLines = useMemo(() => code.split('\n'), [code]);
   const totalLines = lines ? lines.length : rawLines.length;
   const collapsible = variant === 'card' && totalLines > COLLAPSE_LINE_THRESHOLD;
   const isCollapsed = collapsible && !expanded;

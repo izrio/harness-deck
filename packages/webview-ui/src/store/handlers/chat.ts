@@ -1,11 +1,13 @@
 import type { HostToWebview, Item } from '@harness-deck/shared';
-import { pushLocalToast, requestPrefill, trimMarkdownImageCache } from '../actions/chat.ts';
+import { imageKey, pushLocalToast, requestPrefill, trimMarkdownImageCache } from '../actions/chat.ts';
 import { computeWorkflowDraftScopePatch } from '../actions/workflowDraft.ts';
 import {
   clearMarkdownImageRevalidation,
   computeWorkspaceBucketSwap,
+  getLedger,
   getState,
   matchesActiveSessionScope,
+  recordVanishGuardHit,
   set,
 } from '../core.ts';
 import type { MarkdownImageEntry } from '../types.ts';
@@ -34,6 +36,38 @@ export type ChatHostMessage = Extract<
       | 'sessionCheckpoints';
   }
 >;
+
+const MAX_IMAGE_CACHE = 64;
+
+export function trimImageCache(
+  cache: Readonly<Record<string, string>>,
+  items: readonly Item[],
+): Readonly<Record<string, string>> {
+  const keys = Object.keys(cache);
+  if (keys.length <= MAX_IMAGE_CACHE) return cache;
+
+  const pinned = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== 'user' || !item.images?.length) continue;
+    for (const img of item.images) {
+      const k = imageKey(img);
+      if (k && Object.prototype.hasOwnProperty.call(cache, k)) pinned.add(k);
+    }
+  }
+
+  const next: Record<string, string> = {};
+  for (const key of pinned) {
+    next[key] = cache[key]!;
+  }
+  const remaining = Math.max(0, MAX_IMAGE_CACHE - pinned.size);
+  if (remaining > 0) {
+    const unpinned = keys.filter((k) => !pinned.has(k));
+    for (const key of unpinned.slice(unpinned.length - remaining)) {
+      next[key] = cache[key]!;
+    }
+  }
+  return next;
+}
 
 export function handleChatMessage(message: ChatHostMessage): void {
   const state = getState();
@@ -86,9 +120,16 @@ export function handleChatMessage(message: ChatHostMessage): void {
         diffContent: undefined,
       });
       return;
-    case 'imageData':
-      set({ images: { ...state.images, [message.payload.attachmentId]: message.payload.dataUrl ?? 'error' } });
+    case 'imageData': {
+      const attachmentId = message.payload.attachmentId;
+      const nextImages: Record<string, string> = {};
+      for (const [k, v] of Object.entries(state.images)) {
+        if (k !== attachmentId) nextImages[k] = v;
+      }
+      nextImages[attachmentId] = message.payload.dataUrl ?? 'error';
+      set({ images: trimImageCache(nextImages, state.items) });
       return;
+    }
     case 'markdownImageData': {
       const { src, dataUrl, resolvedPath, version, unchanged, error } = message.payload;
       clearMarkdownImageRevalidation(src);
@@ -146,15 +187,50 @@ export function handleChatMessage(message: ChatHostMessage): void {
       return;
     case 'items': {
       const patch = message.payload;
+      const ledger = getLedger();
       if (patch.reset) {
-        set({ sessionKey: patch.sessionKey, items: patch.upsert });
+        const reason = patch.reason ?? 'reset';
+        const reconciled = ledger.reconcileSnapshot({
+          sessionKey: patch.sessionKey,
+          prevSessionKey: state.sessionKey,
+          prevItems: state.items,
+          incomingItems: patch.upsert,
+          reason,
+          snapshotAt: patch.snapshotAt,
+        });
+        if (reconciled.ignored) return;
+        const guardReason = reconciled.downgradedReset ? 'sync' : reason;
+        const guard = ledger.checkVanishGuard({
+          sessionKey: patch.sessionKey,
+          prevSessionKey: state.sessionKey,
+          prevItems: state.items,
+          nextItems: reconciled.items,
+          reason: guardReason,
+        });
+        if (guard.triggered) {
+          const hitCount = recordVanishGuardHit(guard.vanishedIds);
+          console.warn('[Halo VanishGuard]', {
+            source: 'items',
+            sessionKey: patch.sessionKey,
+            reason: guardReason,
+            vanishedIds: guard.vanishedIds,
+            totalHits: hitCount,
+          });
+          set({ sessionKey: patch.sessionKey, items: guard.healedItems, vanishGuardHits: hitCount });
+          return;
+        }
+        set({ sessionKey: patch.sessionKey, items: reconciled.items });
         return;
       }
-      // 不属于当前会话的增量（切换会话的瞬间）直接丢弃，等下一次 reset
-      if (patch.sessionKey !== state.sessionKey) return;
-      const byId = new Map(state.items.map((item) => [item.id, item]));
-      for (const item of patch.upsert) byId.set(item.id, item);
-      set({ items: patch.order.map((id) => byId.get(id)).filter((item): item is Item => item !== undefined) });
+      const applied = ledger.applyIncrementalPatch({
+        sessionKey: patch.sessionKey,
+        prevSessionKey: state.sessionKey,
+        prevItems: state.items,
+        order: patch.order,
+        upsert: patch.upsert,
+      });
+      if (applied.ignored) return;
+      set({ items: applied.items });
       return;
     }
     case 'toast':
@@ -167,12 +243,14 @@ export function handleChatMessage(message: ChatHostMessage): void {
       if (message.payload.tabKey && state.tabs.active && message.payload.tabKey !== state.tabs.active) {
         return;
       }
-      const nextImages = { ...state.images };
+      const nextImages: Record<string, string> = { ...state.images };
       for (const image of message.payload.images) {
-        nextImages[`local:${image.localId}`] = `data:${image.mediaType};base64,${image.data}`;
+        const key = `local:${image.localId}`;
+        delete nextImages[key];
+        nextImages[key] = `data:${image.mediaType};base64,${image.data}`;
       }
       set({
-        images: nextImages,
+        images: trimImageCache(nextImages, state.items),
         pendingImages: { images: message.payload.images, n: state.pendingImages.n + 1 },
       });
       return;

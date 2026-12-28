@@ -11,16 +11,28 @@ import javax.swing.SwingConstants
 
 class HarnessDeckWebviewPanel(
     parentDisposable: Disposable,
-    resourceServer: WebviewResourceServer,
-    onWebviewMessage: (JsonElement) -> Unit,
-    onError: (String) -> Unit = {},
+    resourceServer: WebviewResourceServer? = null,
+    private val onWebviewMessage: (JsonElement) -> Unit,
+    private val onError: (String) -> Unit = {},
 ) : Disposable {
 
-    val component: JComponent
-    private val bridge: WebviewBridge?
+    private val container = JPanel(BorderLayout())
+    val component: JComponent = container
+    @Volatile
+    private var bridge: WebviewBridge? = null
+    @Volatile
+    private var attached = false
 
     init {
         Disposer.register(parentDisposable, this)
+        if (resourceServer != null) {
+            attachResourceServer(resourceServer)
+        }
+    }
+
+    fun attachResourceServer(resourceServer: WebviewResourceServer) {
+        if (attached || Disposer.isDisposed(this)) return
+        attached = true
 
         val created = runCatching {
             JcefWebviewFactory.createIfSupported(
@@ -33,25 +45,30 @@ class HarnessDeckWebviewPanel(
             onError("Failed to initialize JCEF webview: ${err::class.java.simpleName}: ${err.message}")
         }.getOrNull()
 
+        container.removeAll()
         if (created == null) {
             bridge = null
-            val fallback = JPanel(BorderLayout())
-            fallback.add(
+            container.add(
                 JLabel(
                     "JCEF is not available. Please ensure a JetBrains Runtime with JCEF is active and the 'Web Browser (JCEF)' plugin is enabled.",
                     SwingConstants.CENTER,
                 ),
                 BorderLayout.CENTER,
             )
-            component = fallback
         } else {
             bridge = created
-            component = created.component
+            container.add(created.component, BorderLayout.CENTER)
         }
+        container.revalidate()
+        container.repaint()
     }
 
     fun postMessage(message: JsonElement) {
         bridge?.postMessage(message)
+    }
+
+    fun postSerializedMessage(rawJson: String) {
+        bridge?.postSerializedMessage(rawJson)
     }
 
     override fun dispose() = Unit

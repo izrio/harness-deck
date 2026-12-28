@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { parseWebviewMessage, type HostToWebview, type QuotaView } from '../src/index.ts';
+import { parseWebviewMessage } from '../src/bridge.ts';
+import type { HostToWebview, QuotaView } from '../src/index.ts';
 
 describe('parseWebviewMessage', () => {
   it('接受合法消息', () => {

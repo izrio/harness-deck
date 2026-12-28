@@ -4,11 +4,16 @@ import {
   type AdvancedPreferences,
   type AppearanceState,
   type ChatCommand,
+  type ChatCommandField,
+  type ChatCommandFieldOption,
+  type ChatCommandFieldType,
   type MotionMode,
   type NotificationPreferences,
   type OrchestrationExecutionMode,
+  type OrchestrationFormation,
   type OrchestrationPreferences,
   type PreferencesState,
+  type StandingOrders,
   type SubSessionPermissionPreset,
   type ThemePreset,
   type WebviewToHost,
@@ -33,6 +38,7 @@ export interface PreferencesModule {
   readonly readChatCommands: () => ChatCommand[];
   readonly isQuotaFetchEnabled: () => boolean;
   readonly readSessionExpirationDays: () => number;
+  readonly readKeepAwakeWhileRunning: () => boolean;
   readonly readPreferences: () => PreferencesState;
   readonly readAppearance: () => AppearanceState;
   readonly applyAppearancePatch: (
@@ -45,6 +51,171 @@ export interface PreferencesModule {
 
 const MAX_WORKFLOW_RECIPES = 60;
 const MAX_WORKFLOW_STEPS = 12;
+const MAX_CHAT_COMMAND_FIELDS = 40;
+const MAX_TARGET_PATHS = 64;
+const MAX_OBJECTIVES = 32;
+
+const CHAT_COMMAND_FIELD_TYPES: ReadonlySet<ChatCommandFieldType> = new Set([
+  'text',
+  'textarea',
+  'select',
+  'checkbox',
+  'number',
+  'date',
+  'file',
+  'image',
+]);
+
+function isOrchestrationFormation(value: unknown): value is OrchestrationFormation {
+  return value === 'relay' || value === 'pincer' || value === 'race' || value === 'cover';
+}
+
+function sanitizeTargetPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_TARGET_PATHS) break;
+    const cleaned = trimOptionalString(item, 1_024);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function sanitizeStandingOrders(raw: unknown): StandingOrders | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawBudget = obj.maxBudgetUsd;
+  const maxBudgetUsd =
+    typeof rawBudget === 'number' && Number.isFinite(rawBudget)
+      ? Math.min(500, Math.max(0.5, rawBudget))
+      : undefined;
+  const rawDuration = obj.maxDurationMinutes;
+  const maxDurationMinutes =
+    typeof rawDuration === 'number' && Number.isFinite(rawDuration)
+      ? Math.min(240, Math.max(1, Math.round(rawDuration)))
+      : undefined;
+  const isolatedWorktreePerMember = obj.isolatedWorktreePerMember !== false;
+  const forbidPushToMain = obj.forbidPushToMain !== false;
+  const objectives: string[] = [];
+  if (Array.isArray(obj.objectives)) {
+    const seen = new Set<string>();
+    for (const entry of obj.objectives) {
+      if (objectives.length >= MAX_OBJECTIVES) break;
+      const trimmed = trimOptionalString(entry, 500);
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      objectives.push(trimmed);
+    }
+  }
+  return {
+    ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+    ...(maxDurationMinutes !== undefined ? { maxDurationMinutes } : {}),
+    isolatedWorktreePerMember,
+    forbidPushToMain,
+    objectives,
+  };
+}
+
+function sanitizeChatCommandFields(raw: unknown): ChatCommandField[] {
+  if (!Array.isArray(raw)) return [];
+  const fields: ChatCommandField[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of raw) {
+    if (fields.length >= MAX_CHAT_COMMAND_FIELDS) break;
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const key = trimOptionalString(obj.key, 80);
+    const label = trimOptionalString(obj.label, 120);
+    const type = typeof obj.type === 'string' && CHAT_COMMAND_FIELD_TYPES.has(obj.type as ChatCommandFieldType)
+      ? (obj.type as ChatCommandFieldType)
+      : undefined;
+    if (!key || !label || !type || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const placeholder = trimOptionalString(obj.placeholder, 300);
+    const description = trimOptionalString(obj.description, 500);
+    const required = obj.required === true;
+    const defaultValue =
+      typeof obj.defaultValue === 'string'
+        ? obj.defaultValue.slice(0, 4_000)
+        : typeof obj.defaultValue === 'number' && Number.isFinite(obj.defaultValue)
+          ? obj.defaultValue
+          : typeof obj.defaultValue === 'boolean'
+            ? obj.defaultValue
+            : undefined;
+    let options: ChatCommandFieldOption[] | undefined;
+    if (Array.isArray(obj.options)) {
+      const parsedOptions: ChatCommandFieldOption[] = [];
+      for (const opt of obj.options) {
+        if (parsedOptions.length >= 100) break;
+        if (!opt || typeof opt !== 'object') continue;
+        const o = opt as Record<string, unknown>;
+        const optLabel = trimOptionalString(o.label, 120);
+        const optValue = typeof o.value === 'string' ? o.value.trim().slice(0, 300) : '';
+        if (!optLabel || !optValue) continue;
+        parsedOptions.push({ label: optLabel, value: optValue });
+      }
+      if (parsedOptions.length > 0) options = parsedOptions;
+    }
+    const min = typeof obj.min === 'number' && Number.isFinite(obj.min) ? obj.min : undefined;
+    const max = typeof obj.max === 'number' && Number.isFinite(obj.max) ? obj.max : undefined;
+    const step = typeof obj.step === 'number' && Number.isFinite(obj.step) && obj.step > 0 ? obj.step : undefined;
+    const accept = trimOptionalString(obj.accept, 200);
+    const multiple = obj.multiple === true;
+
+    fields.push({
+      key,
+      label,
+      type,
+      ...(placeholder ? { placeholder } : {}),
+      ...(description ? { description } : {}),
+      ...(required ? { required: true } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(options ? { options } : {}),
+      ...(min !== undefined ? { min } : {}),
+      ...(max !== undefined ? { max } : {}),
+      ...(step !== undefined ? { step } : {}),
+      ...(accept ? { accept } : {}),
+      ...(multiple ? { multiple: true } : {}),
+    });
+  }
+  return fields;
+}
+
+function sanitizeChatCommands(raw: unknown): ChatCommand[] {
+  if (!Array.isArray(raw)) return [];
+  const result: ChatCommand[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (result.length >= 200) break;
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawName = typeof obj.name === 'string' ? obj.name.trim().replace(/^\/+/u, '') : '';
+    const rawPrompt = typeof obj.prompt === 'string' ? obj.prompt : '';
+    const rawDesc = typeof obj.description === 'string' ? obj.description.trim() : '';
+    if (!rawName || /\s/u.test(rawName) || !rawPrompt.trim()) continue;
+    const key = rawName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const fields = sanitizeChatCommandFields(obj.fields);
+    const model = trimOptionalString(obj.model, 200);
+    const reasoningEffort = trimOptionalString(obj.reasoningEffort, 100);
+    const shortcut = trimOptionalString(obj.shortcut, 80);
+    result.push({
+      name: rawName,
+      prompt: rawPrompt,
+      ...(rawDesc ? { description: rawDesc } : {}),
+      ...(fields.length > 0 ? { fields } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(shortcut ? { shortcut } : {}),
+    });
+  }
+  return result;
+}
 
 function isSubSessionPermissionPreset(value: unknown): value is SubSessionPermissionPreset {
   return value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access';
@@ -94,6 +265,7 @@ function sanitizeWorkflowRecipes(raw: unknown): WorkflowRecipe[] {
             .map((dep) => trimOptionalString(dep, 64))
             .filter((dep): dep is string => Boolean(dep) && dep !== stepId)
         : [];
+      const targetPaths = sanitizeTargetPaths(s.targetPaths);
       rawSteps.push({
         id: stepId,
         label,
@@ -104,6 +276,7 @@ function sanitizeWorkflowRecipes(raw: unknown): WorkflowRecipe[] {
         ...(permission ? { permission } : {}),
         ...(rolePrompt ? { rolePrompt } : {}),
         ...(rawAfter.length > 0 ? { after: rawAfter } : {}),
+        ...(targetPaths.length > 0 ? { targetPaths } : {}),
       });
     }
 
@@ -128,6 +301,8 @@ function sanitizeWorkflowRecipes(raw: unknown): WorkflowRecipe[] {
 
     const description = trimOptionalString(obj.description, 400);
     const mode: OrchestrationExecutionMode = obj.mode === 'direct' ? 'direct' : 'guided';
+    const formation = isOrchestrationFormation(obj.formation) ? obj.formation : undefined;
+    const standingOrders = sanitizeStandingOrders(obj.standingOrders);
     seenNames.add(nameKey);
     recipes.push({
       id,
@@ -137,6 +312,8 @@ function sanitizeWorkflowRecipes(raw: unknown): WorkflowRecipe[] {
       mode,
       steps,
       ...(obj.builtin === true ? { builtin: true } : {}),
+      ...(formation ? { formation } : {}),
+      ...(standingOrders ? { standingOrders } : {}),
     });
   }
   return recipes;
@@ -167,11 +344,15 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
       ? Math.max(1, Math.min(8, Math.round(rawConcurrency)))
       : 4;
     const recipes = sanitizeWorkflowRecipes(platform.settings.get<unknown>('orchestration.recipes', []));
+    const defaultStandingOrders = sanitizeStandingOrders(
+      platform.settings.get<unknown>('orchestration.defaultStandingOrders', undefined),
+    );
     return {
       enabled,
       permissionPolicy,
       maxConcurrency,
       ...(recipes.length > 0 ? { recipes } : {}),
+      ...(defaultStandingOrders ? { defaultStandingOrders } : {}),
     };
   };
 
@@ -195,31 +376,13 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
     backendTrace: platform.settings.get<boolean>('backendTrace', false),
   });
 
-  const readChatCommands = (): ChatCommand[] => {
-    const raw = platform.settings.get<unknown>('chatCommands', []);
-    if (!Array.isArray(raw)) return [];
-    const result: ChatCommand[] = [];
-    const seen = new Set<string>();
-    for (const item of raw) {
-      if (!item || typeof item !== 'object') continue;
-      const obj = item as Record<string, unknown>;
-      const rawName = typeof obj.name === 'string' ? obj.name.trim().replace(/^\/+/u, '') : '';
-      const rawPrompt = typeof obj.prompt === 'string' ? obj.prompt : '';
-      const rawDesc = typeof obj.description === 'string' ? obj.description.trim() : '';
-      if (!rawName || /\s/u.test(rawName) || !rawPrompt.trim()) continue;
-      const key = rawName.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      result.push({
-        name: rawName,
-        prompt: rawPrompt,
-        ...(rawDesc ? { description: rawDesc } : {}),
-      });
-    }
-    return result;
-  };
+  const readChatCommands = (): ChatCommand[] =>
+    sanitizeChatCommands(platform.settings.get<unknown>('chatCommands', []));
 
   const isQuotaFetchEnabled = (): boolean => platform.settings.get<boolean>('quota.enabled', true);
+
+  const readKeepAwakeWhileRunning = (): boolean =>
+    platform.settings.get<boolean>('power.keepAwakeWhileRunning', true) !== false;
 
   const readSessionExpirationDays = (): number =>
     normalizeSessionExpirationDays(
@@ -234,6 +397,7 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
       includeActiveEditor: platform.settings.get<boolean>('context.includeActiveEditor', true),
       showTurnChanges: platform.settings.get<boolean>('ui.showTurnChanges', false),
       fetchQuota: isQuotaFetchEnabled(),
+      keepAwakeWhileRunning: readKeepAwakeWhileRunning(),
       sessionExpirationDays: readSessionExpirationDays(),
       schedulePermission: readSchedulePermission(),
       orchestration: readOrchestrationPreferences(),
@@ -358,6 +522,10 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
         const sanitized = sanitizeWorkflowRecipes(patch.orchestration.recipes);
         await writeSetting('orchestration', 'recipes', sanitized.length > 0 ? sanitized : undefined);
       }
+      if (patch.orchestration.defaultStandingOrders !== undefined) {
+        const sanitized = sanitizeStandingOrders(patch.orchestration.defaultStandingOrders);
+        await writeSetting('orchestration', 'defaultStandingOrders', sanitized);
+      }
     }
     if (patch.notifications) {
       for (const [key, value] of Object.entries(patch.notifications)) {
@@ -393,7 +561,11 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
       }
     }
     if (patch.chatCommands !== undefined) {
-      await writeSetting(undefined, 'chatCommands', patch.chatCommands.length > 0 ? patch.chatCommands : undefined);
+      const sanitized = sanitizeChatCommands(patch.chatCommands);
+      await writeSetting(undefined, 'chatCommands', sanitized.length > 0 ? sanitized : undefined);
+    }
+    if (patch.keepAwakeWhileRunning !== undefined) {
+      await writeSetting('power', 'keepAwakeWhileRunning', patch.keepAwakeWhileRunning ? undefined : false);
     }
   };
 
@@ -406,6 +578,7 @@ export function createPreferencesModule(deps: PreferencesModuleDeps): Preference
     readChatCommands,
     isQuotaFetchEnabled,
     readSessionExpirationDays,
+    readKeepAwakeWhileRunning,
     readPreferences,
     readAppearance,
     applyAppearancePatch,

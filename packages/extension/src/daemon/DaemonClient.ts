@@ -139,6 +139,9 @@ function tryConnectTcp(hostPort: string): Promise<Socket> {
   });
 }
 
+const MAX_DAEMON_LINE_BYTES = 64 * 1024 * 1024;
+const MAX_DAEMON_READY_LINE_BYTES = 64 * 1024;
+
 function spawnDetachedDaemon(
   binaryPath: string,
   socketPath: string,
@@ -196,24 +199,33 @@ function spawnDetachedDaemon(
     });
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
-      let nl: number;
-      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line) as { ready?: boolean; tcp?: string; authToken?: string };
-          if (parsed.ready === true) {
-            finish(undefined, {
-              ...(typeof parsed.tcp === 'string' ? { tcp: parsed.tcp } : {}),
-              ...(typeof parsed.authToken === 'string' ? { authToken: parsed.authToken } : {}),
-            });
-            return;
+      const text = chunk.toString('utf8');
+      const searchFrom = stdoutBuf.length;
+      stdoutBuf += text;
+      let start = 0;
+      let nl = stdoutBuf.indexOf('\n', searchFrom);
+      while (nl >= 0) {
+        const line = stdoutBuf.slice(start, nl).trim();
+        start = nl + 1;
+        if (line) {
+          try {
+            const parsed = JSON.parse(line) as { ready?: boolean; tcp?: string; authToken?: string };
+            if (parsed.ready === true) {
+              finish(undefined, {
+                ...(typeof parsed.tcp === 'string' ? { tcp: parsed.tcp } : {}),
+                ...(typeof parsed.authToken === 'string' ? { authToken: parsed.authToken } : {}),
+              });
+              return;
+            }
+          } catch {
+            // Ignore non-JSON lines if any precede readiness.
           }
-        } catch {
-          // Ignore non-JSON lines if any precede readiness.
         }
+        nl = stdoutBuf.indexOf('\n', start);
+      }
+      stdoutBuf = start > 0 ? stdoutBuf.slice(start) : stdoutBuf;
+      if (stdoutBuf.length > MAX_DAEMON_READY_LINE_BYTES) {
+        stdoutBuf = '';
       }
     });
   });
@@ -225,7 +237,9 @@ export class HaloDaemonClient {
   private readonly subscribers = new Map<string, SessionStreamHandlers>();
   private readonly ptySubscribers = new Map<string, PtyStreamHandlers>();
   private nextId = 1;
-  private buffer = '';
+  private bufferChunks: string[] = [];
+  private bufferChars = 0;
+  private skippingOverflow = false;
   private closed = false;
 
   get isConnected(): boolean {
@@ -277,15 +291,43 @@ export class HaloDaemonClient {
   }
 
   private handleData(chunk: string): void {
-    this.buffer += chunk;
-    let nl = this.buffer.indexOf('\n');
-    while (nl >= 0) {
-      const line = this.buffer.slice(0, nl).trim();
-      this.buffer = this.buffer.slice(nl + 1);
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf('\n', start);
+      if (nl < 0) {
+        const rest = start === 0 ? chunk : chunk.slice(start);
+        if (this.skippingOverflow) return;
+        if (this.bufferChars + rest.length > MAX_DAEMON_LINE_BYTES) {
+          this.skippingOverflow = true;
+          this.bufferChunks.length = 0;
+          this.bufferChars = 0;
+          return;
+        }
+        this.bufferChunks.push(rest);
+        this.bufferChars += rest.length;
+        return;
+      }
+      const part = chunk.slice(start, nl);
+      start = nl + 1;
+      if (this.skippingOverflow) {
+        this.skippingOverflow = false;
+        continue;
+      }
+      if (this.bufferChars + part.length > MAX_DAEMON_LINE_BYTES) {
+        this.bufferChunks.length = 0;
+        this.bufferChars = 0;
+        continue;
+      }
+      const raw =
+        this.bufferChunks.length === 0
+          ? part
+          : (part && this.bufferChunks.push(part), this.bufferChunks.join(''));
+      this.bufferChunks.length = 0;
+      this.bufferChars = 0;
+      const line = raw.trim();
       if (line) {
         this.handleLine(line);
       }
-      nl = this.buffer.indexOf('\n');
     }
   }
 

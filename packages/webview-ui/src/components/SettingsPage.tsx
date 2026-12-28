@@ -2,7 +2,7 @@
  * 设置页面（shadcn/ui Sidebar 架构）：
  * 去线留白：左侧柔和底色导航栏与右侧画布自然过渡，不设边框分割线与冗余面包屑。
  */
-import { useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import {
@@ -25,6 +25,7 @@ import {
   AgentIcon,
   ArrowLeftIcon,
   BellIcon,
+  BrainIcon,
   ChatIcon,
   FolderIcon,
   KeyIcon,
@@ -35,15 +36,18 @@ import {
   UsersIcon,
 } from './icons.tsx';
 import { useIsMobile } from '../hooks/use-mobile.ts';
-import { AccountSettings } from './settings/AccountSettings.tsx';
-import { AgentSettings } from './settings/AgentSettings.tsx';
-import { AppearanceSettings } from './settings/AppearanceSettings.tsx';
-import { ChatCommandSettings } from './settings/ChatCommandSettings.tsx';
-import { NotificationSettings } from './settings/NotificationSettings.tsx';
-import { AdvancedSettings, GeneralSettings } from './settings/OtherSettings.tsx';
-import { ProjectSettings } from './settings/ProjectSettings.tsx';
-import { ProviderSettings } from './settings/ProviderSettings.tsx';
-import { RemoteSettings } from './settings/RemoteSettings.tsx';
+
+const AccountSettings = lazy(() => import('./settings/AccountSettings.tsx').then((m) => ({ default: m.AccountSettings })));
+const AgentSettings = lazy(() => import('./settings/AgentSettings.tsx').then((m) => ({ default: m.AgentSettings })));
+const AppearanceSettings = lazy(() => import('./settings/AppearanceSettings.tsx').then((m) => ({ default: m.AppearanceSettings })));
+const ChatCommandSettings = lazy(() => import('./settings/ChatCommandSettings.tsx').then((m) => ({ default: m.ChatCommandSettings })));
+const MemorySettings = lazy(() => import('./settings/MemorySettings.tsx').then((m) => ({ default: m.MemorySettings })));
+const NotificationSettings = lazy(() => import('./settings/NotificationSettings.tsx').then((m) => ({ default: m.NotificationSettings })));
+const GeneralSettings = lazy(() => import('./settings/OtherSettings.tsx').then((m) => ({ default: m.GeneralSettings })));
+const AdvancedSettings = lazy(() => import('./settings/OtherSettings.tsx').then((m) => ({ default: m.AdvancedSettings })));
+const ProjectSettings = lazy(() => import('./settings/ProjectSettings.tsx').then((m) => ({ default: m.ProjectSettings })));
+const ProviderSettings = lazy(() => import('./settings/ProviderSettings.tsx').then((m) => ({ default: m.ProviderSettings })));
+const RemoteSettings = lazy(() => import('./settings/RemoteSettings.tsx').then((m) => ({ default: m.RemoteSettings })));
 
 interface SettingsNavGroup {
   readonly id: string;
@@ -97,6 +101,7 @@ export function SettingsPage() {
       items: [
         { id: 'session', label: t('settings.nav.session'), icon: <ChatIcon className="size-3.5" /> },
         { id: 'commands', label: t('settings.nav.commands'), icon: <SlashIcon className="size-3.5" /> },
+        { id: 'memory', label: t('settings.nav.memory'), icon: <BrainIcon className="size-3.5" /> },
       ],
     },
     {
@@ -203,7 +208,7 @@ export function SettingsPage() {
             className="topbar-scroll-fade min-h-0 min-w-0 flex-1"
           >
             <div className="mx-auto flex w-full max-w-[680px] flex-col gap-8 px-4 pt-3 pb-10">
-              {renderActiveTab(activeTab)}
+              <Suspense fallback={null}>{renderActiveTab(activeTab)}</Suspense>
             </div>
           </ScrollArea>
         </div>
@@ -328,7 +333,7 @@ export function SettingsPage() {
                   desktopImmersive && 'pt-2 sm:pt-3',
                 )}
               >
-                {renderActiveTab(activeTab)}
+                <Suspense fallback={null}>{renderActiveTab(activeTab)}</Suspense>
               </div>
             </ScrollArea>
           </div>
@@ -352,6 +357,8 @@ function renderActiveTab(tab: SettingsTab): ReactNode {
       return <ProviderSettings />;
     case 'session':
       return <GeneralSettings />;
+    case 'memory':
+      return <MemorySettings />;
     case 'commands':
       return <ChatCommandSettings />;
     case 'projects':

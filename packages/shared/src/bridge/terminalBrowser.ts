@@ -237,4 +237,11 @@ export const terminalBrowserMessages = [
       text: z.string().max(500_000).optional(),
     }),
   }),
+  /** Chrome 扩展接管桥接控制消息（P1-4）。 */
+  z.object({
+    type: z.literal('setChromeRelayEnabled'),
+    payload: z.object({ enabled: z.boolean() }),
+  }),
+  z.object({ type: z.literal('regenerateChromeRelayToken'), payload: empty }),
+  z.object({ type: z.literal('openChromeExtensionFolder'), payload: empty }),
 ] as const;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   applyHostMessage,
   closeWorkbenchTabsByModule,
@@ -36,32 +36,33 @@ import {
 import { Input } from '@/components/ui/input';
 import { SidebarProvider } from '@/components/ui/sidebar';
 import { LoaderGrid, Shimmer } from './components/beautifului/index.ts';
-import { CommandPalette } from './components/CommandPalette.tsx';
-import { DiffViewerModal } from './components/DiffViewerModal.tsx';
 import { HarnessDeckLogo } from './components/HarnessDeckLogo.tsx';
 import { Composer } from './components/Composer.tsx';
 import { Header } from './components/Header.tsx';
-import { MarkdownPreviewModal } from './components/MarkdownPreviewModal.tsx';
 import { MobilePairingGate } from './components/MobilePairingGate.tsx';
 import { MobileSelectionBar } from './components/MobileSelectionBar.tsx';
 import { RuntimeBanner } from './components/RuntimeBanner.tsx';
-import { RuntimeSetupView } from './components/RuntimeSetupView.tsx';
 import { SessionLoading } from './components/SessionLoading.tsx';
-import { SettingsPage } from './components/SettingsPage.tsx';
 import { TabBar } from './components/TabBar.tsx';
 import { SplitPaneWorkspace } from './components/SplitPaneWorkspace.tsx';
 import { Thread } from './components/Thread.tsx';
 import { Toasts } from './components/Toasts.tsx';
-import { AgentsView } from './components/workbench/AgentsView.tsx';
-import { ArtifactsView } from './components/workbench/ArtifactsView.tsx';
-import { CircleView } from './components/workbench/CircleView.tsx';
-import { MarketplaceView } from './components/workbench/MarketplaceView.tsx';
-import { OverviewView } from './components/workbench/OverviewView.tsx';
-import { PluginPanelView } from './components/workbench/PluginPanelView.tsx';
-import { SchedulesView } from './components/workbench/SchedulesView.tsx';
 import { SessionsView } from './components/workbench/SessionsView.tsx';
 import { WorkbenchRightPanel } from './components/workbench/WorkbenchRightPanel.tsx';
 import { WorkbenchSidebar } from './components/workbench/WorkbenchSidebar.tsx';
+
+const CommandPalette = lazy(() => import('./components/CommandPalette.tsx').then((m) => ({ default: m.CommandPalette })));
+const DiffViewerModal = lazy(() => import('./components/DiffViewerModal.tsx').then((m) => ({ default: m.DiffViewerModal })));
+const MarkdownPreviewModal = lazy(() => import('./components/MarkdownPreviewModal.tsx').then((m) => ({ default: m.MarkdownPreviewModal })));
+const RuntimeSetupView = lazy(() => import('./components/RuntimeSetupView.tsx').then((m) => ({ default: m.RuntimeSetupView })));
+const SettingsPage = lazy(() => import('./components/SettingsPage.tsx').then((m) => ({ default: m.SettingsPage })));
+const AgentsView = lazy(() => import('./components/workbench/AgentsView.tsx').then((m) => ({ default: m.AgentsView })));
+const ArtifactsView = lazy(() => import('./components/workbench/ArtifactsView.tsx').then((m) => ({ default: m.ArtifactsView })));
+const CircleView = lazy(() => import('./components/workbench/CircleView.tsx').then((m) => ({ default: m.CircleView })));
+const MarketplaceView = lazy(() => import('./components/workbench/MarketplaceView.tsx').then((m) => ({ default: m.MarketplaceView })));
+const OverviewView = lazy(() => import('./components/workbench/OverviewView.tsx').then((m) => ({ default: m.OverviewView })));
+const PluginPanelView = lazy(() => import('./components/workbench/PluginPanelView.tsx').then((m) => ({ default: m.PluginPanelView })));
+const SchedulesView = lazy(() => import('./components/workbench/SchedulesView.tsx').then((m) => ({ default: m.SchedulesView })));
 import {
   BeakerIcon,
   BookIcon,
@@ -345,13 +346,19 @@ export function App() {
           <TabBar />
         ) : null}
         {!settingsOpen && hasOverlayDiff ? (
-          <DiffViewerModal />
+          <Suspense fallback={null}>
+            <DiffViewerModal />
+          </Suspense>
         ) : !settingsOpen && hasPreview ? (
-          <MarkdownPreviewModal />
+          <Suspense fallback={null}>
+            <MarkdownPreviewModal />
+          </Suspense>
         ) : null}
         {pluginPanelOpen && activePluginPanelId ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="active-plugin-panel-stage">
-            <PluginPanelView pluginId={activePluginPanelId} onClose={() => setActivePluginPanel(undefined)} />
+            <Suspense fallback={null}>
+              <PluginPanelView pluginId={activePluginPanelId} onClose={() => setActivePluginPanel(undefined)} />
+            </Suspense>
           </div>
         ) : null}
         {!settingsOpen && !viewerOpen && !pluginPanelOpen && activeModule !== 'sessions' && activeWorkbenchTab ? (
@@ -363,14 +370,16 @@ export function App() {
             data-workbench-tab-id={activeWorkbenchTab.id}
             className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
-            {renderWorkbenchModuleView(activeWorkbenchTab.module)}
+            <Suspense fallback={null}>{renderWorkbenchModuleView(activeWorkbenchTab.module)}</Suspense>
           </div>
         ) : null}
         <SessionsView hidden={hideChat}>
           {ready && !needsRuntimeSetup ? <RuntimeBanner status={runtime} connection={connection} /> : null}
           <SplitPaneWorkspace>
             {needsRuntimeSetup ? (
-              <RuntimeSetupView />
+              <Suspense fallback={null}>
+                <RuntimeSetupView />
+              </Suspense>
             ) : (
               <div
                 data-testid={isHomeHero ? 'home-hero-layout' : 'chat-layout'}
@@ -442,7 +451,15 @@ export function App() {
           {t('mobile.readOnlyBanner')}
         </div>
       ) : null}
-      {settingsOpen && hasPreview ? <MarkdownPreviewModal /> : settingsOpen ? <SettingsPage /> : null}
+      {settingsOpen && hasPreview ? (
+        <Suspense fallback={null}>
+          <MarkdownPreviewModal />
+        </Suspense>
+      ) : settingsOpen ? (
+        <Suspense fallback={null}>
+          <SettingsPage />
+        </Suspense>
+      ) : null}
 
       <SidebarProvider
         keyboardShortcut={false}
@@ -484,11 +501,15 @@ export function App() {
         )}
       </SidebarProvider>
 
-      <CommandPalette
-        open={commandPaletteOpen}
-        onOpenChange={setCommandPaletteOpen}
-        onNewWorktree={openNewWorktree}
-      />
+      {commandPaletteOpen ? (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={commandPaletteOpen}
+            onOpenChange={setCommandPaletteOpen}
+            onNewWorktree={openNewWorktree}
+          />
+        </Suspense>
+      ) : null}
 
       <Dialog open={worktreeDialogOpen} onOpenChange={setWorktreeDialogOpen}>
         <DialogContent data-testid="mobile-worktree-session-dialog">

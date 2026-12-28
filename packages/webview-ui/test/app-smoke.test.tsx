@@ -13,7 +13,7 @@ beforeEach(() => {
 });
 
 describe('App jsdom 冒烟测试', () => {
-  it('挂载时发送 ready 消息，应用快照后渲染首页建议并支持工作台标签切换', () => {
+  it('挂载时发送 ready 消息，应用快照后渲染首页建议并支持工作台标签切换', async () => {
     render(<App />);
 
     expect(vscode.posted).toContainEqual({ type: 'ready', payload: {} });
@@ -25,9 +25,9 @@ describe('App jsdom 冒烟测试', () => {
     expect(screen.getByTestId('suggestions')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('workbench-tab-schedules'));
-    expect(screen.getByTestId('schedules-view')).toBeTruthy();
+    expect(await screen.findByTestId('schedules-view')).toBeTruthy();
     fireEvent.click(screen.getByTestId('workbench-tab-agents'));
-    expect(screen.getByTestId('workbench-agents')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-agents')).toBeTruthy();
     expect(screen.queryByTestId('workbench-tab-tasks')).toBeNull();
   });
 

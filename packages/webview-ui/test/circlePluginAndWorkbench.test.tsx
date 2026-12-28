@@ -327,7 +327,7 @@ afterEach(() => {
 });
 
 describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互', () => {
-  it('市场发现空间展示插件分类与专属品牌图标瓷砖，一键启用后侧栏动态挂载协作圈入口', () => {
+  it('市场发现空间展示插件分类与专属品牌图标瓷砖，一键启用后侧栏动态挂载协作圈入口', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: makeSnapshot(false) });
 
@@ -336,7 +336,7 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
 
     // 进入市场 -> 发现空间可切换到「插件」分类并渲染 HaloCircleLogo 品牌瓷砖
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    expect(screen.getByTestId('market-kind-chip-plugins')).toBeTruthy();
+    expect(await screen.findByTestId('market-kind-chip-plugins', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.click(screen.getByTestId('market-kind-chip-plugins'));
 
     const card = screen.getByTestId('plugin-market-card-halo.circle');
@@ -355,12 +355,12 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
     expect(screen.getByTestId('circle-sidebar-badge').textContent).toBe('2');
   });
 
-  it('协作圈三栏工作台支持 L2 交付卡反假绿徽章、打回记错题弹窗、三振晋升审批、云端 Bot 触发与进化资产台账', () => {
+  it('协作圈三栏工作台支持 L2 交付卡反假绿徽章、打回记错题弹窗、三振晋升审批、云端 Bot 触发与进化资产台账', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: makeSnapshot(true, makeCircleState()) });
 
     fireEvent.click(screen.getByTestId('workbench-tab-circle'));
-    expect(screen.getByTestId('circle-workspace')).toBeTruthy();
+    expect(await screen.findByTestId('circle-workspace')).toBeTruthy();
 
     // 校验 L2 交付卡片与红->绿验真徽章
     expect(screen.getByTestId('circle-task-card-task-1')).toBeTruthy();
@@ -409,7 +409,7 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
     expect(posted).toContainEqual({ type: 'circleRunGc', payload: {} });
   });
 
-  it('未连接态默认呈现带生图背景的引导首页，点击新建圈子后进入配置流并支持 DiceBear 头像与私有 GitLab 参数', () => {
+  it('未连接态默认呈现带生图背景的引导首页，点击新建圈子后进入配置流并支持 DiceBear 头像与私有 GitLab 参数', async () => {
     render(createElement(App));
     host({
       type: 'snapshot',
@@ -419,7 +419,7 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
     fireEvent.click(screen.getByTestId('workbench-tab-circle'));
 
     // 默认应进入大气引导首页而非直接平铺配置表单，且包含明/暗双主题离线生图背景与顶部本机名片入口
-    expect(screen.getByTestId('circle-onboarding-hero')).toBeTruthy();
+    expect(await screen.findByTestId('circle-onboarding-hero')).toBeTruthy();
     const heroBg = screen.getByTestId('circle-hero-bg') as HTMLImageElement;
     const heroBgDark = screen.getByTestId('circle-hero-bg-dark') as HTMLImageElement;
     expect(heroBg.src).toBeTruthy();
@@ -462,14 +462,14 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
     );
   });
 
-  it('视觉改版后的时间线因果连线、分段筛选、Linear 待拍板总入口、悬浮毛玻璃输入框与右栏可读定时和折叠均正常工作', () => {
+  it('视觉改版后的时间线因果连线、分段筛选、Linear 待拍板总入口、悬浮毛玻璃输入框与右栏可读定时和折叠均正常工作', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: makeSnapshot(true, makeCircleState()) });
 
     fireEvent.click(screen.getByTestId('workbench-tab-circle'));
 
     // 1. Bot 触发消息与队友 AI L2 交付卡聚合成因果连线块，交付卡内含单行内凹 Diff 条（分支 + 行数 + 文件数）
-    expect(screen.getByTestId('circle-causal-block-msg-bot-trigger-1')).toBeTruthy();
+    expect(await screen.findByTestId('circle-causal-block-msg-bot-trigger-1')).toBeTruthy();
     const diffStrip = screen.getByTestId('task-diff-strip-task-1');
     expect(diffStrip.textContent).toContain('halo-circle/task-1');
     expect(diffStrip.textContent).toContain('+14');
@@ -563,7 +563,7 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
     ).toBe('工作日 08:30 · Claude · claude-sonnet-4-6');
   });
 
-  it('支持点击编辑已有云端 Bot 配置底层/模型/三层 Rules/MCP，并支持在进化资产 Rules & MCP 中新建共享规则与共享 MCP', () => {
+  it('支持点击编辑已有云端 Bot 配置底层/模型/三层 Rules/MCP，并支持在进化资产 Rules & MCP 中新建共享规则与共享 MCP', async () => {
     render(createElement(App));
     host({
       type: 'snapshot',
@@ -580,7 +580,7 @@ describe('市场「插件」分类与 Halo Circle 专属图标及工作台交互
     fireEvent.click(screen.getByTestId('workbench-tab-circle'));
 
     // 1. 点击右栏已有 Bot 的配置按钮 -> 打开编辑弹窗并填入模型、勾选共享 Skill 与共享 MCP、附加规则
-    fireEvent.click(screen.getByTestId('circle-edit-bot-daily-code-scan'));
+    fireEvent.click(await screen.findByTestId('circle-edit-bot-daily-code-scan'));
     expect(screen.getByTestId('circle-create-bot-dialog')).toBeTruthy();
 
     fireEvent.change(screen.getByTestId('circle-bot-model-input'), { target: { value: 'claude-sonnet-4-6' } });

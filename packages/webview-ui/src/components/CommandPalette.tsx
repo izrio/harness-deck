@@ -55,7 +55,12 @@ export interface CommandPaletteProps {
 
 const PRESETS: readonly ThemePreset[] = ['default', 'grove', 'ocean', 'ember', 'iris'];
 
-export function CommandPalette({ open, onOpenChange, onNewWorktree }: CommandPaletteProps) {
+export function CommandPalette(props: CommandPaletteProps) {
+  if (!props.open) return null;
+  return <CommandPaletteInner {...props} />;
+}
+
+function CommandPaletteInner({ open, onOpenChange, onNewWorktree }: CommandPaletteProps) {
   const t = useT();
   const sessions = useView((s) => s.sessions);
   const session = useView((s) => s.session);

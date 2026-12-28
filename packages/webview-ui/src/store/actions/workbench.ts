@@ -1,6 +1,9 @@
 import type {
+  ChromeRelayState,
   ExtensionsState,
   McpMarketItem,
+  MemoryState,
+  OrchestrationBriefingView,
   PreferencesState,
   ProjectsState,
   SkillMarketItem,
@@ -139,6 +142,61 @@ export function setProtocolGatewayLocal(enabled: boolean): void {
 
 export function setExtensionsLocal(extensions: ExtensionsState): void {
   set({ extensions });
+}
+
+/** 长期记忆状态先在本地生效，Host 完成持久化后会推送最新 MemoryState。 */
+export function setMemoryLocal(memory: MemoryState): void {
+  set({ memory });
+}
+
+/** 切换无痕模式（本地乐观更新，若记忆状态未初始化则创建最小占位）。 */
+export function setMemoryIncognitoLocal(incognito: boolean): void {
+  const prev = getState().memory;
+  if (prev) {
+    set({ memory: { ...prev, incognito } });
+    return;
+  }
+  set({
+    memory: {
+      enabled: true,
+      incognito,
+      config: { enabled: true, autoRetrieve: true, maxRetrieved: 8, minScore: 0.25 },
+      items: [],
+      stats: { total: 0, globalCount: 0, projectCount: 0, permanentCount: 0, temporaryCount: 0 },
+    },
+  });
+}
+
+/** 设置或更新待确认的编排战前 Briefing。 */
+export function setOrchestrationBriefingLocal(briefing: OrchestrationBriefingView | undefined): void {
+  set({ orchestrationBriefing: briefing });
+}
+
+/** 清除当前编排战前 Briefing。 */
+export function clearOrchestrationBriefingLocal(): void {
+  if (getState().orchestrationBriefing !== undefined) {
+    set({ orchestrationBriefing: undefined });
+  }
+}
+
+/** Chrome 扩展接管状态先在本地生效。 */
+export function setChromeRelayLocal(chromeRelay: ChromeRelayState): void {
+  const state = getState();
+  const activeBrowserTabId =
+    state.rightPanelTab === 'browser' && state.rightPanelActiveTabId
+      ? state.rightPanelActiveTabId
+      : 'browser';
+  const nextBrowser = { ...state.browser, chromeRelay };
+  const existingTabBrowser = state.browsersByTab[activeBrowserTabId];
+  set({
+    browser: nextBrowser,
+    browsersByTab: {
+      ...state.browsersByTab,
+      [activeBrowserTabId]: existingTabBrowser
+        ? { ...existingTabBrowser, chromeRelay }
+        : nextBrowser,
+    },
+  });
 }
 
 /** 在顶部标签栏打开工作台模块页签：若同模块页签已存在则直接跳转选中，不再重复打开。 */

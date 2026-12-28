@@ -22,6 +22,7 @@ import { CdpClient } from './CdpClient.ts';
 import { resolveWslWindowsSpawnSpec } from '../runtime/wsl.ts';
 import {
   discoverBrowserExecutable,
+  discoverBrowserExecutableAsync,
   formatChromiumEarlyExitError,
   isChromiumProfileInUseExit,
   normalizeBrowserUrl,
@@ -54,6 +55,7 @@ import {
 
 export {
   discoverBrowserExecutable,
+  discoverBrowserExecutableAsync,
   formatChromiumEarlyExitError,
   isChromiumProfileInUseExit,
   normalizeBrowserUrl,
@@ -103,6 +105,9 @@ export class EmbeddedBrowserManager {
   private ownerSession?: string;
   private executablePath?: string;
   private detectedExecutable?: string;
+  private executableProbed = false;
+  private executableProbeGen = 0;
+  private executableProbePromise?: Promise<string | undefined>;
   private lastAiAction?: BrowserAiActionView;
   private lastCommittedFrameUrl = 'about:blank';
   private error?: string;
@@ -124,9 +129,7 @@ export class EmbeddedBrowserManager {
 
   constructor(private readonly options: EmbeddedBrowserManagerOptions) {
     this.aiEnabled = options.initialAiEnabled ?? true;
-    this.detectedExecutable = discoverBrowserExecutable({
-      configuredPath: options.configuredExecutablePath?.(),
-    });
+    // Lazy async browser discovery avoids synchronous `which`/fs probing during extension activation.
 
     this.screencast = new ScreencastPipeline({
       getClient: () => this.client,
@@ -342,6 +345,40 @@ export class EmbeddedBrowserManager {
   }
 
   // ---- 生命周期 ----
+
+  /** Lazily probe the local Chromium executable without blocking startup. */
+  async refreshAvailable(force = false): Promise<string | undefined> {
+    if (this.executableProbed && !force) {
+      return this.detectedExecutable;
+    }
+    if (this.executableProbePromise && !force) {
+      return this.executableProbePromise;
+    }
+    const gen = ++this.executableProbeGen;
+    const probe = discoverBrowserExecutableAsync({
+      configuredPath: this.options.configuredExecutablePath?.(),
+      force,
+    })
+      .then((found) => {
+        if (this.executableProbeGen !== gen) {
+          return this.detectedExecutable;
+        }
+        const changed = found !== this.detectedExecutable;
+        this.detectedExecutable = found;
+        this.executableProbed = true;
+        if (changed && !this.disposed) {
+          this.emitState();
+        }
+        return found;
+      })
+      .finally(() => {
+        if (this.executableProbePromise === probe) {
+          this.executableProbePromise = undefined;
+        }
+      });
+    this.executableProbePromise = probe;
+    return probe;
+  }
 
   async ensureRunning(url?: string): Promise<void> {
     if (this.status === 'running' && this.client?.connected) {
@@ -670,10 +707,12 @@ export class EmbeddedBrowserManager {
         cdpHttpOrigin = requestedCdp.replace(/\/+$/u, '');
         this.executablePath = cdpHttpOrigin;
       } else {
-        const execPath = discoverBrowserExecutable({
+        const execPath = await discoverBrowserExecutableAsync({
           configuredPath: params?.executablePath?.trim() || this.options.configuredExecutablePath?.(),
         });
+        this.executableProbeGen += 1;
         this.detectedExecutable = execPath;
+        this.executableProbed = true;
         if (!execPath) {
           throw new Error(
             '未检测到本地 Chrome / Edge / Chromium 浏览器。请在连接设置中指定浏览器路径，或连接到已开启 --remote-debugging-port 的 CDP 地址。',

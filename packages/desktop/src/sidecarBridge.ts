@@ -144,42 +144,56 @@ export interface LocalFileCandidate {
   readonly relativePath: string;
 }
 
+const MAX_STDOUT_BUF_BYTES = 64 * 1024 * 1024;
+const MAX_STDIN_QUEUE_BYTES = 32 * 1024 * 1024;
+const FILE_SEARCH_CONCURRENCY = 8;
+
 /** 轻量本地工作区文件模糊搜索，供独立桌面端 `@` 文件引用秒出候选。 */
 export async function searchLocalProjectFiles(
   rootDir: string,
   query: string,
   maxResults = 50,
+  signal?: AbortSignal,
 ): Promise<LocalFileCandidate[]> {
   const needle = query.trim().toLowerCase();
   const results: LocalFileCandidate[] = [];
   const queue: string[] = [rootDir];
+  let head = 0;
   let visitedDirs = 0;
   const maxDirs = 400;
 
-  while (queue.length > 0 && results.length < maxResults && visitedDirs < maxDirs) {
-    const dir = queue.shift()!;
-    visitedDirs += 1;
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (results.length >= maxResults) break;
-      const fullPath = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (!IGNORED_DIRS.has(entry.name) && !entry.name.startsWith('.')) {
-          queue.push(fullPath);
-        }
+  const worker = async (): Promise<void> => {
+    while (!signal?.aborted && results.length < maxResults && visitedDirs < maxDirs && head < queue.length) {
+      const dir = queue[head++]!;
+      visitedDirs += 1;
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
         continue;
       }
-      if (!entry.isFile()) continue;
-      const rel = relative(rootDir, fullPath).replace(/\\/gu, '/');
-      if (!needle || rel.toLowerCase().includes(needle)) {
-        results.push({ path: fullPath, relativePath: rel });
+      if (signal?.aborted || results.length >= maxResults) return;
+      for (const entry of entries) {
+        if (signal?.aborted || results.length >= maxResults) break;
+        const fullPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!IGNORED_DIRS.has(entry.name) && !entry.name.startsWith('.')) {
+            queue.push(fullPath);
+          }
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const rel = relative(rootDir, fullPath).replace(/\\/gu, '/');
+        if (!needle || rel.toLowerCase().includes(needle)) {
+          results.push({ path: fullPath, relativePath: rel });
+        }
       }
     }
+  };
+
+  while (!signal?.aborted && results.length < maxResults && visitedDirs < maxDirs && head < queue.length) {
+    const waveSize = Math.min(FILE_SEARCH_CONCURRENCY, queue.length - head);
+    await Promise.all(Array.from({ length: waveSize }, () => worker()));
   }
   return results;
 }
@@ -188,6 +202,7 @@ export interface DesktopSidecarCallbacks {
   readonly onHostMessage: (message: unknown) => void;
   readonly onFocusWindow: () => void;
   readonly onOpenExternal: (url: string) => Promise<boolean>;
+  readonly onOpenLocalFolder?: (folderPath: string) => Promise<boolean>;
   readonly onWriteClipboard: (text: string) => void;
   readonly onPickOpenDialog: (options: Record<string, unknown>) => Promise<readonly string[]>;
   readonly onConfirm: (message: string, detail: string, action: string) => Promise<boolean>;
@@ -197,6 +212,7 @@ export interface DesktopSidecarCallbacks {
     actions: readonly string[],
   ) => Promise<string | undefined>;
   readonly onOpenProjectWindow: (projectPath: string) => Promise<void>;
+  readonly onSetKeepAwake?: (active: boolean) => void;
   readonly onRunInTerminal?: (options: {
     readonly name: string;
     readonly cwd: string;
@@ -408,6 +424,11 @@ export class DesktopSidecarBridge {
   private proc: ChildProcess | null = null;
   private nextId = 1;
   private stdoutBuf = '';
+  private stdinQueue: string[] = [];
+  private stdinQueueHead = 0;
+  private stdinQueueBytes = 0;
+  private stdinDrainBound = false;
+  private searchAbort?: AbortController;
   private currentProjectPath: string;
   private readonly pending = new Map<number, PendingRpc>();
   private disposed = false;
@@ -445,13 +466,28 @@ export class DesktopSidecarBridge {
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
+      const prevLen = this.stdoutBuf.length;
       this.stdoutBuf += chunk;
-      let idx = this.stdoutBuf.indexOf('\n');
-      while (idx >= 0) {
-        const line = this.stdoutBuf.slice(0, idx).trim();
-        this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+      if (this.stdoutBuf.length > MAX_STDOUT_BUF_BYTES) {
+        this.options.callbacks.onLog?.(
+          'sidecar:stdout',
+          `Dropped oversized sidecar stdout buffer (${this.stdoutBuf.length} bytes)`,
+        );
+        this.stdoutBuf = '';
+        return;
+      }
+      let start = 0;
+      let searchFrom = prevLen;
+      while (true) {
+        const idx = this.stdoutBuf.indexOf('\n', searchFrom);
+        if (idx < 0) break;
+        const line = this.stdoutBuf.slice(start, idx).trim();
+        start = idx + 1;
+        searchFrom = start;
         if (line) this.handleLine(line);
-        idx = this.stdoutBuf.indexOf('\n');
+      }
+      if (start > 0) {
+        this.stdoutBuf = start === this.stdoutBuf.length ? '' : this.stdoutBuf.slice(start);
       }
     });
 
@@ -462,6 +498,7 @@ export class DesktopSidecarBridge {
     });
 
     child.once('exit', (code) => {
+      this.options.callbacks.onSetKeepAwake?.(false);
       this.rejectAllPending(new Error(`Sidecar exited with code ${String(code ?? 0)}`));
       if (this.proc === child) this.proc = null;
     });
@@ -506,6 +543,12 @@ export class DesktopSidecarBridge {
   async shutdown(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.searchAbort?.abort();
+    this.searchAbort = undefined;
+    this.stdinQueue = [];
+    this.stdinQueueHead = 0;
+    this.stdinQueueBytes = 0;
+    this.options.callbacks.onSetKeepAwake?.(false);
     const proc = this.proc;
     if (proc && proc.exitCode === null && proc.signalCode === null) {
       try {
@@ -557,11 +600,66 @@ export class DesktopSidecarBridge {
     this.rejectAllPending(new Error('Sidecar shutdown'));
   }
 
+  private flushStdinQueue(): void {
+    const stdin = this.proc?.stdin;
+    if (!stdin || stdin.destroyed) {
+      this.stdinQueue = [];
+      this.stdinQueueHead = 0;
+      this.stdinQueueBytes = 0;
+      this.stdinDrainBound = false;
+      return;
+    }
+    this.stdinDrainBound = false;
+    while (this.stdinQueueHead < this.stdinQueue.length) {
+      const line = this.stdinQueue[this.stdinQueueHead]!;
+      this.stdinQueueHead += 1;
+      this.stdinQueueBytes -= line.length;
+      try {
+        const ok = stdin.write(line);
+        if (!ok) {
+          this.stdinDrainBound = true;
+          stdin.once('drain', () => this.flushStdinQueue());
+          break;
+        }
+      } catch {
+        this.stdinQueue = [];
+        this.stdinQueueHead = 0;
+        this.stdinQueueBytes = 0;
+        return;
+      }
+    }
+    if (this.stdinQueueHead === this.stdinQueue.length) {
+      this.stdinQueue = [];
+      this.stdinQueueHead = 0;
+      this.stdinQueueBytes = 0;
+    } else if (this.stdinQueueHead > 64 && this.stdinQueueHead * 2 >= this.stdinQueue.length) {
+      this.stdinQueue = this.stdinQueue.slice(this.stdinQueueHead);
+      this.stdinQueueHead = 0;
+    }
+  }
+
   private writeRaw(payload: Record<string, unknown>): void {
     const stdin = this.proc?.stdin;
     if (!stdin || stdin.destroyed) return;
+    const line = `${JSON.stringify(payload)}\n`;
+    if (this.stdinDrainBound || this.stdinQueueHead < this.stdinQueue.length) {
+      if (this.stdinQueueBytes + line.length > MAX_STDIN_QUEUE_BYTES) {
+        this.options.callbacks.onLog?.(
+          'sidecar:stdin',
+          `Dropped sidecar message due to stdin backpressure (${this.stdinQueueBytes} bytes queued)`,
+        );
+        return;
+      }
+      this.stdinQueue.push(line);
+      this.stdinQueueBytes += line.length;
+      return;
+    }
     try {
-      stdin.write(`${JSON.stringify(payload)}\n`);
+      const ok = stdin.write(line);
+      if (!ok) {
+        this.stdinDrainBound = true;
+        stdin.once('drain', () => this.flushStdinQueue());
+      }
     } catch {
       // ignore write error during shutdown
     }
@@ -658,6 +756,22 @@ export class DesktopSidecarBridge {
       const channel = typeof p.channel === 'string' ? p.channel : 'host';
       const line = typeof p.line === 'string' ? p.line : '';
       if (line) this.options.callbacks.onLog?.(channel, line);
+      return;
+    }
+    if (method === 'host/setKeepAwake' || method === 'ide/setKeepAwake') {
+      const active =
+        typeof params === 'boolean'
+          ? params
+          : typeof p.active === 'boolean'
+            ? p.active
+            : typeof p.enabled === 'boolean'
+              ? p.enabled
+              : typeof p.holding === 'boolean'
+                ? p.holding
+                : typeof p.keepAwake === 'boolean'
+                  ? p.keepAwake
+                  : undefined;
+      if (active !== undefined) this.options.callbacks.onSetKeepAwake?.(active);
     }
   }
 
@@ -671,6 +785,14 @@ export class DesktopSidecarBridge {
       case 'ide/openExternal': {
         const url = typeof p.url === 'string' ? p.url : '';
         const opened = url ? await this.options.callbacks.onOpenExternal(url) : false;
+        return { opened };
+      }
+      case 'ide/openLocalFolder': {
+        const folderPath = typeof p.path === 'string' ? p.path : '';
+        const opened =
+          folderPath && this.options.callbacks.onOpenLocalFolder
+            ? await this.options.callbacks.onOpenLocalFolder(folderPath)
+            : false;
         return { opened };
       }
       case 'ide/writeClipboard': {
@@ -725,9 +847,18 @@ export class DesktopSidecarBridge {
         return {};
       }
       case 'ide/findFiles': {
+        this.searchAbort?.abort();
+        const controller = new AbortController();
+        this.searchAbort = controller;
         const query = typeof p.query === 'string' ? p.query : '';
-        const items = await searchLocalProjectFiles(this.currentProjectPath, query, 50);
-        return { items };
+        try {
+          const items = await searchLocalProjectFiles(this.currentProjectPath, query, 50, controller.signal);
+          return { items: controller.signal.aborted ? [] : items };
+        } finally {
+          if (this.searchAbort === controller) {
+            this.searchAbort = undefined;
+          }
+        }
       }
       case 'ide/pickQuickItem':
         return { id: null };

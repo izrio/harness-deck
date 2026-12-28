@@ -6,6 +6,7 @@
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type {
@@ -143,6 +144,36 @@ interface SqliteDbLike {
 const MAX_MESSAGES = 400;
 const MAX_EVAL_SAMPLES = 200;
 const MAX_RECENT_BOT_RUNS = 10;
+const JSON_FLUSH_DEBOUNCE_MS = 120;
+
+type CircleTableName =
+  | 'channels'
+  | 'members'
+  | 'repo_routes'
+  | 'bots'
+  | 'bot_tokens'
+  | 'shared_skills'
+  | 'shared_mcp_servers'
+  | 'messages'
+  | 'lessons'
+  | 'eval_samples'
+  | 'offline_queue'
+  | 'ignored_alerts';
+
+const ALL_CIRCLE_TABLES: readonly CircleTableName[] = [
+  'channels',
+  'members',
+  'repo_routes',
+  'bots',
+  'bot_tokens',
+  'shared_skills',
+  'shared_mcp_servers',
+  'messages',
+  'lessons',
+  'eval_samples',
+  'offline_queue',
+  'ignored_alerts',
+];
 
 function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
@@ -282,6 +313,12 @@ export class CircleHubStore {
   private readonly persistenceAdapter?: CircleStorePersistenceAdapter;
   private readonly now: () => number;
   private data: PersistedHubData;
+  private jsonFlushTimer?: ReturnType<typeof setTimeout>;
+  private jsonDirty = false;
+  private jsonWriteEpoch = 0;
+  private jsonInFlight = 0;
+  private jsonWriteChain: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(options: CircleHubStoreOptions) {
     this.dbPath = options.dbPath;
@@ -401,12 +438,71 @@ export class CircleHubStore {
       ...(patch.maxHops !== undefined ? { maxHops: Math.max(1, Math.min(8, patch.maxHops)) } : {}),
     };
     this.data = next;
-    this.persist();
+    this.persist([]);
     return this.getServerSettings();
   }
 
   close(): void {
+    this.closed = true;
+    this.flushJsonSync();
     this.sqlite?.close();
+  }
+
+  flushJsonSync(): void {
+    if (this.jsonFlushTimer) {
+      clearTimeout(this.jsonFlushTimer);
+      this.jsonFlushTimer = undefined;
+    }
+    if ((!this.jsonDirty && this.jsonInFlight === 0) || this.sqlite || this.persistenceAdapter) return;
+    this.jsonDirty = false;
+    this.jsonWriteEpoch += 1;
+    const filePath = this.jsonFallbackPath();
+    if (filePath === ':memory:') return;
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${randomUUID().slice(0, 6)}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(this.data), 'utf8');
+    renameSync(tmpPath, filePath);
+  }
+
+  private scheduleJsonFlush(): void {
+    if (this.closed) {
+      this.flushJsonSync();
+      return;
+    }
+    this.jsonDirty = true;
+    if (this.jsonFlushTimer) return;
+    this.jsonFlushTimer = setTimeout(() => {
+      this.jsonFlushTimer = undefined;
+      if (!this.jsonDirty || this.closed) return;
+      this.jsonDirty = false;
+      const filePath = this.jsonFallbackPath();
+      if (filePath === ':memory:') return;
+      const epoch = this.jsonWriteEpoch;
+      const serialized = JSON.stringify(this.data);
+      this.jsonInFlight += 1;
+      this.jsonWriteChain = this.jsonWriteChain
+        .then(async () => {
+          if (this.closed || epoch !== this.jsonWriteEpoch) return;
+          await mkdir(dirname(filePath), { recursive: true });
+          const tmpPath = `${filePath}.${randomUUID().slice(0, 6)}.tmp`;
+          await writeFile(tmpPath, serialized, 'utf8');
+          if (this.closed || epoch !== this.jsonWriteEpoch) {
+            await rm(tmpPath, { force: true }).catch(() => undefined);
+            return;
+          }
+          try {
+            await rename(tmpPath, filePath);
+          } catch (err) {
+            await rm(tmpPath, { force: true }).catch(() => undefined);
+            throw err;
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.jsonInFlight -= 1;
+        });
+    }, JSON_FLUSH_DEBOUNCE_MS);
+    this.jsonFlushTimer.unref?.();
   }
 
   private jsonFallbackPath(): string {
@@ -485,7 +581,7 @@ export class CircleHubStore {
     }
   }
 
-  private persist(): void {
+  private persist(dirtyTables?: readonly CircleTableName[]): void {
     const ts = this.now();
     this.data = { ...this.data, updatedAt: ts };
 
@@ -496,6 +592,8 @@ export class CircleHubStore {
 
     if (this.sqlite) {
       const db = this.sqlite;
+      const tablesToWrite = dirtyTables === undefined ? ALL_CIRCLE_TABLES : dirtyTables;
+      const dirty = new Set<CircleTableName>(tablesToWrite);
       db.exec('BEGIN');
       try {
         db.prepare('INSERT OR REPLACE INTO circle_meta (key, value) VALUES (?, ?)').run(
@@ -515,10 +613,11 @@ export class CircleHubStore {
         );
 
         const replaceAll = (
-          table: string,
+          table: CircleTableName,
           insertSql: string,
           rows: readonly (readonly unknown[])[],
         ) => {
+          if (!dirty.has(table)) return;
           db.exec(`DELETE FROM ${table}`);
           const stmt = db.prepare(insertSql);
           for (const args of rows) stmt.run(...args);
@@ -527,62 +626,62 @@ export class CircleHubStore {
         replaceAll(
           'channels',
           'INSERT INTO channels (id, payload, sort_order) VALUES (?, ?, ?)',
-          this.data.channels.map((ch, idx) => [ch.id, JSON.stringify(ch), idx]),
+          dirty.has('channels') ? this.data.channels.map((ch, idx) => [ch.id, JSON.stringify(ch), idx]) : [],
         );
         replaceAll(
           'members',
           'INSERT INTO members (id, handle, payload) VALUES (?, ?, ?)',
-          this.data.members.map((m) => [m.id, m.handle, JSON.stringify(m)]),
+          dirty.has('members') ? this.data.members.map((m) => [m.id, m.handle, JSON.stringify(m)]) : [],
         );
         replaceAll(
           'repo_routes',
           'INSERT INTO repo_routes (repo_key, payload) VALUES (?, ?)',
-          this.data.repoRoutes.map((r) => [r.repoKey, JSON.stringify(r)]),
+          dirty.has('repo_routes') ? this.data.repoRoutes.map((r) => [r.repoKey, JSON.stringify(r)]) : [],
         );
         replaceAll(
           'bots',
           'INSERT INTO bots (id, handle, payload) VALUES (?, ?, ?)',
-          this.data.bots.map((b) => [b.id, b.handle, JSON.stringify(b)]),
+          dirty.has('bots') ? this.data.bots.map((b) => [b.id, b.handle, JSON.stringify(b)]) : [],
         );
         replaceAll(
           'bot_tokens',
           'INSERT INTO bot_tokens (bot_id, token_hash, payload) VALUES (?, ?, ?)',
-          this.data.botTokens.map((t) => [t.botId, t.tokenHash, JSON.stringify(t)]),
+          dirty.has('bot_tokens') ? this.data.botTokens.map((t) => [t.botId, t.tokenHash, JSON.stringify(t)]) : [],
         );
         replaceAll(
           'shared_skills',
           'INSERT INTO shared_skills (id, payload) VALUES (?, ?)',
-          (this.data.sharedSkills ?? []).map((s) => [s.id, JSON.stringify(s)]),
+          dirty.has('shared_skills') ? (this.data.sharedSkills ?? []).map((s) => [s.id, JSON.stringify(s)]) : [],
         );
         replaceAll(
           'shared_mcp_servers',
           'INSERT INTO shared_mcp_servers (id, payload) VALUES (?, ?)',
-          (this.data.sharedMcpServers ?? []).map((s) => [s.id, JSON.stringify(s)]),
+          dirty.has('shared_mcp_servers') ? (this.data.sharedMcpServers ?? []).map((s) => [s.id, JSON.stringify(s)]) : [],
         );
         replaceAll(
           'messages',
           'INSERT INTO messages (id, channel_id, created_at, payload) VALUES (?, ?, ?, ?)',
-          this.data.messages.map((msg) => [msg.id, msg.channelId, msg.createdAt, JSON.stringify(msg)]),
+          dirty.has('messages') ? this.data.messages.map((msg) => [msg.id, msg.channelId, msg.createdAt, JSON.stringify(msg)]) : [],
         );
         replaceAll(
           'lessons',
           'INSERT INTO lessons (id, status, last_seen_at, payload) VALUES (?, ?, ?, ?)',
-          this.data.lessons.map((l) => [l.id, l.status, l.lastSeenAt, JSON.stringify(l)]),
+          dirty.has('lessons') ? this.data.lessons.map((l) => [l.id, l.status, l.lastSeenAt, JSON.stringify(l)]) : [],
         );
         replaceAll(
           'eval_samples',
           'INSERT INTO eval_samples (id, created_at, payload) VALUES (?, ?, ?)',
-          this.data.evalSamples.map((s) => [s.id, s.createdAt, JSON.stringify(s)]),
+          dirty.has('eval_samples') ? this.data.evalSamples.map((s) => [s.id, s.createdAt, JSON.stringify(s)]) : [],
         );
         replaceAll(
           'offline_queue',
           'INSERT INTO offline_queue (id, target_handle, payload) VALUES (?, ?, ?)',
-          this.data.offlineQueue.map((q) => [q.id, q.targetHandle, JSON.stringify(q)]),
+          dirty.has('offline_queue') ? this.data.offlineQueue.map((q) => [q.id, q.targetHandle, JSON.stringify(q)]) : [],
         );
         replaceAll(
           'ignored_alerts',
           'INSERT INTO ignored_alerts (fingerprint, ignored_until) VALUES (?, ?)',
-          this.data.ignoredAlerts.map((a) => [a.fingerprint, a.ignoredUntil]),
+          dirty.has('ignored_alerts') ? this.data.ignoredAlerts.map((a) => [a.fingerprint, a.ignoredUntil]) : [],
         );
 
         db.exec('COMMIT');
@@ -595,10 +694,7 @@ export class CircleHubStore {
 
     const filePath = this.jsonFallbackPath();
     if (filePath === ':memory:') return;
-    mkdirSync(dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${randomUUID().slice(0, 6)}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), 'utf8');
-    renameSync(tmpPath, filePath);
+    this.scheduleJsonFlush();
   }
 
   validateInviteCode(code: string): boolean {
@@ -647,7 +743,7 @@ export class CircleHubStore {
       unreadCount: 0,
     };
     this.data = { ...this.data, channels: [...this.data.channels, channel] };
-    this.persist();
+    this.persist(['channels']);
     return channel;
   }
 
@@ -670,7 +766,7 @@ export class CircleHubStore {
       offlineQueue: this.data.offlineQueue.filter((q) => q.channelId !== channelId),
       channelReadCursors,
     };
-    this.persist();
+    this.persist(['channels', 'messages', 'offline_queue']);
     return true;
   }
 
@@ -688,7 +784,7 @@ export class CircleHubStore {
         [handle]: { ...memberCursors, [channelId]: next },
       },
     };
-    this.persist();
+    this.persist([]);
   }
 
   /** 构建发给某位成员的完整快照（自动标出 `isSelf`、按该成员已读游标计算未读数并聚合待拍板 Inbox）。 */
@@ -832,7 +928,9 @@ export class CircleHubStore {
     }
 
     this.data = { ...this.data, members, offlineQueue, messages };
-    this.persist();
+    this.persist(
+      drainedOfflineTasks.length > 0 ? ['members', 'offline_queue', 'messages'] : ['members'],
+    );
     return { member: saved, drainedOfflineTasks };
   }
 
@@ -840,7 +938,7 @@ export class CircleHubStore {
     const ts = this.now();
     const members = this.data.members.map((m) => (m.handle === handle ? { ...m, onlineStatus: status, lastSeenAt: ts } : m));
     this.data = { ...this.data, members };
-    this.persist();
+    this.persist(['members']);
   }
 
   upsertRepoRoute(route: CircleRepoRoute): CircleRepoRoute {
@@ -849,7 +947,7 @@ export class CircleHubStore {
       ? this.data.repoRoutes.map((r) => (r.repoKey === route.repoKey ? route : r))
       : [...this.data.repoRoutes, route];
     this.data = { ...this.data, repoRoutes };
-    this.persist();
+    this.persist(['repo_routes']);
     return route;
   }
 
@@ -858,7 +956,7 @@ export class CircleHubStore {
       ...this.data,
       repoRoutes: this.data.repoRoutes.filter((r) => r.repoKey !== repoKey),
     };
-    this.persist();
+    this.persist(['repo_routes']);
   }
 
   /** 新建或更新云端 Docker Bot；若为 BYO-Docker 且尚无 Token 则签发一次性明文 Token。 */
@@ -923,7 +1021,7 @@ export class CircleHubStore {
     };
     const bots = existing ? this.data.bots.map((b) => (b.id === id ? bot : b)) : [...this.data.bots, bot];
     this.data = { ...this.data, bots, botTokens };
-    this.persist();
+    this.persist(generatedToken ? ['bots', 'bot_tokens'] : ['bots']);
     return { bot, ...(generatedToken ? { generatedToken } : {}) };
   }
 
@@ -933,7 +1031,7 @@ export class CircleHubStore {
       bots: this.data.bots.filter((b) => b.id !== botId),
       botTokens: this.data.botTokens.filter((t) => t.botId !== botId),
     };
-    this.persist();
+    this.persist(['bots', 'bot_tokens']);
   }
 
   setBotStatus(botId: string, status: CircleBotView['status'], summary?: string): void {
@@ -949,7 +1047,7 @@ export class CircleHubStore {
         : b,
     );
     this.data = { ...this.data, bots };
-    this.persist();
+    this.persist(['bots']);
   }
 
   /** 启停云端 Bot 并同步状态与下一次 Cron 触发时刻。 */
@@ -973,7 +1071,7 @@ export class CircleHubStore {
       ...(nextRunAt !== undefined ? { nextRunAt } : {}),
     };
     this.data = { ...this.data, bots: this.data.bots.map((b) => (b.id === botId ? updated : b)) };
-    this.persist();
+    this.persist(['bots']);
     return updated;
   }
 
@@ -997,7 +1095,7 @@ export class CircleHubStore {
     });
     if (!recorded) return undefined;
     this.data = { ...this.data, bots };
-    this.persist();
+    this.persist(['bots']);
     return run;
   }
 
@@ -1052,7 +1150,7 @@ export class CircleHubStore {
       };
     });
     this.data = { ...this.data, bots };
-    this.persist();
+    this.persist(['bots']);
   }
 
   /** 新建或更新圈子共享 Skill / 规则包。 */
@@ -1088,7 +1186,7 @@ export class CircleHubStore {
       ? current.map((s) => (s.id === existing.id ? saved : s))
       : [saved, ...current];
     this.data = { ...this.data, sharedSkills };
-    this.persist();
+    this.persist(['shared_skills']);
     return saved;
   }
 
@@ -1100,7 +1198,7 @@ export class CircleHubStore {
         : b,
     );
     this.data = { ...this.data, sharedSkills, bots };
-    this.persist();
+    this.persist(['shared_skills', 'bots']);
   }
 
   /** 新建或更新圈子共享 MCP 服务器（敏感 Header/Env 完整保存在 Hub 端，快照视图自动脱敏）。 */
@@ -1191,7 +1289,7 @@ export class CircleHubStore {
       ? current.map((s) => (s.id === existing.id ? saved : s))
       : [saved, ...current];
     this.data = { ...this.data, sharedMcpServers };
-    this.persist();
+    this.persist(['shared_mcp_servers']);
     return redactSharedMcpServer(saved);
   }
 
@@ -1203,7 +1301,7 @@ export class CircleHubStore {
         : b,
     );
     this.data = { ...this.data, sharedMcpServers, bots };
-    this.persist();
+    this.persist(['shared_mcp_servers', 'bots']);
   }
 
   /** 为某次 Bot 运行拼装完整执行包（含选中共享 Skills、解密后的选中共享 MCP、渐进错题本与负责人路由）。 */
@@ -1250,7 +1348,7 @@ export class CircleHubStore {
   private appendMessage(msg: CircleMessageView): CircleMessageView {
     const next = [...this.data.messages, msg].slice(-MAX_MESSAGES);
     this.data = { ...this.data, messages: next };
-    this.persist();
+    this.persist(['messages']);
     return msg;
   }
 
@@ -1355,7 +1453,7 @@ export class CircleHubStore {
             },
           ],
         };
-        this.persist();
+        this.persist(['offline_queue']);
       } else if (status === 'running') {
         dispatchedTasks.push({ message: taskMsg, task });
       }
@@ -1465,7 +1563,7 @@ export class CircleHubStore {
       ...this.data,
       messages: this.data.messages.map((msg) => (msg.id === parentMsg.id ? updatedParent : msg)),
     };
-    this.persist();
+    this.persist(['messages']);
 
     const mentions = extractMentions(params.content);
     if (mentions.length === 0) {
@@ -1579,7 +1677,7 @@ export class CircleHubStore {
       }
     }
     this.data = { ...this.data, messages };
-    this.persist();
+    this.persist(['messages']);
     return finalTask;
   }
 
@@ -1600,7 +1698,7 @@ export class CircleHubStore {
         ...this.data,
         offlineQueue: this.data.offlineQueue.filter((q) => q.taskId !== taskId),
       };
-      this.persist();
+      this.persist(['offline_queue']);
     }
     return cancelled;
   }
@@ -1734,7 +1832,7 @@ export class CircleHubStore {
       ...this.data,
       evalSamples: [evalSample, ...this.data.evalSamples].slice(0, MAX_EVAL_SAMPLES),
     };
-    this.persist();
+    this.persist(['eval_samples']);
 
     return {
       ...(updatedTask ? { task: updatedTask } : {}),
@@ -1785,7 +1883,7 @@ export class CircleHubStore {
     }
 
     this.data = { ...this.data, lessons: nextLessons };
-    this.persist();
+    this.persist(['lessons']);
 
     if (res.triggeredPromotion) {
       const promoPayload: CirclePromotionCardPayload = {
@@ -1864,7 +1962,7 @@ export class CircleHubStore {
     });
 
     this.data = { ...this.data, lessons, messages };
-    this.persist();
+    this.persist(['lessons', 'messages']);
     return updated;
   }
 
@@ -1917,7 +2015,7 @@ export class CircleHubStore {
     });
     if (!updated) return undefined;
     this.data = { ...this.data, lessons };
-    this.persist();
+    this.persist(['lessons']);
     return updated;
   }
 
@@ -1942,7 +2040,7 @@ export class CircleHubStore {
       { fingerprint, ignoredUntil: until },
     ];
     this.data = { ...this.data, messages, ignoredAlerts };
-    this.persist();
+    this.persist(['messages', 'ignored_alerts']);
     return true;
   }
 
@@ -2160,7 +2258,7 @@ export class CircleHubStore {
     const ts = this.now();
     const gc = runConstraintGc(this.data.lessons, ts, staleDays);
     this.data = { ...this.data, lessons: gc.lessons };
-    this.persist();
+    this.persist(['lessons']);
 
     const summary = `约束 GC 体检完成：归档沉睡错题 ${gc.archivedIds.length} 条，已硬化摘除软提示 ${gc.promotedRetiredIds.length} 条，当前保持规则库轻量无膨胀。`;
     const report: CircleRetroReportPayload = {

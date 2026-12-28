@@ -145,6 +145,7 @@ export const initialState: ViewState = {
   projects: { recent: [], configs: {} },
   workbench: emptyWorkbench,
   subSessions: { items: [] },
+  vanishGuardHits: 0,
   workflowDraftsByScope: {},
   activeModule: 'sessions',
   workbenchTabs: [],

@@ -32,42 +32,77 @@ export interface PrependAnchor {
   readonly nextIndex: number;
 }
 
+const itemHeightCache = new WeakMap<Item, number>();
+
+function countWrappedLines(text: string, charsPerLine: number): number {
+  let wrappedLines = 0;
+  let start = 0;
+  while (true) {
+    const nl = text.indexOf('\n', start);
+    const len = nl === -1 ? text.length - start : nl - start;
+    wrappedLines += Math.max(1, Math.ceil(len / charsPerLine));
+    if (nl === -1) break;
+    start = nl + 1;
+  }
+  return wrappedLines;
+}
+
+function countCodeFences(text: string): number {
+  let fences = 0;
+  let pos = 0;
+  while ((pos = text.indexOf('```', pos)) !== -1) {
+    fences += 1;
+    pos += 3;
+  }
+  return Math.floor(fences / 2);
+}
+
 /** 根据条目类型和内容长度给出初始高度估算，降低未测量条目滚入时的高度修正幅度。 */
 export function estimateItemHeight(item: Item): number {
+  const cached = itemHeightCache.get(item);
+  if (cached !== undefined) return cached;
+
+  let estimate: number;
   switch (item.kind) {
     case 'turnDone':
-      return 24;
+      estimate = 24;
+      break;
     case 'activity':
-      if (item.variant === 'subagent') return 92;
-      return 20;
+      estimate = item.variant === 'subagent' ? 92 : 20;
+      break;
     case 'explore':
-      return 20;
+      estimate = 20;
+      break;
     case 'notice':
-      return 44;
+      estimate = 44;
+      break;
     case 'changes':
-      return 64 + Math.min(item.files.length, 8) * 28;
+      estimate = 64 + Math.min(item.files.length, 8) * 28;
+      break;
     case 'user': {
-      let wrappedLines = 0;
-      for (const line of item.text.split('\n')) {
-        wrappedLines += Math.max(1, Math.ceil(line.length / 56));
-      }
+      const wrappedLines = countWrappedLines(item.text, 56);
       const textHeight = Math.min(640, 28 + wrappedLines * 22);
       const imageHeight = item.images?.length ? 88 : 0;
       const attachHeight = item.attachments?.length ? 30 : 0;
-      return textHeight + imageHeight + attachHeight;
+      estimate = textHeight + imageHeight + attachHeight;
+      break;
     }
     case 'assistant': {
       const md = item.markdown;
       const reasoningHeight = item.reasoning ? 34 : 0;
-      if (!md) return Math.max(36, reasoningHeight);
-      let wrappedLines = 0;
-      for (const line of md.split('\n')) {
-        wrappedLines += Math.max(1, Math.ceil(line.length / 76));
+      if (!md) {
+        estimate = Math.max(36, reasoningHeight);
+      } else {
+        const wrappedLines = countWrappedLines(md, 76);
+        const codeBlocks = countCodeFences(md);
+        estimate = Math.min(3600, reasoningHeight + 24 + wrappedLines * 22 + codeBlocks * 48);
       }
-      const codeBlocks = Math.floor((md.match(/```/g)?.length ?? 0) / 2);
-      return Math.min(3600, reasoningHeight + 24 + wrappedLines * 22 + codeBlocks * 48);
+      break;
     }
   }
+
+  itemHeightCache.set(item, estimate);
+  return estimate;
 }
 
 /** 行的初始高度估算：单行沿用条目估算，思考轨迹按折叠/展开分别估算。 */

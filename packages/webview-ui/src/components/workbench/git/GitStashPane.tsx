@@ -9,7 +9,8 @@ import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
 import { useView } from '../../../store.ts';
 import { postToHost } from '../../../vscode.ts';
-import { ArchiveIcon, CheckIcon, FileTypeIcon, RotateCcwIcon, SpinnerIcon, TrashIcon } from '../../icons.tsx';
+import { ArchiveIcon, CheckIcon, RotateCcwIcon, SpinnerIcon, TrashIcon } from '../../icons.tsx';
+import { FileTypeIcon } from '../../materialFileIcons.tsx';
 import { Button } from '@/components/ui/button';
 import {
   ContextMenu,
@@ -56,6 +57,11 @@ export function GitStashPane({
 
   const pendingReqRef = useRef<{ reqId: number; index: number } | null>(null);
   const dragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+  }, []);
 
   const activeStash =
     stashes.find((s) => s.index === selectedIndex) ?? (stashes.length > 0 ? stashes[0] : undefined);
@@ -84,6 +90,7 @@ export function GitStashPane({
 
   const startSplitDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    cleanupDragRef.current?.();
     dragRef.current = { startY: e.clientY, startH: topHeight };
     setDraggingSplit(true);
     const onMove = (ev: MouseEvent) => {
@@ -91,12 +98,17 @@ export function GitStashPane({
       if (!d) return;
       setTopHeight(Math.max(76, Math.min(360, d.startH + (ev.clientY - d.startY))));
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragRef.current = null;
-      setDraggingSplit(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (cleanupDragRef.current === cleanup) cleanupDragRef.current = undefined;
     };
+    const onUp = () => {
+      cleanup();
+      setDraggingSplit(false);
+    };
+    cleanupDragRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };

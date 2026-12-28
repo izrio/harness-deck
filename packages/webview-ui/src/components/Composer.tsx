@@ -16,6 +16,8 @@ import {
 import type {
   AgentProfile,
   BackendView,
+  BrowserElementAnnotation,
+  ChatCommand,
   CommandView,
   ModelOption,
   PromptImage,
@@ -33,6 +35,7 @@ import {
   clearActiveBrowserSelection,
   clearBrowserAnnotations,
   clearWorkflowDraft,
+  consumePendingPromptApp,
   hydrateBrowserAnnotations,
   loadWorkflowRecipe,
   removeBrowserAnnotation,
@@ -80,6 +83,7 @@ import {
 } from './icons.tsx';
 import { ModelPicker, type ModelPickerSelection } from './ModelPicker.tsx';
 import { PermissionPicker } from './PermissionPicker.tsx';
+import { PromptAppRunnerDialog } from './PromptAppRunnerDialog.tsx';
 import { StatusDock } from './StatusDock.tsx';
 import { ComposerFooter } from './ComposerFooter.tsx';
 import { WorkflowPipelineBar } from './WorkflowPipelineBar.tsx';
@@ -166,7 +170,109 @@ const resizeLimit = () => Math.max(120, Math.round(window.innerHeight * 0.7));
 const clampHeight = (height: number) => Math.round(Math.min(Math.max(height, MIN_HEIGHT), resizeLimit()));
 const SEARCH_DELAY_MS = 60;
 
+const MAX_STASH_ENTRIES = 24;
+const EMPTY_ANNOTATIONS: readonly BrowserElementAnnotation[] = [];
+
+function pruneStash<V>(map: Map<string, V>, openKeys: ReadonlySet<string>): void {
+  for (const key of map.keys()) {
+    if (!openKeys.has(key)) map.delete(key);
+  }
+  while (map.size > MAX_STASH_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 type Trigger = { readonly kind: 'command'; readonly query: string } | { readonly kind: 'file'; readonly token: ActiveAtToken; readonly start: number };
+
+function normalizeShortcutKey(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  switch (lower) {
+    case 'esc':
+      return 'escape';
+    case 'return':
+      return 'enter';
+    case 'space':
+    case 'spacebar':
+      return ' ';
+    case 'plus':
+      return '+';
+    case 'up':
+      return 'arrowup';
+    case 'down':
+      return 'arrowdown';
+    case 'left':
+      return 'arrowleft';
+    case 'right':
+      return 'arrowright';
+    default:
+      return lower;
+  }
+}
+
+function detectIsMac(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /mac|iphone|ipad|ipod/iu.test(navigator.platform || navigator.userAgent);
+}
+
+/**
+ * 判断键盘事件是否匹配自定义命令快捷键字符串（如 `Mod+Shift+R`、`Ctrl+Alt+K`）。
+ * 要求至少包含一个修饰键，避免拦截普通打字输入。
+ */
+export function matchesShortcut(
+  event: Pick<globalThis.KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
+  shortcut: string,
+  isMac: boolean = detectIsMac(),
+): boolean {
+  const trimmed = shortcut.trim();
+  if (!trimmed || !event.key) return false;
+
+  const parts = trimmed
+    .split('+')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return false;
+
+  let needCtrl = false;
+  let needMeta = false;
+  let needAlt = false;
+  let needShift = false;
+  let targetKey: string | undefined;
+
+  for (const part of parts) {
+    const token = part.toLowerCase();
+    if (token === 'mod' || token === 'cmdorctrl' || token === 'commandorcontrol') {
+      if (isMac) needMeta = true;
+      else needCtrl = true;
+    } else if (token === 'ctrl' || token === 'control') {
+      needCtrl = true;
+    } else if (token === 'cmd' || token === 'meta' || token === 'command' || token === 'super') {
+      needMeta = true;
+    } else if (token === 'alt' || token === 'option' || token === 'opt') {
+      needAlt = true;
+    } else if (token === 'shift') {
+      needShift = true;
+    } else {
+      if (targetKey !== undefined) return false;
+      targetKey = normalizeShortcutKey(part);
+    }
+  }
+
+  if (!targetKey) return false;
+  if (!needCtrl && !needMeta && !needAlt && !needShift) return false;
+
+  if (
+    Boolean(event.ctrlKey) !== needCtrl ||
+    Boolean(event.metaKey) !== needMeta ||
+    Boolean(event.altKey) !== needAlt ||
+    Boolean(event.shiftKey) !== needShift
+  ) {
+    return false;
+  }
+
+  return normalizeShortcutKey(event.key) === targetKey;
+}
 
 export function matchCommands<T extends { readonly name: string }>(commands: readonly T[], query: string): T[] {
   const q = query.toLowerCase();
@@ -268,6 +374,7 @@ export function Composer({
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
   const focusRequests = useView((s) => s.focusRequests);
+  const pendingPromptApp = useView((s) => s.pendingPromptApp);
   const prefill = useView((s) => s.prefill);
   const pendingImages = useView((s) => s.pendingImages);
   const context = useView((s) => s.context);
@@ -300,11 +407,12 @@ export function Composer({
     return [...backendCommands, ...custom];
   }, [backendCommands, chatCommands]);
   const tabKey = useView((s) => s.tabs.active);
+  const openTabItems = useView((s) => s.tabs.items);
   const browserAnnotationsByTab = useView((s) => s.browserAnnotationsByTab);
   const activeBrowserSelection = useView((s) => s.activeBrowserSelection);
   const activeBrowserSelectionExcludedKey = useView((s) => s.activeBrowserSelectionExcludedKey);
   const draftAnnotationKey = tabKey || '__default__';
-  const pinnedBrowserAnnotations = browserAnnotationsByTab[draftAnnotationKey] ?? [];
+  const pinnedBrowserAnnotations = browserAnnotationsByTab[draftAnnotationKey] ?? EMPTY_ANNOTATIONS;
   const activeBrowserIncluded =
     activeBrowserSelection !== undefined &&
     activeBrowserSelectionExcludedKey !== browserAnnotationKey(activeBrowserSelection);
@@ -343,6 +451,7 @@ export function Composer({
   >();
   const [delegatePermission, setDelegatePermission] = useState<SubSessionPermissionPreset>('workspace-write');
   const [delegateAutoReport, setDelegateAutoReport] = useState(true);
+  const [promptAppCommand, setPromptAppCommand] = useState<ChatCommand | undefined>();
   const delegateStash = useRef(new Map<string, DelegateTarget | undefined>());
   const delegateModelStash = useRef(new Map<string, ModelPickerSelection | undefined>());
   const selectDelegateTarget = (target: DelegateTarget | undefined) => {
@@ -527,8 +636,25 @@ export function Composer({
     delegateModelStash.current.set(previous, delegateModel);
     setDelegateModel(delegateModelStash.current.get(tabKey));
     delegateModelStash.current.delete(tabKey);
+    const openKeys = new Set(openTabItems.map((item) => item.key));
+    openKeys.add(tabKey);
+    pruneStash(draftStash.current, openKeys);
+    pruneStash(imageStash.current, openKeys);
+    pruneStash(pastedTextStash.current, openKeys);
+    pruneStash(delegateStash.current, openKeys);
+    pruneStash(delegateModelStash.current, openKeys);
     setCaret(next.length);
   }, [tabKey]);
+
+  useEffect(() => {
+    const openKeys = new Set(openTabItems.map((item) => item.key));
+    if (tabKey) openKeys.add(tabKey);
+    pruneStash(draftStash.current, openKeys);
+    pruneStash(imageStash.current, openKeys);
+    pruneStash(pastedTextStash.current, openKeys);
+    pruneStash(delegateStash.current, openKeys);
+    pruneStash(delegateModelStash.current, openKeys);
+  }, [openTabItems, tabKey]);
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -636,6 +762,12 @@ export function Composer({
   useEffect(() => {
     ref.current?.focus();
   }, [focusRequests, session.id]);
+
+  useEffect(() => {
+    if (!pendingPromptApp) return;
+    setPromptAppCommand(pendingPromptApp);
+    consumePendingPromptApp();
+  }, [pendingPromptApp]);
 
   const handledPrefillRef = useRef(0);
   useEffect(() => {
@@ -808,6 +940,17 @@ export function Composer({
         return;
       }
       const command = entry.command;
+      if (command.source === 'custom') {
+        const normalizedName = command.name.replace(/^\/+/u, '').toLowerCase();
+        const customDef = (chatCommands ?? []).find(
+          (c) => c.name.replace(/^\/+/u, '').toLowerCase() === normalizedName,
+        );
+        if (customDef?.fields && customDef.fields.length > 0) {
+          setDismissedFor(text);
+          setPromptAppCommand(customDef);
+          return;
+        }
+      }
       replaceRange(
         0,
         caret,
@@ -838,6 +981,36 @@ export function Composer({
 
   const remoteReadOnly = clientSurface === 'mobile-web' && clientScope === 'read-only';
   const readOnly = session.subagentOf !== undefined || remoteReadOnly;
+
+  useEffect(() => {
+    if (!composerInteractive || readOnly || !chatCommands || chatCommands.length === 0) return;
+    const withShortcut = chatCommands.filter((cmd) => Boolean(cmd.shortcut?.trim()));
+    if (withShortcut.length === 0) return;
+
+    const handleGlobalKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      for (const cmd of withShortcut) {
+        if (cmd.shortcut && matchesShortcut(event, cmd.shortcut)) {
+          event.preventDefault();
+          if (cmd.fields && cmd.fields.length > 0) {
+            setPromptAppCommand(cmd);
+          } else {
+            setDismissedFor(undefined);
+            setText(cmd.prompt);
+            setCaret(cmd.prompt.length);
+            requestAnimationFrame(() => {
+              ref.current?.focus();
+              ref.current?.setSelectionRange(cmd.prompt.length, cmd.prompt.length);
+            });
+          }
+          return;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [composerInteractive, readOnly, chatCommands]);
   const hasText = text.length > 0 && /\S/u.test(text);
   const hasWorkflowDraft = Boolean(workflowDraft && workflowDraft.steps.length > 0 && !delegateTarget);
   const canSend =
@@ -1183,7 +1356,10 @@ export function Composer({
             data-testid="composer-resize"
           />
           {hasWorkflowDraft ? (
-            <WorkflowPipelineBar onClearDelegate={() => selectDelegateTarget(undefined)} />
+            <WorkflowPipelineBar
+              goalText={text.trim()}
+              onClearDelegate={() => selectDelegateTarget(undefined)}
+            />
           ) : delegateTarget ? (
             <div
               className="mx-1 mb-1.5 flex flex-wrap items-center gap-1.5 rounded-xl bg-accent-tint/55 px-2.5 py-1 text-caption"
@@ -1602,6 +1778,56 @@ export function Composer({
         </div>
       ) : null}
       <ComposerFooter onNewWorktree={onNewWorktree} />
+      <PromptAppRunnerDialog
+        open={Boolean(promptAppCommand)}
+        command={promptAppCommand}
+        onOpenChange={(open) => {
+          if (!open) setPromptAppCommand(undefined);
+        }}
+        onFill={(renderedPrompt) => {
+          setDismissedFor(undefined);
+          setText(renderedPrompt);
+          setCaret(renderedPrompt.length);
+          requestAnimationFrame(() => {
+            ref.current?.focus();
+            ref.current?.setSelectionRange(renderedPrompt.length, renderedPrompt.length);
+          });
+        }}
+        onSend={(renderedPrompt, command) => {
+          const targetModel = command.model?.trim();
+          if (targetModel) {
+            const matchedOption = storeModels.options.find((o) => o.model === targetModel);
+            const provider = targetModel.startsWith('group/')
+              ? 'group'
+              : (matchedOption?.provider ??
+                storeModels.current?.provider ??
+                storeModels.options[0]?.provider ??
+                backends.active);
+            if (provider) {
+              postToHost({
+                type: 'selectModel',
+                payload: {
+                  provider,
+                  model: targetModel,
+                  ...(command.reasoningEffort ? { reasoningEffort: command.reasoningEffort } : {}),
+                },
+              });
+            }
+          }
+          setDismissedFor(undefined);
+          setText('');
+          setComposition(undefined);
+          setPastedTexts([]);
+          setCaret(0);
+          postToHost({
+            type: 'sendMessage',
+            payload: { text: renderedPrompt, includeActive, ...(images.length ? { images } : {}) },
+          });
+          setImages([]);
+          setToggledKey(undefined);
+          clearBrowserAnnotations(draftAnnotationKey);
+        }}
+      />
     </div>
   );
 }

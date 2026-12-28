@@ -193,7 +193,7 @@ function helpText(): string {
     '  worktree list | create [--branch <name>] [--issue <num|url>] [--pr <num|url>] [--path <repo>] | remove <path> [--force]',
     '  session list | new [--backend <id>] [--path <dir>] [--prompt <text>] | send <sessionId|active> <message>',
     '  terminal list | send <terminalId|active> <command> [--no-newline]',
-    '  browser open <url> [--tab <id>] | screenshot [--tab <id>] [--out <file.png>]',
+    '  browser status | open <url> [--tab <id>] [--chrome] | screenshot [--tab <id>] [--out <file.png>] [--chrome]',
     '  hook <post-commit|post-checkout|pre-push|post-merge> [--path <repo>] [--branch <name>] [--summary <text>]',
     '  serve [--host <addr>] [--port <num>] [--workspace <dir>] [--config-dir <dir>] [--token <tok>]',
     '        [--tunnel <none|quick|tailscale|relay>] [--relay-url <url>] [--relay-token <tok>]',
@@ -632,16 +632,41 @@ export async function runHaloCli(argv: readonly string[], deps: HaloCliDeps = {}
     }
 
     if (cmd === 'browser') {
+      if (sub === 'status') {
+        const res = await requestAndEmit('GET', '/v1/status');
+        if (!res.ok) return 1;
+        const statusObj =
+          res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+            ? (res.data as Record<string, unknown>)
+            : undefined;
+        const chromeRelay = statusObj?.chromeRelay;
+        if (parsed.globals.json) {
+          emitOutput({ ok: true, data: res.data }, true, stdout);
+        } else if (chromeRelay && typeof chromeRelay === 'object') {
+          const relay = chromeRelay as Record<string, unknown>;
+          const summary = [
+            `Chrome Relay: ${relay.connected ? 'connected' : relay.running ? 'running (disconnected)' : 'stopped'}`,
+            ...(relay.port !== undefined ? [`Port: ${String(relay.port)}`] : []),
+            ...(relay.groupCount !== undefined ? [`Groups: ${String(relay.groupCount)}`] : []),
+          ].join('\n');
+          emitOutput(summary, false, stdout);
+        } else {
+          emitOutput('Chrome Relay: unavailable', false, stdout);
+        }
+        return 0;
+      }
       if (sub === 'open') {
         const targetUrl = rest[0];
         if (!targetUrl) {
-          emitError('Usage: halo browser open <url> [--tab <id>]', parsed.globals.json, stderr);
+          emitError('Usage: halo browser open <url> [--tab <id>] [--chrome]', parsed.globals.json, stderr);
           return 1;
         }
         const tabId = strFlag(parsed.flags, 'tab');
+        const chrome = boolFlag(parsed.flags, 'chrome');
         const res = await requestAndEmit('POST', '/v1/browser/open', {
           url: targetUrl,
           ...(tabId ? { tabId } : {}),
+          ...(chrome ? { target: 'chrome' } : {}),
         });
         if (!res.ok) return 1;
         emitOutput(parsed.globals.json ? { ok: true, data: res.data } : res.data, parsed.globals.json, stdout);
@@ -650,14 +675,16 @@ export async function runHaloCli(argv: readonly string[], deps: HaloCliDeps = {}
       if (sub === 'screenshot') {
         const tabId = strFlag(parsed.flags, 'tab');
         const out = strFlag(parsed.flags, 'out');
+        const chrome = boolFlag(parsed.flags, 'chrome');
         const res = await requestAndEmit('POST', '/v1/browser/screenshot', {
           ...(tabId ? { tabId } : {}),
           ...(out ? { outputPath: resolve(out) } : {}),
+          ...(chrome ? { target: 'chrome' } : {}),
         });
         if (!res.ok) return 1;
         if (out && res.data && typeof res.data === 'object') {
           const payload = res.data as Record<string, unknown>;
-          const bytes = decodeBase64Image(payload.base64 ?? payload.dataUrl);
+          const bytes = decodeBase64Image(payload.base64 ?? payload.dataBase64 ?? payload.dataUrl);
           if (bytes && !payload.written) {
             const absOut = resolve(out);
             const writeImpl =

@@ -148,14 +148,15 @@ export function getTransportState(): TransportState {
   return transportState;
 }
 
+function subscribeTransportState(listener: () => void): () => void {
+  transportListeners.add(listener);
+  return () => {
+    transportListeners.delete(listener);
+  };
+}
+
 export function useTransportState(): TransportState {
-  return useSyncExternalStore(
-    (listener) => {
-      transportListeners.add(listener);
-      return () => transportListeners.delete(listener);
-    },
-    () => transportState,
-  );
+  return useSyncExternalStore(subscribeTransportState, getTransportState);
 }
 
 function buildWsUrl(): string {
@@ -593,6 +594,68 @@ export async function unregisterMobilePush(): Promise<void> {
   postToHost({ type: 'unregisterWebPushSubscription', payload: {} });
 }
 
+function isDescendantFrameWindow(root: Window, target: MessageEventSource): boolean {
+  if (target === root) return false;
+  if (typeof document !== 'undefined') {
+    const iframes = document.querySelectorAll('iframe');
+    for (let i = 0; i < iframes.length; i += 1) {
+      if (iframes[i]?.contentWindow === target) return true;
+    }
+  }
+  const visited = new Set<unknown>([root]);
+  const walk = (win: Window, depth: number): boolean => {
+    if (depth > 8) return false;
+    let count = 0;
+    try {
+      count = win.frames?.length ?? 0;
+    } catch {
+      return false;
+    }
+    for (let i = 0; i < count; i += 1) {
+      let child: Window | undefined;
+      try {
+        child = win.frames[i];
+      } catch {
+        continue;
+      }
+      if (!child || visited.has(child)) continue;
+      if (child === target) return true;
+      visited.add(child);
+      if (walk(child, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(root, 0);
+}
+
+/**
+ * 校验 IDE Webview 收到的 `window` message 事件是否来自可信宿主。
+ *
+ * VS Code 会在内层 `active-frame` 中覆盖 `window.parent = window; window.top = window;`，
+ * 而外层壳页面 `index.html` 仍以真实父窗口作为 `event.source` 调用 `contentWindow.postMessage(..., window.origin)`；
+ * 因此不能按 `event.source !== window.parent` 过滤，需以 origin 校验并拒绝所有子 iframe 及非 Window 来源。
+ */
+export function isTrustedIdeMessageEvent(event: MessageEvent): boolean {
+  const source = event.source;
+  if (source !== null && source !== undefined) {
+    if (typeof MessagePort !== 'undefined' && source instanceof MessagePort) return false;
+    if (typeof ServiceWorker !== 'undefined' && source instanceof ServiceWorker) return false;
+    if (typeof window !== 'undefined' && isDescendantFrameWindow(window, source)) return false;
+  }
+  // 拒绝沙箱 srcDoc 等不透明 'null' 来源与不匹配的非空来源
+  if (event.origin === 'null') return false;
+  if (event.origin) {
+    const expectedOrigin =
+      typeof window !== 'undefined' && typeof window.location?.origin === 'string' ? window.location.origin : '';
+    const isVsCodeOrigin =
+      event.origin.startsWith('vscode-webview://') || event.origin.startsWith('vscode-file://');
+    if (event.origin !== expectedOrigin && !isVsCodeOrigin) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** 启动宿主通信通道（IDE 模式走 postMessage，独立桌面端走 Electron IPC，浏览器模式走 WS + ConnectionSupervisor）。 */
 export function startHostBridge(onMessage: (message: HostToWebview) => void): () => void {
   messageHandler = onMessage;
@@ -615,20 +678,7 @@ export function startHostBridge(onMessage: (message: HostToWebview) => void): ()
   if (isIdeWebviewEnvironment()) {
     updateTransportState({ mode: 'ide', status: 'ide', reconnectAttempt: 0 });
     const onWindowMessage = (event: MessageEvent<HostToWebview>) => {
-      // 拒绝来自子 iframe 的伪造消息（仅允许 null [JetBrains 合成事件]、self 或 parent 窗口）
-      if (event.source !== null && event.source !== window && event.source !== window.parent) {
-        return;
-      }
-      // 拒绝沙箱 srcDoc 等不透明 'null' 来源与不匹配的非空来源
-      if (event.origin === 'null') return;
-      if (event.origin) {
-        const expectedOrigin = typeof window.location?.origin === 'string' ? window.location.origin : '';
-        const isVsCodeOrigin =
-          event.origin.startsWith('vscode-webview://') || event.origin.startsWith('vscode-file://');
-        if (event.origin !== expectedOrigin && !isVsCodeOrigin) {
-          return;
-        }
-      }
+      if (!isTrustedIdeMessageEvent(event)) return;
       const data = event.data as unknown;
       if (!data || typeof data !== 'object' || typeof (data as { type?: unknown }).type !== 'string') {
         return;

@@ -63,7 +63,6 @@ import {
   DiffIcon,
   ExternalLinkIcon,
   EyeIcon,
-  FileTypeIcon,
   GitCompareIcon,
   InfoIcon,
   MessageSquarePlusIcon,
@@ -80,7 +79,8 @@ import {
   ZoomOutIcon,
 } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
-import { isMarkdownPath } from './MarkdownPreviewModal.tsx';
+import { isMarkdownPath } from '../lib/markdownLinks.ts';
+import { FileTypeIcon } from './materialFileIcons.tsx';
 
 const LazyCodeMirrorEditor = lazy(() => import('./CodeMirrorEditor.tsx'));
 
@@ -192,6 +192,18 @@ function DiffLinesView({
   }, [lines]);
 
   const splitRows = useMemo(() => (mode === 'split' ? buildSplitDiffRows(lines) : []), [lines, mode]);
+
+  const wordDiffBySplitRowIndex = useMemo(() => {
+    if (mode !== 'split') return new Map<number, ReturnType<typeof computeWordDiffSegments>>();
+    const map = new Map<number, ReturnType<typeof computeWordDiffSegments>>();
+    for (let i = 0; i < splitRows.length; i += 1) {
+      const row = splitRows[i]!;
+      if (row.left?.kind === 'del' && row.right?.kind === 'add') {
+        map.set(i, computeWordDiffSegments(row.left.text, row.right.text));
+      }
+    }
+    return map;
+  }, [splitRows, mode]);
 
   const shikiByLineObj = useMemo(() => {
     const map = new Map<DiffDisplayLine, readonly Token[]>();
@@ -317,10 +329,7 @@ function DiffLinesView({
             }
             const left = row.left;
             const right = row.right;
-            const wordPair =
-              left?.kind === 'del' && right?.kind === 'add'
-                ? computeWordDiffSegments(left.text, right.text)
-                : undefined;
+            const wordPair = wordDiffBySplitRowIndex.get(idx);
             const targetKey = `split-${idx}`;
             const lineNum = right?.newLine ?? left?.oldLine ?? 1;
             const targetText = right?.text ?? left?.text ?? '';

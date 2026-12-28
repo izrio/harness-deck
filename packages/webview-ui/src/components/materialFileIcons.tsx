@@ -6,6 +6,7 @@
  * - 目录按常见语义名称（`src`、`components`、`test`、`docs`、`packages`、`hooks`、`lib`、`styles`、`assets`、`store`、
  *   `types`、`api`、`server`、`client`、`shared`、`dist`、`node_modules`、`.github`、`.vscode` 等）自动区分闭合/展开彩色目录图标。
  */
+import type { ComponentPropsWithoutRef } from 'react';
 import type { IconifyIcon } from '@iconify/react/offline';
 import { Icon } from '@iconify/react/offline';
 
@@ -561,6 +562,290 @@ export function resolveMaterialFolderIcon(folderPath: string, open = false): Ico
 
 export const MATERIAL_DEFAULT_FOLDER_ICON = matFolderBase;
 export const MATERIAL_DEFAULT_FOLDER_OPEN_ICON = matFolderBaseOpen;
+
+type MaterialIconProps = Omit<ComponentPropsWithoutRef<typeof Icon>, 'icon' | 'ref'>;
+
+export const VscodeFolderIcon = (props: MaterialIconProps) => (
+  <Icon icon={matFolderBase} width={16} height={16} {...props} />
+);
+export const VscodeFolderOpenIcon = (props: MaterialIconProps) => (
+  <Icon icon={matFolderBaseOpen} width={16} height={16} {...props} />
+);
+
+export type FileIconKind =
+  | 'typescript'
+  | 'tsx'
+  | 'javascript'
+  | 'jsx'
+  | 'json'
+  | 'markdown'
+  | 'css'
+  | 'scss'
+  | 'less'
+  | 'html'
+  | 'xml'
+  | 'vue'
+  | 'svelte'
+  | 'python'
+  | 'go'
+  | 'rust'
+  | 'java'
+  | 'kotlin'
+  | 'gradle'
+  | 'c'
+  | 'cpp'
+  | 'csharp'
+  | 'ruby'
+  | 'php'
+  | 'swift'
+  | 'shell'
+  | 'yaml'
+  | 'toml'
+  | 'dotenv'
+  | 'ini'
+  | 'docker'
+  | 'git'
+  | 'npm'
+  | 'pnpm'
+  | 'yarn'
+  | 'tsconfig'
+  | 'vite'
+  | 'vitest'
+  | 'eslint'
+  | 'prettier'
+  | 'sql'
+  | 'graphql'
+  | 'prisma'
+  | 'svg'
+  | 'image'
+  | 'pdf'
+  | 'archive'
+  | 'csv'
+  | 'excel'
+  | 'audio'
+  | 'video'
+  | 'font'
+  | 'key'
+  | 'diff'
+  | 'license'
+  | 'text'
+  | 'file';
+
+/** 根据文件名与扩展名推断 VS Code 图标分类。 */
+export function resolveFileIconKind(path?: string): FileIconKind {
+  const normalized = (path ?? '').replace(/\\/gu, '/');
+  const name = (normalized.slice(normalized.lastIndexOf('/') + 1) || normalized).toLowerCase();
+
+  if (name === 'package.json' || name === 'package-lock.json' || name === '.npmrc' || name === '.npmignore') return 'npm';
+  if (name === 'pnpm-lock.yaml' || name === 'pnpm-workspace.yaml' || name === '.pnpmfile.cjs') return 'pnpm';
+  if (name === 'yarn.lock' || name === '.yarnrc' || name === '.yarnrc.yml') return 'yarn';
+  if (/^tsconfig(?:\..+)?\.json$/u.test(name) || /^jsconfig(?:\..+)?\.json$/u.test(name)) return 'tsconfig';
+  if (/^vite\.config\./u.test(name)) return 'vite';
+  if (/^vitest\.config\./u.test(name)) return 'vitest';
+  if (/^(?:eslint\.config\.|\.eslintrc)/u.test(name)) return 'eslint';
+  if (/^(?:prettier\.config\.|\.prettierrc|\.prettierignore)/u.test(name)) return 'prettier';
+  if (name === 'dockerfile' || name.startsWith('dockerfile.') || name === '.dockerignore' || /^docker-compose.*\.(?:ya?ml)$/u.test(name)) {
+    return 'docker';
+  }
+  if (name === '.gitignore' || name === '.gitattributes' || name === '.gitmodules' || name === '.gitkeep') return 'git';
+  if (name === '.env' || name.startsWith('.env.')) return 'dotenv';
+  if (name === 'license' || name.startsWith('license.') || name === 'copying') return 'license';
+  if (name === 'build.gradle' || name === 'build.gradle.kts' || name === 'settings.gradle' || name === 'settings.gradle.kts') {
+    return 'gradle';
+  }
+
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1) : '';
+  switch (ext) {
+    case 'ts':
+    case 'mts':
+    case 'cts':
+      return 'typescript';
+    case 'tsx':
+      return 'tsx';
+    case 'js':
+    case 'mjs':
+    case 'cjs':
+      return 'javascript';
+    case 'jsx':
+      return 'jsx';
+    case 'json':
+    case 'jsonc':
+    case 'json5':
+    case 'ndjson':
+      return 'json';
+    case 'md':
+    case 'mdx':
+    case 'markdown':
+      return 'markdown';
+    case 'css':
+      return 'css';
+    case 'scss':
+    case 'sass':
+      return 'scss';
+    case 'less':
+      return 'less';
+    case 'html':
+    case 'htm':
+    case 'xhtml':
+      return 'html';
+    case 'xml':
+    case 'plist':
+      return 'xml';
+    case 'vue':
+      return 'vue';
+    case 'svelte':
+      return 'svelte';
+    case 'py':
+    case 'pyi':
+      return 'python';
+    case 'go':
+      return 'go';
+    case 'rs':
+      return 'rust';
+    case 'java':
+      return 'java';
+    case 'kt':
+    case 'kts':
+      return 'kotlin';
+    case 'gradle':
+      return 'gradle';
+    case 'c':
+    case 'h':
+      return 'c';
+    case 'cpp':
+    case 'cc':
+    case 'cxx':
+    case 'hpp':
+    case 'hh':
+      return 'cpp';
+    case 'cs':
+      return 'csharp';
+    case 'rb':
+      return 'ruby';
+    case 'php':
+      return 'php';
+    case 'swift':
+      return 'swift';
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+    case 'fish':
+    case 'ps1':
+    case 'bat':
+    case 'cmd':
+      return 'shell';
+    case 'yml':
+    case 'yaml':
+      return 'yaml';
+    case 'toml':
+      return 'toml';
+    case 'ini':
+    case 'cfg':
+    case 'conf':
+    case 'properties':
+    case 'editorconfig':
+      return 'ini';
+    case 'sql':
+    case 'sqlite':
+    case 'db':
+      return 'sql';
+    case 'graphql':
+    case 'gql':
+      return 'graphql';
+    case 'prisma':
+      return 'prisma';
+    case 'svg':
+      return 'svg';
+    case 'png':
+    case 'jpg':
+    case 'jpeg':
+    case 'gif':
+    case 'webp':
+    case 'ico':
+    case 'bmp':
+    case 'avif':
+      return 'image';
+    case 'pdf':
+      return 'pdf';
+    case 'zip':
+    case 'tar':
+    case 'gz':
+    case 'tgz':
+    case '7z':
+    case 'rar':
+    case 'vsix':
+    case 'jar':
+      return 'archive';
+    case 'csv':
+    case 'tsv':
+      return 'csv';
+    case 'xls':
+    case 'xlsx':
+      return 'excel';
+    case 'mp3':
+    case 'wav':
+    case 'ogg':
+    case 'flac':
+    case 'm4a':
+      return 'audio';
+    case 'mp4':
+    case 'mov':
+    case 'webm':
+    case 'avi':
+    case 'mkv':
+      return 'video';
+    case 'woff':
+    case 'woff2':
+    case 'ttf':
+    case 'otf':
+    case 'eot':
+      return 'font';
+    case 'pem':
+    case 'key':
+    case 'crt':
+    case 'cer':
+    case 'pub':
+    case 'p12':
+      return 'key';
+    case 'diff':
+    case 'patch':
+      return 'diff';
+    case 'txt':
+    case 'rst':
+    case 'adoc':
+    case 'log':
+      return 'text';
+    default:
+      return 'file';
+  }
+}
+
+/** 按文件路径/目录名渲染 Kettu 风格离线 Material Icon Theme 图标（`@iconify-icons/material-icon-theme`）。 */
+export function FileTypeIcon({
+  path,
+  folder = false,
+  open = false,
+  className,
+  width = 16,
+  height = 16,
+  ...rest
+}: MaterialIconProps & { readonly path?: string; readonly folder?: boolean; readonly open?: boolean }) {
+  const kind = folder ? 'folder' : resolveFileIconKind(path);
+  const iconData = folder
+    ? resolveMaterialFolderIcon(path ?? '', open)
+    : resolveMaterialFileIcon(path ?? '');
+  return (
+    <Icon
+      icon={iconData}
+      width={width}
+      height={height}
+      data-file-icon-kind={kind}
+      className={className}
+      {...rest}
+    />
+  );
+}
 
 /** 渲染 Kettu 风格 Material 文件或语义目录图标。 */
 export function MaterialFileIcon({

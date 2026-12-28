@@ -152,9 +152,19 @@ export function createPiBackend(
     if (!executablePath) throw new Error(t('notConnected'));
     const baseEnv = host.processEnv();
     const cfg = await buildLaunchConfig(params.sessionId, baseEnv);
+    const trackedAgentDirKeys = new Set<string>();
     if (params.sessionId && cfg.agentDir) {
       sessionAgentDirs.set(params.sessionId, cfg.agentDir);
+      trackedAgentDirKeys.add(params.sessionId);
     }
+    const clearSessionAgentDirs = (): void => {
+      if (!cfg.agentDir) return;
+      for (const key of trackedAgentDirKeys) {
+        if (sessionAgentDirs.get(key) === cfg.agentDir) {
+          sessionAgentDirs.delete(key);
+        }
+      }
+    };
     activeCleanups.track(cfg.cleanup);
 
     let disposed = false;
@@ -172,6 +182,7 @@ export function createPiBackend(
       onUiNotify: params.onUiNotify,
       onExit: (code, signal, stderr) => {
         activeConnections.delete(conn);
+        clearSessionAgentDirs();
         void activeCleanups.release(cfg.cleanup);
         if (!disposed) {
           params.onExit(code, signal, stderr);
@@ -186,6 +197,7 @@ export function createPiBackend(
       const initialState = await conn.request<PiRpcState>('get_state', {}, STARTUP_PROBE_TIMEOUT_MS);
       if (initialState?.sessionId && cfg.agentDir) {
         sessionAgentDirs.set(initialState.sessionId, cfg.agentDir);
+        trackedAgentDirKeys.add(initialState.sessionId);
       }
       return {
         link: conn,
@@ -193,6 +205,7 @@ export function createPiBackend(
         dispose: async () => {
           disposed = true;
           activeConnections.delete(conn);
+          clearSessionAgentDirs();
           await conn.dispose();
           await activeCleanups.release(cfg.cleanup);
         },
@@ -200,6 +213,7 @@ export function createPiBackend(
     } catch (error) {
       disposed = true;
       activeConnections.delete(conn);
+      clearSessionAgentDirs();
       await conn.dispose().catch(() => undefined);
       await activeCleanups.release(cfg.cleanup);
       throw error;
@@ -296,6 +310,7 @@ export function createPiBackend(
     controller.setSpawner(undefined);
     const conns = [...activeConnections];
     activeConnections.clear();
+    sessionAgentDirs.clear();
     await Promise.all(conns.map((c) => c.dispose().catch(() => undefined)));
     await activeCleanups.releaseAll();
   };

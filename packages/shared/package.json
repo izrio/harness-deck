@@ -3,10 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./limits": "./src/limits.ts",
-    "./labels": "./src/labels.ts"
+    "./labels": "./src/labels.ts",
+    "./bridge-schema": "./src/bridge.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"

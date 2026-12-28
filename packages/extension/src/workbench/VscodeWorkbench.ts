@@ -11,6 +11,7 @@ import type { FileCandidate } from '@harness-deck/shared';
 import { SELECTION_LIMIT } from '../vm/context.ts';
 import { resolveDiffSpec, type DiffSideSpec } from '../vm/diffSpec.ts';
 import type { DiffRequest, EditorSnapshot, Workbench } from '../vm/workbench.ts';
+import type { EditorSummary } from '../vm/EditorContext.ts';
 import { t } from '../i18n.ts';
 
 export const DIFF_SCHEME = 'dsh-diff';
@@ -24,6 +25,7 @@ export class VscodeWorkbench implements Workbench, vscode.TextDocumentContentPro
   private readonly contents = new Map<string, string>();
   private counter = 0;
   private dirty: readonly string[] = [];
+  private dirtySet = new Set<string>();
 
   constructor(private readonly log: (line: string) => void) {}
 
@@ -45,12 +47,23 @@ export class VscodeWorkbench implements Workbench, vscode.TextDocumentContentPro
         .sort();
       if (next.length === this.dirty.length && next.every((path, i) => path === this.dirty[i])) return;
       this.dirty = next;
+      this.dirtySet = new Set(next);
       onDirtyChange();
+    };
+    const onDocumentChanged = (event: vscode.TextDocumentChangeEvent | undefined): void => {
+      const doc = event?.document;
+      if (doc) {
+        if (doc.uri.scheme !== 'file') return;
+        const path = doc.uri.fsPath;
+        const knownDirty = this.dirtySet.has(path);
+        if (doc.isDirty === knownDirty) return;
+      }
+      refresh();
     };
     refresh();
     return vscode.Disposable.from(
       vscode.workspace.registerTextDocumentContentProvider(DIFF_SCHEME, this),
-      vscode.workspace.onDidChangeTextDocument(refresh),
+      vscode.workspace.onDidChangeTextDocument(onDocumentChanged),
       vscode.workspace.onDidSaveTextDocument(refresh),
       vscode.workspace.onDidCloseTextDocument(refresh),
       vscode.workspace.onDidOpenTextDocument(refresh),
@@ -58,6 +71,17 @@ export class VscodeWorkbench implements Workbench, vscode.TextDocumentContentPro
       vscode.window.onDidChangeTextEditorSelection(editorChanged),
       { dispose: () => editorTimer && clearTimeout(editorTimer) },
     );
+  }
+
+  activeEditorSummary(): EditorSummary | undefined {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme !== 'file') return undefined;
+    const { document, selection } = editor;
+    if (selection.isEmpty) return { kind: 'file', path: document.uri.fsPath };
+    const startLine = selection.start.line + 1;
+    // 选到下一行行首时，那一行不算在选区里
+    const endLine = selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line : selection.end.line + 1;
+    return { kind: 'selection', path: document.uri.fsPath, startLine, endLine };
   }
 
   activeEditor(): EditorSnapshot | undefined {

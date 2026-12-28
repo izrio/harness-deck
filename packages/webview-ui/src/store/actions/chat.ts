@@ -1,5 +1,6 @@
 import type {
   BrowserElementAnnotation,
+  ChatCommand,
   DiffRef,
   PaneSessionSnapshot,
   SplitLayoutKind,
@@ -421,4 +422,14 @@ export function requestPrefill(
 
 export function setFocusedSubSessionId(id?: string): void {
   set({ focusedSubSessionId: id });
+}
+
+export function requestOpenPromptApp(command: ChatCommand): void {
+  set({ pendingPromptApp: command });
+}
+
+export function consumePendingPromptApp(): void {
+  if (getState().pendingPromptApp !== undefined) {
+    set({ pendingPromptApp: undefined });
+  }
 }

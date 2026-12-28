@@ -47,6 +47,8 @@ export interface PreferencesState {
   readonly advanced?: AdvancedPreferences;
   /** 用户保存的聊天命令（存好的提示词，所有 Agent 通用）。 */
   readonly chatCommands?: readonly ChatCommand[];
+  /** 运行任务期间防止系统休眠（P0-1）。 */
+  readonly keepAwakeWhileRunning?: boolean;
 }
 
 export type WorktreeStartupPolicy = 'wait-for-setup' | 'parallel';

@@ -49,6 +49,7 @@ export interface UnattendedRunnerFactoryDeps {
   readonly getActiveDshClient: () => ReturnType<NonNullable<RunningBackend['dshClient']>> | undefined;
   readonly ensureBrowserMcpReady: () => Promise<void>;
   readonly ensureAgentsMcpReady?: () => Promise<void>;
+  readonly ensureMemoryMcpReady?: () => Promise<void>;
   readonly getInstalledSkills: () => readonly InstalledSkillView[];
   readonly resolveMcpServersForLaunch: () => Promise<readonly McpServerConfig[]>;
   readonly channelFor?: (backendId: string) => BackendChannelBinding;
@@ -107,6 +108,7 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
       if (!options?.excludeOrchestrationMcp) {
         await deps.ensureAgentsMcpReady?.();
       }
+      await deps.ensureMemoryMcpReady?.();
       const browserSessionId =
         options?.browserSessionId || buildBrowserSessionScope(targetProfile.id, `run-${randomUUID().slice(0, 8)}`);
       return prepareBackendLaunch({

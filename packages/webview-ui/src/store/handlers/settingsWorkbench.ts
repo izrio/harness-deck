@@ -40,7 +40,9 @@ export type SettingsWorkbenchHostMessage = Extract<
       | 'cliStatus'
       | 'worktreeRemoveBlocked'
       | 'pluginActionResult'
-      | 'pluginDirPicked';
+      | 'pluginDirPicked'
+      | 'memory'
+      | 'orchestrationBriefing';
   }
 >;
 
@@ -252,6 +254,12 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
           n: (state.pickedPluginDir?.n ?? 0) + 1,
         },
       });
+      return;
+    case 'memory':
+      set({ memory: message.payload });
+      return;
+    case 'orchestrationBriefing':
+      set({ orchestrationBriefing: message.payload });
       return;
   }
 }

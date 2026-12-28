@@ -2,7 +2,7 @@
  * Pi Coding Agent（`pi --mode rpc`）本地会话扫描与 JSONL 解析：
  * Pi 默认将会话树保存在 `~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<id>.jsonl`。
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
@@ -17,6 +17,94 @@ export interface PiDiskSession {
 const MAX_TITLE_CHARS = 80;
 const MAX_SCAN_DIRS = 40;
 const MAX_SESSIONS_PER_DIR = 80;
+const FULL_SUMMARY_READ_LIMIT = 128 * 1024;
+const HEAD_SUMMARY_READ_BYTES = 64 * 1024;
+const TAIL_SUMMARY_READ_BYTES = 32 * 1024;
+const SUMMARY_CACHE_MAX_ENTRIES = 4_000;
+const SUMMARY_READ_CONCURRENCY = 8;
+
+interface CachedPiSummary {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly summary: { readonly id: string; readonly cwd: string; readonly title?: string } | undefined;
+}
+
+const summaryCache = new Map<string, CachedPiSummary>();
+
+function getCachedSummary(filePath: string, mtimeMs: number, size: number): CachedPiSummary | undefined {
+  const hit = summaryCache.get(filePath);
+  if (!hit || hit.mtimeMs !== mtimeMs || hit.size !== size) return undefined;
+  summaryCache.delete(filePath);
+  summaryCache.set(filePath, hit);
+  return hit;
+}
+
+function setCachedSummary(
+  filePath: string,
+  mtimeMs: number,
+  size: number,
+  summary: CachedPiSummary['summary'],
+): void {
+  if (summaryCache.has(filePath)) summaryCache.delete(filePath);
+  summaryCache.set(filePath, { mtimeMs, size, summary });
+  if (summaryCache.size > SUMMARY_CACHE_MAX_ENTRIES) {
+    const oldest = summaryCache.keys().next().value;
+    if (oldest !== undefined) summaryCache.delete(oldest);
+  }
+}
+
+type HeadTailResult =
+  | { readonly ok: true; readonly head: readonly string[]; readonly tail: readonly string[] }
+  | { readonly ok: false };
+
+async function readHeadTailLines(filePath: string, fileSize: number): Promise<HeadTailResult> {
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
+    if (fileSize <= FULL_SUMMARY_READ_LIMIT) {
+      const buf = Buffer.allocUnsafe(fileSize);
+      const { bytesRead } = await handle.read(buf, 0, fileSize, 0);
+      if (bytesRead <= 0) return { ok: false };
+      return { ok: true, head: buf.subarray(0, bytesRead).toString('utf8').split('\n'), tail: [] };
+    }
+    const headBuf = Buffer.allocUnsafe(HEAD_SUMMARY_READ_BYTES);
+    const headRes = await handle.read(headBuf, 0, HEAD_SUMMARY_READ_BYTES, 0);
+    const headSlice = headBuf.subarray(0, headRes.bytesRead);
+    const lastNl = headSlice.lastIndexOf(0x0a);
+    const headText = (lastNl >= 0 ? headSlice.subarray(0, lastNl) : headSlice).toString('utf8');
+
+    const tailOffset = Math.max(0, fileSize - TAIL_SUMMARY_READ_BYTES);
+    const tailLen = Math.min(TAIL_SUMMARY_READ_BYTES, fileSize - tailOffset);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const tailRes = await handle.read(tailBuf, 0, tailLen, tailOffset);
+    const tailSlice = tailBuf.subarray(0, tailRes.bytesRead);
+    const firstNl = tailSlice.indexOf(0x0a);
+    const tailText = (firstNl >= 0 ? tailSlice.subarray(firstNl + 1) : tailSlice).toString('utf8');
+
+    return { ok: true, head: headText.split('\n'), tail: tailText.split('\n') };
+  } catch {
+    return { ok: false };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      out[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 
 export function resolvePiAgentDir(env?: Readonly<Record<string, string | undefined>>): string {
   const custom = env?.PI_CODING_AGENT_DIR?.trim() || process.env.PI_CODING_AGENT_DIR?.trim();
@@ -92,8 +180,11 @@ export async function scanPiSessions(
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
         .slice(0, MAX_SESSIONS_PER_DIR);
 
-      for (const entry of sorted) {
-        const summary = await readPiSessionSummary(entry.filePath);
+      const summaries = await mapWithConcurrency(sorted, SUMMARY_READ_CONCURRENCY, async (entry) => ({
+        entry,
+        summary: await readPiSessionSummary(entry.filePath, entry.mtimeMs, entry.size),
+      }));
+      for (const { entry, summary } of summaries) {
         if (!summary || byId.has(summary.id)) continue;
         byId.set(summary.id, {
           id: summary.id,
@@ -161,20 +252,27 @@ export async function readPiSessionMessagesFromDisk(sessionPath: string): Promis
 
 async function readPiSessionSummary(
   filePath: string,
+  mtimeMs: number,
+  size: number,
 ): Promise<{ readonly id: string; readonly cwd: string; readonly title?: string } | undefined> {
-  const content = await readFile(filePath, 'utf8').catch(() => '');
-  if (!content.trim()) return undefined;
+  const cached = getCachedSummary(filePath, mtimeMs, size);
+  if (cached) return cached.summary;
 
-  const lines = content.split('\n');
+  const slices = await readHeadTailLines(filePath, size);
+  if (!slices.ok) {
+    return undefined;
+  }
+
+  const headLines = slices.head;
   let id: string | undefined;
   let cwd: string | undefined;
   let explicitName: string | undefined;
   let firstPrompt: string | undefined;
   let hasMessages = false;
 
-  const headLimit = Math.min(lines.length, 50);
+  const headLimit = Math.min(headLines.length, 50);
   for (let i = 0; i < headLimit; i++) {
-    const trimmed = lines[i]?.trim();
+    const trimmed = headLines[i]?.trim();
     if (!trimmed) continue;
     let rec: Record<string, unknown>;
     try {
@@ -196,30 +294,53 @@ async function readPiSessionSummary(
     }
   }
 
-  if (lines.length > headLimit) {
-    for (let i = Math.max(headLimit, lines.length - 15); i < lines.length; i++) {
-      const trimmed = lines[i]?.trim();
-      if (!trimmed || !trimmed.includes('session_info')) continue;
-      try {
-        const rec = JSON.parse(trimmed) as Record<string, unknown>;
-        if (rec.type === 'session_info' && typeof rec.name === 'string' && rec.name.trim()) {
-          explicitName = rec.name.trim();
+  const tailLines =
+    slices.tail.length > 0
+      ? slices.tail.slice(-30)
+      : headLines.length > headLimit
+        ? headLines.slice(Math.max(headLimit, headLines.length - 30))
+        : [];
+  const needFallbackFromTail = !hasMessages || !cwd;
+  for (let i = 0; i < tailLines.length; i++) {
+    const trimmed = tailLines[i]?.trim();
+    if (!trimmed) continue;
+    if (!needFallbackFromTail && !trimmed.includes('session_info')) continue;
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (rec.type === 'session_info' && typeof rec.name === 'string' && rec.name.trim()) {
+      explicitName = rec.name.trim();
+    } else if (needFallbackFromTail) {
+      if (rec.type === 'session') {
+        if (!id && typeof rec.id === 'string' && rec.id.trim()) id = rec.id.trim();
+        if (!cwd && typeof rec.cwd === 'string' && rec.cwd.trim()) cwd = resolve(rec.cwd.trim());
+      } else if (rec.type === 'message' && rec.message && typeof rec.message === 'object') {
+        const msg = rec.message as Record<string, unknown>;
+        hasMessages = true;
+        if (!firstPrompt && msg.role === 'user') {
+          firstPrompt = extractPiUserText(msg.content);
         }
-      } catch {
-        // ignore
       }
     }
   }
 
-  if (!cwd || (!hasMessages && !explicitName)) return undefined;
+  if (!cwd || (!hasMessages && !explicitName)) {
+    setCachedSummary(filePath, mtimeMs, size, undefined);
+    return undefined;
+  }
   const fallbackId = basename(filePath, '.jsonl');
   const rawTitle = explicitName ?? firstPrompt;
   const title = rawTitle ? rawTitle.replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE_CHARS) : undefined;
-  return {
+  const summary = {
     id: id ?? fallbackId,
     cwd,
     ...(title ? { title } : {}),
   };
+  setCachedSummary(filePath, mtimeMs, size, summary);
+  return summary;
 }
 
 function extractPiUserText(content: unknown): string | undefined {

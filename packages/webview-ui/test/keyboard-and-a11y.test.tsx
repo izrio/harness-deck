@@ -90,7 +90,7 @@ describe('keyboard navigation, Escape precedence, and sidebar shortcut cleanup',
     expect(store.getState().settingsOpen).toBe(false);
   });
 
-  it('SettingsPage Escape closes an open Radix dialog first without closing SettingsPage', () => {
+  it('SettingsPage Escape closes an open Radix dialog first without closing SettingsPage', async () => {
     act(() => {
       store.applyHostMessage({ type: 'snapshot', payload: makeSnapshot() });
       store.openSettingsPage('commands');
@@ -99,7 +99,7 @@ describe('keyboard navigation, Escape precedence, and sidebar shortcut cleanup',
     render(<SettingsPage />);
     expect(store.getState().settingsOpen).toBe(true);
 
-    fireEvent.click(screen.getByTestId('chat-command-add-btn'));
+    fireEvent.click(await screen.findByTestId('chat-command-add-btn'));
     const dialogContent = document.querySelector('[data-slot="dialog-content"]');
     expect(dialogContent).not.toBeNull();
 

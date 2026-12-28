@@ -30,7 +30,14 @@ export type {
   WorkbenchTabModule,
 } from './store/types.ts';
 
-export { getState, resetStoreForTests, useView } from './store/core.ts';
+export {
+  getLastVanishGuardIds,
+  getState,
+  getVanishGuardCount,
+  getVanishGuardDiagnostics,
+  resetStoreForTests,
+  useView,
+} from './store/core.ts';
 
 export {
   getLastBrowserFrame,
@@ -53,6 +60,7 @@ export {
   beginAccountsExportRequest,
   clearAccountsExportResult,
   clearInspectScheduleRuleId,
+  clearOrchestrationBriefingLocal,
   closeMarkdownPreview,
   closeMcpMarketDetail,
   closeSettingsPage,
@@ -75,7 +83,11 @@ export {
   setActiveModule,
   setActivePluginPanel,
   setAppearanceLocal,
+  setChromeRelayLocal,
   setExtensionsLocal,
+  setMemoryIncognitoLocal,
+  setMemoryLocal,
+  setOrchestrationBriefingLocal,
   setOverviewSelectedId,
   setOverviewTab,
   setPreferencesLocal,
@@ -118,6 +130,7 @@ export {
 
 export {
   closeSplitPane,
+  consumePendingPromptApp,
   diffKey,
   dismissToast,
   dockToSplitPane,
@@ -127,6 +140,7 @@ export {
   registerLocalImage,
   requestImage,
   requestMarkdownImage,
+  requestOpenPromptApp,
   revalidateMarkdownImage,
   requestPrefill,
   setFocusedSubSessionId,

@@ -81,7 +81,10 @@ export interface BackendHostFactoryDeps {
   readonly resolveMcpServersForLaunch: () => Promise<readonly McpServerConfig[]>;
   readonly ensureBrowserMcpReady: () => Promise<void>;
   readonly ensureAgentsMcpReady?: () => Promise<void>;
+  readonly ensureMemoryMcpReady?: () => Promise<void>;
   readonly rebindOrchestrationParent?: (oldKey: string, newKey: string, newSessionId?: string) => void;
+  readonly rebindMemorySessionKey?: (oldKey: string, newKey: string) => void;
+  readonly onRunningStateChanged?: () => void;
   readonly applyAppearancePatch: (patch: Extract<WebviewToHost, { type: 'setAppearance' }>['payload']) => Promise<void>;
   readonly applyPreferencesPatch: (patch: Extract<WebviewToHost, { type: 'setPreferences' }>['payload']) => Promise<void>;
   readonly pushBackends: () => void;
@@ -106,6 +109,37 @@ export interface BackendHostFactoryDeps {
   readonly accountsProviders: AccountsProvidersModule;
 }
 
+const MAX_BOUND_WORKSPACES = 128;
+
+interface ObservedSessionSignature {
+  readonly sessionId: string | undefined;
+  readonly title: string;
+  readonly running: boolean;
+  readonly sync: string;
+  readonly turnAborted: boolean;
+  readonly goalPhase: string | undefined;
+  readonly goalObjective: string | undefined;
+  readonly interactionIds: readonly string[];
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function sameObservation(prev: ObservedSessionSignature | undefined, next: ObservedSessionSignature): boolean {
+  return (
+    prev !== undefined &&
+    prev.sessionId === next.sessionId &&
+    prev.title === next.title &&
+    prev.running === next.running &&
+    prev.sync === next.sync &&
+    prev.turnAborted === next.turnAborted &&
+    prev.goalPhase === next.goalPhase &&
+    prev.goalObjective === next.goalObjective &&
+    sameStringArray(prev.interactionIds, next.interactionIds)
+  );
+}
+
 export function createBackendHostForProfile(
   deps: BackendHostFactoryDeps,
   profile: BackendProfile,
@@ -117,6 +151,8 @@ export function createBackendHostForProfile(
     const entry = resolveEntry();
     return entry !== undefined ? deps.getActive() === entry : deps.getActive()?.backend.profile.id === profile.id;
   };
+  const lastObsByEntry = new WeakMap<HostManagedEntry, ObservedSessionSignature>();
+  let lastObsFallback: ObservedSessionSignature | undefined;
 
   return {
     globalState: platform.globalState,
@@ -210,27 +246,62 @@ export function createBackendHostForProfile(
         const entry = resolveEntry();
         if (entry && obs.sessionId) entry.lastObservedSessionId = obs.sessionId;
         const workspacePath = deps.getWorkspacePath();
-        if (!deps.isSuppressTabSync() && isThisActive() && obs.sessionId && deps.isUnifiedTabsRestored()) {
-          const cur = deps.unifiedTabs.current;
-          if (cur && cur.backendId === profile.id && !cur.sessionId) {
-            accountsProviders.sessionChannels.commitDraftToSession(
-              profile.id,
-              obs.sessionId,
-              cur.key,
-              entry?.pinnedChannel ?? accountsProviders.channelFor(profile.id),
-            );
-            deps.unifiedTabs.bindCurrentSession(
-              profile.id,
-              obs.sessionId,
-              obs.title && obs.title !== t('session.new') ? obs.title : undefined,
-              entry?.workspacePath ?? workspacePath,
-            );
-            deps.rebindOrchestrationParent?.(`tab:${cur.key}`, `${profile.id}:${obs.sessionId}`, obs.sessionId);
-            deps.rebindOrchestrationParent?.(`draft:${profile.id}`, `${profile.id}:${obs.sessionId}`, obs.sessionId);
-          }
+        const curTab = deps.unifiedTabs.current;
+        const needsDraftBind = Boolean(
+          !deps.isSuppressTabSync() &&
+            isThisActive() &&
+            obs.sessionId &&
+            deps.isUnifiedTabsRestored() &&
+            curTab &&
+            curTab.backendId === profile.id &&
+            !curTab.sessionId,
+        );
+        const prevObs = entry ? lastObsByEntry.get(entry) : lastObsFallback;
+        const nextObs: ObservedSessionSignature = {
+          sessionId: obs.sessionId,
+          title: obs.title,
+          running: obs.running,
+          sync: obs.sync,
+          turnAborted: Boolean(obs.turnAborted),
+          goalPhase: obs.goalPhase,
+          goalObjective: obs.goalObjective,
+          interactionIds: obs.interactionIds.length > 0 ? [...obs.interactionIds] : [],
+        };
+        const obsChanged = !sameObservation(prevObs, nextObs);
+        if (!obsChanged && !needsDraftBind) {
+          return;
         }
-        if (obs.sessionId && obs.title && obs.title !== t('session.new')) {
+        if (entry) lastObsByEntry.set(entry, nextObs);
+        else lastObsFallback = nextObs;
+
+        let tabsMayHaveChanged = false;
+        if (needsDraftBind && curTab && obs.sessionId) {
+          accountsProviders.sessionChannels.commitDraftToSession(
+            profile.id,
+            obs.sessionId,
+            curTab.key,
+            entry?.pinnedChannel ?? accountsProviders.channelFor(profile.id),
+          );
+          deps.unifiedTabs.bindCurrentSession(
+            profile.id,
+            obs.sessionId,
+            obs.title && obs.title !== t('session.new') ? obs.title : undefined,
+            entry?.workspacePath ?? workspacePath,
+          );
+          deps.rebindOrchestrationParent?.(`tab:${curTab.key}`, `${profile.id}:${obs.sessionId}`, obs.sessionId);
+          deps.rebindOrchestrationParent?.(`draft:${profile.id}`, `${profile.id}:${obs.sessionId}`, obs.sessionId);
+          deps.rebindMemorySessionKey?.(`tab:${curTab.key}`, `${profile.id}:${obs.sessionId}`);
+          deps.rebindMemorySessionKey?.(`draft:${profile.id}`, `${profile.id}:${obs.sessionId}`);
+          tabsMayHaveChanged = true;
+        }
+        if (
+          obs.sessionId &&
+          obs.title &&
+          obs.title !== t('session.new') &&
+          (prevObs?.sessionId !== obs.sessionId || prevObs?.title !== obs.title)
+        ) {
           deps.unifiedTabs.updateCachedTitle(profile.id, obs.sessionId, obs.title);
+          tabsMayHaveChanged = true;
         }
         deps.notifierFor(profile.id).observeSession({
           ...obs,
@@ -254,6 +325,10 @@ export function createBackendHostForProfile(
           deps.lastBackendRunning.set(profile.id, anyRunning);
           deps.pushBackends();
         }
+        if (prevSessionRunning !== obs.running || prevRunning !== anyRunning) {
+          deps.onRunningStateChanged?.();
+          tabsMayHaveChanged = true;
+        }
         if ((prevSessionRunning && !obs.running) || (prevRunning && !anyRunning)) {
           deps.onBackendIdleAfterTurn?.(profile.id);
         }
@@ -267,6 +342,11 @@ export function createBackendHostForProfile(
               ck,
               matchedTab?.worktreePath ?? matchedTab?.projectPath ?? entry?.workspacePath ?? workspacePath,
             );
+            while (deps.sessionBoundWorkspace.size > MAX_BOUND_WORKSPACES) {
+              const oldestKey = deps.sessionBoundWorkspace.keys().next().value;
+              if (oldestKey === undefined) break;
+              deps.sessionBoundWorkspace.delete(oldestKey);
+            }
           }
         }
         if (prevSessionRunning && !obs.running && obs.sessionId) {
@@ -283,8 +363,21 @@ export function createBackendHostForProfile(
           }
           deps.getHub()?.checkGitStateNow({ forceRefresh: true });
         }
-        deps.pushUnifiedTabs();
-        deps.getHub()?.observeSession(obs, profile.id);
+        if (
+          tabsMayHaveChanged ||
+          prevObs?.sessionId !== nextObs.sessionId ||
+          prevObs?.sync !== nextObs.sync ||
+          !sameStringArray(prevObs?.interactionIds ?? [], nextObs.interactionIds)
+        ) {
+          deps.pushUnifiedTabs();
+        }
+        const hub = deps.getHub();
+        if (hub) {
+          hub.observeSession(obs, profile.id);
+          if (prevSessionRunning !== obs.running) {
+            hub.pushNow();
+          }
+        }
       },
       onSessionRekey: (oldSessionId, newSessionId) => {
         const oldCk = deps.checkpointKey(profile.id, oldSessionId);
@@ -306,6 +399,7 @@ export function createBackendHostForProfile(
           `${profile.id}:${newSessionId}`,
           newSessionId,
         );
+        deps.rebindMemorySessionKey?.(`${profile.id}:${oldSessionId}`, `${profile.id}:${newSessionId}`);
         if (deps.unifiedTabs.rekeySession(profile.id, oldSessionId, newSessionId)) {
           deps.pushUnifiedTabs();
         }
@@ -523,7 +617,11 @@ export function createBackendHostForProfile(
       }
     },
     prepareBackendLaunch: async (targetProfile, options) => {
-      await Promise.all([deps.ensureBrowserMcpReady(), deps.ensureAgentsMcpReady?.()]);
+      await Promise.all([
+        deps.ensureBrowserMcpReady(),
+        deps.ensureAgentsMcpReady?.(),
+        deps.ensureMemoryMcpReady?.(),
+      ]);
       return prepareBackendLaunch({
         storageRoot,
         profile: targetProfile,

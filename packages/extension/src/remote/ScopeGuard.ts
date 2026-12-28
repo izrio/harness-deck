@@ -54,6 +54,8 @@ const READ_ONLY_ALLOWED_TYPES: ReadonlySet<WebviewToHost['type']> = new Set([
   'fetchUsageSummary',
   'exportUsageCsv',
   'previewSessionRelocation',
+  'memoryRefresh',
+  'memoryExport',
 ]);
 
 export function extractHostname(hostHeader: string): string | undefined {

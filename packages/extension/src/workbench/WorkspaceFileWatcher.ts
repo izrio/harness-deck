@@ -25,6 +25,11 @@ const IGNORED_PATH_SEGMENTS: ReadonlySet<string> = new Set([
   '.nuxt',
   '.turbo',
   '.cache',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  'target',
 ]);
 
 export interface WorkspaceFileWatcherOptions {

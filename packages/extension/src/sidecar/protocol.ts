@@ -99,6 +99,7 @@ export interface IdeRpcClient {
   showLogs(): void;
   progressStart(progressId: string, title: string): void;
   progressEnd(progressId: string): void;
+  setKeepAwake(active: boolean): void;
 
   focusChatView(): Promise<void>;
   openDiff(spec: ResolvedDiffSpec): Promise<void>;
@@ -125,6 +126,7 @@ export interface IdeRpcClient {
     actions?: readonly string[],
   ): Promise<string | undefined>;
   openExternal(url: string): Promise<boolean>;
+  openLocalFolder(folderPath: string): Promise<boolean>;
   writeClipboard(text: string): Promise<void>;
   openProjectWindow(path: string): Promise<void>;
   runInTerminal(options: {
@@ -283,6 +285,7 @@ export function createIdeRpcClient(peer: JsonRpcPeer): IdeRpcClient {
     showLogs: () => peer.notify('ide/showLogs', {}),
     progressStart: (progressId, title) => peer.notify('ide/progressStart', { progressId, title }),
     progressEnd: (progressId) => peer.notify('ide/progressEnd', { progressId }),
+    setKeepAwake: (active) => peer.notify('host/setKeepAwake', { active }),
 
     focusChatView: async () => {
       await peer.request('ide/focusChatView', {});
@@ -327,6 +330,14 @@ export function createIdeRpcClient(peer: JsonRpcPeer): IdeRpcClient {
     openExternal: async (url) => {
       const res = await peer.request<{ opened?: boolean }>('ide/openExternal', { url });
       return res?.opened === true;
+    },
+    openLocalFolder: async (folderPath) => {
+      try {
+        const res = await peer.request<{ opened?: boolean }>('ide/openLocalFolder', { path: folderPath });
+        return res?.opened === true;
+      } catch {
+        return false;
+      }
     },
     writeClipboard: async (text) => {
       await peer.request('ide/writeClipboard', { text });

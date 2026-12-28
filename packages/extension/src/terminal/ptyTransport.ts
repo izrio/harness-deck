@@ -7,14 +7,18 @@
  * 4. 极端环境退化到纯管道模式时，内置行编辑缓冲（退格 `\x7f`/`\x08`、Ctrl+U、Ctrl+W、Ctrl+C 与 `\r\n` 规范化），
  *    杜绝任何环境下出现「输入后按退格键无法删除字符」的问题。
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { access, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import type { Writable } from 'node:stream';
+import { promisify } from 'node:util';
 import type { HaloDaemonClient } from '../daemon/DaemonClient.ts';
+
+const execFileAsync = promisify(execFile);
 
 export type PtyProviderKind = 'halo-daemon' | 'node-pty' | 'conpty-bridge' | 'python-pty' | 'pipe-fallback';
 
@@ -557,10 +561,12 @@ namespace HaloConPty
 `.trim();
 
 let cachedPython3Available: boolean | undefined;
+let python3ProbeInFlight: Promise<boolean> | undefined;
 let cachedNodePtyResolved = false;
 let cachedNodePtyModule: NodePtyModule | undefined;
 let cachedConPtyExeResolved = false;
 let cachedConPtyExePath: string | undefined;
+let conPtyCompileInFlight: Promise<string | undefined> | undefined;
 
 function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
   if (process.platform !== 'win32') return env[key];
@@ -694,6 +700,29 @@ function tryLoadNodePty(appRoot?: string, log?: (line: string) => void): NodePty
   return undefined;
 }
 
+/** Async non-blocking python3 availability probe with timeout and caching. */
+export async function probePython3Async(): Promise<boolean> {
+  if (process.platform === 'win32') return false;
+  if (cachedPython3Available !== undefined) return cachedPython3Available;
+  if (python3ProbeInFlight) return python3ProbeInFlight;
+  python3ProbeInFlight = execFileAsync('python3', ['--version'], {
+    timeout: 2_000,
+    windowsHide: true,
+  })
+    .then(() => {
+      cachedPython3Available = true;
+      return true;
+    })
+    .catch(() => {
+      cachedPython3Available = false;
+      return false;
+    })
+    .finally(() => {
+      python3ProbeInFlight = undefined;
+    });
+  return python3ProbeInFlight;
+}
+
 function hasPython3(): boolean {
   if (process.platform === 'win32') return false;
   if (cachedPython3Available !== undefined) return cachedPython3Available;
@@ -704,6 +733,92 @@ function hasPython3(): boolean {
     cachedPython3Available = false;
   }
   return cachedPython3Available;
+}
+
+async function fileExistsAsync(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Async non-blocking Windows ConPTY bridge compilation with timeout and caching. */
+export async function ensureWindowsConPtyExeAsync(
+  storageRoot?: string,
+  log?: (line: string) => void,
+): Promise<string | undefined> {
+  if (process.platform !== 'win32') return undefined;
+  if (cachedConPtyExeResolved && cachedConPtyExePath && (await fileExistsAsync(cachedConPtyExePath))) {
+    return cachedConPtyExePath;
+  }
+  if (conPtyCompileInFlight) return conPtyCompileInFlight;
+  conPtyCompileInFlight = (async () => {
+    cachedConPtyExeResolved = true;
+    const systemRoot =
+      readEnvCaseInsensitive(process.env, 'SystemRoot') ?? readEnvCaseInsensitive(process.env, 'windir') ?? 'C:\\Windows';
+    const cscCandidates = [
+      win32.join(systemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+      win32.join(systemRoot, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+    ];
+    let cscPath: string | undefined;
+    for (const p of cscCandidates) {
+      if (await fileExistsAsync(p)) {
+        cscPath = p;
+        break;
+      }
+    }
+    if (!cscPath) {
+      log?.('terminal: Windows csc.exe not found; ConPTY bridge unavailable');
+      return undefined;
+    }
+
+    const hash = createHash('sha256').update(WINDOWS_CONPTY_BRIDGE_CS).digest('hex').slice(0, 12);
+    const binDir = storageRoot ? join(storageRoot, 'bin') : join(tmpdir(), 'halo-conpty');
+    const exePath = join(binDir, `halo-conpty-${hash}.exe`);
+    if (await fileExistsAsync(exePath)) {
+      cachedConPtyExePath = exePath;
+      return exePath;
+    }
+
+    try {
+      await mkdir(binDir, { recursive: true });
+      const suffix = `${process.pid}-${Date.now()}`;
+      const srcPath = join(binDir, `halo-conpty-${hash}-${suffix}.cs`);
+      const tmpExePath = join(binDir, `halo-conpty-${hash}-${suffix}.exe`);
+      await writeFile(srcPath, WINDOWS_CONPTY_BRIDGE_CS, 'utf8');
+      try {
+        await execFileAsync(cscPath, ['/nologo', '/optimize+', `/out:${tmpExePath}`, srcPath], {
+          timeout: 15_000,
+          windowsHide: true,
+        });
+        if (!(await fileExistsAsync(tmpExePath))) {
+          return undefined;
+        }
+        try {
+          await rename(tmpExePath, exePath);
+        } catch {
+          if (!(await fileExistsAsync(exePath))) return undefined;
+        }
+        cachedConPtyExePath = exePath;
+        log?.(`terminal: compiled Windows ConPTY bridge at ${exePath}`);
+        return exePath;
+      } catch (error) {
+        log?.(`terminal: failed to compile Windows ConPTY bridge: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      } finally {
+        await unlink(srcPath).catch(() => undefined);
+        await unlink(tmpExePath).catch(() => undefined);
+      }
+    } catch (error) {
+      log?.(`terminal: ConPTY bridge setup failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  })().finally(() => {
+    conPtyCompileInFlight = undefined;
+  });
+  return conPtyCompileInFlight;
 }
 
 function quoteWindowsCommandLine(file: string, args: readonly string[]): string {

@@ -3,6 +3,7 @@ package io.harnessdeck.jetbrains.sidecar
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.EnvironmentUtil
 import io.harnessdeck.jetbrains.protocol.EditorStateChangedParams
 import io.harnessdeck.jetbrains.protocol.JsonRpcTransport
@@ -174,21 +175,35 @@ class SidecarProcessManager(
 
     override fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
-        val rpc = transport
-        transport = null
-        val proc = process
-        process = null
-
-        if (rpc != null) {
-            runCatching { rpc.request("sidecar/shutdown", JsonObject(), timeoutMs = 1_500).get(1_500, TimeUnit.MILLISECONDS) }
-            runCatching { rpc.close() }
+        val rpc: JsonRpcTransport?
+        val proc: Process?
+        synchronized(this) {
+            rpc = transport
+            transport = null
+            proc = process
+            process = null
         }
-        if (proc != null && proc.isAlive) {
-            proc.destroy()
-            if (!proc.waitFor(1_500, TimeUnit.MILLISECONDS)) {
-                runCatching { proc.descendants().forEach { runCatching { it.destroyForcibly() } } }
-                proc.destroyForcibly()
+
+        val shutdownTask = Runnable {
+            if (rpc != null) {
+                runCatching { rpc.request("sidecar/shutdown", JsonObject(), timeoutMs = 1_500).get(1_500, TimeUnit.MILLISECONDS) }
+                runCatching { rpc.close() }
             }
+            if (proc != null && proc.isAlive) {
+                proc.destroy()
+                if (!proc.waitFor(1_500, TimeUnit.MILLISECONDS)) {
+                    runCatching { proc.descendants().forEach { runCatching { it.destroyForcibly() } } }
+                    proc.destroyForcibly()
+                }
+            }
+        }
+
+        // Avoid blocking the Swing EDT for up to 3 seconds waiting on shutdown/process exit.
+        val app = ApplicationManager.getApplication()
+        if (app != null && app.isDispatchThread) {
+            app.executeOnPooledThread(shutdownTask)
+        } else {
+            shutdownTask.run()
         }
     }
 }

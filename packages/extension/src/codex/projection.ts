@@ -121,7 +121,8 @@ export class CodexSessionProjection {
   private readonly streamedItems = new Set<string>();
   private readonly itemToViewIndex = new Map<string, number>();
   private counter = 0;
-  private changesCache: { readonly version: number; readonly value: readonly CodexFileChange[] } | undefined;
+  private changesCache: { readonly editChangesVersion: number; readonly value: readonly CodexFileChange[] } | undefined;
+  private editChangesVersion = 0;
   private lastUsageBreakdown?: TokenBreakdown;
   private totalUsageBreakdown?: TokenBreakdown;
   private lastReportedTotalTokens = 0;
@@ -177,9 +178,9 @@ export class CodexSessionProjection {
   }
 
   fileChanges(): readonly CodexFileChange[] {
-    if (this.changesCache?.version === this.version) return this.changesCache.value;
+    if (this.changesCache?.editChangesVersion === this.editChangesVersion) return this.changesCache.value;
     const value = this.computeFileChanges();
-    this.changesCache = { version: this.version, value };
+    this.changesCache = { editChangesVersion: this.editChangesVersion, value };
     return value;
   }
 
@@ -221,6 +222,7 @@ export class CodexSessionProjection {
     this.usageUpdates = 0;
     this.timing.reset();
     this.turnOutputTokens = 0;
+    this.editChangesVersion++;
     this.changed();
   }
 
@@ -525,6 +527,7 @@ export class CodexSessionProjection {
     this.runningSince = undefined;
     this.activeTurnId = undefined;
     this.todos = undefined;
+    this.editChangesVersion++;
 
     for (const turn of turns) {
       const turnStatus = typeof turn.status === 'string' ? turn.status : 'completed';
@@ -842,7 +845,11 @@ export class CodexSessionProjection {
   }
 
   private upsertTool(call: CodexToolState): void {
+    const previous = this.tools.get(call.itemId);
     this.tools.set(call.itemId, call);
+    if (call.kind === 'fileChange' || previous?.kind === 'fileChange') {
+      this.editChangesVersion++;
+    }
     const existingAt = this.itemIndex.get(call.itemId);
 
     if (!existingAt) {

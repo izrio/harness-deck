@@ -7,6 +7,7 @@ import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.ui.content.ContentFactory
 import io.harnessdeck.jetbrains.service.HarnessDeckProjectService
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HarnessDeckToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
@@ -15,12 +16,16 @@ class HarnessDeckToolWindowFactory : ToolWindowFactory, DumbAware {
         val content = ContentFactory.getInstance().createContent(panel.component, "", false)
         toolWindow.contentManager.addContent(content)
 
-        service.setChatVisible(toolWindow.isVisible)
+        val lastVisible = AtomicBoolean(toolWindow.isVisible)
+        service.setChatVisible(lastVisible.get())
         project.messageBus.connect(toolWindow.disposable).subscribe(
             ToolWindowManagerListener.TOPIC,
             object : ToolWindowManagerListener {
                 override fun stateChanged(toolWindowManager: com.intellij.openapi.wm.ToolWindowManager) {
-                    service.setChatVisible(toolWindow.isVisible)
+                    val visible = toolWindow.isVisible
+                    if (lastVisible.getAndSet(visible) != visible) {
+                        service.setChatVisible(visible)
+                    }
                 }
             },
         )

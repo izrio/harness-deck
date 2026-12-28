@@ -3,7 +3,7 @@
  * 同时支持实时流式事件（`system`、`stream_event`、`assistant`、`user`、`result`）
  * 与本地 `~/.claude/projects/<project>/<id>.jsonl` 历史会话回放。
  */
-import { joinLabel, type ContextDetail, type ImageView, type Item, type LineStats, type SessionHeader } from '@harness-deck/shared';
+import { joinLabel, type ContextDetail, type ImageView, type Item, type LineStats, type SessionHeader, type TokenBreakdown } from '@harness-deck/shared';
 import { inputFilePath, type AcpDiff, type FileChange } from '../acp/projection.ts';
 import { t } from '../i18n.ts';
 import { cleanReplayUserText, splitContext } from '../vm/context.ts';
@@ -29,6 +29,33 @@ import {
 
 const OUTPUT_LIMIT = 4_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
+const STREAM_JSON_PARSE_EAGER_LIMIT = 2_048;
+const STREAM_JSON_PARSE_INTERVAL_MS = 250;
+
+const diffStatsCache = new WeakMap<ClaudeDiff, LineStats>();
+function cachedLineStats(d: ClaudeDiff): LineStats {
+  let stats = diffStatsCache.get(d);
+  if (!stats) {
+    stats = lineStats(d.oldText ?? '', d.newText);
+    diffStatsCache.set(d, stats);
+  }
+  return stats;
+}
+
+function replaceUsage(
+  total: TokenBreakdown | undefined,
+  prev: TokenBreakdown | undefined,
+  next: TokenBreakdown | undefined,
+): TokenBreakdown | undefined {
+  if (!prev && !next) return total;
+  if (!prev && next) return addUsage(total, next);
+  const input = Math.max(0, (total?.input ?? 0) - (prev?.input ?? 0) + (next?.input ?? 0));
+  const output = Math.max(0, (total?.output ?? 0) - (prev?.output ?? 0) + (next?.output ?? 0));
+  const cacheRead = Math.max(0, (total?.cacheRead ?? 0) - (prev?.cacheRead ?? 0) + (next?.cacheRead ?? 0));
+  const cacheWrite = Math.max(0, (total?.cacheWrite ?? 0) - (prev?.cacheWrite ?? 0) + (next?.cacheWrite ?? 0));
+  const reasoning = Math.max(0, (total?.reasoning ?? 0) - (prev?.reasoning ?? 0) + (next?.reasoning ?? 0));
+  return { input, output, cacheRead, cacheWrite, ...(reasoning > 0 ? { reasoning } : {}) };
+}
 
 export type ClaudeDiff = AcpDiff;
 export type ClaudeFileChange = FileChange;
@@ -51,16 +78,19 @@ export class ClaudeSessionProjection {
   private readonly toolIndex = new Map<string, { index: number; entry?: number }>();
   private readonly tools = new Map<string, ClaudeToolState>();
   private counter = 0;
-  private changesCache: { readonly version: number; readonly value: readonly ClaudeFileChange[] } | undefined;
+  private changesCache: { readonly editChangesVersion: number; readonly value: readonly ClaudeFileChange[] } | undefined;
+  private editChangesVersion = 0;
   private streamedText = false;
   private streamedThinking = false;
   /** 流式 `content_block_start` / `input_json_delta` 累积中的工具调用参数，按 block index 索引。 */
-  private readonly streamingTools = new Map<number, { toolCallId: string; toolName: string; partialJson: string }>();
+  private readonly streamingTools = new Map<number, { toolCallId: string; toolName: string; partialJson: string; lastParseAt: number }>();
   private lastStreamingToolIndex?: number;
   private contextWindow = DEFAULT_CONTEXT_WINDOW;
   private contextWindowAuthoritative = false;
   /** 每次模型请求（按 API 消息 id）的用量：流式时 message_start / message_delta / assistant 会多次报告同一条消息，取各字段最大值。 */
   private readonly messageUsage = new Map<string, Record<string, unknown>>();
+  private readonly messageBreakdowns = new Map<string, TokenBreakdown>();
+  private sessionUsageTotal: TokenBreakdown | undefined;
   private currentMessageId?: string;
   private lastMessageId?: string;
   private turnSeq = 0;
@@ -131,9 +161,9 @@ export class ClaudeSessionProjection {
   }
 
   fileChanges(): readonly ClaudeFileChange[] {
-    if (this.changesCache?.version === this.version) return this.changesCache.value;
+    if (this.changesCache?.editChangesVersion === this.editChangesVersion) return this.changesCache.value;
     const value = this.computeFileChanges();
-    this.changesCache = { version: this.version, value };
+    this.changesCache = { editChangesVersion: this.editChangesVersion, value };
     return value;
   }
 
@@ -146,7 +176,7 @@ export class ClaudeSessionProjection {
       if (call.status !== 'ok' || toolVariant(call.toolName) !== 'edit') continue;
       const fallbackPath = inputFilePath(call.input);
       const entries: { path: string; diff?: ClaudeDiff; stats: LineStats }[] = call.diffs.length
-        ? call.diffs.map((d) => ({ path: d.path, diff: d, stats: lineStats(d.oldText ?? '', d.newText) }))
+        ? call.diffs.map((d) => ({ path: d.path, diff: d, stats: cachedLineStats(d) }))
         : fallbackPath && typeof call.input.content === 'string'
           ? [{ path: fallbackPath, stats: { additions: countLines(call.input.content), deletions: 0 } }]
           : [];
@@ -181,23 +211,22 @@ export class ClaudeSessionProjection {
     this.lastStreamingToolIndex = undefined;
     // 历史回放会重新统计每次请求的用量；费用只来自实时 result，保留
     this.messageUsage.clear();
+    this.messageBreakdowns.clear();
+    this.sessionUsageTotal = undefined;
     this.currentMessageId = undefined;
     this.lastMessageId = undefined;
     this.turnSeq = 0;
     this.requestSeq = 0;
     this.turnRecordedUsage = false;
     this.timing.reset();
+    this.editChangesVersion++;
     this.changed();
   }
 
   /** 悬浮在上下文圆环上展示的用量明细。 */
   contextDetail(): ContextDetail | undefined {
-    let session;
-    for (const raw of this.messageUsage.values()) {
-      const b = normalizeUsage(raw);
-      if (b) session = addUsage(session, b);
-    }
-    const last = this.lastMessageId ? normalizeUsage(this.messageUsage.get(this.lastMessageId)) : undefined;
+    const session = this.sessionUsageTotal;
+    const last = this.lastMessageId ? this.messageBreakdowns.get(this.lastMessageId) : undefined;
     const perf = this.timing.performance();
     if (!session && this.sessionCost === undefined && !perf) return undefined;
     return {
@@ -220,8 +249,15 @@ export class ClaudeSessionProjection {
     this.messageUsage.set(key, merged);
     this.lastMessageId = key;
     this.turnRecordedUsage = true;
-    const b = normalizeUsage(merged);
-    if (b && b.output > 0) this.timing.attachOutputTokens(b.output);
+    const prevBreakdown = this.messageBreakdowns.get(key);
+    const nextBreakdown = normalizeUsage(merged);
+    if (nextBreakdown) {
+      this.messageBreakdowns.set(key, nextBreakdown);
+      if (nextBreakdown.output > 0) this.timing.attachOutputTokens(nextBreakdown.output);
+    } else if (prevBreakdown) {
+      this.messageBreakdowns.delete(key);
+    }
+    this.sessionUsageTotal = replaceUsage(this.sessionUsageTotal, prevBreakdown, nextBreakdown);
     return merged;
   }
 
@@ -254,7 +290,7 @@ export class ClaudeSessionProjection {
     const startedAt = this.runningSince;
     this.runningSince = undefined;
     const last =
-      this.turnRecordedUsage && this.lastMessageId ? normalizeUsage(this.messageUsage.get(this.lastMessageId)) : undefined;
+      this.turnRecordedUsage && this.lastMessageId ? this.messageBreakdowns.get(this.lastMessageId) : undefined;
     this.timing.finish(last?.output, now);
     this.streamedText = false;
     this.streamedThinking = false;
@@ -398,7 +434,7 @@ export class ClaudeSessionProjection {
           if (cb?.type === 'tool_use' && typeof cb.id === 'string' && typeof cb.name === 'string') {
             this.settleText();
             const blockIndex = typeof event.index === 'number' ? event.index : this.streamingTools.size;
-            this.streamingTools.set(blockIndex, { toolCallId: cb.id, toolName: cb.name, partialJson: '' });
+            this.streamingTools.set(blockIndex, { toolCallId: cb.id, toolName: cb.name, partialJson: '', lastParseAt: 0 });
             this.lastStreamingToolIndex = blockIndex;
             const input = parseArguments(cb.input);
             this.upsertTool({
@@ -423,9 +459,15 @@ export class ClaudeSessionProjection {
             const pending = blockIndex !== undefined ? this.streamingTools.get(blockIndex) : undefined;
             if (pending) {
               pending.partialJson += delta.partial_json;
-              const parsed = tryParseJsonObject(pending.partialJson);
-              if (parsed && Object.keys(parsed).length > 0) {
-                this.applyStreamedToolInput(pending.toolCallId, pending.toolName, parsed);
+              if (
+                pending.partialJson.length <= STREAM_JSON_PARSE_EAGER_LIMIT ||
+                now - pending.lastParseAt >= STREAM_JSON_PARSE_INTERVAL_MS
+              ) {
+                pending.lastParseAt = now;
+                const parsed = tryParseJsonObject(pending.partialJson);
+                if (parsed && Object.keys(parsed).length > 0) {
+                  this.applyStreamedToolInput(pending.toolCallId, pending.toolName, parsed);
+                }
               }
             }
           }
@@ -450,7 +492,7 @@ export class ClaudeSessionProjection {
         } else if (evType === 'message_stop') {
           if (!isReplay) {
             const key = this.currentMessageId ?? this.lastMessageId;
-            const b = key ? normalizeUsage(this.messageUsage.get(key)) : undefined;
+            const b = key ? this.messageBreakdowns.get(key) : undefined;
             this.timing.finish(b?.output, now);
           }
         } else if (evType === 'error') {
@@ -706,6 +748,10 @@ export class ClaudeSessionProjection {
         }
       : call;
     this.tools.set(merged.toolCallId, merged);
+    const variant = toolVariant(merged.toolName);
+    if (variant === 'edit' || (previous && toolVariant(previous.toolName) === 'edit')) {
+      this.editChangesVersion++;
+    }
 
     const canon = canonicalTool(merged.toolName);
     if (
@@ -719,7 +765,6 @@ export class ClaudeSessionProjection {
     }
 
     const existingAt = this.toolIndex.get(merged.toolCallId);
-    const variant = toolVariant(merged.toolName);
 
     if (!existingAt) {
       this.settleText();
@@ -802,7 +847,7 @@ export class ClaudeSessionProjection {
       let stats: LineStats | undefined;
       let created = false;
       if (call.diffs.length > 0) {
-        stats = sumStats(call.diffs.map((d) => lineStats(d.oldText ?? '', d.newText)));
+        stats = sumStats(call.diffs.map((d) => cachedLineStats(d)));
         created = call.diffs.every((d) => d.oldText === null);
       } else if (call.status === 'ok' && typeof call.input.content === 'string') {
         stats = { additions: countLines(call.input.content), deletions: 0 };

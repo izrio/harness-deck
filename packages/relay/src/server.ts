@@ -34,6 +34,8 @@ const MAX_PENDING_HTTP_PER_TUNNEL = 256;
 const MAX_PENDING_WS_UPGRADES_PER_TUNNEL = 128;
 const MAX_WS_STREAMS_PER_TUNNEL = 256;
 const MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_TUNNELS = 256;
 
 const HTTP_HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -83,6 +85,7 @@ interface PendingHttp {
   readonly res: ServerResponse;
   readonly timer: ReturnType<typeof setTimeout>;
   headSent: boolean;
+  bytesSent: number;
 }
 
 interface PendingWsUpgrade {
@@ -192,12 +195,22 @@ function safeParseRequestUrl(raw: string | undefined, fallbackPath: string): URL
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (text.length * 3 <= maxBytes) return text;
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let end = text.length;
-  while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > maxBytes) {
+  // Each UTF-16 code unit encodes to at least 1 UTF-8 byte, so slicing first avoids O(N^2) scanning.
+  let end = Math.min(text.length, maxBytes);
+  while (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+    if (Buffer.byteLength(text.slice(0, end), 'utf8') <= maxBytes) {
+      return text.slice(0, end);
+    }
     end -= 1;
   }
-  return text.slice(0, end);
+  return '';
 }
 
 function inferRequestProto(req: IncomingMessage, configuredPublicUrl: string | undefined): 'http' | 'https' {
@@ -402,9 +415,17 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       }
       case 'http.response.chunk': {
         const pending = session.pendingHttp.get(frame.id);
-        if (!pending || pending.res.writableEnded) return;
+        if (!pending || pending.res.writableEnded || pending.res.destroyed) return;
         if (frame.dataBase64) {
-          pending.res.write(Buffer.from(frame.dataBase64, 'base64'));
+          const chunk = Buffer.from(frame.dataBase64, 'base64');
+          pending.bytesSent += chunk.length;
+          if (pending.bytesSent > MAX_HTTP_RESPONSE_BYTES || pending.res.writableLength > MAX_HTTP_RESPONSE_BYTES) {
+            clearTimeout(pending.timer);
+            session.pendingHttp.delete(frame.id);
+            pending.res.destroy();
+            return;
+          }
+          pending.res.write(chunk);
         }
         return;
       }
@@ -483,6 +504,21 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       case 'ws.data': {
         const clientWs = session.wsStreams.get(frame.streamId);
         if (!clientWs || clientWs.readyState !== WebSocket.OPEN) return;
+        if (clientWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+          session.wsStreams.delete(frame.streamId);
+          try {
+            clientWs.close(1011, 'Slow consumer');
+          } catch {
+            // ignore
+          }
+          sendFrame(session.ws, {
+            type: 'ws.close',
+            streamId: frame.streamId,
+            code: 1011,
+            reason: 'Slow consumer',
+          });
+          return;
+        }
         try {
           if (frame.binary) {
             clientWs.send(Buffer.from(frame.data, 'base64'), { binary: true });
@@ -537,10 +573,23 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       tunnelId = normalized;
     }
 
+    if (!tunnels.has(tunnelId) && tunnels.size >= MAX_TUNNELS) {
+      writeRawHttpError(socket, 503, 'Too many active tunnels');
+      return;
+    }
+
     const publicUrl = computeTunnelPublicUrl(req, tunnelId);
 
     tunnelWss.handleUpgrade(req, socket, head, (ws) => {
       const previous = tunnels.get(tunnelId);
+      if (!previous && tunnels.size >= MAX_TUNNELS) {
+        try {
+          ws.close(1013, 'Too many active tunnels');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       if (previous) {
         log(`Tunnel "${tunnelId}" replaced by new host connection`);
         teardownTunnel(previous, 4002, 'Replaced by newer connection');
@@ -718,7 +767,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     }, requestTimeoutMs);
     timer.unref?.();
 
-    tunnel.pendingHttp.set(id, { res, timer, headSent: false });
+    tunnel.pendingHttp.set(id, { res, timer, headSent: false, bytesSent: 0 });
     res.once('close', () => {
       const pending = tunnel.pendingHttp.get(id);
       if (!pending) return;

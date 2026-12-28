@@ -403,9 +403,9 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     const f0 = createFakeBackendFactory();
     const rt0 = createHarnessHostRuntime(p0, { createBackend: f0.createBackend });
     runtimes.push(rt0);
-    await flushAsync();
-
-    expect(f0.created.map((b) => b.profile.id)).toEqual(['claude']);
+    await vi.waitFor(() => {
+      expect(f0.created.map((b) => b.profile.id)).toEqual(['claude']);
+    });
     const backends0 = f0.created[0]?.host.controllerOptions().backends?.();
     expect(backends0?.active).toBe('claude');
     expect(backends0?.defaultBackend).toBe('claude');
@@ -417,9 +417,9 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     const f1 = createFakeBackendFactory();
     const rt1 = createHarnessHostRuntime(p1, { createBackend: f1.createBackend });
     runtimes.push(rt1);
-    await flushAsync();
-
-    expect(f1.created.map((b) => b.profile.id)).toEqual(['claude']);
+    await vi.waitFor(() => {
+      expect(f1.created.map((b) => b.profile.id)).toEqual(['claude']);
+    });
     expect(f1.created[0]?.startCount).toBe(1);
 
     const backends1 = f1.created[0]?.host.controllerOptions().backends?.();
@@ -432,9 +432,9 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
     const f2 = createFakeBackendFactory();
     const rt2 = createHarnessHostRuntime(p2, { createBackend: f2.createBackend });
     runtimes.push(rt2);
-    await flushAsync();
-
-    expect(f2.created.map((b) => b.profile.id)).toEqual(['zcode']);
+    await vi.waitFor(() => {
+      expect(f2.created.map((b) => b.profile.id)).toEqual(['zcode']);
+    });
     const backends2 = f2.created[0]?.host.controllerOptions().backends?.();
     expect(backends2?.active).toBe('zcode');
     expect(backends2?.defaultBackend).toBe('zcode');

@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 0.34.0
+
+### 中文
+
+- **跨底层长期记忆系统（Memory）与内建 `halo-memory` MCP**：新增零原生依赖、透明可编辑的本地长期记忆存储（`MemoryStore`、`MemorySearch`、`MemoryMcpServer`）与设置页 `MemorySettings`，支持 `global` 与按项目路径隔离的 `project` 双作用域、自动相关检索注入、无痕模式（`incognito`）隔离、重复与陈旧条目清理，并通过内建 `halo-memory` MCP 向全部智能体开放 `memory_search` / `memory_save` / `memory_list` / `memory_delete`。
+- **Chrome Browser Relay 扩展与真实浏览器复连**：新增 Manifest V3 浏览器插件 `packages/chrome-extension`（随 VSIX / Sidecar / 桌面端自动分发）与宿主侧 `ChromeRelayBridge`、引导卡片 `ChromeRelayGuideCard`，支持按会话隔离 Tab Group（`Halo`、`Halo 2`...）后台操作而不抢占当前标签页焦点，复用用户真实浏览器登录态并采用 `127.0.0.1` 回环绑定、256-bit 令牌常量时间校验与 `chrome-extension://` Origin 白名单。
+- **多智能体战前简报、编队预设、Prompt Apps 与运行中防休眠**：新增编排预设（`FormationPresets`）与战前简报/文件冲突预检器（`BriefingPlanner` + `BriefingConfirmDialog`），通过拓扑排序与写入路径重叠检测在启动前提供归属指定或自动串行化消解；新增参数化斜杠命令表单运行器 Prompt Apps（`PromptAppRunnerDialog`，支持 `{{placeholder}}` 模板校验与单遍渲染）；新增跨平台运行中防系统空闲休眠（`KeepAwakeManager` / `harnessDeck.power.keepAwakeWhileRunning`，支持原生 `powerSaveBlocker` 与 `caffeinate` / `systemd-inhibit` / PowerShell 降级）。
+- **Cloudflare Serverless Relay、多路由竞速（HedgedDial）与帧内压缩**：新增 `packages/relay/cloudflare`（Cloudflare Workers + Durable Objects）一键边缘部署中继；移动端与远程连接接入 `HedgedDial` 多路由阶梯竞速选路（`lan` / `tailscale` / `quick-tunnel` / `relay`）与有界断链诊断日志，并新增带 Zip Bomb 防护的同构帧内压缩（`relayCompression`）。
+- **消息状态账本（ThreadStateLedger）与全链路性能优化**：引入跨端唯一消息状态账本与防消失守卫（`ThreadStateLedger` / `VanishGuard`），消除滞后快照覆盖实时流式消息或导致已删条目复活的问题；系统性优化后端流式投影、虚拟列表（`useVirtualThread`）、传输层、宿主广播、工作台文件/Git 面板、JetBrains JCEF 桥接、Electron 桌面端及 Rust `halo-daemon` 网关与 IPC 吞吐；同时沉淀 `docs/postmortem/` 事故复盘库与自动化提交前反模式扫描脚本（`scripts/postmortem-check.mjs`）。
+
+### English
+
+- **Cross-Backend Long-Term Memory & Built-in `halo-memory` MCP**: Added zero-native-dependency, human-editable local memory storage (`MemoryStore`, `MemorySearch`, `MemoryMcpServer`) and `MemorySettings` UI with `global` and per-project scopes, automatic relevance retrieval, incognito isolation, deduplication/pruning, and the built-in `halo-memory` MCP server (`memory_search`, `memory_save`, `memory_list`, `memory_delete`) across all backends.
+- **Chrome Browser Relay Extension**: Added the Manifest V3 Chrome extension (`packages/chrome-extension`, automatically staged into VSIX, Sidecar, and Desktop packages), host `ChromeRelayBridge`, and `ChromeRelayGuideCard`, enabling agents to reuse real browser login sessions in isolated per-session Tab Groups (`Halo`, `Halo 2`, ...) without stealing focus, secured by `127.0.0.1` loopback binding, 256-bit constant-time token verification, and `chrome-extension://` origin checks.
+- **Orchestration Pre-Flight Briefing, Formation Presets, Prompt Apps & Keep Awake**: Added `FormationPresets`, `BriefingPlanner`, and `BriefingConfirmDialog` for topological wave planning, write-path conflict detection, and owner/serialization conflict resolution before multi-agent runs; added parameterized Prompt Apps (`PromptAppRunnerDialog`) with single-pass `{{placeholder}}` rendering and field validation; added cross-platform `KeepAwakeManager` (`harnessDeck.power.keepAwakeWhileRunning`) using native `powerSaveBlocker` or `caffeinate` / `systemd-inhibit` / PowerShell fallbacks.
+- **Cloudflare Serverless Relay, HedgedDial Multi-Route Racing & Frame Compression**: Added `packages/relay/cloudflare` (Cloudflare Workers + Durable Objects) for serverless edge relay deployment; added `HedgedDial` staggered multi-route racing (`lan`, `tailscale`, `quick-tunnel`, `relay`) with bounded drop telemetry and isomorphic payload frame compression (`relayCompression`) with zip-bomb protection.
+- **ThreadStateLedger, End-to-End Performance & Postmortem Guardrails**: Introduced `ThreadStateLedger` and `VanishGuard` to prevent stale snapshots from erasing live streaming messages or resurrecting deleted entries; delivered broad performance optimizations across backend projections, virtualized chat threads (`useVirtualThread`), transport, host streaming, workbench/Git views, JetBrains JCEF bridge, Electron desktop, and Rust `halo-daemon`; added the `docs/postmortem/` incident archive and automated anti-pattern checker (`scripts/postmortem-check.mjs`).
+
 ## 0.33.2
 
 ### 中文

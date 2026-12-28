@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Input } from '@/components/ui/input';
 import { cn } from '../../../lib/utils.ts';
-import { FileTypeIcon } from '../../icons.tsx';
+import { FileTypeIcon } from '../../materialFileIcons.tsx';
 import { isValidEntryName } from './filesHelpers.tsx';
 
 export interface InlineNameRowProps {

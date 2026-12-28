@@ -7,6 +7,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type {
   ModelOption,
+  OrchestrationFormation,
   SubSessionPermissionPreset,
   WorkflowRecipe,
   WorkflowStepSpec,
@@ -39,6 +40,7 @@ import {
   saveWorkflowRecipe,
   selectWorkflowDraftStep,
   setRightPanelOpen,
+  setWorkflowDraft,
   setWorkflowDraftMode,
   showToast,
   updateWorkflowDraftStep,
@@ -48,6 +50,16 @@ import { postToHost } from '../vscode.ts';
 import { ValuePill } from './beautifului/index.ts';
 import { BackendLogo } from './BackendLogo.tsx';
 import {
+  applyFormationToSteps,
+  BriefingConfirmDialog,
+  DEFAULT_STANDING_ORDERS,
+  FormationPresetBar,
+  setDraftFormation,
+  setDraftStandingOrders,
+  StandingOrdersPopover,
+  useDraftOrchestrationConfig,
+} from './BriefingConfirmDialog.tsx';
+import {
   ArrowRightIcon,
   CloseIcon,
   GitBranchIcon,
@@ -55,6 +67,7 @@ import {
   NetworkIcon,
   PlusIcon,
   SaveIcon,
+  ShieldCheckIcon,
   TrashIcon,
   WorkflowIcon,
   ZapIcon,
@@ -62,6 +75,19 @@ import {
 import { ModelPicker } from './ModelPicker.tsx';
 
 let nextFlowModelFetchId = 400_000;
+
+function parseTargetPaths(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，]/u)) {
+    const clean = part.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 64) break;
+  }
+  return out;
+}
 
 /** 按拓扑深度将节点分组，便于在紧凑单行中直观呈现并行（‖）与串行（→）关系。 */
 function buildStepLayers(steps: readonly WorkflowStepSpec[]): readonly (readonly WorkflowStepSpec[])[] {
@@ -141,6 +167,15 @@ function StepEditorContent({
   const [modelFetch, setModelFetch] = useState<
     { readonly requestId: number; readonly backendId: string } | undefined
   >();
+  const [targetPathsDraft, setTargetPathsDraft] = useState(() => (step.targetPaths ?? []).join(', '));
+
+  useEffect(() => {
+    setTargetPathsDraft((step.targetPaths ?? []).join(', '));
+  }, [step.id]);
+
+  const patchStep = (patch: Partial<Omit<WorkflowStepSpec, 'id'>>) => {
+    updateWorkflowDraftStep(step.id, patch);
+  };
 
   const requestModelsForBackend = (targetBackendId: string) => {
     if (targetBackendId === backends.active) {
@@ -227,7 +262,7 @@ function StepEditorContent({
       const agentId = raw.slice('agent:'.length);
       const agent = agents.find((a) => a.id === agentId);
       if (!agent) return;
-      updateWorkflowDraftStep(step.id, {
+      patchStep({
         backendId: agent.backendId,
         agentId: agent.id,
         label: agent.name,
@@ -239,7 +274,7 @@ function StepEditorContent({
       return;
     }
     const backendId = raw.startsWith('backend:') ? raw.slice('backend:'.length) : raw;
-    updateWorkflowDraftStep(step.id, {
+    patchStep({
       backendId,
       agentId: '',
       model: '',
@@ -252,7 +287,7 @@ function StepEditorContent({
     const next = selectedDeps.has(depId)
       ? (step.after ?? []).filter((id) => id !== depId)
       : [...(step.after ?? []), depId];
-    updateWorkflowDraftStep(step.id, { after: next });
+    patchStep({ after: next });
   };
 
   const handleAddDownstream = () => {
@@ -277,7 +312,7 @@ function StepEditorContent({
           size="sm"
           value={step.label}
           data-testid={`flow-step-label-input-${step.id}`}
-          onChange={(e) => updateWorkflowDraftStep(step.id, { label: e.target.value })}
+          onChange={(e) => patchStep({ label: e.target.value })}
         />
       </div>
 
@@ -326,7 +361,7 @@ function StepEditorContent({
             placeholder={t('composer.delegateDefaultModel')}
             testId={`flow-step-model-${step.id}`}
             onSelect={(next) =>
-              updateWorkflowDraftStep(step.id, {
+              patchStep({
                 model: next.model,
                 ...(next.reasoningEffort ? { reasoningEffort: next.reasoningEffort } : { reasoningEffort: '' }),
               })
@@ -336,7 +371,7 @@ function StepEditorContent({
         <Select
           value={step.permission ?? 'workspace-write'}
           onValueChange={(value) =>
-            updateWorkflowDraftStep(step.id, { permission: value as SubSessionPermissionPreset })
+            patchStep({ permission: value as SubSessionPermissionPreset })
           }
         >
           <SelectTrigger size="sm" className="w-32 shrink-0" data-testid={`flow-step-permission-${step.id}`}>
@@ -375,6 +410,29 @@ function StepEditorContent({
       ) : null}
 
       <div className="flex flex-col gap-1">
+        <label className="text-caption font-medium text-ink-2">
+          {t('orchestration.step.targetPaths')}
+        </label>
+        <Input
+          size="sm"
+          className="font-mono"
+          placeholder={t('orchestration.step.targetPathsPlaceholder')}
+          value={targetPathsDraft}
+          data-testid={`flow-step-target-paths-${step.id}`}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setTargetPathsDraft(raw);
+            patchStep({ targetPaths: parseTargetPaths(raw) });
+          }}
+          onBlur={() => {
+            const parsed = parseTargetPaths(targetPathsDraft);
+            setTargetPathsDraft(parsed.join(', '));
+            patchStep({ targetPaths: parsed });
+          }}
+        />
+      </div>
+
+      <div className="flex flex-col gap-1">
         <label className="text-caption font-medium text-ink-2">{t('composer.flowStepRole')}</label>
         <Textarea
           rows={2}
@@ -382,7 +440,7 @@ function StepEditorContent({
           placeholder={t('composer.flowStepRolePlaceholder')}
           value={step.rolePrompt ?? ''}
           data-testid={`flow-step-role-${step.id}`}
-          onChange={(e) => updateWorkflowDraftStep(step.id, { rolePrompt: e.target.value })}
+          onChange={(e) => patchStep({ rolePrompt: e.target.value })}
         />
       </div>
 
@@ -414,15 +472,23 @@ function StepEditorContent({
 }
 
 export function WorkflowPipelineBar({
+  goalText,
   onClearDelegate,
 }: {
+  readonly goalText?: string;
   readonly onClearDelegate?: () => void;
 } = {}) {
   const t = useT();
   const draft = useView((s) => s.workflowDraft);
+  const session = useView((s) => s.session);
+  const tabKey = useView((s) => s.tabs.active);
   const backends = useView((s) => s.backends);
   const locale = useView((s) => s.locale);
   const savedRecipes = useView((s) => s.preferences.orchestration?.recipes);
+  const defaultStandingOrders = useView((s) => s.preferences.orchestration?.defaultStandingOrders);
+  const draftConfig = useDraftOrchestrationConfig();
+  const effectiveStandingOrders =
+    draftConfig.standingOrders ?? defaultStandingOrders ?? DEFAULT_STANDING_ORDERS;
 
   const [editingStepId, setEditingStepId] = useState<string | undefined>();
   const [addOpen, setAddOpen] = useState(false);
@@ -460,18 +526,17 @@ export function WorkflowPipelineBar({
   };
 
   const handleSaveRecipe = () => {
-    const slug = normalizeRecipeSlug(recipeName);
-    if (!slug) return;
     const saved = saveWorkflowRecipe({
-      name: slug,
-      title: recipeTitle.trim() || slug,
+      name: recipeName,
+      title: recipeTitle,
       mode: draft.mode,
       steps: draft.steps,
+      ...(draftConfig.formation ? { formation: draftConfig.formation } : {}),
+      standingOrders: effectiveStandingOrders,
     });
-    if (saved) {
-      showToast('info', t('composer.flowRecipeSaved', saved.name));
-      setSaveOpen(false);
-    }
+    if (!saved) return;
+    showToast('info', t('composer.flowRecipeSaved', saved.name));
+    setSaveOpen(false);
   };
 
   const handleAddParallel = () => {
@@ -489,7 +554,42 @@ export function WorkflowPipelineBar({
   const handleApplyRecipe = (recipe: WorkflowRecipe) => {
     onClearDelegate?.();
     loadWorkflowRecipe(recipe);
+    if (recipe.formation) setDraftFormation(recipe.formation);
+    if (recipe.standingOrders) setDraftStandingOrders(recipe.standingOrders);
     setAddOpen(false);
+  };
+
+  const handleSelectFormation = (formation: OrchestrationFormation) => {
+    setDraftFormation(formation);
+    setWorkflowDraft({
+      ...draft,
+      steps: applyFormationToSteps(draft.steps, formation),
+    });
+  };
+
+  const handlePrepareBriefing = () => {
+    const resolvedGoal =
+      goalText?.trim() ||
+      draft.recipeName ||
+      session.title ||
+      draft.steps.map((s) => s.label).join(' → ') ||
+      t('orchestration.briefing.title');
+    postToHost({
+      type: 'prepareOrchestrationBriefing',
+      payload: {
+        goal: resolvedGoal,
+        ...(draftConfig.formation ? { formation: draftConfig.formation } : {}),
+        steps: draft.steps.slice(0, 12).map((s) => ({
+          ...s,
+          label: s.label.trim() || s.backendId,
+          ...(s.after ? { after: [...s.after] } : {}),
+          ...(s.targetPaths && s.targetPaths.length > 0 ? { targetPaths: [...s.targetPaths] } : {}),
+        })),
+        standingOrders: effectiveStandingOrders,
+        ...(session.id ? { parentSessionId: session.id } : {}),
+        ...(tabKey ? { parentTabKey: tabKey } : {}),
+      },
+    });
   };
 
   return (
@@ -535,6 +635,25 @@ export function WorkflowPipelineBar({
             {isDirect ? <ZapIcon className="size-3 shrink-0" /> : <WorkflowIcon className="size-3 shrink-0" />}
             <span>{isDirect ? t('composer.flowModeDirect') : t('composer.flowModeGuided')}</span>
           </Button>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="text-ink-2 hover:text-ink @max-[480px]/composer:w-6 @max-[480px]/composer:gap-0 @max-[480px]/composer:px-0 @max-[480px]/composer:has-[>svg]:px-0"
+            data-testid="flow-open-briefing"
+            aria-label={t('orchestration.briefing.title')}
+            title={t('orchestration.briefing.title')}
+            onClick={handlePrepareBriefing}
+          >
+            <ShieldCheckIcon className="size-3 shrink-0" />
+            <span className="@max-[480px]/composer:hidden">{t('orchestration.briefing.title')}</span>
+          </Button>
+
+          <StandingOrdersPopover
+            value={effectiveStandingOrders}
+            onChange={setDraftStandingOrders}
+          />
 
           <Button
             type="button"
@@ -779,7 +898,14 @@ export function WorkflowPipelineBar({
             </div>
           </PopoverContent>
         </Popover>
+
+        <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-line/55" />
+        <FormationPresetBar
+          value={draftConfig.formation}
+          onSelect={handleSelectFormation}
+        />
       </div>
+      <BriefingConfirmDialog executeMode={draft.mode} />
     </div>
   );
 }

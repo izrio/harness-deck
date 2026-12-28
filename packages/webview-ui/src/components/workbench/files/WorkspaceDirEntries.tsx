@@ -2,7 +2,8 @@ import type { SourceControlFileView } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { cn } from '../../../lib/utils.ts';
 import type { PanelDirState } from '../../../store.ts';
-import { ChevronDownIcon, ChevronRightIcon, FileTypeIcon, TrashIcon } from '../../icons.tsx';
+import { ChevronDownIcon, ChevronRightIcon, TrashIcon } from '../../icons.tsx';
+import { FileTypeIcon } from '../../materialFileIcons.tsx';
 import {
   entryBaseName,
   entryParentDir,

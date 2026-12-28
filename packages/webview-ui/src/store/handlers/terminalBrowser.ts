@@ -35,7 +35,8 @@ export type TerminalBrowserHostMessage = Extract<
       | 'browserConsoleObject'
       | 'browserConsoleCompletions'
       | 'browserElementScreenshot'
-      | 'browserFindInPageResult';
+      | 'browserFindInPageResult'
+      | 'chromeRelay';
   }
 >;
 
@@ -106,13 +107,17 @@ export function handleTerminalBrowserMessage(message: TerminalBrowserHostMessage
       set({ ports: message.payload });
       return;
     case 'browserState': {
-      const nextBrowser = message.payload;
+      const rawBrowser = message.payload;
       const activeBrowserTabId =
         state.rightPanelTab === 'browser' && state.rightPanelActiveTabId
           ? state.rightPanelActiveTabId
           : 'browser';
       const targetTabId = message.tabId ?? activeBrowserTabId;
       const prevBrowser = state.browsersByTab[targetTabId] ?? (targetTabId === activeBrowserTabId ? state.browser : undefined);
+      const nextBrowser =
+        rawBrowser.chromeRelay !== undefined || prevBrowser?.chromeRelay === undefined
+          ? rawBrowser
+          : { ...rawBrowser, chromeRelay: prevBrowser.chromeRelay };
       const prevUrl = prevBrowser?.url ?? '';
       const urlChanged =
         Boolean(prevUrl) &&
@@ -212,5 +217,23 @@ export function handleTerminalBrowserMessage(message: TerminalBrowserHostMessage
     case 'browserFindInPageResult':
       emitBrowserFindInPage(message.payload);
       return;
+    case 'chromeRelay': {
+      const activeBrowserTabId =
+        state.rightPanelTab === 'browser' && state.rightPanelActiveTabId
+          ? state.rightPanelActiveTabId
+          : 'browser';
+      const nextBrowser = { ...state.browser, chromeRelay: message.payload };
+      const existingTabBrowser = state.browsersByTab[activeBrowserTabId];
+      set({
+        browser: nextBrowser,
+        browsersByTab: {
+          ...state.browsersByTab,
+          [activeBrowserTabId]: existingTabBrowser
+            ? { ...existingTabBrowser, chromeRelay: message.payload }
+            : nextBrowser,
+        },
+      });
+      return;
+    }
   }
 }

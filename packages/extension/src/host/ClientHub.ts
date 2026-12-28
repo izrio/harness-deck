@@ -2,6 +2,7 @@
  * 多客户端会话总线（HD-22）：统一管理本地 IDE Webview 与远程移动端客户端，分离单播与广播通道。
  */
 import type {
+  ChromeRelayState,
   ClientSurface,
   HostIdeKind,
   HostToWebview,
@@ -26,8 +27,15 @@ export interface ClientHubOptions {
   readonly postToIde: (message: HostToWebview) => void;
   readonly isIdeVisible: () => boolean;
   readonly onRemoteClientsChanged?: () => void;
-  readonly onClientVisible?: () => void;
+  readonly onClientVisible?: (dirtyClientId?: string) => void;
 }
+
+/** 隐藏远程客户端可暂缓投递、恢复可见后通过快照同步的高频广播消息。 */
+const VISIBILITY_GATED_REMOTE_TYPES: ReadonlySet<HostToWebview['type']> = new Set([
+  'items',
+  'workbench',
+  'paneUpdate',
+]);
 
 /** `ready` 之外仅向发起请求的那一个客户端单播的响应消息类型。 */
 export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = new Set([
@@ -65,6 +73,7 @@ export const UNICAST_HOST_MESSAGE_TYPES: ReadonlySet<HostToWebview['type']> = ne
 
 export class ClientHub {
   private readonly clients = new Map<string, ConnectedClient>();
+  private readonly dirtyClients = new Set<string>();
 
   constructor(private readonly options: ClientHubOptions) {
     this.clients.set('ide', {
@@ -91,6 +100,7 @@ export class ClientHub {
     const existing = this.clients.get(id);
     if (!existing) return;
     this.clients.delete(id);
+    this.dirtyClients.delete(id);
     if (existing.surface === 'mobile-web') {
       this.options.onRemoteClientsChanged?.();
     }
@@ -106,7 +116,8 @@ export class ClientHub {
     const becameVisible = !client.visible && visible;
     client.visible = visible;
     if (becameVisible) {
-      this.options.onClientVisible?.();
+      const wasDirty = this.dirtyClients.delete(id);
+      this.options.onClientVisible?.(wasDirty ? id : undefined);
     }
   }
 
@@ -162,7 +173,12 @@ export class ClientHub {
   }
 
   broadcast(message: HostToWebview): void {
+    const gatable = VISIBILITY_GATED_REMOTE_TYPES.has(message.type);
     for (const client of this.clients.values()) {
+      if (gatable && client.surface === 'mobile-web' && client.visible === false) {
+        this.dirtyClients.add(client.id);
+        continue;
+      }
       try {
         client.send(this.stampForClient(client, message));
       } catch {
@@ -186,6 +202,7 @@ export class ClientHub {
     for (const client of [...this.clients.values()]) {
       if (client.surface === 'mobile-web' && client.deviceId === deviceId) {
         this.clients.delete(client.id);
+        this.dirtyClients.delete(client.id);
         client.close?.(code, reason);
       }
     }
@@ -197,6 +214,7 @@ export class ClientHub {
     for (const client of [...this.clients.values()]) {
       if (client.surface === 'mobile-web') {
         this.clients.delete(client.id);
+        this.dirtyClients.delete(client.id);
         client.close?.(code, reason);
         changed = true;
       }
@@ -211,11 +229,32 @@ export class ClientHub {
   }
 
   private stampForClient(client: ConnectedClient, message: HostToWebview): HostToWebview {
+    const isMobile = client.surface === 'mobile-web';
+    const readOnly = client.scope === 'read-only';
+
+    if (message.type === 'chromeRelay') {
+      if (!isMobile) return message;
+      return {
+        ...message,
+        payload: this.sanitizeChromeRelay(message.payload, readOnly),
+      };
+    }
+
+    if (message.type === 'browserState') {
+      if (!isMobile || !message.payload.chromeRelay) return message;
+      return {
+        ...message,
+        payload: {
+          ...message.payload,
+          chromeRelay: this.sanitizeChromeRelay(message.payload.chromeRelay, readOnly),
+        },
+      };
+    }
+
     if (message.type !== 'snapshot') return message;
     const sourceRemote = message.payload.remote;
     let remote = sourceRemote;
-    if (sourceRemote && client.surface === 'mobile-web') {
-      const readOnly = client.scope === 'read-only';
+    if (sourceRemote && isMobile) {
       const { pairing: _omitPairing, bots, push, ...rest } = sourceRemote;
       const sanitizedBots = bots
         ? (() => {
@@ -229,16 +268,34 @@ export class ClientHub {
         ...(push ? { push: this.stripPushSecrets(push) } : {}),
       };
     }
+    const sourceBrowser = message.payload.browser;
+    const browser =
+      isMobile && sourceBrowser?.chromeRelay
+        ? {
+            ...sourceBrowser,
+            chromeRelay: this.sanitizeChromeRelay(sourceBrowser.chromeRelay, readOnly),
+          }
+        : sourceBrowser;
     return {
       type: 'snapshot',
       payload: {
         ...message.payload,
         ...(remote ? { remote } : {}),
+        ...(browser ? { browser } : {}),
         hostKind: message.payload.hostKind ?? this.options.hostKind,
         clientSurface: client.surface,
         clientScope: client.scope,
       },
     };
+  }
+
+  private sanitizeChromeRelay(chromeRelay: ChromeRelayState, readOnly: boolean): ChromeRelayState {
+    if (readOnly) {
+      const { token: _omitToken, extensionPath: _omitExtensionPath, ...rest } = chromeRelay;
+      return rest;
+    }
+    const { token: _omitToken, ...rest } = chromeRelay;
+    return rest;
   }
 
   private stripPushSecrets(push: RemotePushConfig): RemotePushConfig {

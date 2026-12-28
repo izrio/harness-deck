@@ -73,15 +73,58 @@ async function readOriginHeadTarget(cwd: string): Promise<string | undefined> {
   }
 }
 
+export interface PrecomputedBranchRefs {
+  readonly local: readonly string[];
+  readonly remote: readonly string[];
+}
+
 /**
  * 解析分支比较基线引用。
  * 优先级：`preferredBaseRef` -> `origin/HEAD` -> `origin/main` -> `origin/master` -> `main` -> `master`。
+ * 支持复用外部已拉取的分支列表以消除重复 `for-each-ref` 与顺序 `rev-parse --verify` 子进程。
  */
 export async function resolveBaseRef(
   cwd: string,
   preferredBaseRef?: string,
+  precomputedRefs?: PrecomputedBranchRefs,
 ): Promise<{ readonly baseRef: string; readonly availableBaseRefs: readonly string[] } | undefined> {
-  const originHead = await readOriginHeadTarget(cwd);
+  const originHeadPromise = readOriginHeadTarget(cwd);
+  let localNames: readonly string[];
+  let remoteNames: readonly string[];
+
+  if (precomputedRefs) {
+    localNames = precomputedRefs.local;
+    remoteNames = precomputedRefs.remote;
+  } else {
+    const rawRefs = await runGit(
+      ['for-each-ref', '--format=%(refname)\x1f%(refname:short)', 'refs/heads', 'refs/remotes'],
+      cwd,
+    ).catch(() => '');
+    const locals: string[] = [];
+    const remotes: string[] = [];
+    for (const line of rawRefs.split(/\r?\n/u)) {
+      if (!line.trim()) continue;
+      const sep = line.indexOf('\x1f');
+      if (sep < 0) continue;
+      const fullRef = line.slice(0, sep).trim();
+      const shortName = line.slice(sep + 1).trim();
+      if (!shortName || shortName.endsWith('/HEAD')) continue;
+      if (fullRef.startsWith('refs/remotes/')) remotes.push(shortName);
+      else if (fullRef.startsWith('refs/heads/')) locals.push(shortName);
+    }
+    localNames = locals;
+    remoteNames = remotes;
+  }
+
+  const originHead = await originHeadPromise;
+  const knownRefs = new Set<string>();
+  for (const name of remoteNames) {
+    if (name && !name.endsWith('/HEAD')) knownRefs.add(name);
+  }
+  for (const name of localNames) {
+    if (name && !name.endsWith('/HEAD')) knownRefs.add(name);
+  }
+
   const orderedCandidates = [
     preferredBaseRef?.trim(),
     originHead,
@@ -96,20 +139,17 @@ export async function resolveBaseRef(
   for (const candidate of orderedCandidates) {
     if (seenCandidates.has(candidate)) continue;
     seenCandidates.add(candidate);
-    if (await refExists(cwd, candidate)) {
+    if (knownRefs.has(candidate)) {
       validCandidates.push(candidate);
+    } else if (candidate === preferredBaseRef?.trim() || candidate === originHead) {
+      if (await refExists(cwd, candidate)) {
+        validCandidates.push(candidate);
+      }
     }
   }
 
-  const [localOut, remoteOut] = await Promise.all([
-    runGit(['for-each-ref', '--format=%(refname:short)', 'refs/heads'], cwd).catch(() => ''),
-    runGit(['for-each-ref', '--format=%(refname:short)', 'refs/remotes'], cwd).catch(() => ''),
-  ]);
-
   const availableSet = new Set<string>(validCandidates);
-  for (const line of [...remoteOut.split(/\r?\n/u), ...localOut.split(/\r?\n/u)]) {
-    const name = line.trim();
-    if (!name || name.endsWith('/HEAD')) continue;
+  for (const name of knownRefs) {
     availableSet.add(name);
   }
 
@@ -179,8 +219,9 @@ export function parseNameStatusZ(stdout: string): Map<string, SourceControlFileS
 export async function readBranchCombinedDiff(
   cwd: string,
   preferredBaseRef?: string,
+  precomputedRefs?: PrecomputedBranchRefs,
 ): Promise<SourceControlBranchDiffView | undefined> {
-  const resolved = await resolveBaseRef(cwd, preferredBaseRef);
+  const resolved = await resolveBaseRef(cwd, preferredBaseRef, precomputedRefs);
   if (!resolved) return undefined;
   const mergeBase = await computeMergeBase(cwd, resolved.baseRef);
   if (!mergeBase) return undefined;

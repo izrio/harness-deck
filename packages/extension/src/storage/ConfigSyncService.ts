@@ -6,7 +6,7 @@
  * - 远端仅存储密文信封（`halo-config-sync` v1）与密文 SHA-256 校验和，云端无法窥视配置或密钥；
  * - 当 `includesSecrets === false` 时强制剥离全部敏感凭据（`providerSecrets`、`accountSecrets`、`privacyHmacKey`）。
  */
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import type {
   AccountAutomationConfig,
   AccountConfig,
@@ -184,26 +184,27 @@ function decodeBase64Strict(raw: unknown): Buffer | undefined {
   return Buffer.from(raw, 'base64');
 }
 
-/** 使用 `scrypt` + `AES-256-GCM`（含 AAD）将同步负载零知识加密为可上传信封。 */
-export function encryptSyncBundle(payload: HaloSyncPayload, passphrase: string): EncryptedSyncEnvelope {
-  assertNonEmptyPassphrase(passphrase);
-
-  const normalized = normalizePayloadForStorage(payload);
-  const salt = randomBytes(SALT_BYTES);
-  const iv = randomBytes(IV_BYTES);
-  const kdfParams: SyncKdfParams = {
-    N: SCRYPT_N,
-    r: SCRYPT_R,
-    p: SCRYPT_P,
-    keyLen: SCRYPT_KEY_LEN,
-  };
-
-  const key = scryptSync(passphrase, salt, kdfParams.keyLen, {
-    N: kdfParams.N,
-    r: kdfParams.r,
-    p: kdfParams.p,
+function scryptAsync(
+  passphrase: string,
+  salt: Buffer,
+  keyLen: number,
+  options: { readonly N: number; readonly r: number; readonly p: number; readonly maxmem?: number },
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    scrypt(passphrase, salt, keyLen, options, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
   });
+}
 
+function finishEncryptBundle(
+  normalized: HaloSyncPayload,
+  salt: Buffer,
+  iv: Buffer,
+  kdfParams: SyncKdfParams,
+  key: Buffer,
+): EncryptedSyncEnvelope {
   const plaintext = Buffer.from(JSON.stringify(normalized), 'utf8');
   const cipher = createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(Buffer.from(CONFIG_SYNC_AAD, 'utf8'));
@@ -227,10 +228,67 @@ export function encryptSyncBundle(payload: HaloSyncPayload, passphrase: string):
   };
 }
 
-/** 校验并解密远端加密信封；口令错误、密文被篡改或格式损坏时抛出清晰错误。 */
-export function decryptSyncBundle(envelopeRaw: string | Buffer, passphrase: string): HaloSyncPayload {
+/** 使用 `scrypt` + `AES-256-GCM`（含 AAD）将同步负载零知识加密为可上传信封。 */
+export function encryptSyncBundle(payload: HaloSyncPayload, passphrase: string): EncryptedSyncEnvelope {
   assertNonEmptyPassphrase(passphrase);
 
+  const normalized = normalizePayloadForStorage(payload);
+  const salt = randomBytes(SALT_BYTES);
+  const iv = randomBytes(IV_BYTES);
+  const kdfParams: SyncKdfParams = {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    keyLen: SCRYPT_KEY_LEN,
+  };
+
+  const key = scryptSync(passphrase, salt, kdfParams.keyLen, {
+    N: kdfParams.N,
+    r: kdfParams.r,
+    p: kdfParams.p,
+  });
+
+  return finishEncryptBundle(normalized, salt, iv, kdfParams, key);
+}
+
+/** 异步非阻塞版本：将 `scrypt` 密钥派生卸载到 libuv 线程池，避免阻塞宿主事件循环。 */
+export async function encryptSyncBundleAsync(
+  payload: HaloSyncPayload,
+  passphrase: string,
+): Promise<EncryptedSyncEnvelope> {
+  assertNonEmptyPassphrase(passphrase);
+
+  const normalized = normalizePayloadForStorage(payload);
+  const salt = randomBytes(SALT_BYTES);
+  const iv = randomBytes(IV_BYTES);
+  const kdfParams: SyncKdfParams = {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    keyLen: SCRYPT_KEY_LEN,
+  };
+
+  const key = await scryptAsync(passphrase, salt, kdfParams.keyLen, {
+    N: kdfParams.N,
+    r: kdfParams.r,
+    p: kdfParams.p,
+  });
+
+  return finishEncryptBundle(normalized, salt, iv, kdfParams, key);
+}
+
+interface ParsedEnvelopeForDecrypt {
+  readonly N: number;
+  readonly r: number;
+  readonly p: number;
+  readonly keyLen: number;
+  readonly salt: Buffer;
+  readonly iv: Buffer;
+  readonly authTag: Buffer;
+  readonly ciphertext: Buffer;
+}
+
+function parseEnvelopeForDecrypt(envelopeRaw: string | Buffer): ParsedEnvelopeForDecrypt {
   let parsed: unknown;
   try {
     const rawText = Buffer.isBuffer(envelopeRaw) ? envelopeRaw.toString('utf8') : envelopeRaw;
@@ -299,18 +357,16 @@ export function decryptSyncBundle(envelopeRaw: string | Buffer, passphrase: stri
     }
   }
 
+  return { N, r, p, keyLen, salt, iv, authTag, ciphertext };
+}
+
+function finishDecryptBundle(parsed: ParsedEnvelopeForDecrypt, key: Buffer): HaloSyncPayload {
   let plaintext: Buffer;
   try {
-    const key = scryptSync(passphrase, salt, keyLen, {
-      N,
-      r,
-      p,
-      maxmem: Math.max(32 * 1024 * 1024, 256 * N * r),
-    });
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    const decipher = createDecipheriv('aes-256-gcm', key, parsed.iv);
     decipher.setAAD(Buffer.from(CONFIG_SYNC_AAD, 'utf8'));
-    decipher.setAuthTag(authTag);
-    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    decipher.setAuthTag(parsed.authTag);
+    plaintext = Buffer.concat([decipher.update(parsed.ciphertext), decipher.final()]);
   } catch {
     throw new Error(DECRYPT_FAILURE_MESSAGE);
   }
@@ -332,6 +388,45 @@ export function decryptSyncBundle(envelopeRaw: string | Buffer, passphrase: stri
 
   const payload = payloadRaw as HaloSyncPayload;
   return normalizePayloadForStorage(payload);
+}
+
+/** 校验并解密远端加密信封；口令错误、密文被篡改或格式损坏时抛出清晰错误。 */
+export function decryptSyncBundle(envelopeRaw: string | Buffer, passphrase: string): HaloSyncPayload {
+  assertNonEmptyPassphrase(passphrase);
+  const parsed = parseEnvelopeForDecrypt(envelopeRaw);
+  let key: Buffer;
+  try {
+    key = scryptSync(passphrase, parsed.salt, parsed.keyLen, {
+      N: parsed.N,
+      r: parsed.r,
+      p: parsed.p,
+      maxmem: Math.max(32 * 1024 * 1024, 256 * parsed.N * parsed.r),
+    });
+  } catch {
+    throw new Error(DECRYPT_FAILURE_MESSAGE);
+  }
+  return finishDecryptBundle(parsed, key);
+}
+
+/** 异步非阻塞版本：使用 `scrypt` 线程池解密远端加密信封。 */
+export async function decryptSyncBundleAsync(
+  envelopeRaw: string | Buffer,
+  passphrase: string,
+): Promise<HaloSyncPayload> {
+  assertNonEmptyPassphrase(passphrase);
+  const parsed = parseEnvelopeForDecrypt(envelopeRaw);
+  let key: Buffer;
+  try {
+    key = await scryptAsync(passphrase, parsed.salt, parsed.keyLen, {
+      N: parsed.N,
+      r: parsed.r,
+      p: parsed.p,
+      maxmem: Math.max(32 * 1024 * 1024, 256 * parsed.N * parsed.r),
+    });
+  } catch {
+    throw new Error(DECRYPT_FAILURE_MESSAGE);
+  }
+  return finishDecryptBundle(parsed, key);
 }
 
 function mergeById<T extends { readonly id: string }>(
@@ -536,7 +631,7 @@ export async function pushEncryptedConfigSync(
   opts?: { readonly remoteFileName?: string },
 ): Promise<{ readonly fileName: string; readonly bytes: number; readonly syncedAt: number }> {
   const fileName = sanitizeSyncFileName(opts?.remoteFileName);
-  const envelope = encryptSyncBundle(payload, passphrase);
+  const envelope = await encryptSyncBundleAsync(payload, passphrase);
   const encoded = Buffer.from(JSON.stringify(envelope, null, 2), 'utf8');
   await adapter.upload('', fileName, encoded, 'application/json');
   return {
@@ -565,7 +660,7 @@ export async function pullEncryptedConfigSync(
     throw new Error(`Remote sync bundle not found: ${fileName}`);
   }
   const downloaded = await adapter.read(entry.id, entry.path);
-  const payload = decryptSyncBundle(downloaded.bytes, passphrase);
+  const payload = await decryptSyncBundleAsync(downloaded.bytes, passphrase);
   return {
     payload,
     syncedAt: Date.now(),

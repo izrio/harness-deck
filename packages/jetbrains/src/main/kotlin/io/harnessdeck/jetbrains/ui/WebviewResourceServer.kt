@@ -26,9 +26,10 @@ class WebviewResourceServer(
     private val languageTag: String,
 ) : Disposable {
 
+    private val secureRandom = SecureRandom()
     private val token: String = run {
         val bytes = ByteArray(16)
-        SecureRandom().nextBytes(bytes)
+        secureRandom.nextBytes(bytes)
         Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
     private val executor = Executors.newFixedThreadPool(4) { r ->
@@ -109,7 +110,7 @@ class WebviewResourceServer(
         val escapedNamespace = escapeJsString("harnessDeck:state:$storageNamespace")
         val nonce = run {
             val bytes = ByteArray(16)
-            SecureRandom().nextBytes(bytes)
+            secureRandom.nextBytes(bytes)
             Base64.getEncoder().encodeToString(bytes)
         }
         val origin = originPrefix()

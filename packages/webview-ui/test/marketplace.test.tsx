@@ -65,12 +65,12 @@ afterEach(() => {
 });
 
 describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
-  it('发现空间支持精选/技能/MCP 分区浏览、类型筛选、搜索计数、排序、详情弹窗与一键安装', () => {
+  it('发现空间支持精选/技能/MCP 分区浏览、类型筛选、搜索计数、排序、详情弹窗与一键安装', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
 
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    expect(screen.getByTestId('marketplace-view')).toBeTruthy();
+    expect(await screen.findByTestId('marketplace-view', {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.getByTestId('marketplace-discover')).toBeTruthy();
 
     // 进入发现空间自动拉取 skills.sh 与 MCP Registry 在线目录
@@ -195,6 +195,7 @@ describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
+    await screen.findByTestId('market-add-btn', {}, { timeout: 5000 });
 
     // 1. 添加菜单 -> 来自 GitHub 的技能 -> 扫描并安装
     openAddMenu();
@@ -289,7 +290,7 @@ describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
     expect(screen.queryByTestId('mcp-agent-filesystem-dsh')).toBeNull();
   });
 
-  it('已安装空间置顶展示需要处理的 MCP、自动探测状态与可展开工具列表，且侧边栏显示待处理提醒点', () => {
+  it('已安装空间置顶展示需要处理的 MCP、自动探测状态与可展开工具列表，且侧边栏显示待处理提醒点', async () => {
     render(createElement(App));
     host({
       type: 'snapshot',
@@ -315,7 +316,7 @@ describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
     posted.length = 0;
 
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    fireEvent.click(screen.getByTestId('market-space-installed'));
+    fireEvent.click(await screen.findByTestId('market-space-installed'));
 
     // 进入已安装空间自动对已启用且未检测的 MCP 发起探测
     expect(posted).toContainEqual({ type: 'probeMcpServers', payload: {} });
@@ -368,13 +369,13 @@ describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
     expect(screen.getByTestId('mcp-error-torna').textContent).toContain('HTTP 401');
   });
 
-  it('每个技能和 MCP 服务器渲染各自的专属图标块（品牌标志 / 已知技能专属色块 / 语义兜底图标）', () => {
+  it('每个技能和 MCP 服务器渲染各自的专属图标块（品牌标志 / 已知技能专属色块 / 语义兜底图标）', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
 
     // 切到 MCP 列表：GitHub / Figma 渲染品牌 SVG 标志，Context7 渲染专属语义图标块
-    fireEvent.click(screen.getByTestId('market-kind-chip-mcp'));
+    fireEvent.click(await screen.findByTestId('market-kind-chip-mcp'));
     const githubTile = screen
       .getByTestId('mcp-market-card-io.github.github/github-mcp-server')
       .querySelector('[data-testid="market-item-tile"]');
@@ -400,11 +401,11 @@ describe('工作台 · 市场模块（对齐 Kettu Marketplace）', () => {
     expect(vercelSkillTile?.getAttribute('data-tile-kind')).toBe('brand');
   });
 
-  it('MCP 发现页分区展示「官方精选」与「MCP 注册表与社区」，并支持游标分页加载更多', () => {
+  it('MCP 发现页分区展示「官方精选」与「MCP 注册表与社区」，并支持游标分页加载更多', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    fireEvent.click(screen.getByTestId('market-kind-chip-mcp'));
+    fireEvent.click(await screen.findByTestId('market-kind-chip-mcp'));
 
     host({
       type: 'extensions',

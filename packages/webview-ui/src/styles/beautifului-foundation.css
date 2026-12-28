@@ -908,7 +908,13 @@ a {
 
 html,
 body,
-*:not(iframe):not([data-radix-scroll-area-viewport]) {
+.thread,
+.scroll-thin,
+textarea,
+pre,
+[class*="overflow-auto"],
+[class*="overflow-x-auto"],
+[class*="overflow-y-auto"] {
   scrollbar-color: auto;
   scrollbar-width: auto;
 }
@@ -921,46 +927,46 @@ html [data-radix-scroll-area-viewport]::-webkit-scrollbar {
   display: none;
 }
 
-html *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar {
+:is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar {
   width: var(--app-scrollbar-width);
   height: var(--app-scrollbar-width);
 }
 
-html *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-button {
+:is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-button {
   display: none;
   width: 0;
   height: 0;
 }
 
-html *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-track,
-html *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-corner {
+:is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-track,
+:is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-corner {
   background: transparent;
 }
 
-html *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-thumb {
+:is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-thumb {
   border-radius: 9999px;
   border: 1.5px solid transparent;
   background-clip: padding-box;
   background-color: rgb(0 0 0 / 12%);
 }
 
-html *:not(iframe):not([data-radix-scroll-area-viewport]):hover::-webkit-scrollbar-thumb {
+:is(.thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"]):hover::-webkit-scrollbar-thumb {
   background-color: rgb(0 0 0 / 24%);
 }
 
-html *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-thumb:hover {
+:is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-thumb:hover {
   background-color: rgb(0 0 0 / 38%);
 }
 
-html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-thumb {
+html.dark :is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-thumb {
   background-color: rgb(255 255 255 / 16%);
 }
 
-html.dark *:not(iframe):not([data-radix-scroll-area-viewport]):hover::-webkit-scrollbar-thumb {
+html.dark :is(.thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"]):hover::-webkit-scrollbar-thumb {
   background-color: rgb(255 255 255 / 28%);
 }
 
-html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollbar-thumb:hover {
+html.dark :is(html, body, .thread, .scroll-thin, textarea, pre, [class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"])::-webkit-scrollbar-thumb:hover {
   background-color: rgb(255 255 255 / 44%);
 }
 
@@ -1363,13 +1369,7 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   }
 }
 
-/* ── Composer 聚焦流光渐变边框（Halo 光环质感，随主题色自适应）── */
-
-@property --composer-glow-angle {
-  syntax: '<angle>';
-  initial-value: 120deg;
-  inherits: false;
-}
+/* ── Composer 聚焦静态柔光渐变边框（零持续重绘，随主题色自适应）── */
 
 .composer::before {
   content: '';
@@ -1380,15 +1380,11 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
   pointer-events: none;
   z-index: 2;
   opacity: 0;
-  background: conic-gradient(
-    from var(--composer-glow-angle),
-    color-mix(in oklch, var(--accent) 16%, transparent) 0%,
-    color-mix(in oklch, var(--accent-ink) 88%, transparent) 16%,
-    color-mix(in oklch, var(--effort-max) 68%, var(--accent)) 29%,
-    color-mix(in oklch, var(--accent) 36%, transparent) 44%,
-    color-mix(in oklch, var(--accent) 12%, transparent) 66%,
-    color-mix(in oklch, var(--accent-ink) 56%, transparent) 84%,
-    color-mix(in oklch, var(--accent) 16%, transparent) 100%
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--accent-ink) 72%, transparent) 0%,
+    color-mix(in oklch, var(--accent) 40%, transparent) 48%,
+    color-mix(in oklch, var(--effort-max) 52%, var(--accent)) 100%
   );
   -webkit-mask:
     linear-gradient(#fff 0 0) content-box,
@@ -1398,37 +1394,27 @@ html.dark *:not(iframe):not([data-radix-scroll-area-viewport])::-webkit-scrollba
     linear-gradient(#fff 0 0) content-box,
     linear-gradient(#fff 0 0);
   mask-composite: exclude;
-  transition: opacity 240ms ease;
+  transition: opacity 200ms ease;
 }
 
 .composer:focus-within {
   border-color: transparent;
   box-shadow:
-    0 0 0 1px color-mix(in oklch, var(--accent) 10%, transparent),
-    0 6px 24px -8px color-mix(in oklch, var(--accent) 26%, transparent),
+    0 0 0 1px color-mix(in oklch, var(--accent) 14%, transparent),
+    0 6px 24px -8px color-mix(in oklch, var(--accent) 24%, transparent),
     var(--shadow-composer);
 }
 
 .dark .composer:focus-within {
   box-shadow:
     inset 0 1px rgb(255 255 255 / 5%),
-    0 0 0 1px color-mix(in oklch, var(--accent) 14%, transparent),
-    0 8px 28px -8px color-mix(in oklch, var(--accent) 38%, transparent),
+    0 0 0 1px color-mix(in oklch, var(--accent) 18%, transparent),
+    0 8px 28px -8px color-mix(in oklch, var(--accent) 34%, transparent),
     var(--shadow-composer);
 }
 
 .composer:focus-within::before {
-  opacity: 1;
-  animation: composer-border-flow 6.5s linear infinite;
-}
-
-@keyframes composer-border-flow {
-  from {
-    --composer-glow-angle: 0deg;
-  }
-  to {
-    --composer-glow-angle: 360deg;
-  }
+  opacity: 0.9;
 }
 
 /* 思考轨迹时间轴：极简点状态（无图标徽章、1px 分段竖轨、语义圆点与柔光运行态） */

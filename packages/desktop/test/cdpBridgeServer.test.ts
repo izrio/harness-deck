@@ -180,6 +180,55 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
     expect(dbg.detachCount).toBe(1);
   });
 
+  it('当 Page.screencastFrame 因背压被丢弃时自动发送 Page.screencastFrameAck，成功投递时不自动 ack', async () => {
+    const dbg = new FakeDebugger();
+    const bridge = new CdpBridgeServer(dbg);
+    cleanups.push(() => bridge.close());
+
+    const wsUrl = await bridge.start();
+    const ws = new WebSocket(wsUrl);
+    cleanups.push(() => {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+    });
+
+    const received: Record<string, unknown>[] = [];
+    ws.addEventListener('message', (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener('open', () => resolve(), { once: true });
+      ws.addEventListener('error', (err) => reject(err), { once: true });
+    });
+
+    // 正常可写时帧会投递给客户端，不应自动 ack
+    dbg.emit('message', {}, 'Page.screencastFrame', { sessionId: 11, data: 'ok' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(received.some((m) => m.method === 'Page.screencastFrame' && (m.params as { sessionId?: number })?.sessionId === 11)).toBe(true);
+    expect(dbg.commands.filter((c) => c.method === 'Page.screencastFrameAck')).toHaveLength(0);
+
+    // 模拟背压导致 writableLength 超过阈值时，帧被丢弃且必须自动发送 ack 避免 Chromium 停推
+    const clients = (bridge as unknown as { clients: Set<{ socket: Record<string, unknown> }> }).clients;
+    expect(clients.size).toBe(1);
+    const [client] = [...clients];
+    const origWritableLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(client!.socket), 'writableLength');
+    Object.defineProperty(client!.socket, 'writableLength', {
+      configurable: true,
+      get: () => 5 * 1024 * 1024,
+    });
+    try {
+      dbg.emit('message', {}, 'Page.screencastFrame', { sessionId: 77, data: 'dropped' });
+    } finally {
+      if (origWritableLength) {
+        delete client!.socket.writableLength;
+      }
+    }
+    await Promise.resolve();
+    expect(dbg.commands).toEqual([{ method: 'Page.screencastFrameAck', params: { sessionId: 77 } }]);
+    expect(received.some((m) => m.method === 'Page.screencastFrame' && (m.params as { sessionId?: number })?.sessionId === 77)).toBe(false);
+  });
+
   it('NativeBrowserController 正确创建、定位、显隐、截静态图并销毁 Electron WebContentsView', async () => {
     const mockDebugger = new FakeDebugger();
     const viewInstances: Array<{
@@ -220,6 +269,7 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
           capturePage: async () => ({
             isEmpty: () => false,
             toDataURL: () => 'data:image/png;base64,c3RpbGw=',
+            toJPEG: () => Buffer.from('still'),
           }),
           setWindowOpenHandler: () => undefined,
           loadURL: async () => undefined,
@@ -266,7 +316,7 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
     expect(viewInstances[0]?.zoomFactor).toBe(0.5);
 
     const still = await ctrl.captureStill();
-    expect(still).toBe('data:image/png;base64,c3RpbGw=');
+    expect(still).toBe('data:image/jpeg;base64,c3RpbGw=');
 
     ctrl.setVisible(false);
     expect(viewInstances[0]?.visible).toBe(false);

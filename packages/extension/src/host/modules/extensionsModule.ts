@@ -16,6 +16,7 @@ import type {
 import type { BackendProfile } from '../../backend/types.ts';
 import { buildBuiltinBrowserMcpConfig } from '../../browser/BrowserMcpServer.ts';
 import { buildBuiltinCircleMcpConfig } from '../../circle/CircleMcpServer.ts';
+import { buildBuiltinMemoryMcpConfig } from '../../memory/MemoryMcpServer.ts';
 import { buildBuiltinAgentsMcpConfig } from '../../orchestration/AgentOrchestrationMcpServer.ts';
 import {
   fetchMcpMarketDetail,
@@ -74,6 +75,8 @@ export interface ExtensionsModuleDeps {
   readonly getAgentsMcpInfo?: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
   readonly isCircleEnabled?: () => boolean;
   readonly getCircleMcpInfo?: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
+  readonly isMemoryEnabled?: () => boolean;
+  readonly getMemoryMcpInfo?: () => { readonly url?: string; readonly token: string; readonly bridgeScriptPath?: string };
   readonly getPluginsState?: () => PluginsState;
   readonly pluginRegistry?: PluginRegistry;
   readonly onPluginsChanged?: () => void;
@@ -121,10 +124,12 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
     const browserMcp = deps.getBrowserMcpInfo();
     const agentsMcp = deps.getAgentsMcpInfo?.();
     const circleMcp = deps.getCircleMcpInfo?.();
+    const memoryMcp = deps.getMemoryMcpInfo?.();
     const includeBrowser = deps.isBrowserAiEnabled() && Boolean(browserMcp.url);
     const includeAgents = (deps.isOrchestrationEnabled?.() ?? false) && Boolean(agentsMcp?.url);
     const includeCircle = (deps.isCircleEnabled?.() ?? false) && Boolean(circleMcp?.url);
-    if (!includeBrowser && !includeAgents && !includeCircle) return userServers;
+    const includeMemory = (deps.isMemoryEnabled?.() ?? false) && Boolean(memoryMcp?.url);
+    if (!includeBrowser && !includeAgents && !includeCircle && !includeMemory) return userServers;
     const allAgents = deps.getProfiles().map((p) => p.id);
     const builtins: McpServerConfig[] = [];
     if (includeBrowser && browserMcp.url) {
@@ -153,6 +158,16 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
           mcpUrl: circleMcp.url,
           token: circleMcp.token,
           ...(circleMcp.bridgeScriptPath ? { bridgeScriptPath: circleMcp.bridgeScriptPath } : {}),
+          agents: allAgents,
+        }),
+      );
+    }
+    if (includeMemory && memoryMcp?.url) {
+      builtins.push(
+        buildBuiltinMemoryMcpConfig({
+          mcpUrl: memoryMcp.url,
+          token: memoryMcp.token,
+          ...(memoryMcp.bridgeScriptPath ? { bridgeScriptPath: memoryMcp.bridgeScriptPath } : {}),
           agents: allAgents,
         }),
       );

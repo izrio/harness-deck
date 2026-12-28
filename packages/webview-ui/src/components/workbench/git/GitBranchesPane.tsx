@@ -20,9 +20,8 @@ import {
   SearchIcon,
   TagIcon,
   TrashIcon,
-  VscodeFolderIcon,
-  VscodeFolderOpenIcon,
 } from '../../icons.tsx';
+import { VscodeFolderIcon, VscodeFolderOpenIcon } from '../../materialFileIcons.tsx';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {

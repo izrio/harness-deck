@@ -17,7 +17,7 @@ export default defineConfig({
     outDir: '../extension/dist/webview',
     emptyOutDir: true,
     cssCodeSplit: false,
-    sourcemap: true,
+    sourcemap: process.env.HALO_SOURCEMAP === '1',
     // 不注入 modulepreload 的 <link>（CSP 下也用不上）
     modulePreload: false,
     rollupOptions: {

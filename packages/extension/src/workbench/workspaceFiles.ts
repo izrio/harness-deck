@@ -6,7 +6,7 @@
  *   非 Git 仓库自动回退到纯 Node 分批文本扫描（跳过二进制 NUL 字节与超大文件）；
  * - 乐观并发指纹：基于 SHA-256 计算文件内容版本 `computeContentVersion`，防止覆盖智能体/外部编辑器改动。
  */
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -65,6 +65,11 @@ const SEARCH_SKIP_RECURSION_DIRS: ReadonlySet<string> = new Set([
   '.svelte-kit',
   '.turbo',
   '.cache',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  'target',
 ]);
 
 export const DEFAULT_DIR_MAX_ENTRIES = 5_000;
@@ -381,79 +386,150 @@ function clipMatchLine(line: string, needleLower: string): { readonly preview: s
   };
 }
 
-function runGitGrep(
-  rootDir: string,
-  query: string,
-  timeoutMs: number,
-): Promise<{ readonly ok: true; readonly stdout: string } | { readonly ok: false }> {
-  return new Promise((resolvePromise) => {
-    execFile(
-      'git',
-      ['grep', '-z', '-n', '-I', '-i', '-F', '--untracked', '--exclude-standard', '--no-color', '-e', query],
-      {
-        cwd: rootDir,
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
-      },
-      (error, stdout) => {
-        if (!error) {
-          resolvePromise({ ok: true, stdout });
-          return;
-        }
-        // `git grep` 退出码 1 表示合法仓库但无匹配
-        const exitCode = (error as { code?: number | string }).code;
-        if (exitCode === 1) {
-          resolvePromise({ ok: true, stdout: '' });
-          return;
-        }
-        resolvePromise({ ok: false });
-      },
-    );
-  });
+function parseGitGrepLine(
+  rawLine: string,
+  needleLower: string,
+): WorkspaceContentMatch | undefined {
+  if (!rawLine) return undefined;
+  const nul1 = rawLine.indexOf('\0');
+  if (nul1 < 0) return undefined;
+  const path = rawLine.slice(0, nul1).replace(/\\/gu, '/');
+  const rest = rawLine.slice(nul1 + 1);
+  const nul2 = rest.indexOf('\0');
+  let lineNumStr = '';
+  let text = '';
+  if (nul2 >= 0) {
+    lineNumStr = rest.slice(0, nul2);
+    text = rest.slice(nul2 + 1);
+  } else {
+    const colon = rest.indexOf(':');
+    if (colon < 0) return undefined;
+    lineNumStr = rest.slice(0, colon);
+    text = rest.slice(colon + 1);
+  }
+  const line = Number(lineNumStr);
+  if (!path || !Number.isInteger(line) || line <= 0) return undefined;
+  const clipped = clipMatchLine(text, needleLower);
+  return {
+    path,
+    line,
+    ...(clipped.column !== undefined ? { column: clipped.column } : {}),
+    preview: clipped.preview,
+  };
 }
 
-function parseGitGrepOutput(
-  stdout: string,
+function runGitGrepStream(
+  rootDir: string,
+  query: string,
   needleLower: string,
   maxResults: number,
-): { readonly matches: readonly WorkspaceContentMatch[]; readonly truncated: boolean } {
-  if (!stdout) return { matches: [], truncated: false };
-  const matches: WorkspaceContentMatch[] = [];
-  let truncated = false;
-  for (const rawLine of stdout.split('\n')) {
-    if (!rawLine) continue;
-    const nul1 = rawLine.indexOf('\0');
-    if (nul1 < 0) continue;
-    const path = rawLine.slice(0, nul1).replace(/\\/gu, '/');
-    const rest = rawLine.slice(nul1 + 1);
-    const nul2 = rest.indexOf('\0');
-    let lineNumStr = '';
-    let text = '';
-    if (nul2 >= 0) {
-      lineNumStr = rest.slice(0, nul2);
-      text = rest.slice(nul2 + 1);
-    } else {
-      const colon = rest.indexOf(':');
-      if (colon < 0) continue;
-      lineNumStr = rest.slice(0, colon);
-      text = rest.slice(colon + 1);
+  timeoutMs: number,
+): Promise<
+  | { readonly ok: true; readonly matches: readonly WorkspaceContentMatch[]; readonly truncated: boolean }
+  | { readonly ok: false }
+> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let truncated = false;
+    let timedOut = false;
+    let lineRemainder = '';
+    const matches: WorkspaceContentMatch[] = [];
+
+    let child;
+    try {
+      child = spawn(
+        'git',
+        ['grep', '-z', '-n', '-I', '-i', '-F', '--untracked', '--exclude-standard', '--no-color', '-e', query],
+        {
+          cwd: rootDir,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+        },
+      );
+    } catch {
+      resolvePromise({ ok: false });
+      return;
     }
-    const line = Number(lineNumStr);
-    if (!path || !Number.isInteger(line) || line <= 0) continue;
-    if (matches.length >= maxResults) {
-      truncated = true;
-      break;
-    }
-    const clipped = clipMatchLine(text, needleLower);
-    matches.push({
-      path,
-      line,
-      ...(clipped.column !== undefined ? { column: clipped.column } : {}),
-      preview: clipped.preview,
+
+    const finish = (result: { readonly ok: true; readonly matches: readonly WorkspaceContentMatch[]; readonly truncated: boolean } | { readonly ok: false }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      if (matches.length > 0) {
+        finish({ ok: true, matches, truncated: true });
+      } else {
+        finish({ ok: false });
+      }
+    }, timeoutMs);
+    timer.unref?.();
+
+    const processLine = (rawLine: string): boolean => {
+      if (matches.length >= maxResults) {
+        if (!truncated) {
+          truncated = true;
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          finish({ ok: true, matches, truncated: true });
+        }
+        return false;
+      }
+      const parsed = parseGitGrepLine(rawLine, needleLower);
+      if (parsed) {
+        matches.push(parsed);
+      }
+      return true;
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      if (settled) return;
+      const combined = lineRemainder + chunk;
+      let start = 0;
+      let nlIdx = combined.indexOf('\n', start);
+      while (nlIdx >= 0) {
+        const line = combined.slice(start, nlIdx);
+        start = nlIdx + 1;
+        if (!processLine(line)) return;
+        nlIdx = combined.indexOf('\n', start);
+      }
+      lineRemainder = combined.slice(start);
     });
-  }
-  return { matches, truncated };
+
+    child.on('error', () => {
+      finish({ ok: false });
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      if (truncated || timedOut) {
+        finish({ ok: true, matches, truncated: true });
+        return;
+      }
+      if (lineRemainder) {
+        processLine(lineRemainder);
+        lineRemainder = '';
+        if (settled) return;
+      }
+      if (code === 0 || code === 1) {
+        finish({ ok: true, matches, truncated });
+      } else {
+        finish({ ok: false });
+      }
+    });
+  });
 }
 
 /** 在工作区内按文件内容检索匹配行（优先 `git grep`，非 Git 仓库自动回退纯 Node 扫描）。 */
@@ -473,14 +549,13 @@ export async function searchWorkspaceContent(
 
   const { targetDir: rootDir } = await resolveInsideWorkspace(workspaceRoot, '');
 
-  // 1. 优先尝试 git grep（尊重 .gitignore 且极快）
-  const gitRes = await runGitGrep(rootDir, trimmed, timeoutMs);
+  // 1. 优先尝试 git grep（流式读取并在达到 maxResults 后立即 terminate，避免 16MB maxBuffer 回退）
+  const gitRes = await runGitGrepStream(rootDir, trimmed, needleLower, maxResults, timeoutMs);
   if (gitRes.ok) {
-    const parsed = parseGitGrepOutput(gitRes.stdout, needleLower, maxResults);
     return {
       query: trimmed,
-      matches: parsed.matches,
-      ...(parsed.truncated ? { truncated: true } : {}),
+      matches: gitRes.matches,
+      ...(gitRes.truncated ? { truncated: true } : {}),
     };
   }
 

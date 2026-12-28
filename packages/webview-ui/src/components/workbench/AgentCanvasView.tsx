@@ -19,6 +19,8 @@ import type {
   AgentProfile,
   ModelOption,
   OrchestrationExecutionMode,
+  OrchestrationFormation,
+  StandingOrders,
   SubSessionView,
   WorkflowRecipe,
   WorkflowStepSpec,
@@ -51,6 +53,7 @@ import {
   resolveWorkflowSessionScope,
   saveWorkflowRecipe,
   selectWorkflowDraftStep,
+  setWorkflowDraft,
   setWorkflowDraftMode,
   updateWorkflowDraftStep,
   useView,
@@ -58,6 +61,16 @@ import {
 import { postToHost } from '../../vscode.ts';
 import { BackendLogo } from '../BackendLogo.tsx';
 import { LoaderGrid, Shimmer } from '../beautifului/index.ts';
+import {
+  applyFormationToSteps,
+  BriefingConfirmDialog,
+  DEFAULT_STANDING_ORDERS,
+  FormationPresetBar,
+  setDraftFormation,
+  setDraftStandingOrders,
+  StandingOrdersPopover,
+  useDraftOrchestrationConfig,
+} from '../BriefingConfirmDialog.tsx';
 import {
   ChevronRightIcon,
   CloseIcon,
@@ -73,6 +86,7 @@ import {
   RefreshIcon,
   SaveIcon,
   ScanIcon,
+  ShieldCheckIcon,
   ShieldIcon,
   StopIcon,
   TrashIcon,
@@ -99,7 +113,21 @@ type InspectorTab = 'prompt' | 'output' | 'dataflow';
 const DEFAULT_INSPECTOR_BODY_HEIGHT = 176;
 const MIN_INSPECTOR_BODY_HEIGHT = 96;
 const MIN_DRAFT_INSPECTOR_BODY_HEIGHT = 124;
+const MAX_UI_CACHE_SESSIONS = 16;
 let nextDraftModelFetchId = 90_000;
+
+function parseTargetPaths(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，]/u)) {
+    const clean = part.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 64) break;
+  }
+  return out;
+}
 
 /**
  * 统一处理桌面鼠标与移动端触控的检视抽屉垂直拖拽调高（Pointer + Touch + Mouse 兼容）。
@@ -369,7 +397,11 @@ function AgentCanvasSessionPane({
   const focusedSubSessionId = useView((s) => s.focusedSubSessionId);
   const maxConcurrency = useView((s) => s.preferences.orchestration?.maxConcurrency ?? 4);
   const savedRecipes = useView((s) => s.preferences.orchestration?.recipes);
+  const defaultStandingOrders = useView((s) => s.preferences.orchestration?.defaultStandingOrders);
   const workflowDraft = useView((s) => s.workflowDraft);
+  const draftConfig = useDraftOrchestrationConfig();
+  const effectiveStandingOrders =
+    draftConfig.standingOrders ?? defaultStandingOrders ?? DEFAULT_STANDING_ORDERS;
 
   const subSessions = useMemo(
     () =>
@@ -476,9 +508,11 @@ function AgentCanvasSessionPane({
   );
   const hasAutoFittedRef = useRef(Boolean(cachedUi?.transform));
 
-  // 同步当前会话画布 UI 状态到缓存，切换会话再切回时完整保留本会话画布
+  // 同步当前会话画布 UI 状态到缓存（LRU 上限 16），切换会话再切回时保留本会话画布
   useEffect(() => {
-    uiCacheRef.current.set(sessionScopeKey, {
+    const cache = uiCacheRef.current;
+    cache.delete(sessionScopeKey);
+    cache.set(sessionScopeKey, {
       viewModeOverride,
       selectedId,
       selectedDraftId,
@@ -487,6 +521,11 @@ function AgentCanvasSessionPane({
       waveExpandOverrides,
       transform,
     });
+    while (cache.size > MAX_UI_CACHE_SESSIONS) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
   }, [
     uiCacheRef,
     sessionScopeKey,
@@ -781,6 +820,39 @@ function AgentCanvasSessionPane({
     setViewModeOverride(undefined);
   };
 
+  const handleSelectFormation = (formation: OrchestrationFormation) => {
+    if (!workflowDraft) return;
+    setDraftFormation(formation);
+    setWorkflowDraft({
+      ...workflowDraft,
+      steps: applyFormationToSteps(workflowDraft.steps, formation),
+    });
+  };
+
+  const handlePrepareBriefing = () => {
+    if (!workflowDraft || workflowDraft.steps.length === 0) return;
+    const goal =
+      workflowDraft.recipeName ||
+      session.title ||
+      workflowDraft.steps.map((s) => s.label).join(' → ') ||
+      t('orchestration.briefing.title');
+    postToHost({
+      type: 'prepareOrchestrationBriefing',
+      payload: {
+        goal,
+        ...(draftConfig.formation ? { formation: draftConfig.formation } : {}),
+        steps: workflowDraft.steps.slice(0, 12).map((s) => ({
+          ...s,
+          label: s.label.trim() || s.backendId,
+          ...(s.after ? { after: [...s.after] } : {}),
+        })),
+        standingOrders: effectiveStandingOrders,
+        ...(session.id ? { parentSessionId: session.id } : {}),
+        ...(activeTabKey ? { parentTabKey: activeTabKey } : {}),
+      },
+    });
+  };
+
   const mainBackendId = activeBackend?.id ?? activeBackendId ?? 'dsh';
   const mainBackendName = activeBackend?.name ?? mainBackendId;
   const mainStatusLabel = isDraftMode
@@ -947,6 +1019,30 @@ function AgentCanvasSessionPane({
                 <PlusIcon className="size-3" />
                 <span>{t('wb.canvas.draftAddStep')}</span>
               </Button>
+              <div className="surface-glass inline-flex items-center rounded-control border border-line/75 p-0.5 shadow-2xs">
+                <FormationPresetBar
+                  value={draftConfig.formation}
+                  onSelect={handleSelectFormation}
+                />
+              </div>
+              <StandingOrdersPopover
+                value={effectiveStandingOrders}
+                onChange={setDraftStandingOrders}
+                side="bottom"
+                align="start"
+                triggerClassName="surface-glass border border-line/75 shadow-2xs"
+              />
+              <Button
+                type="button"
+                variant="default"
+                size="xs"
+                data-testid="canvas-draft-briefing"
+                className="gap-1 shadow-2xs"
+                onClick={handlePrepareBriefing}
+              >
+                <ShieldCheckIcon className="size-3" />
+                <span>{t('orchestration.briefing.title')}</span>
+              </Button>
             </>
           ) : (
             <>
@@ -979,6 +1075,8 @@ function AgentCanvasSessionPane({
                 }
                 mode={workflowDraft.mode}
                 getSteps={() => workflowDraft.steps}
+                {...(draftConfig.formation ? { formation: draftConfig.formation } : {})}
+                standingOrders={effectiveStandingOrders}
               />
               <Button
                 type="button"
@@ -1011,6 +1109,8 @@ function AgentCanvasSessionPane({
                   defaultTitle={session.title || ''}
                   mode="guided"
                   getSteps={() => extractDraftFromSubSessions(subSessions)}
+                  {...(draftConfig.formation ? { formation: draftConfig.formation } : {})}
+                  standingOrders={effectiveStandingOrders}
                 />
               ) : null}
             </>
@@ -1801,6 +1901,8 @@ function AgentCanvasSessionPane({
           }}
         />
       ) : null}
+
+      <BriefingConfirmDialog executeMode={workflowDraft?.mode ?? 'direct'} />
     </section>
   );
 }
@@ -2150,6 +2252,8 @@ interface SaveRecipePopoverProps {
   readonly defaultTitle: string;
   readonly mode: OrchestrationExecutionMode;
   readonly getSteps: () => readonly WorkflowStepSpec[];
+  readonly formation?: OrchestrationFormation;
+  readonly standingOrders?: StandingOrders;
 }
 
 function SaveRecipePopover({
@@ -2157,6 +2261,8 @@ function SaveRecipePopover({
   defaultTitle,
   mode,
   getSteps,
+  formation,
+  standingOrders,
 }: SaveRecipePopoverProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -2182,6 +2288,8 @@ function SaveRecipePopover({
       title: title.trim() || normalizedSlug,
       mode,
       steps,
+      ...(formation ? { formation } : {}),
+      ...(standingOrders ? { standingOrders } : {}),
     });
     if (saved) {
       pushLocalToast('info', t('composer.flowRecipeSaved', saved.name));
@@ -2295,7 +2403,12 @@ function DraftInspectorDrawer({
   const [pendingFetch, setPendingFetch] = useState<
     { readonly requestId: number; readonly backendId: string } | undefined
   >(undefined);
+  const [targetPathsDraft, setTargetPathsDraft] = useState(() => (step.targetPaths ?? []).join(', '));
   const attemptedFetchBackendsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setTargetPathsDraft((step.targetPaths ?? []).join(', '));
+  }, [step.id]);
 
   const { dragHeight, isResizing, handleProps } = useInspectorVerticalResize({
     getStartHeight: () => {
@@ -2589,6 +2702,34 @@ function DraftInspectorDrawer({
           ) : (
             <span className="text-caption text-ink-4">{t('wb.canvas.inspector.none')}</span>
           )}
+        </div>
+
+        {/* 目标路径（可选） */}
+        <div className="flex shrink-0 items-center gap-2 px-0.5">
+          <label
+            htmlFor={`canvas-draft-target-paths-${step.id}`}
+            className="shrink-0 text-caption text-ink-3"
+          >
+            {t('orchestration.step.targetPaths')}
+          </label>
+          <Input
+            id={`canvas-draft-target-paths-${step.id}`}
+            size="sm"
+            className="min-w-0 flex-1 font-mono"
+            placeholder={t('orchestration.step.targetPathsPlaceholder')}
+            value={targetPathsDraft}
+            data-testid={`canvas-draft-target-paths-${step.id}`}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setTargetPathsDraft(raw);
+              updateWorkflowDraftStep(step.id, { targetPaths: parseTargetPaths(raw) });
+            }}
+            onBlur={() => {
+              const parsed = parseTargetPaths(targetPathsDraft);
+              setTargetPathsDraft(parsed.join(', '));
+              updateWorkflowDraftStep(step.id, { targetPaths: parsed });
+            }}
+          />
         </div>
       </div>
     </div>

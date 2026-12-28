@@ -22,6 +22,8 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.ui.Messages
@@ -52,9 +54,11 @@ import java.net.URI
 import java.nio.file.Paths
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JList
 
 class IdeaWorkbenchAdapter(private val project: Project) {
+    private val searchGeneration = AtomicLong(0L)
 
     fun projectBasePath(): String =
         project.basePath ?: System.getProperty("user.home")
@@ -108,7 +112,12 @@ class IdeaWorkbenchAdapter(private val project: Project) {
                     endOffset
                 }
                 val endLine = doc.getLineNumber(adjustedEndOffset.coerceAtLeast(startOffset)) + 1
-                val text = selModel.selectedText ?: ""
+                val rawText = selModel.selectedText ?: ""
+                val text = if (rawText.length > MAX_SELECTED_TEXT_CHARS) {
+                    rawText.substring(0, MAX_SELECTED_TEXT_CHARS)
+                } else {
+                    rawText
+                }
 
                 val diagnostics = mutableListOf<String>()
                 runCatching {
@@ -158,40 +167,69 @@ class IdeaWorkbenchAdapter(private val project: Project) {
 
     fun openDiff(spec: ResolvedDiffSpec): CompletableFuture<Void> {
         val future = CompletableFuture<Void>()
-        ApplicationManager.getApplication().invokeLater({
-            try {
-                when (spec) {
-                    is ResolvedDiffSpec.Pair -> {
-                        val contentFactory = DiffContentFactory.getInstance()
-                        val left = toDiffContent(contentFactory, spec.left)
-                        val right = toDiffContent(contentFactory, spec.right)
-                        val leftTitle = sideLabel(spec.left)
-                        val rightTitle = sideLabel(spec.right)
-                        val req = SimpleDiffRequest(spec.title, left, right, leftTitle, rightTitle)
-                        DiffManager.getInstance().showDiff(project, req)
-                    }
-                    is ResolvedDiffSpec.Unified -> {
-                        val name = "${File(spec.path).name}.diff"
-                        val vf = LightVirtualFile(name, spec.patchText)
-                        vf.isWritable = false
-                        FileEditorManager.getInstance(project).openFile(vf, true)
-                    }
-                    is ResolvedDiffSpec.CannotPreview -> {
-                        showMessage("info", spec.message, emptyList())
-                    }
+        val showOnEdt: (Map<String, VirtualFile?>) -> Unit = { resolvedFiles ->
+            ApplicationManager.getApplication().invokeLater({
+                if (project.isDisposed) {
+                    future.complete(null)
+                    return@invokeLater
                 }
-                future.complete(null)
-            } catch (t: Throwable) {
-                future.completeExceptionally(t)
+                try {
+                    when (spec) {
+                        is ResolvedDiffSpec.Pair -> {
+                            val contentFactory = DiffContentFactory.getInstance()
+                            val left = toDiffContent(contentFactory, spec.left, resolvedFiles)
+                            val right = toDiffContent(contentFactory, spec.right, resolvedFiles)
+                            val leftTitle = sideLabel(spec.left)
+                            val rightTitle = sideLabel(spec.right)
+                            val req = SimpleDiffRequest(spec.title, left, right, leftTitle, rightTitle)
+                            DiffManager.getInstance().showDiff(project, req)
+                        }
+                        is ResolvedDiffSpec.Unified -> {
+                            val name = "${File(spec.path).name}.diff"
+                            val vf = LightVirtualFile(name, spec.patchText)
+                            vf.isWritable = false
+                            FileEditorManager.getInstance(project).openFile(vf, true)
+                        }
+                        is ResolvedDiffSpec.CannotPreview -> {
+                            showMessage("info", spec.message, emptyList())
+                        }
+                    }
+                    future.complete(null)
+                } catch (t: Throwable) {
+                    future.completeExceptionally(t)
+                }
+            }, ModalityState.defaultModalityState())
+        }
+
+        if (spec is ResolvedDiffSpec.Pair && (spec.left is DiffSideSpec.Disk || spec.right is DiffSideSpec.Disk)) {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                try {
+                    val resolved = HashMap<String, VirtualFile?>(2)
+                    if (spec.left is DiffSideSpec.Disk) {
+                        resolved[spec.left.path] = LocalFileSystem.getInstance().refreshAndFindFileByPath(spec.left.path)
+                    }
+                    if (spec.right is DiffSideSpec.Disk && !resolved.containsKey(spec.right.path)) {
+                        resolved[spec.right.path] = LocalFileSystem.getInstance().refreshAndFindFileByPath(spec.right.path)
+                    }
+                    showOnEdt(resolved)
+                } catch (t: Throwable) {
+                    future.completeExceptionally(t)
+                }
             }
-        }, ModalityState.defaultModalityState())
+        } else {
+            showOnEdt(emptyMap())
+        }
         return future
     }
 
-    private fun toDiffContent(factory: DiffContentFactory, side: DiffSideSpec) =
+    private fun toDiffContent(
+        factory: DiffContentFactory,
+        side: DiffSideSpec,
+        resolvedFiles: Map<String, VirtualFile?>,
+    ) =
         when (side) {
             is DiffSideSpec.Disk -> {
-                val vf = LocalFileSystem.getInstance().refreshAndFindFileByPath(side.path)
+                val vf = resolvedFiles[side.path]
                 if (vf != null) {
                     factory.create(project, vf)
                 } else {
@@ -213,49 +251,70 @@ class IdeaWorkbenchAdapter(private val project: Project) {
 
     fun openFile(path: String, range: LineRange?): CompletableFuture<Void> {
         val future = CompletableFuture<Void>()
-        ApplicationManager.getApplication().invokeLater({
-            try {
-                val vf = LocalFileSystem.getInstance().refreshAndFindFileByPath(path)
-                if (vf != null) {
-                    if (vf.isDirectory || range == null) {
-                        FileEditorManager.getInstance(project).openFile(vf, true)
-                    } else {
-                        val line = (range.startLine - 1).coerceAtLeast(0)
-                        OpenFileDescriptor(project, vf, line, 0).navigate(true)
-                    }
-                }
+        // Resolve and refresh the file on a pooled thread so VFS I/O never stalls the Swing EDT.
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val vf = runCatching { LocalFileSystem.getInstance().refreshAndFindFileByPath(path) }.getOrNull()
+            if (vf == null) {
                 future.complete(null)
-            } catch (t: Throwable) {
-                future.completeExceptionally(t)
+                return@executeOnPooledThread
             }
-        }, ModalityState.defaultModalityState())
+            ApplicationManager.getApplication().invokeLater({
+                try {
+                    if (!project.isDisposed) {
+                        if (vf.isDirectory || range == null) {
+                            FileEditorManager.getInstance(project).openFile(vf, true)
+                        } else {
+                            val line = (range.startLine - 1).coerceAtLeast(0)
+                            OpenFileDescriptor(project, vf, line, 0).navigate(true)
+                        }
+                    }
+                    future.complete(null)
+                } catch (t: Throwable) {
+                    future.completeExceptionally(t)
+                }
+            }, ModalityState.defaultModalityState())
+        }
         return future
     }
 
-    fun findFiles(query: String): CompletableFuture<List<FileCandidate>> =
-        CompletableFuture.supplyAsync {
-            ReadAction.compute<List<FileCandidate>, Throwable> {
-                val basePath = project.basePath?.let { Paths.get(it) }
-                val normalizedQuery = query.trim().lowercase()
-                val results = mutableListOf<FileCandidate>()
-                ProjectFileIndex.getInstance(project).iterateContent { vf ->
-                    val rel = if (basePath != null) {
-                        runCatching { basePath.relativize(Paths.get(vf.path)).toString().replace('\\', '/') }
-                            .getOrElse { vf.path }
-                    } else {
-                        vf.path
+    fun findFiles(query: String): CompletableFuture<List<FileCandidate>> {
+        val gen = searchGeneration.incrementAndGet()
+        val future = CompletableFuture<List<FileCandidate>>()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                val results = ReadAction.compute<List<FileCandidate>, Throwable> {
+                    if (project.isDisposed || searchGeneration.get() != gen) return@compute emptyList()
+                    val basePath = project.basePath?.let { Paths.get(it) }
+                    val normalizedQuery = query.trim().lowercase()
+                    val items = mutableListOf<FileCandidate>()
+                    ProjectFileIndex.getInstance(project).iterateContent { vf ->
+                        ProgressManager.checkCanceled()
+                        if (searchGeneration.get() != gen) return@iterateContent false
+                        val rel = if (basePath != null) {
+                            runCatching { basePath.relativize(Paths.get(vf.path)).toString().replace('\\', '/') }
+                                .getOrElse { vf.path }
+                        } else {
+                            vf.path
+                        }
+                        if (normalizedQuery.isEmpty() || rel.lowercase().contains(normalizedQuery)) {
+                            items += FileCandidate(
+                                path = rel,
+                                kind = if (vf.isDirectory) "directory" else "file",
+                            )
+                        }
+                        items.size < 60
                     }
-                    if (normalizedQuery.isEmpty() || rel.lowercase().contains(normalizedQuery)) {
-                        results += FileCandidate(
-                            path = rel,
-                            kind = if (vf.isDirectory) "directory" else "file",
-                        )
-                    }
-                    results.size < 60
+                    if (searchGeneration.get() != gen) emptyList() else items
                 }
-                results
+                future.complete(results)
+            } catch (_: ProcessCanceledException) {
+                future.complete(emptyList())
+            } catch (t: Throwable) {
+                future.completeExceptionally(t)
             }
         }
+        return future
+    }
 
     fun saveAll(): CompletableFuture<Void> {
         val future = CompletableFuture<Void>()
@@ -461,6 +520,7 @@ class IdeaWorkbenchAdapter(private val project: Project) {
     }
 
     companion object {
+        private const val MAX_SELECTED_TEXT_CHARS = 65_536
         private val CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u001F\\u007F]")
     }
 

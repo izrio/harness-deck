@@ -50,6 +50,29 @@ export interface CommandView {
   readonly prompt?: string;
 }
 
+export type ChatCommandFieldType = 'text' | 'textarea' | 'select' | 'checkbox' | 'number' | 'date' | 'file' | 'image';
+
+export interface ChatCommandFieldOption {
+  readonly label: string;
+  readonly value: string;
+}
+
+export interface ChatCommandField {
+  readonly key: string;
+  readonly label: string;
+  readonly type: ChatCommandFieldType;
+  readonly placeholder?: string;
+  readonly description?: string;
+  readonly required?: boolean;
+  readonly defaultValue?: string | number | boolean;
+  readonly options?: readonly ChatCommandFieldOption[];
+  readonly min?: number;
+  readonly max?: number;
+  readonly step?: number;
+  readonly accept?: string;
+  readonly multiple?: boolean;
+}
+
 /**
  * 用户在「设置 -> 会话 -> 聊天命令」中保存的常用提示词模板。
  * 在输入框输入 `/` 即可检索选用，填入输入框后可继续修改再发送；所有 Agent 通用。
@@ -58,6 +81,10 @@ export interface ChatCommand {
   readonly name: string;
   readonly prompt: string;
   readonly description?: string;
+  readonly fields?: readonly ChatCommandField[];
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly shortcut?: string;
 }
 
 /** `@` 补全与工作区文件条目的候选。 */
@@ -417,6 +444,8 @@ export interface SessionHeader {
   readonly worktreeBranch?: string;
   /** 当前会话生效的渠道绑定（官方账号或第三方服务商），按会话独立隔离。 */
   readonly channel?: BackendChannelBinding;
+  /** 无痕模式：开启后本会话不读取也不写入跨底层本地记忆，且不累计记忆访问次数。 */
+  readonly incognito?: boolean;
 }
 
 /** 对话面板里打开的一个标签：一个会话，或还没发送第一条消息的新对话。 */

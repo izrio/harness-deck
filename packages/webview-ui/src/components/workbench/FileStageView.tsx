@@ -53,7 +53,7 @@ import {
   ZoomOutIcon,
 } from '../icons.tsx';
 import { Markdown } from '../Markdown.tsx';
-import { isMarkdownPath } from '../MarkdownPreviewModal.tsx';
+import { isMarkdownPath } from '../../lib/markdownLinks.ts';
 
 const LazyCodeMirrorEditor = lazy(() => import('../CodeMirrorEditor.tsx'));
 

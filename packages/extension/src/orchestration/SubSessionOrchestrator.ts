@@ -8,10 +8,12 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type {
   AgentProfile,
   OrchestrationPreferences,
+  StandingOrders,
   SubSessionOrigin,
   SubSessionPermissionPolicy,
   SubSessionPermissionPreset,
@@ -23,6 +25,7 @@ import type {
 import type { BackendProfile } from '../backend/types.ts';
 import { composeAgentPrompt } from '../hub/AgentStore.ts';
 import type { UnattendedRunner } from '../hub/UnattendedRunner.ts';
+import { formatStandingOrdersPrompt } from './FormationPresets.ts';
 
 const MAX_RECORDS = 120;
 const MAX_UPSTREAM_OUTPUT_CHARS = 8_000;
@@ -231,6 +234,7 @@ export interface StartSubSessionWorkflowInput {
   readonly projectPath: string;
   readonly goal: string;
   readonly steps: readonly WorkflowStepSpec[];
+  readonly standingOrders?: StandingOrders;
   readonly origin: SubSessionOrigin;
 }
 
@@ -250,6 +254,7 @@ export interface StartSubSessionInput {
   readonly permission?: SubSessionPermissionPreset;
   readonly after?: readonly string[];
   readonly retryOf?: string;
+  readonly targetPaths?: readonly string[];
   readonly origin: SubSessionOrigin;
   readonly autoReport?: boolean;
   readonly wait?: boolean;
@@ -282,6 +287,7 @@ interface SubSessionRecord {
   view: SubSessionView;
   readonly rawPrompt: string;
   readonly timeoutMs?: number;
+  readonly targetPaths?: readonly string[];
 }
 
 interface PersistedSubSessionEntry {
@@ -325,7 +331,10 @@ export class SubSessionOrchestrator {
   private readonly records = new Map<string, SubSessionRecord>();
   private readonly aborts = new Map<string, AbortController>();
   private readonly waiters = new Set<Waiter>();
+  private readonly workflowTimers = new Set<ReturnType<typeof setTimeout>>();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private persistChain: Promise<void> = Promise.resolve();
+  private persistPending = false;
   private disposed = false;
 
   constructor(private readonly deps: SubSessionOrchestratorDeps) {
@@ -465,6 +474,7 @@ export class SubSessionOrchestrator {
       view,
       rawPrompt,
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.targetPaths && input.targetPaths.length > 0 ? { targetPaths: [...input.targetPaths] } : {}),
     });
     this.pruneOldTerminalRecords();
     this.emitChange();
@@ -519,6 +529,18 @@ export class SubSessionOrchestrator {
       }
     }
 
+    const orders = input.standingOrders;
+    const rawMaxDuration = orders?.maxDurationMinutes;
+    const maxDurationMs =
+      typeof rawMaxDuration === 'number' && Number.isFinite(rawMaxDuration) && rawMaxDuration > 0
+        ? Math.min(240, Math.max(1, Math.round(rawMaxDuration))) * 60_000
+        : undefined;
+    const effectiveGoal =
+      orders && !cleanGoal.includes('<standing_orders>')
+        ? `${cleanGoal}\n\n${formatStandingOrdersPrompt(orders)}`
+        : cleanGoal;
+    const workflowDeadlineAt = maxDurationMs !== undefined ? this.now() + maxDurationMs : undefined;
+
     const localToRealId = new Map<string, string>();
     const created: SubSessionView[] = [];
     try {
@@ -534,6 +556,8 @@ export class SubSessionOrchestrator {
           }
         }
         const isLeaf = !referencedIds.has(localId);
+        const remainingTimeoutMs =
+          workflowDeadlineAt !== undefined ? Math.max(1_000, workflowDeadlineAt - this.now()) : undefined;
         const view = await this.start({
           parentKey: input.parentKey,
           parentBackendId: input.parentBackendId,
@@ -546,9 +570,11 @@ export class SubSessionOrchestrator {
           ...(step.model ? { model: step.model } : {}),
           ...(step.reasoningEffort ? { reasoningEffort: step.reasoningEffort } : {}),
           title: step.label,
-          prompt: buildWorkflowStepPrompt(step, cleanGoal),
+          prompt: buildWorkflowStepPrompt(step, effectiveGoal),
           ...(step.permission ? { permission: step.permission } : {}),
           ...(mappedAfter.length > 0 ? { after: mappedAfter } : {}),
+          ...(step.targetPaths && step.targetPaths.length > 0 ? { targetPaths: step.targetPaths } : {}),
+          ...(remainingTimeoutMs !== undefined ? { timeoutMs: remainingTimeoutMs } : {}),
           origin: input.origin,
           autoReport: isLeaf,
         });
@@ -560,6 +586,22 @@ export class SubSessionOrchestrator {
         this.stop(view.id, true);
       }
       throw error;
+    }
+
+    if (maxDurationMs !== undefined && created.length > 0) {
+      const createdIds = created.map((v) => v.id);
+      const timer = setTimeout(() => {
+        this.workflowTimers.delete(timer);
+        if (this.disposed) return;
+        for (const id of createdIds) {
+          const rec = this.records.get(id);
+          if (rec && !isTerminalStatus(rec.view.status)) {
+            this.stop(id, true);
+          }
+        }
+      }, maxDurationMs);
+      timer.unref?.();
+      this.workflowTimers.add(timer);
     }
 
     return created;
@@ -772,6 +814,10 @@ export class SubSessionOrchestrator {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const timer of this.workflowTimers) {
+      clearTimeout(timer);
+    }
+    this.workflowTimers.clear();
     for (const controller of this.aborts.values()) {
       controller.abort(new Error('Host disposed'));
     }
@@ -1052,25 +1098,8 @@ export class SubSessionOrchestrator {
     }
   }
 
-  private schedulePersist(): void {
-    if (!this.deps.storagePath || this.disposed) return;
-    if (this.persistTimer) return;
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = undefined;
-      this.flushPersistNow();
-    }, PERSIST_INTERVAL_MS);
-    this.persistTimer.unref?.();
-  }
-
-  private flushPersistNow(): void {
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer);
-      this.persistTimer = undefined;
-    }
-    const storagePath = this.deps.storagePath;
-    if (!storagePath) return;
-
-    const payload: PersistedSubSessionsFile = {
+  private buildPersistPayload(): PersistedSubSessionsFile {
+    return {
       version: PERSIST_VERSION,
       items: [...this.records.values()].map((rec) => {
         const output =
@@ -1088,7 +1117,54 @@ export class SubSessionOrchestrator {
         };
       }),
     };
+  }
 
+  private schedulePersist(): void {
+    if (!this.deps.storagePath || this.disposed) return;
+    this.persistPending = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.flushPersistAsync();
+    }, PERSIST_INTERVAL_MS);
+    this.persistTimer.unref?.();
+  }
+
+  private flushPersistAsync(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    const storagePath = this.deps.storagePath;
+    if (!storagePath || !this.persistPending) return this.persistChain;
+    this.persistPending = false;
+    const serialized = JSON.stringify(this.buildPersistPayload());
+
+    const next = this.persistChain.then(async () => {
+      const tmpPath = `${storagePath}.tmp.${process.pid}.${Date.now()}`;
+      try {
+        await mkdir(dirname(storagePath), { recursive: true });
+        await writeFile(tmpPath, serialized, 'utf8');
+        await rename(tmpPath, storagePath);
+      } catch (error) {
+        await rm(tmpPath, { force: true }).catch(() => undefined);
+        this.deps.log(`保存子会话持久化文件失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+    this.persistChain = next;
+    return next;
+  }
+
+  private flushPersistNow(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    const storagePath = this.deps.storagePath;
+    if (!storagePath) return;
+    this.persistPending = false;
+
+    const payload = this.buildPersistPayload();
     try {
       mkdirSync(dirname(storagePath), { recursive: true });
       const tmpPath = `${storagePath}.tmp.${process.pid}`;

@@ -3,6 +3,16 @@
 import { z } from 'zod';
 import { chatCommandSchema, empty } from './primitives.ts';
 
+export const orchestrationFormationSchema = z.enum(['relay', 'pincer', 'race', 'cover']);
+
+export const standingOrdersSchema = z.object({
+  maxBudgetUsd: z.number().finite().min(0.5).max(500).optional(),
+  maxDurationMinutes: z.number().int().min(1).max(240).optional(),
+  isolatedWorktreePerMember: z.boolean(),
+  forbidPushToMain: z.boolean(),
+  objectives: z.array(z.string().min(1).max(500)).max(32).readonly(),
+});
+
 export const workflowStepSpecSchema = z.object({
   id: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -13,6 +23,7 @@ export const workflowStepSpecSchema = z.object({
   permission: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
   rolePrompt: z.string().max(8_000).optional(),
   after: z.array(z.string().min(1).max(64)).max(12).readonly().optional(),
+  targetPaths: z.array(z.string().min(1).max(1_024)).max(64).readonly().optional(),
 });
 
 export const workflowRecipeSchema = z.object({
@@ -23,6 +34,8 @@ export const workflowRecipeSchema = z.object({
   mode: z.enum(['guided', 'direct']),
   steps: z.array(workflowStepSpecSchema).min(1).max(12).readonly(),
   builtin: z.boolean().optional(),
+  formation: orchestrationFormationSchema.optional(),
+  standingOrders: standingOrdersSchema.optional(),
 });
 
 export const settingsMessages = [
@@ -119,6 +132,7 @@ export const settingsMessages = [
           permissionPolicy: z.enum(['inherit-capped', 'inherit-full', 'read-only', 'workspace-write']).optional(),
           maxConcurrency: z.number().int().min(1).max(8).optional(),
           recipes: z.array(workflowRecipeSchema).max(60).readonly().optional(),
+          defaultStandingOrders: standingOrdersSchema.optional(),
         })
         .optional(),
       notifications: z
@@ -144,6 +158,7 @@ export const settingsMessages = [
         })
         .optional(),
       chatCommands: z.array(chatCommandSchema).max(200).readonly().optional(),
+      keepAwakeWhileRunning: z.boolean().optional(),
     }),
   }),
   /** 发送测试系统通知。 */

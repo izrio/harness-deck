@@ -13,7 +13,7 @@ beforeEach(() => {
 });
 
 describe('工作区文件面板（本地与远端存储）', () => {
-  it('支持添加远端存储弹窗（含标题问号指引），以及本地上传、新建目录与删除二次确认', () => {
+  it('支持添加远端存储弹窗（含标题问号指引），以及本地上传、新建目录与删除二次确认', async () => {
     render(<WorkbenchRightPanel />);
     act(() => {
       setRightPanelOpen(true);
@@ -36,6 +36,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
         }),
       });
     });
+    await screen.findByTestId('right-panel-files-add-storage', {}, { timeout: 5000 });
     const listMsg = vscode.posted.find((m) => m.type === 'listWorkspaceFiles');
     const listReqId = listMsg && listMsg.type === 'listWorkspaceFiles' ? listMsg.payload.requestId : 1;
     act(() => {
@@ -125,7 +126,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
   });
 
-  it('Google Drive 授权表单提供「如何获取？」指引浮窗并支持粘贴 OAuth 客户端 JSON 自动填入', () => {
+  it('Google Drive 授权表单提供「如何获取？」指引浮窗并支持粘贴 OAuth 客户端 JSON 自动填入', async () => {
     render(<WorkbenchRightPanel />);
     act(() => {
       setRightPanelOpen(true);
@@ -139,7 +140,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
     vscode.posted.length = 0;
 
-    fireEvent.click(screen.getByTestId('right-panel-files-add-storage'));
+    fireEvent.click(await screen.findByTestId('right-panel-files-add-storage'));
     fireEvent.click(screen.getByTestId('remote-storage-card-google-drive'));
 
     // 点击「如何获取？」打开获取步骤指引，并可快捷跳转 Google Cloud Console 凭据页
@@ -181,7 +182,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
   });
 
-  it('仅保存了 Google Client ID 但缺少 Client Secret 时自动展开表单并禁用登录按钮，补填 Secret 后可发起授权', () => {
+  it('仅保存了 Google Client ID 但缺少 Client Secret 时自动展开表单并禁用登录按钮，补填 Secret 后可发起授权', async () => {
     render(<WorkbenchRightPanel />);
     act(() => {
       setRightPanelOpen(true);
@@ -200,7 +201,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
     vscode.posted.length = 0;
 
-    fireEvent.click(screen.getByTestId('right-panel-files-add-storage'));
+    fireEvent.click(await screen.findByTestId('right-panel-files-add-storage'));
     fireEvent.click(screen.getByTestId('remote-storage-card-google-drive'));
 
     // Client ID 已回显，Client Secret 输入框自动可见，且未填 Secret 前登录按钮禁用
@@ -226,7 +227,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
   });
 
-  it('远端文件列表支持预览、下载、删除与面包屑展示', () => {
+  it('远端文件列表支持预览、下载、删除与面包屑展示', async () => {
     render(<WorkbenchRightPanel />);
     act(() => {
       setRightPanelOpen(true);
@@ -251,7 +252,7 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
 
     // 切换到远端存储源，应立即发出 listRemoteFiles 请求
-    fireEvent.click(screen.getByTestId('right-panel-files-source'));
+    fireEvent.click(await screen.findByTestId('right-panel-files-source'));
     fireEvent.click(screen.getByText('Google Cloud'));
 
     const listMsg = [...vscode.posted].reverse().find((m) => m.type === 'listRemoteFiles');
@@ -310,20 +311,21 @@ describe('工作区文件面板（本地与远端存储）', () => {
     });
   });
 
-  it('本地工作区按目录懒加载支持超过 50 个文件、空目录、搜索定位与切换项目后自动刷新', () => {
+  it('本地工作区按目录懒加载支持超过 50 个文件、空目录、搜索定位与切换项目后自动刷新', async () => {
+    render(<WorkbenchRightPanel />);
+    act(() => {
+      setRightPanelOpen(true);
+      setRightPanelTab('files');
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          projects: { currentPath: '/workspace/proj-a', recent: [], configs: {} },
+        }),
+      });
+    });
+    await screen.findByTestId('right-panel-files');
     vi.useFakeTimers();
     try {
-      render(<WorkbenchRightPanel />);
-      act(() => {
-        setRightPanelOpen(true);
-        setRightPanelTab('files');
-        applyHostMessage({
-          type: 'snapshot',
-          payload: makeSnapshot({
-            projects: { currentPath: '/workspace/proj-a', recent: [], configs: {} },
-          }),
-        });
-      });
 
       const rootMsg = vscode.posted.find((m) => m.type === 'listWorkspaceFiles');
       expect(rootMsg && rootMsg.type === 'listWorkspaceFiles' ? rootMsg.payload.dirPath : 'bad').toBeUndefined();

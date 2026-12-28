@@ -44,10 +44,17 @@ export function formatDuration(ms: number, t: Translate): string {
   return t('duration.hours', Math.floor(minutes / 60), minutes % 60);
 }
 
-/** 正在做的事：看最后一个条目。 */
+/** 正在做的事：从尾部倒序扫描最后一个非排队条目。 */
 function activityOf(items: readonly Item[], waiting: boolean, t: Translate): string {
   if (waiting) return t('run.waiting');
-  const last = [...items].reverse().find((item) => !(item.kind === 'user' && item.pending === 'queued'));
+  let last: Item | undefined;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (!(item.kind === 'user' && item.pending === 'queued')) {
+      last = item;
+      break;
+    }
+  }
   if (last?.kind === 'assistant' && last.streaming) return last.markdown ? t('run.replying') : t('run.thinking');
   if (last?.kind === 'activity' && last.status === 'running') {
     if (last.variant === 'command') return t('run.command');
@@ -58,29 +65,24 @@ function activityOf(items: readonly Item[], waiting: boolean, t: Translate): str
   return t('run.thinking');
 }
 
-export function RunStatus() {
-  const running = useView((s) => s.session.running);
+function RunStatusActive() {
   const since = useView((s) => s.session.runningSince);
   const sessionKey = useView((s) => s.sessionKey);
   const items = useView((s) => s.items);
   const waiting = useView((s) => s.interactions.length > 0);
   const t = useT();
   const [now, setNow] = useState(() => Date.now());
-  const [seenAt, setSeenAt] = useState<number | undefined>();
+  const [seenAt, setSeenAt] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    if (!running) {
-      setSeenAt(undefined);
-      return;
-    }
-    setSeenAt((value) => value ?? Date.now());
-    setNow(Date.now());
+    const started = Date.now();
+    setSeenAt(started);
+    setNow(started);
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
-  }, [running, sessionKey]);
+  }, [sessionKey]);
 
-  if (!running) return null;
-  const start = since ?? seenAt ?? now;
+  const start = since ?? seenAt;
   const label = activityOf(items, waiting, t);
   const elapsed = formatDuration(now - start, t);
   if (waiting) {
@@ -110,6 +112,12 @@ export function RunStatus() {
       data-testid="run-status"
     />
   );
+}
+
+export function RunStatus() {
+  const running = useView((s) => s.session.running);
+  if (!running) return null;
+  return <RunStatusActive />;
 }
 
 export function IconAction({ label, title, onClick, children }: { label: string; title?: string; onClick: () => void; children: ReactNode }) {

@@ -9,14 +9,27 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { RemoteRouteKind, RemoteWebhookPreset } from '@harness-deck/shared';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
-import { useT } from '../../i18n.ts';
+import { useT, type MessageKey } from '../../i18n.ts';
 import { cn } from '../../lib/utils.ts';
 import { useView } from '../../store.ts';
+import { clearLinkDropJournal, getRecentLinkDrops, getTransportTelemetrySnapshot } from '../../transport.ts';
 import { postToHost } from '../../vscode.ts';
 import { ValuePill } from '../beautifului/index.ts';
-import { BellIcon, ChatIcon, ShieldOffIcon, SmartphoneIcon } from '../icons.tsx';
+import {
+  ActivityIcon,
+  BellIcon,
+  ChatIcon,
+  CheckIcon,
+  CloudIcon,
+  CopyIcon,
+  QuestionIcon,
+  ShieldOffIcon,
+  SmartphoneIcon,
+} from '../icons.tsx';
 import { ImBotSettingsSection } from './ImBotSettingsSection.tsx';
 import { isWebhookChannelConfigured } from './webhookChannels.ts';
 import { MobileRemoteSelfPanel } from './remote/MobileRemoteSelfPanel.tsx';
@@ -29,8 +42,13 @@ import {
   detectPreferredRoute,
   IM_BOT_PLATFORMS,
   isRouteReady,
+  useCopyFeedback,
   type RemoteSubTab,
 } from './remote/remoteUtils.ts';
+
+const CF_RELAY_DEPLOY_SNIPPET = `cd packages/relay/cloudflare
+npx wrangler secret put HALO_RELAY_AUTH_TOKEN
+npx wrangler deploy`;
 
 export function RemoteSettings() {
   const clientSurface = useView((s) => s.clientSurface);
@@ -62,6 +80,8 @@ function IdeRemoteSettingsPanel() {
     group: remote?.push?.webhook.group ?? '',
   }));
   const [webhookConfigExpanded, setWebhookConfigExpanded] = useState(false);
+  const [telemetryRev, setTelemetryRev] = useState(0);
+  const [copiedCfCmd, copyCfCmd] = useCopyFeedback();
 
   // 自动跟随新就绪的外网入口（例如刚开启公网临时隧道、Tailscale Serve、自建中转或保存自定义隧道）
   const prevExternalReadyRef = useRef({
@@ -151,6 +171,25 @@ function IdeRemoteSettingsPanel() {
     (push.webPushEnabled && pushSubscribedDevices > 0) || (push.webhook.enabled && activeWebhookConfigured);
 
   const selectedRouteReady = isRouteReady(routeKind, remote);
+
+  const localTelemetry = getTransportTelemetrySnapshot();
+  const recentDrops = getRecentLinkDrops();
+  const hostTelemetry = remote?.telemetry;
+  const activeTelemetryRoute = localTelemetry.activeRouteKind ?? routeKind;
+  const activeTelemetryRtt = hostTelemetry?.rttMs ?? localTelemetry.activeRouteRttMs;
+  const activeDropsCount = localTelemetry.recentDropsCount || hostTelemetry?.reconnectCount || 0;
+  const lastDrop = recentDrops[recentDrops.length - 1];
+  const compressionSavedPct =
+    hostTelemetry?.compressionRatio !== undefined && hostTelemetry.compressionRatio > 0 && hostTelemetry.compressionRatio < 1
+      ? Math.round((1 - hostTelemetry.compressionRatio) * 100)
+      : undefined;
+  const showTelemetry =
+    enabled ||
+    running ||
+    Boolean(hostTelemetry) ||
+    localTelemetry.activeRouteKind !== undefined ||
+    localTelemetry.recentDropsCount > 0;
+  void telemetryRev;
 
   return (
     <div className="flex flex-col gap-5" data-testid="settings-remote">
@@ -299,12 +338,69 @@ function IdeRemoteSettingsPanel() {
       {activeTab === 'web' ? (
         <div className="flex flex-col gap-6" data-testid="remote-panel-web">
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.45fr)_minmax(290px,1fr)] lg:items-start">
-            <RemoteRouteSection
-              remote={remote}
-              running={running}
-              routeKind={routeKind}
-              onRouteKindChange={setRouteKind}
-            />
+            <div className="flex min-w-0 flex-col gap-3">
+              <RemoteRouteSection
+                remote={remote}
+                running={running}
+                routeKind={routeKind}
+                onRouteKindChange={setRouteKind}
+              />
+
+              {/* Cloudflare Workers Relay 轻量部署指引 */}
+              <div
+                data-testid="remote-cf-relay-bar"
+                className="flex items-center justify-between gap-3 rounded-2xl bg-field/55 px-4 py-2.5 dark:bg-surface/65"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <CloudIcon className="size-3.5 shrink-0 text-ink-2" />
+                  <span className="truncate text-[13px] text-ink">{t('settings.remote.cloudflare.title')}</span>
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className="text-ink-3 hover:text-ink"
+                        aria-label={t('settings.remote.cloudflare.deployGuide')}
+                        data-testid="remote-cf-relay-guide-btn"
+                      >
+                        <QuestionIcon className="size-3.5" />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="w-80 p-3.5">
+                      <div className="flex flex-col gap-2">
+                        <span className="text-body-sm font-medium text-ink">
+                          {t('settings.remote.cloudflare.deployGuide')}
+                        </span>
+                        <pre className="m-0 overflow-x-auto rounded-lg bg-field/80 px-2.5 py-2 font-mono text-micro leading-relaxed text-ink dark:bg-surface/80">
+                          {CF_RELAY_DEPLOY_SNIPPET}
+                        </pre>
+                        <div className="flex justify-end">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            data-testid="remote-cf-relay-copy-btn"
+                            onClick={() => copyCfCmd(CF_RELAY_DEPLOY_SNIPPET)}
+                          >
+                            {copiedCfCmd ? (
+                              <CheckIcon className="size-3 text-green" />
+                            ) : (
+                              <CopyIcon className="size-3" />
+                            )}
+                            <span>{copiedCfCmd ? t('settings.cli.copied') : t('remote.relayDeployCopyCmd')}</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </div>
+                <Badge variant="outline" className="font-mono text-micro text-ink-2">
+                  packages/relay/cloudflare
+                </Badge>
+              </div>
+            </div>
+
             <RemotePairingSection
               running={running}
               routeKind={routeKind}
@@ -313,6 +409,68 @@ function IdeRemoteSettingsPanel() {
               pairing={pairing}
             />
           </div>
+
+          {showTelemetry ? (
+            <div
+              data-testid="remote-telemetry-strip"
+              className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 rounded-2xl bg-field/55 px-4 py-3 tabular-nums dark:bg-surface/65"
+            >
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                <span className="inline-flex items-center gap-1.5 text-body-sm font-medium text-ink">
+                  <ActivityIcon className="size-3.5 text-ink-2" />
+                  <span>{t('settings.remote.telemetry.title')}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-caption text-ink-2">
+                  <span className="text-ink-3">{t('settings.remote.telemetry.activeRoute')}</span>
+                  <span className="font-medium text-ink">
+                    {t(`settings.remote.telemetry.route.${activeTelemetryRoute}` as MessageKey)}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-caption text-ink-2">
+                  <span className="text-ink-3">{t('settings.remote.telemetry.rtt')}</span>
+                  <span className="font-mono font-medium text-ink" data-testid="remote-telemetry-rtt">
+                    {activeTelemetryRtt !== undefined ? `${activeTelemetryRtt} ms` : '—'}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-caption text-ink-2">
+                  <span className="text-ink-3">{t('settings.remote.telemetry.drops')}</span>
+                  <span
+                    className={cn('font-medium', activeDropsCount > 0 ? 'text-orange' : 'text-ink')}
+                    data-testid="remote-telemetry-drops"
+                  >
+                    {activeDropsCount > 0
+                      ? t('settings.remote.telemetry.recentDrops', activeDropsCount)
+                      : t('settings.remote.telemetry.noDrops')}
+                  </span>
+                </span>
+                {compressionSavedPct !== undefined ? (
+                  <Badge variant="secondary" className="font-mono">
+                    {t('settings.remote.telemetry.compressionSaved', compressionSavedPct)}
+                  </Badge>
+                ) : null}
+                {lastDrop?.reason ? (
+                  <span className="max-w-52 truncate text-micro text-ink-3" title={lastDrop.reason}>
+                    {t('settings.remote.telemetry.lastDropReason', lastDrop.reason)}
+                  </span>
+                ) : null}
+              </div>
+
+              {localTelemetry.recentDropsCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="remote-telemetry-clear-btn"
+                  onClick={() => {
+                    clearLinkDropJournal();
+                    setTelemetryRev((n) => n + 1);
+                  }}
+                >
+                  {t('settings.remote.telemetry.clearDrops')}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
 
           <RemoteDevicesSection devices={devices} />
         </div>

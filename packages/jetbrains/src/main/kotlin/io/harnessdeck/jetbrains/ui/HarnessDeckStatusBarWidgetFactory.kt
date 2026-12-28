@@ -43,9 +43,11 @@ private class HarnessDeckStatusBarWidget(private val project: Project) :
         statusListener?.let { service.removeStatusListener(it) }
         snapshot = service.currentStatusBarSnapshot()
         val listener: (StatusBarSnapshot) -> Unit = { next ->
-            snapshot = next
-            ApplicationManager.getApplication().invokeLater {
-                this.statusBar?.updateWidget(ID())
+            if (next != snapshot) {
+                snapshot = next
+                ApplicationManager.getApplication().invokeLater {
+                    this.statusBar?.updateWidget(ID())
+                }
             }
         }
         statusListener = listener

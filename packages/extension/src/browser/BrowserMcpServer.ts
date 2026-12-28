@@ -9,6 +9,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
 import type { BrowserStatus, McpServerConfig } from '@harness-deck/shared';
+import type { ChromeRelayAction, ChromeRelayBridge } from './ChromeRelayBridge.ts';
 import type { EmbeddedBrowserManager } from './EmbeddedBrowserManager.ts';
 
 export const BUILTIN_BROWSER_MCP_ID = '__halo_browser__';
@@ -80,6 +81,21 @@ const TAB_ID_PROP = {
   },
 } as const;
 
+const TARGET_PROP = {
+  target: {
+    type: 'string',
+    enum: ['embedded', 'chrome'],
+    description:
+      "'embedded' (default) or 'chrome' to drive the user's logged-in Chrome browser in an isolated Halo Tab Group.",
+  },
+} as const;
+
+export interface BrowserMcpServerOptions {
+  readonly version?: string;
+  readonly chromeRelay?: ChromeRelayBridge;
+  readonly log?: (line: string) => void;
+}
+
 const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'browser_status',
@@ -91,7 +107,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
     name: 'browser_list_tabs',
     description:
       'List all active Halo built-in browser tabs/instances (including per-session isolated browsers) with their tabId, status, URL, and title.',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: { type: 'object', properties: { ...TARGET_PROP } },
   },
   {
     name: 'browser_new_tab',
@@ -109,7 +125,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
     name: 'browser_close_tab',
     description:
       'Stop and close an isolated browser tab/instance to release its Chromium process (defaults to this session\'s browser tab when tabId is omitted).',
-    inputSchema: { type: 'object', properties: { ...TAB_ID_PROP } },
+    inputSchema: { type: 'object', properties: { ...TAB_ID_PROP, ...TARGET_PROP } },
   },
   {
     name: 'browser_selected_element',
@@ -126,6 +142,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         url: { type: 'string', description: 'URL to open (e.g. http://localhost:5173 or https://example.com).' },
         ...TAB_ID_PROP,
+        ...TARGET_PROP,
       },
     },
   },
@@ -138,6 +155,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         maxElements: { type: 'number', description: 'Maximum interactive elements to return (default 60, max 150).' },
         ...TAB_ID_PROP,
+        ...TARGET_PROP,
       },
     },
   },
@@ -154,6 +172,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
         button: { type: 'string', enum: ['left', 'middle', 'right'], description: 'Mouse button (default left).' },
         doubleClick: { type: 'boolean', description: 'Double-click when true.' },
         ...TAB_ID_PROP,
+        ...TARGET_PROP,
       },
     },
   },
@@ -170,6 +189,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
         clear: { type: 'boolean', description: 'Clear existing value before typing.' },
         submit: { type: 'boolean', description: 'Press Enter after typing.' },
         ...TAB_ID_PROP,
+        ...TARGET_PROP,
       },
     },
   },
@@ -207,6 +227,7 @@ const BROWSER_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         fullPage: { type: 'boolean', description: 'Capture beyond viewport when true.' },
         ...TAB_ID_PROP,
+        ...TARGET_PROP,
       },
     },
   },
@@ -457,10 +478,7 @@ export class BrowserMcpServer {
 
   constructor(
     browserSource: EmbeddedBrowserManager | (() => EmbeddedBrowserManager) | BrowserMcpTargetResolver,
-    private readonly options?: {
-      readonly version?: string;
-      readonly log?: (line: string) => void;
-    },
+    private readonly options?: BrowserMcpServerOptions,
   ) {
     this.token = randomBytes(24).toString('hex');
     if (isTargetResolver(browserSource)) {
@@ -639,6 +657,122 @@ export class BrowserMcpServer {
     }
   }
 
+  private buildChromeRelaySummary() {
+    const relay = this.options?.chromeRelay;
+    if (!relay) {
+      return { running: false, connected: false, groupCount: 0, groups: [] };
+    }
+    const status = relay.getStatus();
+    return {
+      running: status.running,
+      connected: status.connected,
+      ...(status.port !== undefined ? { port: status.port } : {}),
+      groupCount: status.groupCount,
+      groups: status.groups,
+    };
+  }
+
+  private async callChromeRelayTool(
+    name: string,
+    args: Record<string, unknown>,
+    scopeId: string,
+  ): Promise<{ readonly content: readonly Record<string, unknown>[]; readonly isError?: boolean }> {
+    const relay = this.options?.chromeRelay;
+    if (!relay || !relay.getStatus().connected) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Chrome relay extension is not connected. Open the Halo browser toolbar (or Settings), enable Chrome Relay takeover, and connect the Halo Chrome extension to drive your logged-in Chrome browser.',
+          },
+        ],
+      };
+    }
+
+    let action: ChromeRelayAction | undefined;
+    let params: Record<string, unknown> = {};
+    switch (name) {
+      case 'browser_navigate':
+        action = 'open';
+        params = { url: typeof args.url === 'string' ? args.url : '' };
+        break;
+      case 'browser_snapshot':
+        action = 'snapshot';
+        params = {
+          interactive: true,
+          ...(typeof args.maxElements === 'number' ? { maxElements: args.maxElements } : {}),
+        };
+        break;
+      case 'browser_click':
+        action = 'click';
+        params = {
+          ...(typeof args.ref === 'string' ? { ref: args.ref } : {}),
+          ...(typeof args.selector === 'string' ? { selector: args.selector } : {}),
+          ...(typeof args.x === 'number' ? { x: args.x } : {}),
+          ...(typeof args.y === 'number' ? { y: args.y } : {}),
+          ...(args.button === 'left' || args.button === 'middle' || args.button === 'right'
+            ? { button: args.button }
+            : {}),
+          ...(args.doubleClick === true ? { doubleClick: true } : {}),
+        };
+        break;
+      case 'browser_type':
+        action = 'type';
+        params = {
+          ...(typeof args.ref === 'string' ? { ref: args.ref } : {}),
+          ...(typeof args.selector === 'string' ? { selector: args.selector } : {}),
+          text: typeof args.text === 'string' ? args.text : '',
+          ...(args.clear === true ? { clear: true } : {}),
+          ...(args.submit === true ? { submit: true } : {}),
+        };
+        break;
+      case 'browser_screenshot':
+        action = 'screenshot';
+        params = {};
+        break;
+      case 'browser_list_tabs':
+        action = 'listTabs';
+        params = {};
+        break;
+      case 'browser_close_tab':
+        action = 'closeGroup';
+        params = {};
+        break;
+      default:
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Tool "${name}" is not supported with target="chrome".` }],
+        };
+    }
+
+    try {
+      const result = await relay.sendCommand(scopeId, action, params);
+      if (action === 'screenshot' && result && typeof result === 'object') {
+        const record = result as Record<string, unknown>;
+        if (typeof record.dataBase64 === 'string' && record.dataBase64.length > 0) {
+          const { dataBase64, ...meta } = record;
+          const mimeType = typeof record.mimeType === 'string' && record.mimeType ? record.mimeType : 'image/png';
+          return {
+            content: [
+              { type: 'image', data: dataBase64, mimeType },
+              { type: 'text', text: JSON.stringify(meta, null, 2) },
+            ],
+          };
+        }
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+      };
+    }
+  }
+
   private async callTool(
     name: string,
     args: Record<string, unknown>,
@@ -646,6 +780,18 @@ export class BrowserMcpServer {
   ): Promise<{ readonly content: readonly Record<string, unknown>[]; readonly isError?: boolean }> {
     const explicitTabId = typeof args.tabId === 'string' && args.tabId.trim() ? args.tabId.trim() : undefined;
     const effectiveScope = explicitTabId ?? requestScope;
+    const targetMode = args.target === 'chrome' ? 'chrome' : 'embedded';
+
+    if (targetMode === 'chrome') {
+      const checkTarget = this.resolver.resolveBrowser(requestScope);
+      if (!checkTarget.browser.isAiEnabled()) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'AI browser control is currently disabled by the user in Halo.' }],
+        };
+      }
+      return this.callChromeRelayTool(name, args, effectiveScope ?? 'default');
+    }
 
     if (name === 'browser_list_tabs') {
       const defaultTarget = this.resolver.resolveBrowser(requestScope);
@@ -748,6 +894,7 @@ export class BrowserMcpServer {
                     viewport: { width: st.viewportWidth, height: st.viewportHeight, preset: st.viewportPreset },
                     consoleErrors: st.consoleLogs.filter((l) => l.level === 'error').length,
                     cdpUrl: st.cdpUrl,
+                    chromeRelay: this.buildChromeRelaySummary(),
                     ...(selectedElement ? { selectedElement } : {}),
                   },
                   null,

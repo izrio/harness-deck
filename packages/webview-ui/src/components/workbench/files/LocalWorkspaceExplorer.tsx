@@ -7,7 +7,8 @@ import { Button } from '@/components/ui/button';
 import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
 import type { PanelDirState } from '../../../store.ts';
-import { FileTypeIcon, TrashIcon } from '../../icons.tsx';
+import { TrashIcon } from '../../icons.tsx';
+import { FileTypeIcon } from '../../materialFileIcons.tsx';
 import {
   entryBaseName,
   entryParentDir,

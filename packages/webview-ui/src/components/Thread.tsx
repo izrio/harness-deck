@@ -4,7 +4,7 @@
  * - 无限滚动：向上滚动接近顶部（或内容不足一屏）时自动加载更早历史，无需手动点击按钮，并精确锚定当前阅读位置；
  * - 贴底跟随：用户停在底部时跟随新内容，往上翻时不打扰并在有新消息时提示回底。
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { backendCapabilities, deriveTurns } from '@harness-deck/shared';
 import { useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
@@ -37,24 +37,49 @@ function Announcer({ running, waiting }: { running: boolean; waiting: boolean })
   );
 }
 
-function VirtualRow({
-  id,
+const VirtualRow = memo(function VirtualRow({
+  row,
   index,
   registerRow,
-  children,
+  running,
+  open,
+  label,
+  onToggle,
+  hideAssistantActions,
+  turnDoneCopyText,
+  turnSeq,
+  canRollback,
+  hasCheckpoint,
+  canFork,
+  isLatestTurn,
 }: {
-  readonly id: string;
+  readonly row: ThreadRow;
   readonly index: number;
   readonly registerRow: (id: string, el: HTMLDivElement | null) => void;
-  readonly children: ReactNode;
+  readonly running: boolean;
+  readonly open: boolean;
+  readonly label?: string;
+  readonly onToggle: (row: ThreadRow) => void;
+  readonly hideAssistantActions: boolean;
+  readonly turnDoneCopyText?: string;
+  readonly turnSeq?: number;
+  readonly canRollback: boolean;
+  readonly hasCheckpoint: boolean;
+  readonly canFork: boolean;
+  readonly isLatestTurn?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const id = row.id;
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     registerRow(id, el);
     return () => registerRow(id, null);
   }, [id, registerRow]);
+
+  const handleToggle = useCallback(() => {
+    onToggle(row);
+  }, [onToggle, row]);
 
   return (
     <div
@@ -63,10 +88,32 @@ function VirtualRow({
       data-virtual-index={index}
       data-virtual-id={id}
     >
-      {children}
+      {row.grouped ? (
+        <ThinkingTrace
+          active={running}
+          open={open}
+          label={label ?? ''}
+          onToggle={handleToggle}
+        >
+          {row.items.map((item) => (
+            <ItemView key={item.id} item={item} timeline />
+          ))}
+        </ThinkingTrace>
+      ) : (
+        <ItemView
+          item={row.items[0]!}
+          hideAssistantActions={hideAssistantActions}
+          {...(turnDoneCopyText !== undefined ? { turnDoneCopyText } : {})}
+          {...(turnSeq !== undefined ? { turnSeq } : {})}
+          {...(canRollback ? { canRollback: true } : {})}
+          {...(hasCheckpoint ? { hasCheckpoint: true } : {})}
+          {...(canFork ? { canFork: true } : {})}
+          {...(isLatestTurn !== undefined ? { isLatestTurn } : {})}
+        />
+      )}
     </div>
   );
-}
+});
 
 export function Thread() {
   const items = useView((s) => s.items);
@@ -189,48 +236,44 @@ export function Thread() {
       const current = row.grouped ? undefined : row.items[0];
       const prev = prevRow && !prevRow.grouped ? prevRow.items[0] : undefined;
       const running = row.grouped ? isRowAutoOpen(row) : false;
+      const open = row.grouped ? expandedRowIds.has(row.id) : false;
+      const label = row.grouped
+        ? (running ? t('trace.running', rowToolCount(row)) : t('trace.count', rowToolCount(row)))
+        : undefined;
       const mergeTurnDone =
-        nextRow?.items[0]?.kind === 'turnDone' && current?.kind === 'assistant' && !current.streaming && Boolean(current.markdown);
+        !row.grouped &&
+        nextRow?.items[0]?.kind === 'turnDone' &&
+        current?.kind === 'assistant' &&
+        !current.streaming &&
+        Boolean(current.markdown);
       const turnDoneCopyText =
         current?.kind === 'turnDone' && prev?.kind === 'assistant' && !prev.streaming && prev.markdown
           ? prev.markdown
           : undefined;
+      const seq = current ? (turnSeqById.get(current.id) ?? userTurnSeqById.get(current.id)) : undefined;
+      const hasCheckpoint = current?.kind === 'turnDone' && seq !== undefined && checkpointSet.has(seq) && !session.running;
+      const canFork = current?.kind === 'turnDone' && seq !== undefined && !session.running;
+      const canRollback =
+        Boolean(current && canRollbackFiles && lastTurnHasChanges && !session.running && current.id === lastTurnDoneId);
+      const isLatestTurn = current?.kind === 'turnDone' ? current.id === lastTurnDoneId : undefined;
       visibleSlice.push(
-        <VirtualRow key={row.id} id={row.id} index={index} registerRow={registerRow}>
-          {row.grouped ? (
-            <ThinkingTrace
-              active={running}
-              open={expandedRowIds.has(row.id)}
-              label={running ? t('trace.running', rowToolCount(row)) : t('trace.count', rowToolCount(row))}
-              onToggle={() => toggleRow(row)}
-            >
-              {row.items.map((item) => (
-                <ItemView key={item.id} item={item} timeline />
-              ))}
-            </ThinkingTrace>
-          ) : (
-            (() => {
-              const item = row.items[0]!;
-              const seq = turnSeqById.get(item.id) ?? userTurnSeqById.get(item.id);
-              const hasCheckpoint = item.kind === 'turnDone' && seq !== undefined && checkpointSet.has(seq);
-              const canFork = item.kind === 'turnDone' && seq !== undefined && !session.running;
-              return (
-                <ItemView
-                  item={item}
-                  hideAssistantActions={mergeTurnDone}
-                  {...(turnDoneCopyText !== undefined ? { turnDoneCopyText } : {})}
-                  {...(seq !== undefined ? { turnSeq: seq } : {})}
-                  {...(canRollbackFiles && lastTurnHasChanges && !session.running && item.id === lastTurnDoneId
-                    ? { canRollback: true }
-                    : {})}
-                  {...(hasCheckpoint && !session.running ? { hasCheckpoint: true } : {})}
-                  {...(canFork ? { canFork: true } : {})}
-                  {...(item.kind === 'turnDone' ? { isLatestTurn: item.id === lastTurnDoneId } : {})}
-                />
-              );
-            })()
-          )}
-        </VirtualRow>,
+        <VirtualRow
+          key={row.id}
+          row={row}
+          index={index}
+          registerRow={registerRow}
+          running={running}
+          open={open}
+          {...(label !== undefined ? { label } : {})}
+          onToggle={toggleRow}
+          hideAssistantActions={mergeTurnDone}
+          {...(turnDoneCopyText !== undefined ? { turnDoneCopyText } : {})}
+          {...(seq !== undefined ? { turnSeq: seq } : {})}
+          canRollback={canRollback}
+          hasCheckpoint={hasCheckpoint}
+          canFork={canFork}
+          {...(isLatestTurn !== undefined ? { isLatestTurn } : {})}
+        />,
       );
     }
   }

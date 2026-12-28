@@ -21,7 +21,6 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DiffIcon,
-  FileTypeIcon,
   FilterIcon,
   FolderTreeIcon,
   ListIcon,
@@ -31,9 +30,12 @@ import {
   SpinnerIcon,
   UndoIcon,
   UploadIcon,
+} from '../../icons.tsx';
+import {
+  FileTypeIcon,
   VscodeFolderIcon,
   VscodeFolderOpenIcon,
-} from '../../icons.tsx';
+} from '../../materialFileIcons.tsx';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
@@ -138,6 +140,11 @@ export function GitCommitPane({
   const [commitPanelHeight, setCommitPanelHeight] = useState(176);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const dragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+  }, []);
 
   useEffect(() => {
     const existing = new Set(state.files.map((f) => f.path));
@@ -155,6 +162,7 @@ export function GitCommitPane({
 
   const startSplitDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    cleanupDragRef.current?.();
     dragRef.current = { startY: e.clientY, startH: commitPanelHeight };
     setDraggingSplit(true);
     const onMove = (ev: MouseEvent) => {
@@ -162,12 +170,17 @@ export function GitCommitPane({
       if (!d) return;
       setCommitPanelHeight(Math.max(132, Math.min(360, d.startH - (ev.clientY - d.startY))));
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragRef.current = null;
-      setDraggingSplit(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (cleanupDragRef.current === cleanup) cleanupDragRef.current = undefined;
     };
+    const onUp = () => {
+      cleanup();
+      setDraggingSplit(false);
+    };
+    cleanupDragRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };

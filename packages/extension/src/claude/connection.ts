@@ -7,7 +7,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
 import type { SessionIsolationSpec } from '../daemon/types.ts';
-import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
+import { LineSplitter, spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class ClaudeError extends Error {
   constructor(
@@ -107,11 +107,18 @@ export class ClaudeConnection implements ClaudeLink {
   private child: ChildProcess | undefined;
   private nextId = 0;
   private readonly pending = new Map<string, PendingControl>();
-  private buffer = '';
+  private readonly stdoutSplitter: LineSplitter;
   private stderrTail: string[] = [];
   private disposed = false;
 
-  constructor(private readonly options: ClaudeConnectionOptions) {}
+  constructor(private readonly options: ClaudeConnectionOptions) {
+    this.stdoutSplitter = new LineSplitter((line) => this.handleLine(line), {
+      maxLineBytes: MAX_STDOUT_BUFFER,
+      onOverflow: () => {
+        this.options.log?.(`Claude Code：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      },
+    });
+  }
 
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -140,33 +147,22 @@ export class ClaudeConnection implements ClaudeLink {
       });
 
       child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => this.onData(chunk));
+      child.stdout?.on('data', (chunk: string) => this.stdoutSplitter.push(chunk));
 
       child.stderr?.setEncoding('utf8');
-      let stderrBuffer = '';
-      child.stderr?.on('data', (chunk: string) => {
-        stderrBuffer += chunk;
-        let index: number;
-        while ((index = stderrBuffer.indexOf('\n')) >= 0) {
-          const line = stderrBuffer.slice(0, index).replace(/\r$/u, '');
-          stderrBuffer = stderrBuffer.slice(index + 1);
-          if (!line.trim()) continue;
+      const stderrSplitter = new LineSplitter(
+        (line) => {
+          if (!line.trim()) return;
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
-        }
-        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
-          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
-        }
-      });
+        },
+        { maxLineBytes: MAX_STDERR_BUFFER },
+      );
+      child.stderr?.on('data', (chunk: string) => stderrSplitter.push(chunk));
 
       child.once('close', (code, signal) => {
-        if (this.buffer) this.onData('\n');
-        const leftover = stderrBuffer.replace(/\r$/u, '').trim();
-        if (leftover) {
-          stderrBuffer = '';
-          this.stderrTail = [...this.stderrTail, leftover].slice(-STDERR_TAIL);
-          this.options.onStderr?.(leftover);
-        }
+        this.stdoutSplitter.flush();
+        stderrSplitter.flush();
         this.closeAll(new ClaudeClosedError(`Claude Code 进程已退出（${signal ?? code}）`));
         if (!this.disposed) this.options.onExit(code, signal, this.stderrTail.join('\n'));
       });
@@ -231,42 +227,33 @@ export class ClaudeConnection implements ClaudeLink {
     this.child?.stdin?.write(`${line}\n`);
   }
 
-  private onData(chunk: string): void {
-    this.buffer += chunk;
-    let index: number;
-    while ((index = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, index).trim();
-      this.buffer = this.buffer.slice(index + 1);
-      if (!line) continue;
-      this.options.trace?.('in', line);
-      let frame: Record<string, unknown>;
-      try {
-        frame = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        this.options.log?.(`Claude Code：跳过无法解析的输出：${line.slice(0, 200)}`);
-        continue;
-      }
-      if (!frame || typeof frame !== 'object') continue;
-
-      if (frame.type === 'control_response') {
-        this.settleControl(frame);
-        continue;
-      }
-      if (frame.type === 'control_request') {
-        const reqId = typeof frame.request_id === 'string' ? frame.request_id : '';
-        const req = frame.request && typeof frame.request === 'object' ? (frame.request as Record<string, unknown>) : {};
-        if (reqId) void this.answerControl(reqId, req);
-        continue;
-      }
-      try {
-        this.options.onEvent(frame);
-      } catch (error) {
-        this.options.log?.(`Claude Code：处理事件 ${String(frame.type)} 失败：${describe(error)}`);
-      }
+  private handleLine(rawLine: string): void {
+    const line = rawLine.trim();
+    if (!line) return;
+    this.options.trace?.('in', line);
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      this.options.log?.(`Claude Code：跳过无法解析的输出：${line.slice(0, 200)}`);
+      return;
     }
-    if (this.buffer.length > MAX_STDOUT_BUFFER) {
-      this.options.log?.(`Claude Code：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
-      this.buffer = '';
+    if (!frame || typeof frame !== 'object') return;
+
+    if (frame.type === 'control_response') {
+      this.settleControl(frame);
+      return;
+    }
+    if (frame.type === 'control_request') {
+      const reqId = typeof frame.request_id === 'string' ? frame.request_id : '';
+      const req = frame.request && typeof frame.request === 'object' ? (frame.request as Record<string, unknown>) : {};
+      if (reqId) void this.answerControl(reqId, req);
+      return;
+    }
+    try {
+      this.options.onEvent(frame);
+    } catch (error) {
+      this.options.log?.(`Claude Code：处理事件 ${String(frame.type)} 失败：${describe(error)}`);
     }
   }
 

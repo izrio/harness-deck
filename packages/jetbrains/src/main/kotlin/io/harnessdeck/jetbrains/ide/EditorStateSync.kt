@@ -9,10 +9,12 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.event.SelectionEvent
 import com.intellij.openapi.editor.event.SelectionListener
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileDocumentManagerListener
 import com.intellij.openapi.fileEditor.FileEditorManagerEvent
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.WindowManager
 import com.intellij.util.Alarm
@@ -91,7 +93,11 @@ class EditorStateSync(
         multicaster.addDocumentListener(
             object : DocumentListener {
                 override fun documentChanged(event: DocumentEvent) {
-                    scheduleSync()
+                    if (disposed || project.isDisposed) return
+                    val vf = FileDocumentManager.getInstance().getFile(event.document) ?: return
+                    if (vf.isInLocalFileSystem && ProjectFileIndex.getInstance(project).isInContent(vf)) {
+                        scheduleSync()
+                    }
                 }
             },
             this,

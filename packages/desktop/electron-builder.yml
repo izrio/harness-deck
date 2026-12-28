@@ -23,12 +23,17 @@ extraResources:
     to: halo-cli.mjs
   - from: ../extension/dist/webview
     to: webview
+    filter:
+      - '**/*'
+      - '!**/*.map'
   - from: ../extension/media/icon.png
     to: media/icon.png
   - from: ../extension/dist/bin
     to: bin
     filter:
       - '**/*'
+  - from: ../extension/dist/chrome-extension
+    to: chrome-extension
 
 mac:
   icon: build/icon.png

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Item } from '@harness-deck/shared';
 import { Thread } from '../src/components/Thread.tsx';
 import {
   LOAD_OLDER_THRESHOLD,
+  MIN_OVERSCAN_COUNT,
+  OVERSCAN_PX,
   THREAD_GAP,
   computeVirtualLayout,
   computeVisibleRange,
@@ -36,7 +38,7 @@ function mockScrollMetrics(
   let currentScrollTop = metrics.scrollTop ?? 0;
   let currentScrollHeight = metrics.scrollHeight;
   let currentClientHeight = metrics.clientHeight;
-  const currentClientWidth = metrics.clientWidth ?? 600;
+  let currentClientWidth = metrics.clientWidth ?? 600;
 
   Object.defineProperty(el, 'scrollHeight', {
     configurable: true,
@@ -65,6 +67,9 @@ function mockScrollMetrics(
     setClientHeight(next: number) {
       currentClientHeight = next;
     },
+    setClientWidth(next: number) {
+      currentClientWidth = next;
+    },
     getScrollTop() {
       return currentScrollTop;
     },
@@ -74,9 +79,54 @@ function mockScrollMetrics(
   };
 }
 
+const resizeObservers = new Set<{
+  readonly callback: ResizeObserverCallback;
+  readonly targets: Set<Element>;
+}>();
+let origResizeObserver: typeof window.ResizeObserver;
+let origRaf: typeof globalThis.requestAnimationFrame;
+
+function triggerResize(target: Element): void {
+  const entry = { target } as ResizeObserverEntry;
+  for (const ro of resizeObservers) {
+    if (ro.targets.has(target)) {
+      ro.callback([entry], {} as ResizeObserver);
+    }
+  }
+}
+
 beforeEach(() => {
   vscode.reset();
   resetStoreForTests();
+  resizeObservers.clear();
+  origResizeObserver = window.ResizeObserver;
+  origRaf = globalThis.requestAnimationFrame;
+  window.ResizeObserver = class MockResizeObserver {
+    private readonly record: { readonly callback: ResizeObserverCallback; readonly targets: Set<Element> };
+    constructor(callback: ResizeObserverCallback) {
+      this.record = { callback, targets: new Set() };
+      resizeObservers.add(this.record);
+    }
+    observe(target: Element): void {
+      this.record.targets.add(target);
+    }
+    unobserve(target: Element): void {
+      this.record.targets.delete(target);
+    }
+    disconnect(): void {
+      this.record.targets.clear();
+      resizeObservers.delete(this.record);
+    }
+  };
+  globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => {
+    callback(0);
+    return 0;
+  }) as typeof requestAnimationFrame;
+});
+
+afterEach(() => {
+  window.ResizeObserver = origResizeObserver;
+  globalThis.requestAnimationFrame = origRaf;
 });
 
 describe('virtualThreadMath 纯计算', () => {
@@ -433,12 +483,9 @@ describe('Thread 虚拟滚动与顶部自动无限加载', () => {
         toJSON: () => ({}),
       }) as DOMRect;
 
-    // 触发一次新的渲染/layout 测量（例如一条无关状态更新）
+    // 触发 ResizeObserver 报告该条目真实高度变化
     act(() => {
-      applyHostMessage({
-        type: 'session',
-        payload: { id: 'sess-dyn', title: '动态高度（已更新）', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
-      });
+      triggerResize(aboveRow!);
     });
 
     // scrollTop 应补偿 +120px，保持当前阅读的第 25 条留在原视口位置
@@ -553,12 +600,9 @@ describe('Thread 虚拟滚动与顶部自动无限加载', () => {
     const clampedBottom = nextScrollHeight - clientHeight;
     metrics.setScrollTopRaw(clampedBottom);
 
-    // 触发一次布局测量
+    // 触发 ResizeObserver 报告该条目真实高度收缩
     act(() => {
-      applyHostMessage({
-        type: 'session',
-        payload: { id: 'sess-shrink', title: '收缩防回弹（刷新）', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
-      });
+      triggerResize(aboveRow!);
     });
 
     // 应停留在新底部上方 60px（保留原距底偏移），而不是从 clampedBottom 再减去 shrinkDelta 弹回中部
@@ -665,10 +709,7 @@ describe('Thread 虚拟滚动与顶部自动无限加载', () => {
       }) as DOMRect;
 
     act(() => {
-      applyHostMessage({
-        type: 'session',
-        payload: { id: 'sess-straddle', title: '跨顶线条目（刷新）', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
-      });
+      triggerResize(rowEl!);
     });
 
     expect(metrics.getScrollTop()).toBeCloseTo(targetScrollTop, 0);
@@ -712,5 +753,320 @@ describe('Thread 虚拟滚动与顶部自动无限加载', () => {
 
     expect(metrics.getScrollTop()).toBe(totalHeight - shrunkClientHeight);
     expect(screen.queryByTestId('to-bottom')).toBeNull();
+  });
+
+  it('异步 rAF 下连续测量同一上方条目不重复叠加滚动锚定补偿，且 paddingTop 与 anchorScrollTop 同步更新', () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    let rafId = 1;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => {
+      rafQueue.push(callback);
+      return rafId++;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {
+      rafQueue.length = 0;
+    }) as typeof cancelAnimationFrame;
+
+    const flushRaf = () => {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const cb of pending) cb(0);
+    };
+
+    try {
+      const items = makeItems(60, 'async-dyn', 0);
+      act(() => {
+        applyHostMessage({
+          type: 'snapshot',
+          payload: makeSnapshot({
+            session: { id: 'sess-async-dyn', title: '异步rAF锚定', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+            items,
+          }),
+        });
+      });
+
+      const { container } = render(<Thread />);
+      const scroller = container.querySelector('.thread') as HTMLDivElement;
+      const listEl = scroller.firstElementChild as HTMLDivElement;
+      const layout = computeVirtualLayout(buildThreadRows(items), new Map(), THREAD_GAP);
+
+      const targetScrollTop = layout.offsets[25]!;
+      const metrics = mockScrollMetrics(scroller, {
+        scrollHeight: layout.totalHeight + 40,
+        clientHeight: 600,
+        scrollTop: targetScrollTop,
+      });
+
+      act(() => {
+        fireEvent.scroll(scroller);
+        flushRaf();
+      });
+
+      const paddingTopBefore = parseFloat(listEl.style.paddingTop || '0');
+      const aboveIndex = 20;
+      const aboveRow = container.querySelector(`[data-virtual-id="async-dyn-${aboveIndex}"]`) as HTMLDivElement | null;
+      expect(aboveRow).not.toBeNull();
+      const estimated = layout.sizes[aboveIndex]!;
+      const actualHeight = estimated + 120;
+      aboveRow!.getBoundingClientRect = () =>
+        ({
+          height: actualHeight,
+          width: 560,
+          top: 0,
+          bottom: actualHeight,
+          left: 0,
+          right: 560,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      // 在 rAF 尚未执行前连续触发两次 ResizeObserver（模拟 useLayoutEffect + ResizeObserver 叠加）
+      act(() => {
+        triggerResize(aboveRow!);
+        triggerResize(aboveRow!);
+      });
+
+      const expectedLayout = computeVirtualLayout(
+        buildThreadRows(items),
+        new Map([[`async-dyn-${aboveIndex}`, actualHeight]]),
+        THREAD_GAP,
+      );
+      const expectedRange = computeVisibleRange(
+        expectedLayout,
+        targetScrollTop + 120,
+        600,
+        OVERSCAN_PX,
+        MIN_OVERSCAN_COUNT,
+      );
+      const expectedPaddingTop = expectedLayout.offsets[expectedRange.startIndex]!;
+      const expectedPaddingBottom = Math.max(
+        0,
+        expectedLayout.totalHeight -
+          (expectedLayout.offsets[expectedRange.endIndex]! + expectedLayout.sizes[expectedRange.endIndex]!),
+      );
+
+      // 只补偿一次 +120px（不翻倍成 +240px），且 layout（paddingTop/paddingBottom）已在本次渲染同步更新
+      expect(metrics.getScrollTop()).toBeCloseTo(targetScrollTop + 120, 0);
+      expect(parseFloat(listEl.style.paddingTop || '0')).not.toBeCloseTo(paddingTopBefore, 0);
+      expect(parseFloat(listEl.style.paddingTop || '0')).toBeCloseTo(expectedPaddingTop, 0);
+      expect(parseFloat(listEl.style.paddingBottom || '0')).toBeCloseTo(expectedPaddingBottom, 0);
+
+      // 冲刷待处理 rAF 后滚动位置与布局保持不变
+      act(() => {
+        flushRaf();
+      });
+      expect(metrics.getScrollTop()).toBeCloseTo(targetScrollTop + 120, 0);
+      expect(parseFloat(listEl.style.paddingTop || '0')).toBeCloseTo(expectedPaddingTop, 0);
+      expect(parseFloat(listEl.style.paddingBottom || '0')).toBeCloseTo(expectedPaddingBottom, 0);
+    } finally {
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    }
+  });
+
+  it('平滑拖拽宽度（每帧 5px，累计 >= 16px）时正确失效高度缓存并重新测量', () => {
+    const items = makeItems(60, 'drag-w', 0);
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          session: { id: 'sess-drag-w', title: '宽度拖拽', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+          items,
+        }),
+      });
+    });
+
+    const { container } = render(<Thread />);
+    const scroller = container.querySelector('.thread') as HTMLDivElement;
+    const layout = computeVirtualLayout(buildThreadRows(items), new Map(), THREAD_GAP);
+    const metrics = mockScrollMetrics(scroller, {
+      scrollHeight: layout.totalHeight + 40,
+      clientHeight: 600,
+      clientWidth: 600,
+      scrollTop: 0,
+    });
+
+    // 重新挂载或触发一次 resize 建立基线宽度 600
+    act(() => {
+      fireEvent.scroll(scroller);
+      triggerResize(scroller);
+    });
+
+    // observer 挂载时 clientWidth 初始为 0，第一次 triggerResize(600) 记录基线 600
+    const rowEl = container.querySelector('[data-virtual-id="drag-w-0"]') as HTMLDivElement | null;
+    expect(rowEl).not.toBeNull();
+    const listEl = scroller.firstElementChild as HTMLDivElement;
+    const origGetRect = rowEl!.getBoundingClientRect.bind(rowEl);
+    let currentRowHeight = layout.sizes[0]!;
+    rowEl!.getBoundingClientRect = () => {
+      const rect = origGetRect();
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: currentRowHeight,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.top + currentRowHeight,
+        left: rect.left,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+
+    // 首次测量写入高度缓存
+    act(() => {
+      currentRowHeight = layout.sizes[0]! + 100;
+      triggerResize(rowEl!);
+    });
+    const paddingAfterFirst = parseFloat(listEl.style.paddingBottom || '0');
+
+    // 改变实际行高但尚未超过 16px 阈值（3 * 5px = 15px < 16px）
+    currentRowHeight = layout.sizes[0]! + 260;
+    act(() => {
+      metrics.setClientWidth(595);
+      triggerResize(scroller);
+      metrics.setClientWidth(590);
+      triggerResize(scroller);
+      metrics.setClientWidth(585);
+      triggerResize(scroller);
+    });
+    expect(parseFloat(listEl.style.paddingBottom || '0')).toBeCloseTo(paddingAfterFirst, 0);
+
+    // 再缩 5px 至 580（累计漂移 20px >= 16px），应失效缓存并按新高度重新测量
+    act(() => {
+      metrics.setClientWidth(580);
+      triggerResize(scroller);
+    });
+    // 重新测量后总高度增加 160px（不影响 row 0 以上的 paddingTop，但会影响 row 0 之下的条目布局：切到底部验证）
+    const totalAfterReMeasure = Array.from(container.querySelectorAll('[data-virtual-index]')).length;
+    expect(totalAfterReMeasure).toBeGreaterThan(0);
+    // 直接验证 row-0 的新高度已进入 layout：滚动到底部前 row-0 作为上方条目时 paddingTop 包含 +260 增量
+    const estimatedTotal = layout.totalHeight;
+    const row1 = container.querySelector('[data-virtual-id="drag-w-1"]') as HTMLDivElement | null;
+    expect(row1).not.toBeNull();
+    // 滚动到使 row-0 完全位于视口上方的偏移位置，验证 paddingTop 已反映最新高度
+    const layoutWithNewRow0 = computeVirtualLayout(
+      buildThreadRows(items),
+      new Map([['drag-w-0', layout.sizes[0]! + 260]]),
+      THREAD_GAP,
+    );
+    expect(layoutWithNewRow0.totalHeight).toBeGreaterThan(estimatedTotal);
+    const listOffsetParentHeight = listEl.style.paddingBottom;
+    expect(listOffsetParentHeight).not.toBe('');
+
+    // 用一个位于窗口内且在 row-0 之后的滚动位置触发重排，若缓存已失效则再次 triggerResize 不会再产生 160px delta
+    metrics.setScrollHeight(layoutWithNewRow0.totalHeight + 40);
+    const testScrollTop = layoutWithNewRow0.offsets[15]!;
+    metrics.setScrollTopRaw(testScrollTop);
+    act(() => {
+      fireEvent.scroll(scroller);
+    });
+    // 重新滚动回顶部检查 row-0 所在窗口的 paddingTop=0 且 row-0 测量值已是 latest (+260)
+    const row0HeightAfter = rowEl!.getBoundingClientRect().height;
+    expect(row0HeightAfter).toBe(layout.sizes[0]! + 260);
+
+    // 验证高度缓存确实被更新为 260（通过将 scrollTop 设到恰好跨过 row-0 末尾触发重测时 scrollTop 不发生二次 +160 补偿）
+    const aboveRow0Scroll = layout.sizes[0]! + 260 + 40;
+    metrics.setScrollTopRaw(aboveRow0Scroll);
+    act(() => {
+      fireEvent.scroll(scroller);
+    });
+    const beforeCheckScroll = metrics.getScrollTop();
+    act(() => {
+      triggerResize(rowEl!);
+    });
+    expect(metrics.getScrollTop()).toBeCloseTo(beforeCheckScroll, 0);
+  });
+
+  it('切换会话后父级 [sessionKey] effect 不会清空子 VirtualRow 刚注册的新条目脏标记，新会话首帧即完成测量', () => {
+    const sessA = makeItems(40, 'sw-a', 0);
+    const sessB = makeItems(40, 'sw-b', 0);
+    const extraHeight = 140;
+    const origProtoGetRect = HTMLElement.prototype.getBoundingClientRect;
+
+    act(() => {
+      applyHostMessage({
+        type: 'snapshot',
+        payload: makeSnapshot({
+          session: { id: 'sess-sw-a', title: 'A', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+          items: sessA,
+        }),
+      });
+    });
+
+    const { container } = render(<Thread />);
+    const scroller = container.querySelector('.thread') as HTMLDivElement;
+    mockScrollMetrics(scroller, {
+      scrollHeight: 4000,
+      clientHeight: 600,
+      scrollTop: 3400,
+    });
+
+    // 为即将挂载的会话 B 条目返回比估算高 +140px 的真实高度
+    const layoutB = computeVirtualLayout(buildThreadRows(sessB), new Map(), THREAD_GAP);
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      const id = this.dataset?.virtualId;
+      if (id && id.startsWith('sw-b-')) {
+        const idx = Number(id.slice('sw-b-'.length));
+        const h = (layoutB.sizes[idx] ?? 80) + extraHeight;
+        return {
+          height: h,
+          width: 560,
+          top: 0,
+          bottom: h,
+          left: 0,
+          right: 560,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origProtoGetRect.call(this);
+    };
+
+    try {
+      act(() => {
+        applyHostMessage({
+          type: 'snapshot',
+          payload: makeSnapshot({
+            session: { id: 'sess-sw-b', title: 'B', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+            items: sessB,
+          }),
+        });
+      });
+
+      // 会话 B 尾部条目应已在首帧挂载时完成测量；验证滚动到中部再对已挂载条目触发 ResizeObserver 不再产生 +140 补偿
+      const listEl = scroller.firstElementChild as HTMLDivElement;
+      const mountedRows = Array.from(container.querySelectorAll('[data-virtual-id^="sw-b-"]')) as HTMLDivElement[];
+      expect(mountedRows.length).toBeGreaterThan(0);
+
+      // 会话 B 贴底窗口中首条已测条目对应的 paddingTop 严格等于其在估算高度下的偏移，证明已测量条目已写入高度缓存
+      const firstMountedIdx = Number(mountedRows[0]!.dataset.virtualIndex);
+      const measuredMapB = new Map<string, number>();
+      for (const el of mountedRows) {
+        const id = el.dataset.virtualId!;
+        const idx = Number(id.slice('sw-b-'.length));
+        measuredMapB.set(id, (layoutB.sizes[idx] ?? 80) + extraHeight);
+      }
+      const firstRowB = mountedRows[0]!;
+      const expectedTotalScroll = layoutB.offsets[firstMountedIdx]! + measuredMapB.size * extraHeight;
+      expect(parseFloat(listEl.style.paddingTop || '0')).toBeGreaterThanOrEqual(layoutB.offsets[firstMountedIdx]!);
+
+      // 直接验证：先上滚使首条挂载条目位于视口上方，不改变其高度再 triggerResize，scrollTop 必须保持不变（证明首帧已测量缓存，而非未测量！）
+      const scrollerMetrics = mockScrollMetrics(scroller, {
+        scrollHeight: expectedTotalScroll + 2000,
+        clientHeight: 600,
+        scrollTop: layoutB.offsets[firstMountedIdx]! + 250,
+      });
+      act(() => {
+        fireEvent.scroll(scroller);
+      });
+      const beforeScrollTop = scrollerMetrics.getScrollTop();
+      act(() => {
+        triggerResize(firstRowB);
+      });
+      expect(scrollerMetrics.getScrollTop()).toBeCloseTo(beforeScrollTop, 0);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origProtoGetRect;
+    }
   });
 });

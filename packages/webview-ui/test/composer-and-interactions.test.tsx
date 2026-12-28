@@ -168,7 +168,7 @@ describe('InteractionCard resilience', () => {
 });
 
 describe('RuntimeSetupView 首页无运行时初始化引导', () => {
-  it('全部运行时未安装时展示初始化页面而非首页与输入框，并支持一键安装', () => {
+  it('全部运行时未安装时展示初始化页面而非首页与输入框，并支持一键安装', async () => {
     closeSettingsPage();
     setActiveModule('sessions');
     render(<App />);
@@ -190,14 +190,14 @@ describe('RuntimeSetupView 首页无运行时初始化引导', () => {
       });
     });
 
-    expect(screen.getByTestId('runtime-setup-page')).toBeTruthy();
+    expect(await screen.findByTestId('runtime-setup-page')).toBeTruthy();
     expect(screen.queryByTestId('suggestions')).toBeNull();
 
     fireEvent.click(screen.getByTestId('runtime-setup-install-claude'));
     expect(vscode.posted).toContainEqual({ type: 'installBackend', payload: { id: 'claude' } });
   });
 
-  it('当前运行时未安装但本机已有其他运行时时，可一键启用并切换', () => {
+  it('当前运行时未安装但本机已有其他运行时时，可一键启用并切换', async () => {
     closeSettingsPage();
     setActiveModule('sessions');
     render(<App />);
@@ -219,7 +219,7 @@ describe('RuntimeSetupView 首页无运行时初始化引导', () => {
       });
     });
 
-    expect(screen.getByTestId('runtime-setup-installed')).toBeTruthy();
+    expect(await screen.findByTestId('runtime-setup-installed')).toBeTruthy();
     fireEvent.click(screen.getByTestId('runtime-setup-use-claude'));
     expect(vscode.posted).toContainEqual({ type: 'selectBackend', payload: { id: 'claude' } });
   });

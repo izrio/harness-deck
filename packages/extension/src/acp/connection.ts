@@ -9,7 +9,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
 import type { SessionIsolationSpec } from '../daemon/types.ts';
-import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
+import { LineSplitter, spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 /** JSON-RPC 错误：代理返回的 error 对象。 */
 export class AcpError extends Error {
@@ -75,11 +75,18 @@ export class AcpConnection {
   private child: ChildProcess | undefined;
   private nextId = 0;
   private readonly pending = new Map<number, Pending>();
-  private buffer = '';
+  private readonly stdoutSplitter: LineSplitter;
   private stderrTail: string[] = [];
   private disposed = false;
 
-  constructor(private readonly options: AcpConnectionOptions) {}
+  constructor(private readonly options: AcpConnectionOptions) {
+    this.stdoutSplitter = new LineSplitter((line) => this.handleLine(line), {
+      maxLineBytes: MAX_STDOUT_BUFFER,
+      onOverflow: () => {
+        this.options.log?.(`ACP：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      },
+    });
+  }
 
   /** 启动进程；命令不存在等启动错误时拒绝。 */
   start(): Promise<void> {
@@ -108,31 +115,20 @@ export class AcpConnection {
         this.closeAll(new AcpClosedError(error.message));
       });
       child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => this.onData(chunk));
+      child.stdout?.on('data', (chunk: string) => this.stdoutSplitter.push(chunk));
       child.stderr?.setEncoding('utf8');
-      let stderrBuffer = '';
-      child.stderr?.on('data', (chunk: string) => {
-        stderrBuffer += chunk;
-        let index: number;
-        while ((index = stderrBuffer.indexOf('\n')) >= 0) {
-          const line = stderrBuffer.slice(0, index).replace(/\r$/u, '');
-          stderrBuffer = stderrBuffer.slice(index + 1);
-          if (!line.trim()) continue;
+      const stderrSplitter = new LineSplitter(
+        (line) => {
+          if (!line.trim()) return;
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
-        }
-        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
-          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
-        }
-      });
+        },
+        { maxLineBytes: MAX_STDERR_BUFFER },
+      );
+      child.stderr?.on('data', (chunk: string) => stderrSplitter.push(chunk));
       child.once('close', (code, signal) => {
-        if (this.buffer) this.onData('\n');
-        const leftover = stderrBuffer.replace(/\r$/u, '').trim();
-        stderrBuffer = '';
-        if (leftover) {
-          this.stderrTail = [...this.stderrTail, leftover].slice(-STDERR_TAIL);
-          this.options.onStderr?.(leftover);
-        }
+        this.stdoutSplitter.flush();
+        stderrSplitter.flush();
         this.closeAll(new AcpClosedError(`代理进程已退出（${signal ?? code}）`));
         if (!this.disposed) this.options.onExit(code, signal, this.stderrTail.join('\n'));
       });
@@ -183,37 +179,28 @@ export class AcpConnection {
     this.child?.stdin?.write(`${line}\n`);
   }
 
-  private onData(chunk: string): void {
-    this.buffer += chunk;
-    let index: number;
-    while ((index = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, index).trim();
-      this.buffer = this.buffer.slice(index + 1);
-      if (!line) continue;
-      this.options.trace?.('in', line);
-      let message: { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
-      try {
-        message = JSON.parse(line) as typeof message;
-      } catch {
-        this.options.log?.(`ACP：跳过无法解析的输出：${line.slice(0, 200)}`);
-        this.options.onRawStdout?.(line);
-        continue;
-      }
-      if (message.method === undefined) {
-        this.settle(message);
-      } else if (message.id !== undefined) {
-        void this.answer(message.id, message.method, message.params);
-      } else {
-        try {
-          this.options.onNotification(message.method, message.params);
-        } catch (error) {
-          this.options.log?.(`ACP：处理 ${message.method} 失败：${describe(error)}`);
-        }
-      }
+  private handleLine(rawLine: string): void {
+    const line = rawLine.trim();
+    if (!line) return;
+    this.options.trace?.('in', line);
+    let message: { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
+    try {
+      message = JSON.parse(line) as typeof message;
+    } catch {
+      this.options.log?.(`ACP：跳过无法解析的输出：${line.slice(0, 200)}`);
+      this.options.onRawStdout?.(line);
+      return;
     }
-    if (this.buffer.length > MAX_STDOUT_BUFFER) {
-      this.options.log?.(`ACP：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
-      this.buffer = '';
+    if (message.method === undefined) {
+      this.settle(message);
+    } else if (message.id !== undefined) {
+      void this.answer(message.id, message.method, message.params);
+    } else {
+      try {
+        this.options.onNotification(message.method, message.params);
+      } catch (error) {
+        this.options.log?.(`ACP：处理 ${message.method} 失败：${describe(error)}`);
+      }
     }
   }
 

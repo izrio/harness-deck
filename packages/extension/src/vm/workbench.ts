@@ -18,6 +18,11 @@ export type DiffRequest =
   /** 审批前预览：按工具参数算出修改后的内容。 */
   | { readonly kind: 'proposed'; readonly path: string; readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
 
+/** 当前编辑器摘要（仅路径与选区行号，避免读取文本与诊断）。 */
+export type EditorSummary =
+  | { readonly kind: 'file'; readonly path: string }
+  | { readonly kind: 'selection'; readonly path: string; readonly startLine: number; readonly endLine: number };
+
 /** 当前编辑器（只算磁盘上的文件）。 */
 export interface EditorSnapshot {
   /** 绝对路径。 */
@@ -44,6 +49,8 @@ export interface Workbench {
   /** 打开文件（目录在资源管理器里显示），可以选中一段行。 */
   openFile(path: string, range?: { readonly startLine: number; readonly endLine?: number }): Promise<void>;
   activeEditor(): EditorSnapshot | undefined;
+  /** 轻量获取当前编辑器路径与选区行号，供高频状态快照复用（未实现时回退 `activeEditor()`）。 */
+  activeEditorSummary?(): EditorSummary | undefined;
   /** 新对话还没有 dsh 会话时，`@` 补全用 VS Code 的文件搜索。 */
   findFiles(query: string): Promise<FileCandidate[]>;
   /** 有未保存内容的文件（绝对路径）。 */

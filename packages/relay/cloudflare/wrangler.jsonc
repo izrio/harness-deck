@@ -1,0 +1,34 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "halo-relay",
+  "main": "src/worker.ts",
+  "compatibility_date": "2025-01-01",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RELAY_ROOM",
+        "class_name": "RelayRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "RelayRoom"
+      ]
+    }
+  ],
+  "vars": {
+    // 生产环境务必通过 `wrangler secret put HALO_RELAY_AUTH_TOKEN` 配置鉴权令牌，
+    // 不要把真实令牌提交到此文件或明文 vars 中。
+    // 仅在本地调试且确认风险时可临时设置 "RELAY_ALLOW_INSECURE_NO_TOKEN": "1"。
+    // 如需多开发机子域名路由（<tunnelId>.relay.example.com），取消下方注释并配置根域名：
+    // "RELAY_BASE_DOMAIN": "relay.example.com",
+    "RELAY_MAX_FRAME_BYTES": "8388608",
+    "RELAY_MAX_CLIENTS_PER_ROOM": "64"
+  }
+}

@@ -5,7 +5,13 @@
 import type { ContextState } from '@harness-deck/shared';
 import type { ContextAttachment } from './context.ts';
 import { displayPath } from './paths.ts';
-import type { EditorSnapshot, Workbench } from './workbench.ts';
+import type { EditorSnapshot, EditorSummary, Workbench } from './workbench.ts';
+
+export type { EditorSummary };
+
+export interface WorkbenchWithSummary extends Workbench {
+  activeEditorSummary?(): EditorSummary | undefined;
+}
 
 export interface GatherOptions {
   /** 附带当前编辑器（默认 true；输入框上方的标签被关掉时为 false）。 */
@@ -82,12 +88,13 @@ export class EditorContext {
   /** 输入框上方的上下文标签。 */
   state(): ContextState {
     const workspacePath = this.workspacePath();
-    const view = (a: ContextAttachment) => ({
+    const view = (a: EditorSummary) => ({
       kind: a.kind,
       path: displayPath(a.path, workspacePath),
       ...(a.kind === 'selection' ? { startLine: a.startLine, endLine: a.endLine } : {}),
     });
-    const active = this.active();
+    const wb = this.workbench() as WorkbenchWithSummary;
+    const active = typeof wb.activeEditorSummary === 'function' ? wb.activeEditorSummary() : this.active();
     return {
       ...(active ? { active: { ...view(active), key: active.kind === 'file' ? `f:${active.path}` : `s:${active.path}:${active.startLine}-${active.endLine}` } } : {}),
       includeActiveByDefault: this.includeActiveByDefault(),

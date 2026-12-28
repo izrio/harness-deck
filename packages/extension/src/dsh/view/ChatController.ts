@@ -103,6 +103,8 @@ export interface ChatControllerOptions extends ControllerHostOptions {
 const SUMMARY_CONCURRENCY = 2;
 /** 后台标签最多保留几个 follow 流：切回这些标签时内容立即可见，更多的标签切回时重新打开。 */
 const MAX_BACKGROUND_STREAMS = 4;
+/** 改动汇总与 turnDiffs 缓存最多保留的会话数（按 LRU 淘汰）。 */
+const MAX_CACHED_SESSIONS = 16;
 
 const DEFAULT_CREDENTIAL_REF = 'DEEPSEEK_API_KEY';
 const DANGER_PRESET = 'danger-full-access';
@@ -134,6 +136,7 @@ export class ChatController implements ChatBackendController {
   private interactions: InteractionService | undefined;
   /** 每轮改动汇总的读取结果，键是 `sessionId:seq`。 */
   private readonly changes = new Map<string, ChangesSummary | 'unavailable' | 'loading'>();
+  private readonly changeSessionLru = new Map<string, true>();
   /** 当前会话最近一次投影里的工具调用，用于打开 Diff 和审批预览。 */
   private toolCalls: ReadonlyMap<string, ToolCallInfo> = new Map();
   /** 改动汇总来自哪个 Host；Host 重启（换了端口）后内存里的汇总都没了，要重新读取。 */
@@ -164,6 +167,8 @@ export class ChatController implements ChatBackendController {
   private imageAttachments: ReadonlyMap<string, ImageAttachmentRef> = new Map();
   /** `/api/changes.diff` 的结果，键是 `会话:seq:index`；一轮结束后内容不再变化。 */
   private readonly turnDiffs = new Map<string, Promise<ChangesDiff>>();
+  private readonly turnDiffSessionLru = new Map<string, true>();
+  private readonly latestAssistantCache = new Map<string, { readonly eventsRef: readonly unknown[]; readonly workspacePath: string; readonly text: string | undefined }>();
   /** 正在打开的 Diff：重复点击不重复请求。 */
   private readonly openingDiffs = new Set<string>();
   /** 已经恢复过文件的回合（`sessionId:turnId`），防止重复点击二次反推写坏文件。 */
@@ -281,7 +286,10 @@ export class ChatController implements ChatBackendController {
       return;
     }
     this.changes.clear();
+    this.changeSessionLru.clear();
     this.turnDiffs.clear();
+    this.turnDiffSessionLru.clear();
+    this.latestAssistantCache.clear();
     this.subagentParents.clear();
     this.subagentLabels.clear();
     this.activeId = options?.skipAutoOpen ? undefined : this.options.loadActiveSessionId();
@@ -312,7 +320,10 @@ export class ChatController implements ChatBackendController {
     this.service?.dispose();
     this.interactions?.dispose();
     this.changes.clear();
+    this.changeSessionLru.clear();
     this.turnDiffs.clear();
+    this.turnDiffSessionLru.clear();
+    this.latestAssistantCache.clear();
     this.subagentParents.clear();
     this.subagentLabels.clear();
   }
@@ -388,7 +399,9 @@ export class ChatController implements ChatBackendController {
     const origin = client.credential?.origin;
     if (origin !== this.changesOrigin) {
       this.changes.clear();
+      this.changeSessionLru.clear();
       this.turnDiffs.clear();
+      this.turnDiffSessionLru.clear();
       this.changesVersion++;
       this.changesOrigin = origin;
     }
@@ -799,6 +812,20 @@ export class ChatController implements ChatBackendController {
     }
   }
 
+  private touchSessionCache(lru: Map<string, true>, store: Map<string, unknown>, sessionId: string): void {
+    lru.delete(sessionId);
+    lru.set(sessionId, true);
+    while (lru.size > MAX_CACHED_SESSIONS) {
+      const oldest = lru.keys().next().value;
+      if (oldest === undefined) break;
+      lru.delete(oldest);
+      const prefix = `${oldest}:`;
+      for (const key of store.keys()) {
+        if (key.startsWith(prefix)) store.delete(key);
+      }
+    }
+  }
+
   private turnDiff(sessionId: string, seq: number, index: number): Promise<ChangesDiff> {
     const client = this.service?.client;
     if (!client) return Promise.reject(new Error(t('diff.notConnected')));
@@ -807,6 +834,7 @@ export class ChatController implements ChatBackendController {
     if (!pending) {
       pending = client.changesDiff(sessionId, seq, index);
       this.turnDiffs.set(key, pending);
+      this.touchSessionCache(this.turnDiffSessionLru, this.turnDiffs, sessionId);
       pending.catch(() => this.turnDiffs.delete(key));
     }
     return pending;
@@ -1403,6 +1431,7 @@ export class ChatController implements ChatBackendController {
     const fresh = seqs.filter((seq) => !this.changes.has(`${sessionId}:${seq}`));
     if (fresh.length === 0) return;
     for (const seq of fresh) this.changes.set(`${sessionId}:${seq}`, 'loading');
+    this.touchSessionCache(this.changeSessionLru, this.changes, sessionId);
     this.summaryQueue = [...[...fresh].reverse().map((seq) => ({ sessionId, seq })), ...this.summaryQueue];
     this.pumpSummaries();
   }
@@ -1415,20 +1444,32 @@ export class ChatController implements ChatBackendController {
       if (!next) return;
       const key = `${next.sessionId}:${next.seq}`;
       if (this.changes.get(key) !== 'loading') continue;
+      const origin = this.changesOrigin;
+      let updated = false;
       this.summariesInFlight++;
       void client
         .changesSummary(next.sessionId, next.seq)
         .then(
-          (summary) => this.changes.set(key, summary),
+          (summary) => {
+            if (this.changesOrigin === origin && this.changes.get(key) === 'loading') {
+              this.changes.set(key, summary);
+              updated = true;
+            }
+          },
           (error: unknown) => {
             if (!(error instanceof ChangesUnavailableError)) this.options.log(`读取改动汇总失败：${describe(error)}`);
-            this.changes.set(key, 'unavailable');
+            if (this.changesOrigin === origin && this.changes.get(key) === 'loading') {
+              this.changes.set(key, 'unavailable');
+              updated = true;
+            }
           },
         )
         .finally(() => {
           this.summariesInFlight--;
-          this.changesVersion++;
-          this.scheduleRender();
+          if (updated) {
+            this.changesVersion++;
+            this.scheduleRender();
+          }
           this.pumpSummaries();
         });
     }
@@ -1504,8 +1545,29 @@ export class ChatController implements ChatBackendController {
     const targetStream =
       this.stream?.sessionId === sessionId ? this.stream : this.background.get(sessionId);
     if (!targetStream) return undefined;
-    const projected = projectEvents({ events: targetStream.journal.events, workspacePath: this.workspacePath });
-    return findLatestAssistantMarkdown(projected.items);
+    const events = targetStream.journal.events;
+    if (
+      this.stream?.sessionId === sessionId &&
+      this.eventsMemo &&
+      this.eventsMemo.key[0] === events &&
+      this.eventsMemo.key[1] === events.length &&
+      this.eventsMemo.key[4] === this.workspacePath
+    ) {
+      return findLatestAssistantMarkdown(this.eventsMemo.value.items);
+    }
+    const cached = this.latestAssistantCache.get(sessionId);
+    if (cached && cached.eventsRef === events && cached.workspacePath === this.workspacePath) {
+      return cached.text;
+    }
+    const projected = projectEvents({ events, workspacePath: this.workspacePath });
+    const text = findLatestAssistantMarkdown(projected.items);
+    this.latestAssistantCache.set(sessionId, { eventsRef: events, workspacePath: this.workspacePath, text });
+    while (this.latestAssistantCache.size > MAX_CACHED_SESSIONS) {
+      const oldest = this.latestAssistantCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.latestAssistantCache.delete(oldest);
+    }
+    return text;
   }
 
   private async waitForService(timeoutMs: number): Promise<SessionService | undefined> {

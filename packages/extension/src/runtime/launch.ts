@@ -122,7 +122,13 @@ let exitHookInstalled = false;
 
 export function trackChild(child: ChildProcess): void {
   liveChildren.add(child);
-  child.once('exit', () => liveChildren.delete(child));
+  const untrack = (): void => {
+    liveChildren.delete(child);
+    child.off('exit', untrack);
+    child.off('error', untrack);
+  };
+  child.once('exit', untrack);
+  child.once('error', untrack);
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once('exit', () => {
@@ -168,22 +174,102 @@ export function probeVersion(
   });
 }
 
+export const DEFAULT_MAX_LINE_BYTES = 64 * 1024 * 1024;
+
+export interface LineSplitterOptions {
+  readonly maxLineBytes?: number;
+  readonly onOverflow?: (droppedBytes: number) => void;
+}
+
 export class LineSplitter {
-  private buffer = '';
+  private chunks: string[] = [];
+  private bufferedChars = 0;
+  private skippingOverflow = false;
+  private overflowBytes = 0;
+  private readonly maxLineBytes: number;
+  private readonly onOverflow?: (droppedBytes: number) => void;
   private readonly decoder = new StringDecoder('utf8');
-  constructor(private readonly onLine: (line: string) => void) {}
+
+  constructor(
+    private readonly onLine: (line: string) => void,
+    options?: LineSplitterOptions,
+  ) {
+    this.maxLineBytes = options?.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+    if (options?.onOverflow) this.onOverflow = options.onOverflow;
+  }
+
   push(chunk: Buffer | string): void {
-    this.buffer += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
-    let index: number;
-    while ((index = this.buffer.indexOf('\n')) >= 0) {
-      this.onLine(this.buffer.slice(0, index).replace(/\r$/u, ''));
-      this.buffer = this.buffer.slice(index + 1);
+    const text = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    if (!text) return;
+    this.consume(text);
+  }
+
+  flush(): void {
+    const tail = this.decoder.end();
+    if (tail) this.consume(tail);
+    if (this.skippingOverflow) {
+      this.emitOverflow();
+      this.skippingOverflow = false;
+      this.overflowBytes = 0;
+      return;
+    }
+    if (this.chunks.length > 0) {
+      const line = this.chunks.length === 1 ? this.chunks[0]! : this.chunks.join('');
+      this.chunks.length = 0;
+      this.bufferedChars = 0;
+      if (line) this.onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
     }
   }
-  flush(): void {
-    this.buffer += this.decoder.end();
-    if (this.buffer) this.onLine(this.buffer.replace(/\r$/u, ''));
-    this.buffer = '';
+
+  private consume(text: string): void {
+    let start = 0;
+    while (start < text.length) {
+      const nl = text.indexOf('\n', start);
+      if (nl < 0) {
+        const rest = start === 0 ? text : text.slice(start);
+        if (this.skippingOverflow) {
+          this.overflowBytes += rest.length;
+        } else if (this.bufferedChars + rest.length > this.maxLineBytes) {
+          this.skippingOverflow = true;
+          this.overflowBytes = this.bufferedChars + rest.length;
+          this.chunks.length = 0;
+          this.bufferedChars = 0;
+        } else {
+          this.chunks.push(rest);
+          this.bufferedChars += rest.length;
+        }
+        return;
+      }
+      const part = text.slice(start, nl);
+      start = nl + 1;
+      if (this.skippingOverflow) {
+        this.overflowBytes += part.length;
+        this.emitOverflow();
+        this.skippingOverflow = false;
+        this.overflowBytes = 0;
+        continue;
+      }
+      if (this.bufferedChars + part.length > this.maxLineBytes) {
+        this.overflowBytes = this.bufferedChars + part.length;
+        this.chunks.length = 0;
+        this.bufferedChars = 0;
+        this.emitOverflow();
+        continue;
+      }
+      if (this.chunks.length === 0) {
+        this.onLine(part.endsWith('\r') ? part.slice(0, -1) : part);
+      } else {
+        if (part) this.chunks.push(part);
+        const line = this.chunks.length === 1 ? this.chunks[0]! : this.chunks.join('');
+        this.chunks.length = 0;
+        this.bufferedChars = 0;
+        this.onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+      }
+    }
+  }
+
+  private emitOverflow(): void {
+    this.onOverflow?.(this.overflowBytes);
   }
 }
 

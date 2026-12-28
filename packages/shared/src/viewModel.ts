@@ -19,3 +19,4 @@ export type * from './viewModel/browser.ts';
 export type * from './viewModel/plugins.ts';
 export type * from './viewModel/ports.ts';
 export type * from './viewModel/circle.ts';
+export type * from './viewModel/memory.ts';

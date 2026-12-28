@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Halo Browser Relay",
+  "version": "0.1.0",
+  "description": "Connect isolated Chrome tab groups to Halo to reuse your real browser login state without stealing focus.",
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "debugger",
+    "activeTab",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Halo Browser Relay",
+    "default_popup": "popup.html"
+  }
+}

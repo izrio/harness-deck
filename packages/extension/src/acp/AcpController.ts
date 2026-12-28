@@ -192,6 +192,8 @@ interface QueuedPrompt {
 }
 
 const MAX_TITLE = 60;
+const MAX_CACHED_CLOSED_PROJECTIONS = 12;
+const MAX_SESSION_PREF_ENTRIES = 200;
 
 export class AcpController implements ChatBackendController {
   private link: AcpLink | undefined;
@@ -245,6 +247,8 @@ export class AcpController implements ChatBackendController {
   private workspacePath: string;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly publisher: ViewPublisher;
+  private listRefreshInFlight: Promise<void> | undefined;
+  private listRefreshPending = false;
 
   constructor(private readonly options: AcpControllerOptions) {
     this.workspacePath = options.workspacePath;
@@ -280,7 +284,12 @@ export class AcpController implements ChatBackendController {
       save: (ids) => this.options.saveOpenTabs?.(ids),
       onActivate: (sessionId) => this.setActive(sessionId),
       // 关掉的标签还在等的审批取消掉（没有地方再显示）
-      onClose: (tab) => tab.sessionId && this.cancelPermissions(tab.sessionId),
+      onClose: (tab) => {
+        if (tab.sessionId) {
+          this.cancelPermissions(tab.sessionId);
+          this.evictProjections();
+        }
+      },
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
@@ -934,33 +943,86 @@ export class AcpController implements ChatBackendController {
     return t('acp.authRequired', this.agentName(), this.options.signInHint ?? (error ? describe(error) : ''));
   }
 
-  private async refreshList(): Promise<void> {
+  private refreshList(): Promise<void> {
     const link = this.link;
-    if (!link || this.init?.agentCapabilities?.sessionCapabilities?.list === undefined) return;
-    try {
-      const result = await link.request<{ sessions?: { sessionId: string; cwd?: string; updatedAt?: string; title?: string | null }[] }>('session/list', { cwd: this.workspacePath });
-      this.listed = (result?.sessions ?? [])
-        .filter((s) => !s.cwd || isPathInsideProject(this.workspacePath, s.cwd))
-        .map((s) => ({
-          id: s.sessionId,
-          ...(s.cwd ? { cwd: s.cwd } : {}),
-          updatedAt: s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0,
-          ...(s.title ? { title: s.title } : {}),
-        }));
-      this.scheduleRender();
-    } catch (error) {
-      this.options.log(`读取会话列表失败：${describe(error)}`);
+    if (!link || this.init?.agentCapabilities?.sessionCapabilities?.list === undefined) return Promise.resolve();
+    if (this.listRefreshInFlight) {
+      this.listRefreshPending = true;
+      return this.listRefreshInFlight;
     }
+    this.listRefreshInFlight = (async () => {
+      try {
+        do {
+          this.listRefreshPending = false;
+          const activeLink = this.link;
+          if (!activeLink || this.init?.agentCapabilities?.sessionCapabilities?.list === undefined) break;
+          try {
+            const result = await activeLink.request<{ sessions?: { sessionId: string; cwd?: string; updatedAt?: string; title?: string | null }[] }>('session/list', { cwd: this.workspacePath });
+            this.listed = (result?.sessions ?? [])
+              .filter((s) => !s.cwd || isPathInsideProject(this.workspacePath, s.cwd))
+              .map((s) => ({
+                id: s.sessionId,
+                ...(s.cwd ? { cwd: s.cwd } : {}),
+                updatedAt: s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0,
+                ...(s.title ? { title: s.title } : {}),
+              }));
+            this.scheduleRender();
+          } catch (error) {
+            this.options.log(`读取会话列表失败：${describe(error)}`);
+          }
+        } while (this.listRefreshPending);
+      } finally {
+        this.listRefreshInFlight = undefined;
+      }
+    })();
+    return this.listRefreshInFlight;
   }
 
   private projectionFor(sessionId: string): AcpSessionProjection {
     let projection = this.projections.get(sessionId);
-    if (!projection) {
-      projection = new AcpSessionProjection(this.workspacePath);
+    if (projection) {
+      this.projections.delete(sessionId);
       this.projections.set(sessionId, projection);
-      if (!this.sessionCwds.has(sessionId)) this.sessionCwds.set(sessionId, this.workspacePath);
+      return projection;
     }
+    projection = new AcpSessionProjection(this.workspacePath);
+    this.projections.set(sessionId, projection);
+    if (!this.sessionCwds.has(sessionId)) this.sessionCwds.set(sessionId, this.workspacePath);
+    this.evictProjections();
     return projection;
+  }
+
+  private evictProjections(): void {
+    if (this.projections.size <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+    const pinned = new Set<string>();
+    if (this.activeId) pinned.add(this.activeId);
+    if (this.draftId) pinned.add(this.draftId);
+    if (this.bound) pinned.add(this.bound);
+    for (const tab of this.tabs.items) {
+      if (tab.sessionId) pinned.add(tab.sessionId);
+    }
+    for (const id of this.loading) pinned.add(id);
+    for (const [id, q] of this.queues) {
+      if (q.length > 0) pinned.add(id);
+    }
+    for (const p of this.permissions.values()) pinned.add(p.sessionId);
+
+    let closedCount = 0;
+    for (const [id, proj] of this.projections) {
+      if (!pinned.has(id) && !proj.running) closedCount++;
+    }
+    if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+
+    for (const [id, proj] of [...this.projections.entries()]) {
+      if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) break;
+      if (pinned.has(id) || proj.running) continue;
+      this.projections.delete(id);
+      this.sessionCwds.delete(id);
+      this.pendingModes.delete(id);
+      this.queues.delete(id);
+      this.skillCatalogInjected.delete(id);
+      closedCount--;
+    }
   }
 
   /** 当前显示的会话 id（新对话时是草稿会话）。 */
@@ -1150,6 +1212,7 @@ export class AcpController implements ChatBackendController {
     }
     this.remember(sessionId, this.titleOf(sessionId));
     void this.refreshList();
+    this.evictProjections();
     this.scheduleRender();
     // 本地排队的消息：仅在上一轮正常结束（未被停止或报错）时自动发送；停止后保留在队列里等用户点击「现在发送」
     const next = endedNormally && this.link ? this.queues.get(sessionId)?.shift() : undefined;
@@ -1222,13 +1285,25 @@ export class AcpController implements ChatBackendController {
 
   private persistSessionModels(): void {
     if (!this.options.saveSessionModels) return;
-    this.options.saveSessionModels(Object.fromEntries(this.sessionModels.entries()));
+    const entries = [...this.sessionModels.entries()];
+    if (entries.length > MAX_SESSION_PREF_ENTRIES) {
+      for (const [sid] of entries.slice(0, entries.length - MAX_SESSION_PREF_ENTRIES)) {
+        this.sessionModels.delete(sid);
+      }
+    }
+    const trimmed = entries.length > MAX_SESSION_PREF_ENTRIES ? entries.slice(-MAX_SESSION_PREF_ENTRIES) : entries;
+    this.options.saveSessionModels(Object.fromEntries(trimmed));
   }
 
   private persistSessionModes(): void {
     if (!this.options.saveSessionPermissions) return;
     const entries = [...this.sessionModes.entries()];
-    const trimmed = entries.length > 200 ? entries.slice(-200) : entries;
+    if (entries.length > MAX_SESSION_PREF_ENTRIES) {
+      for (const [sid] of entries.slice(0, entries.length - MAX_SESSION_PREF_ENTRIES)) {
+        this.sessionModes.delete(sid);
+      }
+    }
+    const trimmed = entries.length > MAX_SESSION_PREF_ENTRIES ? entries.slice(-MAX_SESSION_PREF_ENTRIES) : entries;
     this.options.saveSessionPermissions(Object.fromEntries(trimmed));
   }
 

@@ -13,6 +13,7 @@ evals/runs/
 .intellijPlatform/
 .kotlin/
 .idea/
+.openidea/
 *.iml
 packages/jetbrains/build/
 packages/desktop/release/

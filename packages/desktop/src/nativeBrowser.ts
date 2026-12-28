@@ -123,6 +123,14 @@ export class NativeBrowserController {
       throw error;
     }
 
+    if (win.isDestroyed()) {
+      await bridge.close().catch(() => undefined);
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close();
+      }
+      throw new Error('Desktop main window was destroyed');
+    }
+
     // 隐藏其他已打开的浏览器标签视图，避免原生视图叠加遮挡
     for (const [otherId, other] of this.tabs) {
       if (otherId !== tabId && other.visible && !other.view.webContents.isDestroyed()) {
@@ -214,7 +222,9 @@ export class NativeBrowserController {
     try {
       const img = await rec.view.webContents.capturePage();
       if (img.isEmpty()) return undefined;
-      return img.toDataURL();
+      const jpeg = img.toJPEG(82);
+      if (jpeg.length === 0) return undefined;
+      return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
     } catch {
       return undefined;
     }

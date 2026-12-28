@@ -109,8 +109,28 @@ function firstLocationPath(locations: AcpToolCall['locations']): string | undefi
   return undefined;
 }
 
+const diffStatsCache = new WeakMap<AcpDiff, LineStats>();
+function cachedLineStats(d: AcpDiff): LineStats {
+  let stats = diffStatsCache.get(d);
+  if (!stats) {
+    stats = lineStats(d.oldText ?? '', d.newText);
+    diffStatsCache.set(d, stats);
+  }
+  return stats;
+}
+
+const callDiffsCache = new WeakMap<AcpToolCall, readonly AcpDiff[]>();
+
 /** 从工具调用中提取全部 diff：优先取标准 ACP content 里的 diff，缺失时从 rawInput（如 Antigravity edit_file 的 Target/Replacement）回退。 */
 function callDiffs(call: AcpToolCall): readonly AcpDiff[] {
+  const cached = callDiffsCache.get(call);
+  if (cached) return cached;
+  const computed = computeCallDiffs(call);
+  callDiffsCache.set(call, computed);
+  return computed;
+}
+
+function computeCallDiffs(call: AcpToolCall): readonly AcpDiff[] {
   const fromContent = (call.content ?? []).flatMap((c) =>
     c.type === 'diff' ? [{ path: c.path, oldText: c.oldText ?? null, newText: c.newText }] : [],
   );
@@ -204,14 +224,15 @@ export class AcpSessionProjection {
    * 增删行数是各次修改片段的合计；`diffs` 按时间顺序，用来还原会话开始前的内容。
    */
   fileChanges(): readonly FileChange[] {
-    // 流式输出时每次渲染都会调用：内容没变（version 相同）时直接用上次的结果
-    if (this.changesCache?.version === this.version) return this.changesCache.value;
+    // 流式输出时每次渲染都会调用：编辑工具未变化（editChangesVersion 相同）时直接用上次的结果
+    if (this.changesCache?.editChangesVersion === this.editChangesVersion) return this.changesCache.value;
     const value = this.computeFileChanges();
-    this.changesCache = { version: this.version, value };
+    this.changesCache = { editChangesVersion: this.editChangesVersion, value };
     return value;
   }
 
-  private changesCache: { readonly version: number; readonly value: readonly FileChange[] } | undefined;
+  private changesCache: { readonly editChangesVersion: number; readonly value: readonly FileChange[] } | undefined;
+  private editChangesVersion = 0;
 
   private computeFileChanges(): FileChange[] {
     const files = new Map<string, { diffs: AcpDiff[]; calls: string[]; created: boolean; additions: number; deletions: number }>();
@@ -222,7 +243,7 @@ export class AcpSessionProjection {
       const writeContent = typeof args.content === 'string' ? args.content : typeof args.Content === 'string' ? args.Content : undefined;
       const fallbackPath = call.locations?.[0]?.path ?? inputFilePath(call.rawInput);
       const entries: { path: string; diff?: AcpDiff; stats: LineStats }[] = diffs.length
-        ? diffs.map((d) => ({ path: d.path, diff: d, stats: lineStats(d.oldText ?? '', d.newText) }))
+        ? diffs.map((d) => ({ path: d.path, diff: d, stats: cachedLineStats(d) }))
         : fallbackPath && writeContent !== undefined
           ? [{ path: fallbackPath, stats: { additions: countLines(writeContent), deletions: 0 } }]
           : [];
@@ -269,6 +290,7 @@ export class AcpSessionProjection {
     this.tools.clear();
     this.messageIndex.clear();
     this.runningSince = undefined;
+    this.editChangesVersion++;
     this.changed();
   }
 
@@ -466,10 +488,12 @@ export class AcpSessionProjection {
       return;
     }
     this.tools.set(call.toolCallId, call);
+    const variant = this.variantOf(call);
+    if (variant === 'edit') this.editChangesVersion++;
     // 待办由输入框上方的状态条显示，不在对话流里重复
     if (isTodoTool(call)) return;
     this.settleText();
-    if (this.variantOf(call) === 'explore') {
+    if (variant === 'explore') {
       this.addExplore(call);
       return;
     }
@@ -504,6 +528,9 @@ export class AcpSessionProjection {
     }
     const merged: AcpToolCall = mergeAcpToolCall(previous, update);
     this.tools.set(update.toolCallId, merged);
+    if (this.variantOf(previous) === 'edit' || this.variantOf(merged) === 'edit') {
+      this.editChangesVersion++;
+    }
     const at = this.toolIndex.get(update.toolCallId);
     if (!at) return;
     const item = this.items[at.index];
@@ -573,7 +600,7 @@ export class AcpSessionProjection {
       let stats: LineStats | undefined;
       let created = false;
       if (diffs.length) {
-        stats = sumStats(diffs.map((d) => lineStats(d.oldText ?? '', d.newText)));
+        stats = sumStats(diffs.map((d) => cachedLineStats(d)));
         created = diffs.every((d) => d.oldText === null || d.oldText === undefined);
       } else if (status === 'ok' && writeContent !== undefined) {
         stats = { additions: countLines(writeContent), deletions: 0 };

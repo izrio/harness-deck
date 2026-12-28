@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Halo Browser Relay</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --surface: #f4f4f5;
+        --text: #18181b;
+        --text-muted: #52525b;
+        --border: #e4e4e7;
+        --accent: #2563eb;
+        --accent-text: #ffffff;
+        --ok: #15803d;
+        --ok-bg: #dcfce7;
+        --warn: #b45309;
+        --warn-bg: #fef3c7;
+        --err: #b91c1c;
+        --err-bg: #fee2e2;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #18181b;
+          --surface: #27272a;
+          --text: #f4f4f5;
+          --text-muted: #a1a1aa;
+          --border: #3f3f46;
+          --accent: #3b82f6;
+          --accent-text: #ffffff;
+          --ok: #86efac;
+          --ok-bg: rgba(21, 128, 61, 0.25);
+          --warn: #fcd34d;
+          --warn-bg: rgba(180, 83, 9, 0.25);
+          --err: #fca5a5;
+          --err-bg: rgba(185, 28, 28, 0.25);
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        width: 300px;
+        padding: 14px;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+
+      .title {
+        font-size: 14px;
+        font-weight: 600;
+        margin: 0;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 500;
+        background: var(--surface);
+        color: var(--text-muted);
+      }
+
+      .badge.connected {
+        background: var(--ok-bg);
+        color: var(--ok);
+      }
+
+      .badge.connecting {
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+
+      .card {
+        background: var(--surface);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 12px;
+      }
+
+      .stat-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 12px;
+      }
+
+      .stat-label {
+        color: var(--text-muted);
+      }
+
+      .stat-value {
+        font-weight: 600;
+      }
+
+      .groups-list {
+        margin: 8px 0 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .groups-list li {
+        font-size: 11px;
+        padding: 2px 7px;
+        border-radius: 6px;
+        background: var(--bg);
+        color: var(--text-muted);
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-bottom: 10px;
+      }
+
+      label {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      input {
+        width: 100%;
+        height: 32px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      input:focus {
+        outline: 2px solid var(--accent);
+        outline-offset: -1px;
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      button {
+        height: 32px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        padding: 0 12px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      button.primary {
+        flex: 1;
+        background: var(--accent);
+        color: var(--accent-text);
+      }
+
+      button.secondary {
+        background: var(--surface);
+        color: var(--text);
+        border-color: var(--border);
+      }
+
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+
+      .error {
+        margin-top: 10px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--err-bg);
+        color: var(--err);
+        font-size: 12px;
+        word-break: break-word;
+      }
+
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1 class="title">Halo Browser Relay</h1>
+      <span id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">未连接</span></span>
+    </div>
+
+    <div class="card">
+      <div class="stat-row">
+        <span class="stat-label">活跃 Halo 标签组</span>
+        <span id="groupCount" class="stat-value">0</span>
+      </div>
+      <ul id="groupsList" class="groups-list hidden"></ul>
+    </div>
+
+    <form id="configForm">
+      <div class="field">
+        <label for="portInput">端口（127.0.0.1）</label>
+        <input id="portInput" type="number" min="1" max="65535" placeholder="例如 49152" required />
+      </div>
+      <div class="field">
+        <label for="tokenInput">认证 Token</label>
+        <input id="tokenInput" type="password" placeholder="粘贴 chrome-relay.json 中的 token" required />
+      </div>
+      <div class="actions">
+        <button id="connectBtn" class="primary" type="submit">使用此浏览器 / 重连</button>
+        <button id="disconnectBtn" class="secondary hidden" type="button">断开</button>
+      </div>
+    </form>
+
+    <div id="errorBox" class="error hidden"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

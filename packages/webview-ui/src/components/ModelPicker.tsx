@@ -552,6 +552,7 @@ function EffortSlider({
 }) {
   const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
+  const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
   /** 无极拖动连续比例（0..1）；松手后清空并平滑磁吸回目标档位。 */
   const [dragRatio, setDragRatio] = useState<number | undefined>();
   const efforts = option.efforts;
@@ -571,6 +572,10 @@ function EffortSlider({
   useEffect(() => {
     setDragRatio(undefined);
   }, [option.provider, option.model, currentEffortId]);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+  }, []);
 
   const ratioForClientX = (clientX: number): number => {
     const rect = trackRef.current?.getBoundingClientRect();
@@ -595,15 +600,22 @@ function EffortSlider({
       }
     }
 
+    cleanupDragRef.current?.();
+
     const onMove = (moveEvent: globalThis.PointerEvent) => {
       latestRatio = ratioForClientX(moveEvent.clientX);
       setDragRatio(latestRatio);
     };
 
-    const onEnd = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onEnd);
       window.removeEventListener('pointercancel', onEnd);
+      if (cleanupDragRef.current === cleanup) cleanupDragRef.current = undefined;
+    };
+
+    const onEnd = () => {
+      cleanup();
       const snappedIndex = Math.round(latestRatio * maxIdx);
       setDragRatio(undefined);
       const picked = efforts[snappedIndex];
@@ -612,6 +624,7 @@ function EffortSlider({
       }
     };
 
+    cleanupDragRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onEnd);
     window.addEventListener('pointercancel', onEnd);

@@ -21,6 +21,11 @@ import {
   BUILTIN_AGENTS_MCP_INSTRUCTIONS,
   BUILTIN_AGENTS_MCP_NAME,
 } from '../orchestration/AgentOrchestrationMcpServer.ts';
+import {
+  BUILTIN_MEMORY_MCP_ID,
+  BUILTIN_MEMORY_MCP_INSTRUCTIONS,
+  BUILTIN_MEMORY_MCP_NAME,
+} from '../memory/MemoryMcpServer.ts';
 import { skillsForBackend, stageSkillsForBackend } from './skillService.ts';
 
 /** ZCode 内置浏览器插件 ID；启用 Halo 内置浏览器 MCP 时需抑制，避免其 `control-browser` 技能拦截模型转去调用不可用的 `mcp__node_repl__js`。 */
@@ -380,11 +385,14 @@ export function buildPiMcpExtensionJs(servers: readonly McpServerConfig[]): stri
 
     const builtinBrowser = isBuiltinBrowserMcp(server);
     const builtinAgents = isBuiltinAgentsMcp(server);
+    const builtinMemory = isBuiltinMemoryMcp(server);
     const descriptionPatch = builtinBrowser
       ? { description: BUILTIN_BROWSER_MCP_INSTRUCTIONS }
       : builtinAgents
         ? { description: BUILTIN_AGENTS_MCP_INSTRUCTIONS }
-        : {};
+        : builtinMemory
+          ? { description: BUILTIN_MEMORY_MCP_INSTRUCTIONS }
+          : {};
     if (server.transport === 'stdio') {
       if (!server.command) continue;
       usedNames.add(safeName);
@@ -490,8 +498,26 @@ function isBuiltinAgentsMcp(server: McpServerConfig): boolean {
   return server.id === BUILTIN_AGENTS_MCP_ID || server.name === BUILTIN_AGENTS_MCP_NAME;
 }
 
+function isBuiltinMemoryMcp(server: McpServerConfig): boolean {
+  return server.id === BUILTIN_MEMORY_MCP_ID || server.name === BUILTIN_MEMORY_MCP_NAME;
+}
+
 function isBuiltinHaloMcp(server: McpServerConfig): boolean {
-  return isBuiltinBrowserMcp(server) || isBuiltinAgentsMcp(server);
+  return isBuiltinBrowserMcp(server) || isBuiltinAgentsMcp(server) || isBuiltinMemoryMcp(server);
+}
+
+function withMemoryCallerBackend(server: McpServerConfig, backendId: string): McpServerConfig {
+  if (!isBuiltinMemoryMcp(server)) return server;
+  if (server.transport === 'stdio') {
+    return {
+      ...server,
+      env: { ...(server.env ?? {}), HALO_MEMORY_BACKEND_ID: backendId },
+    };
+  }
+  return {
+    ...server,
+    headers: { ...(server.headers ?? {}), 'X-Halo-Backend-Id': backendId },
+  };
 }
 
 function withAgentsCallerBackend(server: McpServerConfig, backendId: string): McpServerConfig {
@@ -862,6 +888,7 @@ export async function prepareBackendLaunch(params: {
   const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id)
     .filter((s) => !excludeSet?.has(s.id))
     .map((s) => withAgentsCallerBackend(s, params.profile.id))
+    .map((s) => withMemoryCallerBackend(s, params.profile.id))
     .map((s) => withBrowserSessionScope(s, params.browserSessionId));
   const makeCleanup = (dir: string) => async (): Promise<void> => {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);

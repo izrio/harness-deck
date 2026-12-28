@@ -129,8 +129,11 @@ export interface HostPlatform {
   showLogs(): void;
   openHostSettings(): void;
   onStatusUpdate(state: StatusBarSnapshot): void;
+  /** 可选宿主原生防系统空闲休眠控制（如桌面端 Electron `powerSaveBlocker`）。 */
+  setKeepAwake?(active: boolean): void;
 
   openExternal(url: string): Promise<boolean>;
+  openLocalFolder?(folderPath: string): Promise<boolean>;
   resolveExternalOrigin(origin: string): Promise<string>;
   writeClipboard(text: string): Promise<void>;
   readClipboard?(): Promise<string>;

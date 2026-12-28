@@ -2,7 +2,8 @@ import type { RemoteFileEntry } from '@harness-deck/shared';
 import { Button } from '@/components/ui/button';
 import { useT } from '../../../i18n.ts';
 import { cn } from '../../../lib/utils.ts';
-import { DownloadIcon, FileTypeIcon, TrashIcon } from '../../icons.tsx';
+import { DownloadIcon, TrashIcon } from '../../icons.tsx';
+import { FileTypeIcon } from '../../materialFileIcons.tsx';
 import { formatFileSize, normalizeRelPath, type PendingDeleteTarget } from './filesHelpers.tsx';
 
 export interface RemoteStorageExplorerProps {

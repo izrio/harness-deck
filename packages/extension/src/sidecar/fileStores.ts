@@ -11,10 +11,9 @@ import type { KeyValueStore, SettingsStore } from '../host/HostPlatform.ts';
 
 let tempSeq = 0;
 
-async function atomicWriteJson(filePath: string, data: unknown): Promise<string> {
+async function atomicWriteSerialized(filePath: string, serialized: string): Promise<string> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
   const tmpPath = join(dir, `.${basename(filePath)}.${process.pid}.${++tempSeq}.tmp`);
   await writeFile(tmpPath, serialized, 'utf8');
   try {
@@ -50,6 +49,11 @@ export class FileKeyValueStore implements KeyValueStore {
   private lastWrittenRaw: string;
   private writeSeq = 0;
   private writeChain: Promise<void> = Promise.resolve();
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingFlush: Promise<void> | undefined;
+  private pendingResolve: (() => void) | undefined;
+  private pendingReject: ((err: unknown) => void) | undefined;
+  private dirty = false;
   private readonly externalListeners = new Set<() => void>();
   private watcher: FSWatcher | undefined;
   private reloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -77,6 +81,46 @@ export class FileKeyValueStore implements KeyValueStore {
     return this.data[key] as T | undefined;
   }
 
+  private runFlush(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    const resolvePending = this.pendingResolve;
+    const rejectPending = this.pendingReject;
+    this.pendingFlush = undefined;
+    this.pendingResolve = undefined;
+    this.pendingReject = undefined;
+    if (!this.dirty) {
+      resolvePending?.();
+      return;
+    }
+    this.dirty = false;
+    const serialized = `${JSON.stringify(this.data)}\n`;
+    const next = this.writeChain.then(async () => {
+      this.lastWrittenRaw = await atomicWriteSerialized(this.filePath, serialized);
+    });
+    this.writeChain = next.catch(() => undefined);
+    next.then(
+      () => resolvePending?.(),
+      (err) => rejectPending?.(err),
+    );
+  }
+
+  /** Immediately flush any coalesced pending writes to disk. */
+  flush(): Promise<void> {
+    if (this.dirty) {
+      const promise = this.pendingFlush ?? new Promise<void>((resolve, reject) => {
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
+      });
+      this.pendingFlush = promise;
+      this.runFlush();
+      return promise;
+    }
+    return this.writeChain;
+  }
+
   update(key: string, value: unknown): Promise<void> {
     this.writeSeq += 1;
     if (value === undefined) {
@@ -84,12 +128,21 @@ export class FileKeyValueStore implements KeyValueStore {
     } else {
       this.data[key] = value;
     }
-    const snapshot = structuredClone(this.data);
-    const next = this.writeChain.then(async () => {
-      this.lastWrittenRaw = await atomicWriteJson(this.filePath, snapshot);
-    });
-    this.writeChain = next.catch(() => undefined);
-    return next;
+    this.dirty = true;
+    if (!this.pendingFlush) {
+      this.pendingFlush = new Promise<void>((resolve, reject) => {
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
+      });
+    }
+    const shared = this.pendingFlush;
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.runFlush();
+      }, 15);
+      this.flushTimer.unref?.();
+    }
+    return shared;
   }
 
   private startWatching(): void {
@@ -118,11 +171,12 @@ export class FileKeyValueStore implements KeyValueStore {
 
   /** 供跨进程监听或测试显式触发磁盘重载。 */
   async reloadFromDisk(): Promise<void> {
+    if (this.dirty) return;
     const seqBefore = this.writeSeq;
     await this.writeChain;
-    if (this.writeSeq !== seqBefore) return;
+    if (this.dirty || this.writeSeq !== seqBefore) return;
     const { raw, obj } = await readJsonObject(this.filePath);
-    if (this.writeSeq !== seqBefore) return;
+    if (this.dirty || this.writeSeq !== seqBefore) return;
     if (!raw || raw === this.lastWrittenRaw) return;
     this.lastWrittenRaw = raw;
     this.data = obj;
@@ -131,6 +185,12 @@ export class FileKeyValueStore implements KeyValueStore {
 
   dispose(): void {
     if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    if (this.dirty) {
+      this.runFlush();
+    } else if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
     this.watcher?.close();
     this.watcher = undefined;
     this.externalListeners.clear();
@@ -245,6 +305,11 @@ export class FileSettingsStore implements SettingsStore {
   private httpProxy: string | undefined;
   private writeSeq = 0;
   private writeChain: Promise<void> = Promise.resolve();
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingFlush: Promise<void> | undefined;
+  private pendingResolve: (() => void) | undefined;
+  private pendingReject: ((err: unknown) => void) | undefined;
+  private dirty = false;
   private readonly listeners = new Set<(changedKeys: ReadonlySet<string>) => void>();
   private watcher: FSWatcher | undefined;
   private reloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -272,15 +337,64 @@ export class FileSettingsStore implements SettingsStore {
     return val === undefined ? defaultValue : (val as T);
   }
 
+  private runFlush(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    const resolvePending = this.pendingResolve;
+    const rejectPending = this.pendingReject;
+    this.pendingFlush = undefined;
+    this.pendingResolve = undefined;
+    this.pendingReject = undefined;
+    if (!this.dirty) {
+      resolvePending?.();
+      return;
+    }
+    this.dirty = false;
+    const serialized = `${JSON.stringify(this.data, null, 2)}\n`;
+    const next = this.writeChain.then(async () => {
+      this.lastWrittenRaw = await atomicWriteSerialized(this.filePath, serialized);
+    });
+    this.writeChain = next.catch(() => undefined);
+    next.then(
+      () => resolvePending?.(),
+      (err) => rejectPending?.(err),
+    );
+  }
+
+  /** Immediately flush any coalesced pending settings writes to disk. */
+  flush(): Promise<void> {
+    if (this.dirty) {
+      const promise = this.pendingFlush ?? new Promise<void>((resolve, reject) => {
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
+      });
+      this.pendingFlush = promise;
+      this.runFlush();
+      return promise;
+    }
+    return this.writeChain;
+  }
+
   async update(key: string, value: unknown): Promise<void> {
     setByDotPath(this.data, key, value);
     this.writeSeq += 1;
-    const snapshot = structuredClone(this.data);
-    const writeTask = this.writeChain.then(async () => {
-      this.lastWrittenRaw = await atomicWriteJson(this.filePath, snapshot);
-    });
-    this.writeChain = writeTask.catch(() => undefined);
-    await writeTask;
+    this.dirty = true;
+    if (!this.pendingFlush) {
+      this.pendingFlush = new Promise<void>((resolve, reject) => {
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
+      });
+    }
+    const shared = this.pendingFlush;
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.runFlush();
+      }, 15);
+      this.flushTimer.unref?.();
+    }
+    await shared;
     this.emit(new Set([key]));
   }
 
@@ -327,11 +441,12 @@ export class FileSettingsStore implements SettingsStore {
 
   /** 供跨进程监听或测试显式触发磁盘重载。 */
   async reloadFromDisk(): Promise<void> {
+    if (this.dirty) return;
     const seqBefore = this.writeSeq;
     await this.writeChain;
-    if (this.writeSeq !== seqBefore) return;
+    if (this.dirty || this.writeSeq !== seqBefore) return;
     const { raw, obj } = await readJsonObject(this.filePath);
-    if (this.writeSeq !== seqBefore) return;
+    if (this.dirty || this.writeSeq !== seqBefore) return;
     if (!raw || raw === this.lastWrittenRaw) return;
     const prev = this.data;
     this.lastWrittenRaw = raw;
@@ -342,6 +457,12 @@ export class FileSettingsStore implements SettingsStore {
 
   dispose(): void {
     if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    if (this.dirty) {
+      this.runFlush();
+    } else if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
     this.watcher?.close();
     this.watcher = undefined;
     this.listeners.clear();

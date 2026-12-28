@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::RwLock;
 use zeroize::Zeroizing;
@@ -291,6 +292,7 @@ pub struct MaskResult {
     pub mappings: HashMap<String, String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct MaskedJsonPayload {
     pub body: Vec<u8>,
@@ -298,53 +300,138 @@ pub struct MaskedJsonPayload {
     pub mappings: HashMap<String, String>,
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct ZeroizingKey(Zeroizing<String>);
+
+impl std::hash::Hash for ZeroizingKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for ZeroizingKey {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+fn placeholder_matches_kind(ph: &str, kind: &str) -> bool {
+    ph.as_bytes()
+        .strip_prefix(b"{{")
+        .and_then(|rest| rest.strip_prefix(kind.as_bytes()))
+        .is_some_and(|tail| tail.first() == Some(&b'_'))
+}
+
 struct MappingStore {
     max_entries: usize,
-    placeholder_to_original: HashMap<String, Zeroizing<String>>,
-    order: VecDeque<String>,
+    next_gen: u64,
+    placeholder_to_original: HashMap<String, (ZeroizingKey, u64)>,
+    original_to_placeholder: HashMap<ZeroizingKey, String>,
+    order: VecDeque<(String, u64)>,
 }
 
 impl MappingStore {
     fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            next_gen: 0,
             placeholder_to_original: HashMap::new(),
+            original_to_placeholder: HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > self.max_entries.saturating_mul(4) {
+            let map = &self.placeholder_to_original;
+            self.order
+                .retain(|(p, g)| map.get(p).is_some_and(|(_, cur_g)| *cur_g == *g));
+        }
+    }
+
+    fn lookup_placeholder(&self, kind: &str, original: &str) -> Option<(&str, bool)> {
+        let ph = self.original_to_placeholder.get(original)?;
+        if !placeholder_matches_kind(ph, kind) {
+            return None;
+        }
+        let (_, entry_gen) = self.placeholder_to_original.get(ph)?;
+        let is_fresh = self.next_gen.saturating_sub(*entry_gen) <= (self.max_entries / 4) as u64;
+        Some((ph.as_str(), is_fresh))
+    }
+
+    fn touch(&mut self, placeholder: &str) {
+        let Some((_, entry_gen)) = self.placeholder_to_original.get_mut(placeholder) else {
+            return;
+        };
+        self.next_gen = self.next_gen.saturating_add(1);
+        let g = self.next_gen;
+        *entry_gen = g;
+        self.order.push_back((placeholder.to_string(), g));
+        self.compact_order_if_needed();
+    }
+
     fn insert(&mut self, placeholder: String, original: String) {
-        let original = Zeroizing::new(original);
-        if self.placeholder_to_original.contains_key(&placeholder) {
-            if let Some(pos) = self.order.iter().position(|p| p == &placeholder) {
-                self.order.remove(pos);
+        let orig_key = ZeroizingKey(Zeroizing::new(original));
+        self.next_gen = self.next_gen.saturating_add(1);
+        let g = self.next_gen;
+
+        if let Some((prev_orig, prev_gen)) = self.placeholder_to_original.get_mut(&placeholder) {
+            if prev_orig.0.as_str() != orig_key.0.as_str() {
+                let old_key = prev_orig.clone();
+                if self.original_to_placeholder.get(&old_key).is_some_and(|p| p == &placeholder) {
+                    self.original_to_placeholder.remove(&old_key);
+                }
+                *prev_orig = orig_key.clone();
             }
-            self.order.push_back(placeholder.clone());
-            self.placeholder_to_original.insert(placeholder, original);
+            *prev_gen = g;
+            self.original_to_placeholder
+                .insert(orig_key, placeholder.clone());
+            self.order.push_back((placeholder, g));
+            self.compact_order_if_needed();
             return;
         }
+
         while self.placeholder_to_original.len() >= self.max_entries {
-            if let Some(oldest) = self.order.pop_front() {
-                self.placeholder_to_original.remove(&oldest);
-            } else {
+            let Some((oldest_ph, oldest_gen)) = self.order.pop_front() else {
                 break;
+            };
+            let is_live = self
+                .placeholder_to_original
+                .get(&oldest_ph)
+                .is_some_and(|(_, cur_g)| *cur_g == oldest_gen);
+            if !is_live {
+                continue;
+            }
+            if let Some((old_orig, _)) = self.placeholder_to_original.remove(&oldest_ph) {
+                if self
+                    .original_to_placeholder
+                    .get(&old_orig)
+                    .is_some_and(|p| p == &oldest_ph)
+                {
+                    self.original_to_placeholder.remove(&old_orig);
+                }
             }
         }
-        self.order.push_back(placeholder.clone());
-        self.placeholder_to_original.insert(placeholder, original);
+
+        self.order.push_back((placeholder.clone(), g));
+        self.original_to_placeholder
+            .insert(orig_key.clone(), placeholder.clone());
+        self.placeholder_to_original
+            .insert(placeholder, (orig_key, g));
+        self.compact_order_if_needed();
     }
 
     fn get(&self, placeholder: &str) -> Option<&str> {
         self.placeholder_to_original
             .get(placeholder)
-            .map(|s| s.as_str())
+            .map(|(s, _)| s.0.as_str())
     }
 
     #[cfg(test)]
     fn snapshot(&self) -> HashMap<String, String> {
         self.placeholder_to_original
             .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().to_string()))
+            .map(|(k, (v, _))| (k.clone(), v.0.as_str().to_string()))
             .collect()
     }
 }
@@ -429,6 +516,9 @@ impl PrivacyMasker {
         if candidate.is_empty() || is_exact_placeholder(candidate) {
             return true;
         }
+        if self.never_mask_lower.is_empty() {
+            return false;
+        }
         self.never_mask_lower
             .contains(&candidate.to_ascii_lowercase())
     }
@@ -440,6 +530,27 @@ impl PrivacyMasker {
         value: &str,
         request_mappings: &mut HashMap<String, String>,
     ) -> String {
+        // Fast path: check existing session mapping under read lock before computing HMAC.
+        let hit = {
+            let stores = self.stores.read().expect("privacy mapping lock poisoned");
+            stores
+                .get(session_id)
+                .and_then(|store| store.lookup_placeholder(kind, value))
+                .map(|(ph, is_fresh)| (ph.to_string(), is_fresh))
+        };
+        if let Some((placeholder, is_fresh)) = hit {
+            if !is_fresh {
+                let mut stores = self.stores.write().expect("privacy mapping lock poisoned");
+                if let Some(store) = stores.get_mut(session_id) {
+                    store.touch(&placeholder);
+                }
+            }
+            request_mappings
+                .entry(placeholder.clone())
+                .or_insert_with(|| value.to_string());
+            return placeholder;
+        }
+
         let placeholder = self.placeholder_for(kind, value);
         {
             let mut stores = self.stores.write().expect("privacy mapping lock poisoned");
@@ -484,14 +595,14 @@ impl PrivacyMasker {
         }
     }
 
-    fn apply_unmasked_segments<F>(&self, text: &str, mut transform: F) -> String
+    fn apply_unmasked_segments<'a, F>(&self, text: &'a str, mut transform: F) -> Cow<'a, str>
     where
-        F: FnMut(&str) -> String,
+        F: FnMut(&'a str) -> Cow<'a, str>,
     {
         if !text.contains("{{") {
             return transform(text);
         }
-        let mut out = String::with_capacity(text.len());
+        let mut out: Option<String> = None;
         let bytes = text.as_bytes();
         let mut seg_start = 0;
         let mut i = 0;
@@ -499,9 +610,26 @@ impl PrivacyMasker {
             if bytes[i] == b'{' {
                 if let Some(len) = match_placeholder_at(text, i) {
                     if seg_start < i {
-                        out.push_str(&transform(&text[seg_start..i]));
+                        let replaced = transform(&text[seg_start..i]);
+                        match replaced {
+                            Cow::Borrowed(orig) => {
+                                if let Some(buf) = out.as_mut() {
+                                    buf.push_str(orig);
+                                }
+                            }
+                            Cow::Owned(rep) => {
+                                let buf = out.get_or_insert_with(|| {
+                                    let mut s = String::with_capacity(text.len());
+                                    s.push_str(&text[..seg_start]);
+                                    s
+                                });
+                                buf.push_str(&rep);
+                            }
+                        }
                     }
-                    out.push_str(&text[i..i + len]);
+                    if let Some(buf) = out.as_mut() {
+                        buf.push_str(&text[i..i + len]);
+                    }
                     i += len;
                     seg_start = i;
                     continue;
@@ -510,9 +638,40 @@ impl PrivacyMasker {
             i += 1;
         }
         if seg_start < text.len() {
-            out.push_str(&transform(&text[seg_start..]));
+            let replaced = transform(&text[seg_start..]);
+            match replaced {
+                Cow::Borrowed(orig) => {
+                    if let Some(buf) = out.as_mut() {
+                        buf.push_str(orig);
+                    }
+                }
+                Cow::Owned(rep) => {
+                    let buf = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(text.len());
+                        s.push_str(&text[..seg_start]);
+                        s
+                    });
+                    buf.push_str(&rep);
+                }
+            }
         }
-        out
+        match out {
+            None => Cow::Borrowed(text),
+            Some(s) => Cow::Owned(s),
+        }
+    }
+
+    fn apply_cow<'a, F>(&self, current: Cow<'a, str>, mut transform: F) -> Cow<'a, str>
+    where
+        F: for<'b> FnMut(&'b str) -> Cow<'b, str>,
+    {
+        match current {
+            Cow::Borrowed(s) => self.apply_unmasked_segments(s, &mut transform),
+            Cow::Owned(s) => match self.apply_unmasked_segments(&s, &mut transform) {
+                Cow::Borrowed(_) => Cow::Owned(s),
+                Cow::Owned(ns) => Cow::Owned(ns),
+            },
+        }
     }
 
     #[allow(dead_code)]
@@ -526,57 +685,57 @@ impl PrivacyMasker {
         let (masked, count) =
             self.mask_text_with_map(session_id, text, &mut request_mappings);
         MaskResult {
-            text: masked,
+            text: masked.into_owned(),
             masked_count: count,
             mappings: request_mappings,
         }
     }
 
-    fn mask_text_with_map(
+    fn mask_text_with_map<'a>(
         &self,
         session_id: &str,
-        text: &str,
+        text: &'a str,
         request_mappings: &mut HashMap<String, String>,
-    ) -> (String, usize) {
+    ) -> (Cow<'a, str>, usize) {
         if !self.config.enabled || text.is_empty() {
-            return (text.to_string(), 0);
+            return (Cow::Borrowed(text), 0);
         }
         self.collect_existing_placeholders(session_id, text, request_mappings);
 
-        let mut current = text.to_string();
+        let mut current: Cow<'a, str> = Cow::Borrowed(text);
         let mut masked_count = 0usize;
 
         if self.config.mask_secrets {
             if current.contains("PRIVATE KEY-----") {
-                current = self.apply_unmasked_segments(&current, |seg| {
+                current = self.apply_cow(current, |seg| {
                     self.mask_pem_blocks(session_id, seg, &mut masked_count, request_mappings)
                 });
             }
-            current = self.apply_unmasked_segments(&current, |seg| {
+            current = self.apply_cow(current, |seg| {
                 self.mask_structured_secrets(session_id, seg, &mut masked_count, request_mappings)
             });
-            current = self.apply_unmasked_segments(&current, |seg| {
+            current = self.apply_cow(current, |seg| {
                 self.mask_bearer_tokens(session_id, seg, &mut masked_count, request_mappings)
             });
-            current = self.apply_unmasked_segments(&current, |seg| {
+            current = self.apply_cow(current, |seg| {
                 self.mask_kv_secrets(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
         if self.config.mask_emails && current.contains('@') {
-            current = self.apply_unmasked_segments(&current, |seg| {
+            current = self.apply_cow(current, |seg| {
                 self.mask_emails(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
         if self.config.mask_ips {
-            current = self.apply_unmasked_segments(&current, |seg| {
+            current = self.apply_cow(current, |seg| {
                 self.mask_ips(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
         if !self.sorted_custom_terms.is_empty() {
-            current = self.apply_unmasked_segments(&current, |seg| {
+            current = self.apply_cow(current, |seg| {
                 self.mask_custom_terms(session_id, seg, &mut masked_count, request_mappings)
             });
         }
@@ -584,18 +743,19 @@ impl PrivacyMasker {
         (current, masked_count)
     }
 
-    fn mask_pem_blocks(
+    fn mask_pem_blocks<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
-        let mut out = String::with_capacity(seg.len());
-        let mut rest = seg;
-        while let Some(begin_pos) = rest.find("-----BEGIN ") {
-            out.push_str(&rest[..begin_pos]);
-            let after_begin = &rest[begin_pos..];
+    ) -> Cow<'a, str> {
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
+        let mut pos = 0usize;
+        while let Some(rel) = seg[pos..].find("-----BEGIN ") {
+            let begin_pos = pos + rel;
+            let after_begin = &seg[begin_pos..];
             let label_start = "-----BEGIN ".len();
             let header_end = after_begin[label_start..].find("-----");
             let mut matched = false;
@@ -611,74 +771,90 @@ impl PrivacyMasker {
                     if let Some(end_rel) = after_begin[body_offset..].find(&end_marker) {
                         let block_len = body_offset + end_rel + end_marker.len();
                         let block = &after_begin[..block_len];
-                        if self.is_never_masked(block) {
-                            out.push_str(block);
-                        } else {
+                        if !self.is_never_masked(block) {
+                            let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                            buf.push_str(&seg[clean_start..begin_pos]);
                             *count += 1;
-                            out.push_str(&self.register(
+                            buf.push_str(&self.register(
                                 session_id,
                                 "SECRET",
                                 block,
                                 request_mappings,
                             ));
+                            clean_start = begin_pos + block_len;
                         }
-                        rest = &after_begin[block_len..];
+                        pos = begin_pos + block_len;
                         matched = true;
                     }
                 }
             }
             if !matched {
-                out.push_str("-----BEGIN ");
-                rest = &after_begin["-----BEGIN ".len()..];
+                pos = begin_pos + "-----BEGIN ".len();
             }
         }
-        out.push_str(rest);
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
-    fn mask_structured_secrets(
+    fn mask_structured_secrets<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         let bytes = seg.as_bytes();
-        let mut out = String::with_capacity(seg.len());
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
         let mut i = 0;
         while i < bytes.len() {
             if let Some(len) = match_structured_secret_at(bytes, i) {
                 let candidate = &seg[i..i + len];
-                if self.is_never_masked(candidate) {
-                    out.push_str(candidate);
-                } else {
+                if !self.is_never_masked(candidate) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                    buf.push_str(&seg[clean_start..i]);
                     *count += 1;
-                    out.push_str(&self.register(
+                    buf.push_str(&self.register(
                         session_id,
                         "SECRET",
                         candidate,
                         request_mappings,
                     ));
+                    clean_start = i + len;
                 }
                 i += len;
                 continue;
             }
-            let ch = seg[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += if bytes[i].is_ascii() {
+                1
+            } else {
+                seg[i..].chars().next().unwrap().len_utf8()
+            };
         }
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
-    fn mask_bearer_tokens(
+    fn mask_bearer_tokens<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         let bytes = seg.as_bytes();
-        let mut out = String::with_capacity(seg.len());
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
         let mut i = 0;
         while i < bytes.len() {
             if i + 6 <= bytes.len()
@@ -696,139 +872,177 @@ impl PrivacyMasker {
                     }
                     if tok_end - ws >= 8 {
                         let token = &seg[ws..tok_end];
-                        out.push_str(&seg[i..ws]);
-                        if self.is_never_masked(token) {
-                            out.push_str(token);
-                        } else {
+                        if !self.is_never_masked(token) {
+                            let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                            buf.push_str(&seg[clean_start..ws]);
                             *count += 1;
-                            out.push_str(&self.register(
+                            buf.push_str(&self.register(
                                 session_id,
                                 "SECRET",
                                 token,
                                 request_mappings,
                             ));
+                            clean_start = tok_end;
                         }
                         i = tok_end;
                         continue;
                     }
                 }
             }
-            let ch = seg[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += if bytes[i].is_ascii() {
+                1
+            } else {
+                seg[i..].chars().next().unwrap().len_utf8()
+            };
         }
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
-    fn mask_kv_secrets(
+    fn mask_kv_secrets<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         let bytes = seg.as_bytes();
-        let mut out = String::with_capacity(seg.len());
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
         let mut i = 0;
         while i < bytes.len() {
-            if let Some(m) = match_kv_secret_at(seg, bytes, i) {
+            if let Some(m) = match_kv_secret_at(bytes, i) {
                 let val = &seg[m.val_start..m.val_end];
                 let skip = val.starts_with('$')
                     || val.starts_with("{{")
                     || self.is_never_masked(val)
                     || (!m.quoted && is_safe_unquoted_kv_value(val));
-                if skip {
-                    out.push_str(&seg[i..m.full_end]);
-                } else {
-                    out.push_str(&seg[i..m.val_start]);
+                if !skip {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                    buf.push_str(&seg[clean_start..m.val_start]);
                     *count += 1;
-                    out.push_str(&self.register(session_id, "SECRET", val, request_mappings));
-                    out.push_str(&seg[m.val_end..m.full_end]);
+                    buf.push_str(&self.register(session_id, "SECRET", val, request_mappings));
+                    clean_start = m.val_end;
                 }
                 i = m.full_end;
                 continue;
             }
-            let ch = seg[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += if bytes[i].is_ascii() {
+                1
+            } else {
+                seg[i..].chars().next().unwrap().len_utf8()
+            };
         }
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
-    fn mask_emails(
+    fn mask_emails<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         let bytes = seg.as_bytes();
-        let mut out = String::with_capacity(seg.len());
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
         let mut i = 0;
         while i < bytes.len() {
             if let Some(len) = match_email_at(bytes, i) {
                 let candidate = &seg[i..i + len];
-                if self.is_never_masked(candidate) {
-                    out.push_str(candidate);
-                } else {
+                if !self.is_never_masked(candidate) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                    buf.push_str(&seg[clean_start..i]);
                     *count += 1;
-                    out.push_str(&self.register(
+                    buf.push_str(&self.register(
                         session_id,
                         "EMAIL",
                         candidate,
                         request_mappings,
                     ));
+                    clean_start = i + len;
                 }
                 i += len;
                 continue;
             }
-            let ch = seg[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += if bytes[i].is_ascii() {
+                1
+            } else {
+                seg[i..].chars().next().unwrap().len_utf8()
+            };
         }
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
-    fn mask_ips(
+    fn mask_ips<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         let bytes = seg.as_bytes();
-        let mut out = String::with_capacity(seg.len());
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
         let mut i = 0;
         while i < bytes.len() {
             if let Some(len) = match_ipv4_at(bytes, i) {
                 let candidate = &seg[i..i + len];
-                if candidate == "127.0.0.1"
-                    || candidate == "0.0.0.0"
-                    || self.is_never_masked(candidate)
+                if candidate != "127.0.0.1"
+                    && candidate != "0.0.0.0"
+                    && !self.is_never_masked(candidate)
                 {
-                    out.push_str(candidate);
-                } else {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                    buf.push_str(&seg[clean_start..i]);
                     *count += 1;
-                    out.push_str(&self.register(session_id, "IP", candidate, request_mappings));
+                    buf.push_str(&self.register(session_id, "IP", candidate, request_mappings));
+                    clean_start = i + len;
                 }
                 i += len;
                 continue;
             }
-            let ch = seg[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += if bytes[i].is_ascii() {
+                1
+            } else {
+                seg[i..].chars().next().unwrap().len_utf8()
+            };
         }
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
-    fn mask_custom_terms(
+    fn mask_custom_terms<'a>(
         &self,
         session_id: &str,
-        seg: &str,
+        seg: &'a str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
-    ) -> String {
-        let mut out = String::with_capacity(seg.len());
+    ) -> Cow<'a, str> {
+        let bytes = seg.as_bytes();
+        let mut out: Option<String> = None;
+        let mut clean_start = 0usize;
         let mut i = 0;
         while i < seg.len() {
             let mut matched_term: Option<&str> = None;
@@ -839,25 +1053,34 @@ impl PrivacyMasker {
                 }
             }
             if let Some(term) = matched_term {
-                if self.is_never_masked(term) {
-                    out.push_str(term);
-                } else {
+                if !self.is_never_masked(term) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                    buf.push_str(&seg[clean_start..i]);
                     *count += 1;
-                    out.push_str(&self.register(
+                    buf.push_str(&self.register(
                         session_id,
                         "TERM",
                         term,
                         request_mappings,
                     ));
+                    clean_start = i + term.len();
                 }
                 i += term.len();
                 continue;
             }
-            let ch = seg[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += if bytes[i].is_ascii() {
+                1
+            } else {
+                seg[i..].chars().next().unwrap().len_utf8()
+            };
         }
-        out
+        match out {
+            None => Cow::Borrowed(seg),
+            Some(mut buf) => {
+                buf.push_str(&seg[clean_start..]);
+                Cow::Owned(buf)
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -870,21 +1093,29 @@ impl PrivacyMasker {
         session_id: &str,
         raw: &[u8],
     ) -> MaskedJsonPayload {
+        let (body, masked_count, mappings) =
+            self.mask_json_bytes_for_session_opt(session_id, raw);
+        MaskedJsonPayload {
+            body: body.unwrap_or_else(|| raw.to_vec()),
+            masked_count,
+            mappings,
+        }
+    }
+
+    /// Masks a JSON payload and returns `None` for the body bytes when unchanged,
+    /// avoiding a redundant full-buffer copy on clean payloads.
+    pub fn mask_json_bytes_for_session_opt(
+        &self,
+        session_id: &str,
+        raw: &[u8],
+    ) -> (Option<Vec<u8>>, usize, HashMap<String, String>) {
         if !self.config.enabled || raw.is_empty() {
-            return MaskedJsonPayload {
-                body: raw.to_vec(),
-                masked_count: 0,
-                mappings: HashMap::new(),
-            };
+            return (None, 0, HashMap::new());
         }
         let mut parsed: Value = match serde_json::from_slice(raw) {
             Ok(v) => v,
             Err(_) => {
-                return MaskedJsonPayload {
-                    body: raw.to_vec(),
-                    masked_count: 0,
-                    mappings: HashMap::new(),
-                };
+                return (None, 0, HashMap::new());
             }
         };
 
@@ -899,19 +1130,11 @@ impl PrivacyMasker {
         );
 
         if total_masked == 0 {
-            return MaskedJsonPayload {
-                body: raw.to_vec(),
-                masked_count: 0,
-                mappings: request_mappings,
-            };
+            return (None, 0, request_mappings);
         }
 
-        let body = serde_json::to_vec(&parsed).unwrap_or_else(|_| raw.to_vec());
-        MaskedJsonPayload {
-            body,
-            masked_count: total_masked,
-            mappings: request_mappings,
-        }
+        let body = serde_json::to_vec(&parsed).ok();
+        (body, total_masked, request_mappings)
     }
 
     fn walk_mask_json(
@@ -927,7 +1150,9 @@ impl PrivacyMasker {
                 let (masked, count) =
                     self.mask_text_with_map(session_id, s, request_mappings);
                 if count > 0 {
-                    *s = masked;
+                    if let Cow::Owned(owned) = masked {
+                        *s = owned;
+                    }
                     *total_masked += count;
                 }
             }
@@ -1136,7 +1361,9 @@ impl StreamingRestorer {
         if chunk.is_empty() {
             return String::new();
         }
-        if self.mappings.is_empty() {
+        if self.mappings.is_empty()
+            || (self.pending.is_empty() && !chunk.as_bytes().contains(&b'{'))
+        {
             return chunk.to_string();
         }
         let mut combined = String::with_capacity(self.pending.len() + chunk.len());
@@ -1171,12 +1398,23 @@ impl StreamingRestorer {
     }
 
     /// Byte-oriented streaming helper preserving incomplete UTF-8 sequences across chunk boundaries.
+    #[allow(dead_code)]
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.push_bytes_opt(chunk).unwrap_or_else(|| chunk.to_vec())
+    }
+
+    /// Zero-copy variant of `push_bytes`: returns `None` when the incoming chunk can be
+    /// forwarded verbatim (no pending state and no `{` byte present).
+    pub fn push_bytes_opt(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
         if chunk.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
-        if self.mappings.is_empty() {
-            return chunk.to_vec();
+        if self.mappings.is_empty()
+            || (self.pending.is_empty()
+                && self.utf8_pending.is_empty()
+                && !chunk.contains(&b'{'))
+        {
+            return None;
         }
 
         let mut combined = Vec::with_capacity(self.utf8_pending.len() + chunk.len());
@@ -1216,7 +1454,7 @@ impl StreamingRestorer {
                 }
             }
         }
-        out
+        Some(out)
     }
 
     pub fn flush_bytes(&mut self) -> Vec<u8> {
@@ -1477,32 +1715,46 @@ struct KvMatch {
     quoted: bool,
 }
 
-fn match_kv_secret_at(seg: &str, bytes: &[u8], i: usize) -> Option<KvMatch> {
+#[inline]
+fn is_kv_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn match_kv_secret_at(bytes: &[u8], i: usize) -> Option<KvMatch> {
     let mut p = i;
     let key_quote = if bytes[p] == b'"' || bytes[p] == b'\'' {
         let q = bytes[p];
         p += 1;
         Some(q)
     } else {
-        if i > 0 && is_word_byte(bytes[i - 1]) {
+        if i > 0 && is_kv_key_byte(bytes[i - 1]) {
             return None;
         }
         None
     };
 
     let key_start = p;
-    while p < bytes.len()
-        && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'_' | b'.' | b'-'))
-    {
+    while p < bytes.len() && is_kv_key_byte(bytes[p]) {
         p += 1;
     }
     if p == key_start {
         return None;
     }
-    let key_lower = seg[key_start..p].to_ascii_lowercase();
+    let key_bytes = &bytes[key_start..p];
     if !KV_SECRET_SUFFIXES
         .iter()
-        .any(|suffix| key_lower.ends_with(suffix))
+        .any(|suffix| ends_with_ignore_ascii_case(key_bytes, suffix.as_bytes()))
     {
         return None;
     }
@@ -1575,12 +1827,14 @@ fn is_unquoted_kv_value_byte(b: u8) -> bool {
 }
 
 fn is_safe_unquoted_kv_value(val: &str) -> bool {
-    let lower = val.to_ascii_lowercase();
-    SAFE_UNQUOTED_KV_VALUES.contains(&lower.as_str())
-        || lower.starts_with("process.env.")
-        || lower.starts_with("import.meta.env.")
-        || lower.starts_with("os.environ")
-        || lower.starts_with("env.")
+    let vb = val.as_bytes();
+    SAFE_UNQUOTED_KV_VALUES
+        .iter()
+        .any(|s| vb.eq_ignore_ascii_case(s.as_bytes()))
+        || starts_with_ignore_ascii_case(vb, b"process.env.")
+        || starts_with_ignore_ascii_case(vb, b"import.meta.env.")
+        || starts_with_ignore_ascii_case(vb, b"os.environ")
+        || starts_with_ignore_ascii_case(vb, b"env.")
 }
 
 fn match_email_at(bytes: &[u8], i: usize) -> Option<usize> {

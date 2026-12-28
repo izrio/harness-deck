@@ -1,18 +1,181 @@
 /**
  * 浏览器 URL 规范化、可执行文件自动探测、WSL2 路径转换与启动错误格式化。
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
+import { access, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import {
   isWslEnvironment,
   isWslWindowsPath,
   resolveWslWindowsSpawnSpec,
 } from '../runtime/wsl.ts';
 
+const execFileAsync = promisify(execFile);
 const WIN_DRIVE_PATH_RE = /^[A-Za-z]:\\/u;
+const browserDiscoverySyncCache = new Map<string, string | undefined>();
+const browserDiscoveryAsyncCache = new Map<string, string | undefined>();
+const browserDiscoveryInFlight = new Map<string, Promise<string | undefined>>();
+
+async function pathExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function findInPathAsync(commands: readonly string[], platform: NodeJS.Platform): Promise<string | undefined> {
+  const finder = platform === 'win32' ? 'where' : 'which';
+  for (const cmd of commands) {
+    try {
+      const { stdout } = await execFileAsync(finder, [cmd], {
+        encoding: 'utf8',
+        timeout: 1_500,
+        windowsHide: true,
+      });
+      if (stdout) {
+        const first = stdout
+          .split(/\r?\n/u)
+          .map((line) => line.trim())
+          .find(Boolean);
+        if (first && (await pathExistsAsync(first))) return first;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
+}
+
+async function findPlaywrightOrPuppeteerBrowserAsync(platform: NodeJS.Platform, home: string): Promise<string | undefined> {
+  const roots = [
+    join(home, '.cache', 'ms-playwright'),
+    join(home, 'Library', 'Caches', 'ms-playwright'),
+    join(home, 'AppData', 'Local', 'ms-playwright'),
+  ];
+  for (const root of roots) {
+    try {
+      const entries = await readdir(root);
+      const dirs = entries
+        .filter((name) => name.startsWith('chromium-'))
+        .sort()
+        .reverse();
+      for (const dir of dirs) {
+        const candidates =
+          platform === 'darwin'
+            ? [
+                join(root, dir, 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+                join(root, dir, 'chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+              ]
+            : platform === 'win32'
+              ? [join(root, dir, 'chrome-win', 'chrome.exe'), join(root, dir, 'chrome-win64', 'chrome.exe')]
+              : [join(root, dir, 'chrome-linux', 'chrome'), join(root, dir, 'chrome-linux64', 'chrome')];
+        for (const candidate of candidates) {
+          if (await pathExistsAsync(candidate)) return candidate;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (platform === 'linux') {
+    const puppeteerChromeRoot = join(home, '.cache', 'puppeteer', 'chrome');
+    try {
+      const entries = await readdir(puppeteerChromeRoot);
+      const dirs = entries
+        .filter((name) => name.startsWith('linux-'))
+        .sort()
+        .reverse();
+      for (const dir of dirs) {
+        const candidate = join(puppeteerChromeRoot, dir, 'chrome-linux64', 'chrome');
+        if (await pathExistsAsync(candidate)) return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
+}
+
+function getBrowserDiscoveryCacheKey(options?: {
+  readonly configuredPath?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly home?: string;
+  readonly isWsl?: boolean;
+}): string {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const configuredPath = options?.configuredPath?.trim() ?? '';
+  const inWsl = platform === 'linux' && (options?.isWsl ?? isWslEnvironment(env));
+  return [
+    platform,
+    configuredPath,
+    env.CHROME_PATH?.trim() ?? '',
+    env.CHROMIUM_PATH?.trim() ?? '',
+    env.PUPPETEER_EXECUTABLE_PATH?.trim() ?? '',
+    inWsl ? 'wsl' : 'native',
+  ].join('\0');
+}
+
+function buildStaticBrowserCandidates(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): string[] {
+  if (platform === 'darwin') {
+    return [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ];
+  }
+  if (platform === 'win32') {
+    const pf = env.ProgramFiles || 'C:\\Program Files';
+    const pfx86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localApp = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    return [
+      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(pfx86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(pfx86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+    ];
+  }
+  return [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/microsoft-edge',
+    '/usr/bin/microsoft-edge-stable',
+    '/usr/bin/brave-browser',
+    '/opt/google/chrome/chrome',
+    '/opt/microsoft/msedge/msedge',
+    '/snap/bin/chromium',
+  ];
+}
+
+const WSL_WINDOWS_BROWSER_CANDIDATES = [
+  '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
+  '/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe',
+] as const;
+
+export function clearBrowserDiscoveryCache(): void {
+  browserDiscoverySyncCache.clear();
+  browserDiscoveryAsyncCache.clear();
+  browserDiscoveryInFlight.clear();
+}
 
 /** 规范化用户或 AI 输入的网址；禁止危险协议（javascript:/file:/chrome: 等）。 */
 export function normalizeBrowserUrl(raw: string): string {
@@ -121,6 +284,7 @@ function findPlaywrightOrPuppeteerBrowser(platform: NodeJS.Platform, home: strin
 /** 自动探测本机可用的 Chromium / Chrome / Edge 可执行文件路径（支持 Linux / macOS / Windows / WSL2 / Playwright 缓存）。 */
 export function discoverBrowserExecutable(options?: {
   readonly configuredPath?: string;
+  readonly force?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly home?: string;
@@ -129,6 +293,18 @@ export function discoverBrowserExecutable(options?: {
   readonly findInPath?: (commands: readonly string[], platform: NodeJS.Platform) => string | undefined;
   readonly findPlaywright?: (platform: NodeJS.Platform, home: string) => string | undefined;
 }): string | undefined {
+  const canCache =
+    !options?.env &&
+    !options?.home &&
+    options?.isWsl === undefined &&
+    !options?.exists &&
+    !options?.findInPath &&
+    !options?.findPlaywright;
+  const cacheKey = canCache ? getBrowserDiscoveryCacheKey(options) : undefined;
+  if (cacheKey && !options?.force && browserDiscoverySyncCache.has(cacheKey)) {
+    return browserDiscoverySyncCache.get(cacheKey);
+  }
+
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? process.platform;
   const home = options?.home ?? homedir();
@@ -136,6 +312,19 @@ export function discoverBrowserExecutable(options?: {
   const pathFinder = options?.findInPath ?? findInPath;
   const playwrightFinder = options?.findPlaywright ?? findPlaywrightOrPuppeteerBrowser;
   const inWsl = platform === 'linux' && (options?.isWsl ?? isWslEnvironment(env));
+
+  const save = (result: string | undefined): string | undefined => {
+    if (cacheKey) {
+      if (result !== undefined) {
+        browserDiscoverySyncCache.set(cacheKey, result);
+        browserDiscoveryAsyncCache.set(cacheKey, result);
+      } else if (options?.force) {
+        browserDiscoverySyncCache.delete(cacheKey);
+        browserDiscoveryAsyncCache.delete(cacheKey);
+      }
+    }
+    return result;
+  };
 
   const explicitCandidates = [
     options?.configuredPath?.trim(),
@@ -145,46 +334,11 @@ export function discoverBrowserExecutable(options?: {
   ].filter((v): v is string => Boolean(v));
 
   for (const candidate of explicitCandidates) {
-    if (exists(candidate)) return candidate;
+    if (exists(candidate)) return save(candidate);
   }
 
-  const staticCandidates: string[] = [];
-  if (platform === 'darwin') {
-    staticCandidates.push(
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    );
-  } else if (platform === 'win32') {
-    const pf = env.ProgramFiles || 'C:\\Program Files';
-    const pfx86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const localApp = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-    staticCandidates.push(
-      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(pfx86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(pfx86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-    );
-  } else {
-    staticCandidates.push(
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium',
-      '/usr/bin/chromium-browser',
-      '/usr/bin/microsoft-edge',
-      '/usr/bin/microsoft-edge-stable',
-      '/usr/bin/brave-browser',
-      '/opt/google/chrome/chrome',
-      '/opt/microsoft/msedge/msedge',
-      '/snap/bin/chromium',
-    );
-  }
-
-  for (const candidate of staticCandidates) {
-    if (exists(candidate)) return candidate;
+  for (const candidate of buildStaticBrowserCandidates(platform, env, home)) {
+    if (exists(candidate)) return save(candidate);
   }
 
   const fromPath = pathFinder(
@@ -194,26 +348,120 @@ export function discoverBrowserExecutable(options?: {
     platform,
   );
   if (fromPath && (!inWsl || !isWslWindowsPath(fromPath))) {
-    return fromPath;
+    return save(fromPath);
   }
 
   const fromPlaywright = playwrightFinder(platform, home);
-  if (fromPlaywright) return fromPlaywright;
+  if (fromPlaywright) return save(fromPlaywright);
 
   // WSL2 宿主机 Windows 浏览器仅作为最后回退（优先使用 Linux 原生浏览器或 Playwright 缓存）
   if (inWsl) {
-    const wslWindowsCandidates = [
-      '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe',
-      '/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-      '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-      '/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe',
-    ];
-    for (const candidate of wslWindowsCandidates) {
-      if (exists(candidate)) return candidate;
+    for (const candidate of WSL_WINDOWS_BROWSER_CANDIDATES) {
+      if (exists(candidate)) return save(candidate);
     }
   }
 
-  return undefined;
+  return save(undefined);
+}
+
+/** 异步非阻塞自动探测本机可用的 Chromium / Chrome / Edge 可执行文件路径（带内存缓存与并发去重）。 */
+export async function discoverBrowserExecutableAsync(options?: {
+  readonly configuredPath?: string;
+  readonly force?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly home?: string;
+  readonly isWsl?: boolean;
+  readonly exists?: (filePath: string) => Promise<boolean>;
+  readonly findInPath?: (commands: readonly string[], platform: NodeJS.Platform) => Promise<string | undefined>;
+  readonly findPlaywright?: (platform: NodeJS.Platform, home: string) => Promise<string | undefined>;
+}): Promise<string | undefined> {
+  const canCache =
+    !options?.env &&
+    !options?.home &&
+    options?.isWsl === undefined &&
+    !options?.exists &&
+    !options?.findInPath &&
+    !options?.findPlaywright;
+  const cacheKey = canCache ? getBrowserDiscoveryCacheKey(options) : undefined;
+  if (cacheKey && !options?.force) {
+    if (browserDiscoveryAsyncCache.has(cacheKey)) {
+      return browserDiscoveryAsyncCache.get(cacheKey);
+    }
+    const existing = browserDiscoveryInFlight.get(cacheKey);
+    if (existing) return existing;
+  }
+
+  const run = async (): Promise<string | undefined> => {
+    const env = options?.env ?? process.env;
+    const platform = options?.platform ?? process.platform;
+    const home = options?.home ?? homedir();
+    const exists = options?.exists ?? pathExistsAsync;
+    const pathFinder = options?.findInPath ?? findInPathAsync;
+    const playwrightFinder = options?.findPlaywright ?? findPlaywrightOrPuppeteerBrowserAsync;
+    const inWsl = platform === 'linux' && (options?.isWsl ?? isWslEnvironment(env));
+
+    const explicitCandidates = [
+      options?.configuredPath?.trim(),
+      env.CHROME_PATH?.trim(),
+      env.CHROMIUM_PATH?.trim(),
+      env.PUPPETEER_EXECUTABLE_PATH?.trim(),
+    ].filter((v): v is string => Boolean(v));
+
+    for (const candidate of explicitCandidates) {
+      if (await exists(candidate)) return candidate;
+    }
+
+    for (const candidate of buildStaticBrowserCandidates(platform, env, home)) {
+      if (await exists(candidate)) return candidate;
+    }
+
+    const fromPath = await pathFinder(
+      platform === 'win32'
+        ? ['chrome.exe', 'msedge.exe', 'chromium.exe']
+        : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser'],
+      platform,
+    );
+    if (fromPath && (!inWsl || !isWslWindowsPath(fromPath))) {
+      return fromPath;
+    }
+
+    const fromPlaywright = await playwrightFinder(platform, home);
+    if (fromPlaywright) return fromPlaywright;
+
+    if (inWsl) {
+      for (const candidate of WSL_WINDOWS_BROWSER_CANDIDATES) {
+        if (await exists(candidate)) return candidate;
+      }
+    }
+
+    return undefined;
+  };
+
+  if (!cacheKey) {
+    return run();
+  }
+
+  const promise = run()
+    .then((result) => {
+      if (browserDiscoveryInFlight.get(cacheKey) === promise) {
+        if (result !== undefined) {
+          browserDiscoveryAsyncCache.set(cacheKey, result);
+          browserDiscoverySyncCache.set(cacheKey, result);
+        } else if (options?.force) {
+          browserDiscoveryAsyncCache.delete(cacheKey);
+          browserDiscoverySyncCache.delete(cacheKey);
+        }
+      }
+      return result;
+    })
+    .finally(() => {
+      if (browserDiscoveryInFlight.get(cacheKey) === promise) {
+        browserDiscoveryInFlight.delete(cacheKey);
+      }
+    });
+  browserDiscoveryInFlight.set(cacheKey, promise);
+  return promise;
 }
 
 function toWslWindowsPath(linuxPath: string): string | undefined {

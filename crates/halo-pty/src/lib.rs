@@ -12,6 +12,8 @@ use tokio::sync::broadcast;
 const BROADCAST_CAPACITY: usize = 512;
 const READ_BUF_BYTES: usize = 8192;
 const MAX_EXITED_PTYS: usize = 64;
+const REPLAY_ENTRY_OVERHEAD_BYTES: usize = 64;
+const MAX_REPLAY_ENTRIES: usize = 8192;
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[cfg(unix)]
@@ -42,6 +44,11 @@ pub enum PtyEvent {
     Exit(PtyExitEvent),
 }
 
+struct ReplayEntry {
+    chunk: PtyOutputChunk,
+    accounted_bytes: usize,
+}
+
 struct PtyState {
     pid: u32,
     cols: u16,
@@ -53,7 +60,7 @@ struct PtyState {
     next_seq: u64,
     replay_capacity_bytes: usize,
     replay_bytes: usize,
-    replay: VecDeque<PtyOutputChunk>,
+    replay: VecDeque<ReplayEntry>,
 }
 
 impl PtyState {
@@ -71,21 +78,33 @@ impl PtyState {
         }
     }
 
-    fn push_output(&mut self, pty_id: &str, raw: &[u8]) -> PtyOutputChunk {
+    fn push_output(
+        &mut self,
+        pty_id: &str,
+        data_base64: String,
+        raw_len: usize,
+        timestamp_ms: u64,
+    ) -> PtyOutputChunk {
         let seq = self.next_seq;
         self.next_seq += 1;
         let chunk = PtyOutputChunk {
             pty_id: pty_id.to_string(),
             seq,
-            data_base64: BASE64.encode(raw),
-            timestamp_ms: now_ms(),
+            data_base64,
+            timestamp_ms,
         };
-        self.replay.push_back(chunk.clone());
-        self.replay_bytes += raw.len();
-        while self.replay_bytes > self.replay_capacity_bytes && self.replay.len() > 1 {
+        let accounted_bytes = raw_len.saturating_add(REPLAY_ENTRY_OVERHEAD_BYTES);
+        self.replay.push_back(ReplayEntry {
+            chunk: chunk.clone(),
+            accounted_bytes,
+        });
+        self.replay_bytes = self.replay_bytes.saturating_add(accounted_bytes);
+        while (self.replay_bytes > self.replay_capacity_bytes
+            || self.replay.len() > MAX_REPLAY_ENTRIES)
+            && self.replay.len() > 1
+        {
             if let Some(evicted) = self.replay.pop_front() {
-                let evicted_raw_len = (evicted.data_base64.len() * 3) / 4;
-                self.replay_bytes = self.replay_bytes.saturating_sub(evicted_raw_len);
+                self.replay_bytes = self.replay_bytes.saturating_sub(evicted.accounted_bytes);
             }
         }
         chunk
@@ -122,7 +141,7 @@ impl ManagedPty {
 /// and automatic DSR query responses while headless.
 #[derive(Default)]
 pub struct PtyManager {
-    ptys: RwLock<HashMap<String, Arc<ManagedPty>>>,
+    ptys: Arc<RwLock<HashMap<String, Arc<ManagedPty>>>>,
 }
 
 impl PtyManager {
@@ -244,9 +263,12 @@ impl PtyManager {
                                 }
                             }
                         }
+                        // Encode base64 and sample timestamp before locking state to minimize lock hold time.
+                        let encoded = BASE64.encode(slice);
+                        let timestamp_ms = now_ms();
                         let chunk = {
                             let mut st = read_pty.state.lock().expect("pty state lock poisoned");
-                            st.push_output(&read_pty.pty_id, slice)
+                            st.push_output(&read_pty.pty_id, encoded, slice.len(), timestamp_ms)
                         };
                         let _ = read_pty.events.send(PtyEvent::Output(chunk));
                     }
@@ -258,6 +280,7 @@ impl PtyManager {
 
         // Wait thread tracks child exit and emits PtyExitEvent after a bounded reader drain.
         let wait_pty = Arc::clone(&managed);
+        let ptys_ref = Arc::clone(&self.ptys);
         std::thread::spawn(move || {
             let status_res = child.wait();
             let exit_code = status_res.ok().map(|s| s.exit_code() as i32);
@@ -282,6 +305,8 @@ impl PtyManager {
                 exit_code,
                 exited_at_ms,
             }));
+            let mut guard = ptys_ref.write().expect("pty map lock poisoned");
+            evict_exited_ptys_locked(&mut guard, MAX_EXITED_PTYS);
         });
 
         Ok(info)
@@ -304,8 +329,8 @@ impl PtyManager {
         let replayed: Vec<PtyOutputChunk> = st
             .replay
             .iter()
-            .filter(|chunk| chunk.seq > after_seq)
-            .cloned()
+            .filter(|entry| entry.chunk.seq > after_seq)
+            .map(|entry| entry.chunk.clone())
             .collect();
         let info = st.info(pty_id);
         Ok((info, replayed, rx))
@@ -388,9 +413,12 @@ impl PtyManager {
     }
 
     pub fn kill_all(&self) {
-        let guard = self.ptys.read().expect("pty map lock poisoned");
-        for p in guard.values() {
-            terminate_pty_process_group(p);
+        let ptys: Vec<Arc<ManagedPty>> = {
+            let guard = self.ptys.read().expect("pty map lock poisoned");
+            guard.values().cloned().collect()
+        };
+        for p in ptys {
+            terminate_pty_process_group(&p);
             let mut st = p.state.lock().expect("pty state lock poisoned");
             if st.status == SessionStatus::Running {
                 st.status = SessionStatus::Killed;
@@ -513,5 +541,33 @@ mod tests {
         }
         assert!(text.contains("31 92"), "expected PTY size 31 92, got: {text}");
         assert!(text.contains("PTY_HELLO"), "expected PTY_HELLO, got: {text}");
+    }
+
+    #[test]
+    fn pty_replay_buffer_bounds_one_byte_chunks_and_tracks_exact_bytes() {
+        let mut st = PtyState {
+            pid: 1,
+            cols: 80,
+            rows: 24,
+            status: SessionStatus::Running,
+            exit_code: None,
+            started_at_ms: 1,
+            exited_at_ms: None,
+            next_seq: 1,
+            replay_capacity_bytes: 16 * 1024,
+            replay_bytes: 0,
+            replay: VecDeque::new(),
+        };
+        for i in 0..10_000u32 {
+            let raw = [i as u8];
+            let encoded = BASE64.encode(raw);
+            st.push_output("pty-replay", encoded, raw.len(), 1);
+        }
+        let max_expected = (16 * 1024) / (1 + REPLAY_ENTRY_OVERHEAD_BYTES);
+        assert!(st.replay.len() <= max_expected, "replay len {} > {}", st.replay.len(), max_expected);
+        assert!(st.replay.len() <= MAX_REPLAY_ENTRIES);
+        assert!(st.replay_bytes <= st.replay_capacity_bytes);
+        let exact_sum: usize = st.replay.iter().map(|e| e.accounted_bytes).sum();
+        assert_eq!(st.replay_bytes, exact_sum);
     }
 }

@@ -6,6 +6,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { CircleDirectoryItem } from '@harness-deck/shared';
@@ -90,6 +91,12 @@ export class CircleHubRegistry {
   private readonly now: () => number;
   private readonly stores = new Map<string, CircleHubStore>();
   private readonly rawMap = new Map<string, PersistedHubData>();
+  private jsonFlushTimer?: ReturnType<typeof setTimeout>;
+  private jsonDirty = false;
+  private jsonWriteEpoch = 0;
+  private jsonInFlight = 0;
+  private jsonWriteChain: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(options: CircleHubRegistryOptions) {
     this.dbPath = options.dbPath;
@@ -113,7 +120,66 @@ export class CircleHubRegistry {
   }
 
   close(): void {
+    this.closed = true;
+    this.flushJsonSync();
     this.sqlite?.close();
+  }
+
+  flushJsonSync(): void {
+    if (this.jsonFlushTimer) {
+      clearTimeout(this.jsonFlushTimer);
+      this.jsonFlushTimer = undefined;
+    }
+    if ((!this.jsonDirty && this.jsonInFlight === 0) || this.sqlite) return;
+    this.jsonDirty = false;
+    this.jsonWriteEpoch += 1;
+    const file = this.jsonPath();
+    if (file === ':memory:') return;
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.${randomUUID().slice(0, 6)}.tmp`;
+    writeFileSync(tmp, JSON.stringify([...this.rawMap.values()]), 'utf8');
+    renameSync(tmp, file);
+  }
+
+  private scheduleJsonFlush(): void {
+    if (this.closed) {
+      this.flushJsonSync();
+      return;
+    }
+    this.jsonDirty = true;
+    if (this.jsonFlushTimer) return;
+    this.jsonFlushTimer = setTimeout(() => {
+      this.jsonFlushTimer = undefined;
+      if (!this.jsonDirty || this.closed) return;
+      this.jsonDirty = false;
+      const file = this.jsonPath();
+      if (file === ':memory:') return;
+      const epoch = this.jsonWriteEpoch;
+      const serialized = JSON.stringify([...this.rawMap.values()]);
+      this.jsonInFlight += 1;
+      this.jsonWriteChain = this.jsonWriteChain
+        .then(async () => {
+          if (this.closed || epoch !== this.jsonWriteEpoch) return;
+          await mkdir(dirname(file), { recursive: true });
+          const tmp = `${file}.${randomUUID().slice(0, 6)}.tmp`;
+          await writeFile(tmp, serialized, 'utf8');
+          if (this.closed || epoch !== this.jsonWriteEpoch) {
+            await rm(tmp, { force: true }).catch(() => undefined);
+            return;
+          }
+          try {
+            await rename(tmp, file);
+          } catch (err) {
+            await rm(tmp, { force: true }).catch(() => undefined);
+            throw err;
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.jsonInFlight -= 1;
+        });
+    }, 120);
+    this.jsonFlushTimer.unref?.();
   }
 
   private jsonPath(): string {
@@ -171,10 +237,7 @@ export class CircleHubRegistry {
 
     const file = this.jsonPath();
     if (file === ':memory:') return;
-    mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.${randomUUID().slice(0, 6)}.tmp`;
-    writeFileSync(tmp, JSON.stringify([...this.rawMap.values()], null, 2), 'utf8');
-    renameSync(tmp, file);
+    this.scheduleJsonFlush();
   }
 
   private attachStore(circleId: string, initial?: PersistedHubData, createOpts?: CreateCircleInput): CircleHubStore {

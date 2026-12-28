@@ -45,7 +45,7 @@ export function ChangesCard({ item }: { item: Of<'changes'> }) {
   );
   return (
     <section
-      className="changes overflow-hidden rounded-xl border border-line/70 bg-surface/85 shadow-card backdrop-blur-sm dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
+      className="changes overflow-hidden rounded-xl border border-line/70 bg-surface/95 shadow-card dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
       aria-label={t('changes.label')}
     >
       <header className="changes__header flex h-9 items-center gap-2 border-b border-line/55 bg-inset/40 px-3 text-caption leading-4 font-medium text-ink-2">

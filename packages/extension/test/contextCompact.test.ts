@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { backendCapabilities, parseWebviewMessage } from '@harness-deck/shared';
+import { backendCapabilities } from '@harness-deck/shared';
+import { parseWebviewMessage } from '@harness-deck/shared/bridge-schema';
 import { tryHandleCommonWebviewMessage, type CommonMessageHandlerContext } from '../src/backend/controllerHelpers.ts';
 import { ClaudeSessionProjection } from '../src/claude/projection.ts';
 import { CodebuddySessionProjection } from '../src/codebuddy/projection.ts';

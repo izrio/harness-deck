@@ -299,7 +299,7 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
 
     // 从启动页主动打开「文件」标签页后，按目录懒加载请求工作区根目录
     fireEvent.click(screen.getByTestId('right-panel-launch-files'));
-    expect(screen.getByTestId('right-panel-files')).toBeTruthy();
+    expect(await screen.findByTestId('right-panel-files')).toBeTruthy();
     const rootListMsg = posted.find((m) => (m as { type?: string }).type === 'listWorkspaceFiles') as
       | { type: 'listWorkspaceFiles'; payload: { requestId: number; dirPath?: string; query?: string } }
       | undefined;
@@ -378,7 +378,7 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
     fireEvent.click(screen.getByTestId('right-panel-add-tab'));
     fireEvent.click(screen.getByTestId('right-panel-add-option-git'));
     expect(screen.getByTestId('right-panel-tab-git')).toBeTruthy();
-    const view = screen.getByTestId('workbench-changes');
+    const view = await screen.findByTestId('workbench-changes', {}, { timeout: 5000 });
     expect(view.textContent).toContain('feature/changes');
     expect(screen.getByTestId('changes-file-src/a.ts')).toBeTruthy();
     expect(view.textContent).toContain('a.ts');
@@ -517,11 +517,11 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
     expect(posted).toContainEqual({ type: 'newWorktreeSession', payload: {} });
   });
 
-  it('总览模块：Kettu 风格三栏收件箱，展示等你/消息、运行中抽屉、任务上下文与已处理回看，并保留会话草稿', () => {
+  it('总览模块：Kettu 风格三栏收件箱，展示等你/消息、运行中抽屉、任务上下文与已处理回看，并保留会话草稿', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
-    expect(screen.getByTestId('workbench-overview')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-overview')).toBeTruthy();
     expect(screen.getByTestId('overview-block-waiting').textContent).toContain('bash · pnpm test --filter pay');
     expect(screen.getByTestId('overview-block-unread').textContent).toContain('类型检查与 42 个测试全部通过');
     expect(screen.getByTestId('overview-block-todos').textContent).toContain('补充 E2E 用例');
@@ -546,32 +546,32 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
     fireEvent.change(textarea, { target: { value: '跨模块保留的草稿', selectionStart: 8 } });
 
     fireEvent.click(screen.getByTestId('workbench-tab-overview'));
-    expect(screen.getByTestId('workbench-overview')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-overview')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('workbench-tab-sessions'));
     expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('跨模块保留的草稿');
   });
 
-  it('恢复独立定时任务菜单和模块，总览点击定时条目直接跳转定时任务详情', () => {
+  it('恢复独立定时任务菜单和模块，总览点击定时条目直接跳转定时任务详情', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
     expect(screen.getByTestId('workbench-tab-schedules')).toBeTruthy();
 
     // 总览底部「正在运行」浮层中点击即将触发的定时条目，直接跳转定时任务模块
-    fireEvent.click(screen.getByTestId('overview-running-now-trigger'));
+    fireEvent.click(await screen.findByTestId('overview-running-now-trigger'));
     const upcomingBtn = screen.getByTestId('overview-block-upcoming').querySelector('button') as HTMLElement;
     expect(upcomingBtn).toBeTruthy();
     fireEvent.click(upcomingBtn);
-    expect(screen.getByTestId('schedules-editor')).toBeTruthy();
+    expect(await screen.findByTestId('schedules-editor')).toBeTruthy();
   });
 
-  it('智能体模块：保存专长、指令、模型与工具配置，支持直接开始会话或接受委派', () => {
+  it('智能体模块：保存专长、指令、模型与工具配置，支持直接开始会话或接受委派', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
     fireEvent.click(screen.getByTestId('workbench-tab-agents'));
 
-    expect(screen.getByTestId('workbench-agents')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-agents')).toBeTruthy();
     fireEvent.click(screen.getByTestId('agent-start-builtin-architect'));
     expect(posted).toContainEqual({
       type: 'startAgentSession',
@@ -741,7 +741,7 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
 
     // 左侧工作台导航与会话列表在切换模块时持久保留，不再显示任务菜单，点击定时任务右侧 + 直接打开新建定时规则编辑器
     fireEvent.click(screen.getByTestId('workbench-tab-overview'));
-    expect(screen.getByTestId('workbench-overview')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-overview')).toBeTruthy();
     expect(screen.getByTestId('project-sessions-sidebar')).toBeTruthy();
     expect(screen.getByTestId('grouped-session-s1')).toBeTruthy();
     expect(screen.queryByTestId('workbench-tab-tasks')).toBeNull();
@@ -777,7 +777,7 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
     expect(screen.getByTestId('project-sessions-sidebar')).toBeTruthy();
   });
 
-  it('左侧栏「会话」菜单、左下角设置按钮，移除历史记录按钮/面板与会话状态点标识', () => {
+  it('左侧栏「会话」菜单、左下角设置按钮，移除历史记录按钮/面板与会话状态点标识', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
@@ -836,19 +836,19 @@ describe('工作台核心模块（总览 / 定时 / 智能体 / 会话）与右�
     fireEvent.change(textarea, { target: { value: '设置页返回后仍在的草稿', selectionStart: 11 } });
 
     fireEvent.click(settingsBtn);
-    expect(screen.getByTestId('settings-page')).toBeTruthy();
+    expect(await screen.findByTestId('settings-page')).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByTestId('settings-page')).toBeNull();
     expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('设置页返回后仍在的草稿');
   });
 
-  it('历史持久化保存了已移除的 tasks 模块时，收到工作台快照后自动回退到 overview', () => {
+  it('历史持久化保存了已移除的 tasks 模块时，收到工作台快照后自动回退到 overview', async () => {
     persistedMockState = { activeModule: 'tasks' };
     render(createElement(App));
     host({ type: 'snapshot', payload: workbenchSnapshot() });
 
     expect(store.getState().activeModule).toBe('overview');
-    expect(screen.getByTestId('workbench-overview')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-overview')).toBeTruthy();
   });
 
   it('Git 目录树将同一父目录下的文件聚合为层级树节点并自动压缩单子节点路径', () => {

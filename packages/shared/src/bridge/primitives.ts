@@ -54,10 +54,34 @@ export const agentToolsSchema = z.object({
   mcpTools: z.boolean(),
 });
 
+export const chatCommandFieldSchema = z.object({
+  key: z.string().min(1).max(80),
+  label: z.string().min(1).max(120),
+  type: z.enum(['text', 'textarea', 'select', 'checkbox', 'number', 'date', 'file', 'image']),
+  placeholder: z.string().max(300).optional(),
+  description: z.string().max(500).optional(),
+  required: z.boolean().optional(),
+  defaultValue: z.union([z.string().max(4_000), z.number().finite(), z.boolean()]).optional(),
+  options: z
+    .array(z.object({ label: z.string().min(1).max(120), value: z.string().max(300) }))
+    .max(100)
+    .readonly()
+    .optional(),
+  min: z.number().finite().optional(),
+  max: z.number().finite().optional(),
+  step: z.number().finite().positive().optional(),
+  accept: z.string().max(200).optional(),
+  multiple: z.boolean().optional(),
+});
+
 export const chatCommandSchema = z.object({
   name: z.string().min(1).max(80),
   prompt: z.string().min(1).max(50_000),
   description: z.string().max(300).optional(),
+  fields: z.array(chatCommandFieldSchema).max(40).readonly().optional(),
+  model: z.string().max(200).optional(),
+  reasoningEffort: z.string().max(100).optional(),
+  shortcut: z.string().max(80).optional(),
 });
 
 export const mcpTransportSchema = z.enum(['stdio', 'http', 'sse']);

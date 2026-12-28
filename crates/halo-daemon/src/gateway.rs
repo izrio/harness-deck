@@ -9,6 +9,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -21,6 +22,9 @@ type GatewayBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 pub const PRIVACY_MASK_HEADER: &str = "x-halo-privacy-mask";
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESTORE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const BLOCKING_PRIVACY_THRESHOLD_BYTES: usize = 4 * 1024;
+
+type SessionMaskerMap = HashMap<String, (PrivacyMaskingConfig, Arc<PrivacyMasker>)>;
 
 pub struct RunningGateway {
     pub origin: String,
@@ -191,8 +195,7 @@ pub async fn start_gateway_with_privacy(
 
     let client_holder = Arc::new(RwLock::new(build_http_client(None)?));
     let privacy_masker = Arc::new(RwLock::new(initial_privacy_masker));
-    let session_maskers: Arc<RwLock<HashMap<String, Arc<PrivacyMasker>>>> =
-        Arc::new(RwLock::new(HashMap::new()));
+    let session_maskers: Arc<RwLock<SessionMaskerMap>> = Arc::new(RwLock::new(HashMap::new()));
     let gateway_secret = Arc::new(random_gateway_secret());
 
     let holder_loop = Arc::clone(&client_holder);
@@ -211,7 +214,7 @@ pub async fn start_gateway_with_privacy(
             {
                 masker.revoke_session(session_id);
             }
-            if let Some(masker) = session_map
+            if let Some((_, masker)) = session_map
                 .write()
                 .expect("gateway session maskers lock poisoned")
                 .remove(session_id)
@@ -333,7 +336,7 @@ fn resolve_request_masker(
     gateway_masker: Option<Arc<PrivacyMasker>>,
     session_id: &str,
     gateway_secret: &[u8; 32],
-    session_maskers: &RwLock<HashMap<String, Arc<PrivacyMasker>>>,
+    session_maskers: &RwLock<SessionMaskerMap>,
 ) -> Option<Arc<PrivacyMasker>> {
     if let Some(enforced) = gateway_masker.filter(|m| m.is_enabled()) {
         return Some(enforced);
@@ -357,16 +360,32 @@ fn resolve_request_masker(
             if !cfg.enabled {
                 return None;
             }
+            let sanitized = cfg.sanitized();
+            // Fast path: reuse existing per-session masker under a read lock when config is unchanged.
+            {
+                let guard = session_maskers
+                    .read()
+                    .expect("gateway session maskers lock poisoned");
+                if let Some((existing_cfg, masker)) = guard.get(session_id) {
+                    if existing_cfg == &sanitized {
+                        return Some(Arc::clone(masker));
+                    }
+                }
+            }
             let mut guard = session_maskers
                 .write()
                 .expect("gateway session maskers lock poisoned");
-            let masker = guard.entry(session_id.to_string()).or_insert_with(|| {
-                Arc::new(PrivacyMasker::new(
-                    cfg,
-                    derive_session_hmac_key(gateway_secret, session_id),
-                ))
-            });
-            return Some(Arc::clone(masker));
+            if let Some((existing_cfg, masker)) = guard.get(session_id) {
+                if existing_cfg == &sanitized {
+                    return Some(Arc::clone(masker));
+                }
+            }
+            let masker = Arc::new(PrivacyMasker::new(
+                sanitized.clone(),
+                derive_session_hmac_key(gateway_secret, session_id),
+            ));
+            guard.insert(session_id.to_string(), (sanitized, Arc::clone(&masker)));
+            return Some(masker);
         }
     }
 
@@ -390,7 +409,7 @@ async fn handle_request(
     client: reqwest::Client,
     gateway_masker: Option<Arc<PrivacyMasker>>,
     gateway_secret: &Zeroizing<[u8; 32]>,
-    session_maskers: &RwLock<HashMap<String, Arc<PrivacyMasker>>>,
+    session_maskers: &RwLock<SessionMaskerMap>,
 ) -> Result<Response<GatewayBody>, hyper::Error> {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -455,12 +474,12 @@ async fn handle_request(
     }
 
     // Reject declared oversized payloads upfront before reading from the socket.
-    if let Some(content_length) = req
+    let declared_content_length = req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-    {
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    if let Some(content_length) = declared_content_length {
         if content_length > MAX_REQUEST_BODY_BYTES {
             return Ok(json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -472,45 +491,118 @@ async fn handle_request(
     // Inject the real secret exclusively on the outbound hop.
     upstream_req = upstream_req.header(route.auth_header.as_str(), route.header_value.as_str());
 
-    let mut body_bytes = match Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES)
-        .collect()
-        .await
-    {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) => {
-            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+    let mut restore_mappings: Option<HashMap<String, String>> = None;
+    let body_too_large = Arc::new(AtomicBool::new(false));
+    if let Some(ref masker) = active_masker {
+        let mut body_bytes = match Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(err) => {
+                if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                    return Ok(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body too large",
+                    ));
+                }
                 return Ok(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
+                    StatusCode::BAD_REQUEST,
+                    &format!("failed to read request body: {err}"),
                 ));
             }
-            return Ok(json_error(
-                StatusCode::BAD_REQUEST,
-                &format!("failed to read request body: {err}"),
-            ));
-        }
-    };
+        };
 
-    let mut restore_mappings: Option<HashMap<String, String>> = None;
-    if let Some(ref masker) = active_masker {
         if !body_bytes.is_empty() && looks_like_json(req_content_type.as_deref(), &body_bytes) {
-            let masked = masker.mask_json_bytes_for_session(&route.session_id, &body_bytes);
-            if masked.masked_count > 0 {
-                body_bytes = Bytes::from(masked.body);
+            let (maybe_body, masked_count, mappings) =
+                if body_bytes.len() > BLOCKING_PRIVACY_THRESHOLD_BYTES {
+                    let masker_bg = Arc::clone(masker);
+                    let session_id = route.session_id.clone();
+                    let bytes_bg = body_bytes.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        masker_bg.mask_json_bytes_for_session_opt(&session_id, &bytes_bg)
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            return Ok(json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "privacy masking task failed",
+                            ));
+                        }
+                    }
+                } else {
+                    masker.mask_json_bytes_for_session_opt(&route.session_id, &body_bytes)
+                };
+            if masked_count > 0 {
+                if let Some(new_body) = maybe_body {
+                    body_bytes = Bytes::from(new_body);
+                }
             }
-            if !masked.mappings.is_empty() {
-                restore_mappings = Some(masked.mappings);
+            if !mappings.is_empty() {
+                restore_mappings = Some(mappings);
             }
         }
-    }
 
-    if !body_bytes.is_empty() {
-        upstream_req = upstream_req.body(body_bytes);
+        if !body_bytes.is_empty() {
+            upstream_req = upstream_req.body(body_bytes);
+        }
+    } else if !matches!(req.method(), &Method::GET | &Method::HEAD)
+        && declared_content_length != Some(0)
+    {
+        if let Some(content_length) = declared_content_length {
+            upstream_req = upstream_req.header(hyper::header::CONTENT_LENGTH, content_length);
+        }
+        // Stream the request body directly to upstream without buffering up to 32 MiB in memory.
+        let too_large_flag = Arc::clone(&body_too_large);
+        let byte_stream = stream::unfold(
+            (req.into_body(), 0usize),
+            move |(mut body, mut seen)| {
+                let too_large_flag = Arc::clone(&too_large_flag);
+                async move {
+                    loop {
+                        match body.frame().await {
+                            Some(Ok(frame)) => {
+                                if let Ok(data) = frame.into_data() {
+                                    seen = seen.saturating_add(data.len());
+                                    if seen > MAX_REQUEST_BODY_BYTES {
+                                        too_large_flag.store(true, Ordering::Relaxed);
+                                        return Some((
+                                            Err(std::io::Error::new(
+                                                std::io::ErrorKind::InvalidData,
+                                                "request body too large",
+                                            )),
+                                            (body, seen),
+                                        ));
+                                    }
+                                    if data.is_empty() {
+                                        continue;
+                                    }
+                                    return Some((Ok::<Bytes, std::io::Error>(data), (body, seen)));
+                                }
+                            }
+                            Some(Err(err)) => {
+                                return Some((Err(std::io::Error::other(err)), (body, seen)));
+                            }
+                            None => return None,
+                        }
+                    }
+                }
+            },
+        );
+        upstream_req = upstream_req.body(reqwest::Body::wrap_stream(byte_stream));
     }
 
     let upstream_resp = match upstream_req.send().await {
         Ok(resp) => resp,
         Err(err) => {
+            if body_too_large.load(Ordering::Relaxed) {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                ));
+            }
             let safe_msg = vault.redact(&err.to_string());
             return Ok(json_error(
                 StatusCode::BAD_GATEWAY,
@@ -552,12 +644,17 @@ async fn handle_request(
                     loop {
                         match upstream.next().await {
                             Some(Ok(chunk)) => {
-                                let restored = restorer.push_bytes(&chunk);
-                                if restored.is_empty() {
-                                    continue;
-                                }
+                                let out_chunk = match restorer.push_bytes_opt(&chunk) {
+                                    None => chunk,
+                                    Some(restored) => {
+                                        if restored.is_empty() {
+                                            continue;
+                                        }
+                                        Bytes::from(restored)
+                                    }
+                                };
                                 return Some((
-                                    Ok::<Frame<Bytes>, BoxError>(Frame::data(Bytes::from(restored))),
+                                    Ok::<Frame<Bytes>, BoxError>(Frame::data(out_chunk)),
                                     (upstream, restorer, false),
                                 ));
                             }
@@ -609,7 +706,40 @@ async fn handle_request(
                 }
             }
             let restored = if resp_content_type.contains("json") {
-                masker.restore_json_bytes_only(&raw_resp, &mappings)
+                if raw_resp.len() > BLOCKING_PRIVACY_THRESHOLD_BYTES {
+                    let masker_bg = Arc::clone(&masker);
+                    match tokio::task::spawn_blocking(move || {
+                        masker_bg.restore_json_bytes_only(&raw_resp, &mappings)
+                    })
+                    .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            return Ok(json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "privacy restoration task failed",
+                            ));
+                        }
+                    }
+                } else {
+                    masker.restore_json_bytes_only(&raw_resp, &mappings)
+                }
+            } else if raw_resp.len() > BLOCKING_PRIVACY_THRESHOLD_BYTES {
+                let masker_bg = Arc::clone(&masker);
+                match tokio::task::spawn_blocking(move || match std::str::from_utf8(&raw_resp) {
+                    Ok(txt) => masker_bg.restore_text_only(txt, &mappings).into_bytes(),
+                    Err(_) => raw_resp,
+                })
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return Ok(json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "privacy restoration task failed",
+                        ));
+                    }
+                }
             } else {
                 match std::str::from_utf8(&raw_resp) {
                     Ok(txt) => masker.restore_text_only(txt, &mappings).into_bytes(),

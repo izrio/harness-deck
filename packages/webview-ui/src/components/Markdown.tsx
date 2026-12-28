@@ -5,7 +5,7 @@
  * - 支持直接在会话窗口中展示 Markdown 图片（`![alt](src)`）与指向本地图片的链接（`[name.jpg](file:///...)`），点击可放大预览
  * - 行内 Markdown 文件路径支持一键在面板内打开「Markdown 文件预览」；图片文件路径支持一键灯箱预览
  */
-import { memo, useEffect, useMemo, useState, type ComponentProps, type MouseEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -42,6 +42,7 @@ import { isIdeWebviewEnvironment } from '../transport.ts';
 import { postToHost } from '../vscode.ts';
 import { CodeBlock } from './CodeBlock.tsx';
 import { ImageLightbox, type ImageLightboxItem } from './Images.tsx';
+import { MarkdownStreamingContext } from './markdownContext.ts';
 import { MermaidBlock } from './MermaidBlock.tsx';
 import { ExternalLinkIcon, EyeIcon, ImageIcon } from './icons.tsx';
 import { useT } from '../i18n.ts';
@@ -671,9 +672,149 @@ function ImagePlaceholder({ alt, openablePath }: { alt: string | undefined; open
   return <span className="md-image-placeholder">{text}</span>;
 }
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+const LONG_MARKDOWN_SPLIT_THRESHOLD = 1_500;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})/u;
+const REF_OR_FOOTNOTE_RE = /^(?:[ ]{0,3}\[[^\]]+\]:\s|\[\^[^\]]+\])/mu;
+const LIST_MARKER_RE = /^[ ]{0,3}(?:[-*+]|\d+[.)])[ \t]+/u;
+const TABLE_LINE_RE = /^[ ]{0,3}\|/u;
+const BLOCKQUOTE_RE = /^[ ]{0,3}>/u;
+const MD_LINK_DEST_RE = /(!?)\[[^\]]*\]\(\s*(?:<([^>\n]+)>|((?:[^\s()\n]|\([^()\n]*\))+))/gu;
+
+function hasMultipleLocalImagesWithLink(text: string): boolean {
+  if (!text.includes('](')) return false;
+  let hasLocalImageLink = false;
+  let localImageRefCount = 0;
+  MD_LINK_DEST_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MD_LINK_DEST_RE.exec(text)) !== null) {
+    const rawDest = match[2] ?? match[3] ?? '';
+    const isImageEmbed = match[1] === '!';
+    const safeUrl = transformMarkdownUrl(rawDest, isImageEmbed ? 'src' : 'href');
+    if (!safeUrl) continue;
+    const target = parseMarkdownLink(safeUrl);
+    if (target?.kind === 'file' && isImageFilePath(target.path)) {
+      localImageRefCount += 1;
+      if (!isImageEmbed) hasLocalImageLink = true;
+      if (hasLocalImageLink && localImageRefCount >= 2) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 将 Markdown 文本拆分为稳定的顶层块：
+ * - 仅在围栏代码块（``` / ~~~）外的空行处切分；
+ * - 保留松散列表、缩进续行、列表内缩进围栏代码块、表格与引用块的完整性；
+ * - 含引用式链接定义、脚注或跨块本地图片链接去重场景时回退单块渲染，保证跨块语义 100% 准确。
+ */
+export function splitMarkdownBlocks(text: string): readonly string[] {
+  if (!text) return [];
+  if (
+    REF_OR_FOOTNOTE_RE.test(text) ||
+    /\[\^[^\]]+\]/u.test(text) ||
+    hasMultipleLocalImagesWithLink(text)
+  ) {
+    return [text];
+  }
+
+  const lines = text.split('\n');
+  const blocks: string[] = [];
+  let startLine = 0;
+  let fenceChar: '`' | '~' | undefined;
+  let fenceLen = 0;
+  let blankRunStart = -1;
+  let lastNonBlankLine = '';
+  let inListBlock = false;
+
+  const flush = (endLineExclusive: number) => {
+    while (endLineExclusive > startLine && !lines[endLineExclusive - 1]?.trim()) {
+      endLineExclusive -= 1;
+    }
+    if (endLineExclusive > startLine) {
+      blocks.push(lines.slice(startLine, endLineExclusive).join('\n'));
+    }
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (fenceChar) {
+      const trimmedStart = line.replace(/^[ ]{0,3}/u, '');
+      let run = 0;
+      while (run < trimmedStart.length && trimmedStart[run] === fenceChar) run += 1;
+      if (run >= fenceLen && !trimmedStart.slice(run).trim()) {
+        fenceChar = undefined;
+        fenceLen = 0;
+      }
+      lastNonBlankLine = line;
+      continue;
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    const marker = fenceMatch?.[1];
+    // CommonMark §4.5: 反引号围栏的 info string 不能包含反引号，避免行首 ```inline``` 误判为代码块
+    const isValidFenceOpen =
+      marker !== undefined &&
+      (marker[0] !== '`' || !line.slice(fenceMatch![0].length).includes('`'));
+    if (isValidFenceOpen) {
+      if (blankRunStart !== -1) {
+        const isIndented = /^(?: {2,}|\t)/u.test(line);
+        if (!inListBlock || !isIndented) {
+          flush(blankRunStart);
+          startLine = i;
+          inListBlock = false;
+        }
+        blankRunStart = -1;
+      }
+      fenceChar = marker[0] as '`' | '~';
+      fenceLen = marker.length;
+      lastNonBlankLine = line;
+      continue;
+    }
+
+    if (!line.trim()) {
+      if (blankRunStart === -1 && i > startLine) {
+        blankRunStart = i;
+      }
+      continue;
+    }
+
+    if (blankRunStart !== -1) {
+      const isIndentedContinuation = /^(?: {2,}|\t)/u.test(line);
+      const isLooseListContinuation = inListBlock && LIST_MARKER_RE.test(line);
+      const isBlockquoteContinuation =
+        BLOCKQUOTE_RE.test(lastNonBlankLine) && BLOCKQUOTE_RE.test(line);
+      const isTableContinuation = TABLE_LINE_RE.test(lastNonBlankLine) && TABLE_LINE_RE.test(line);
+      if (
+        !isIndentedContinuation &&
+        !isLooseListContinuation &&
+        !isBlockquoteContinuation &&
+        !isTableContinuation
+      ) {
+        flush(blankRunStart);
+        startLine = i;
+        inListBlock = LIST_MARKER_RE.test(line);
+      }
+      blankRunStart = -1;
+    } else if (LIST_MARKER_RE.test(line)) {
+      inListBlock = true;
+    }
+
+    lastNonBlankLine = line;
+  }
+
+  flush(lines.length);
+  return blocks.length > 0 ? blocks : [text];
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({
+  text,
+  streaming,
+}: {
+  readonly text: string;
+  readonly streaming: boolean;
+}) {
   return (
-    <div className="markdown">
+    <MarkdownStreamingContext.Provider value={streaming}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
@@ -682,6 +823,40 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
       >
         {text}
       </ReactMarkdown>
+    </MarkdownStreamingContext.Provider>
+  );
+});
+
+export const Markdown = memo(function Markdown({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  const wasSplitRef = useRef(false);
+  const prevTextRef = useRef(text);
+  if (text.length < prevTextRef.current.length && !prevTextRef.current.startsWith(text)) {
+    wasSplitRef.current = false;
+  }
+  prevTextRef.current = text;
+
+  const shouldSplit = streaming || text.length > LONG_MARKDOWN_SPLIT_THRESHOLD || wasSplitRef.current;
+  const blocks = useMemo(() => (shouldSplit ? splitMarkdownBlocks(text) : [text]), [shouldSplit, text]);
+  if (blocks.length > 1) {
+    wasSplitRef.current = true;
+  }
+
+  const lastIndex = blocks.length - 1;
+  return (
+    <div className="markdown">
+      {blocks.map((block, index) => (
+        <MarkdownBlock
+          key={index}
+          text={block}
+          streaming={streaming && index === lastIndex}
+        />
+      ))}
     </div>
   );
 });

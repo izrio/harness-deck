@@ -599,7 +599,7 @@ describe('HD-23 本地 QR 编码与远程互通设置页', () => {
     });
   });
 
-  it('IDE 顶栏提供远程快捷入口浮层（开关、生成配对码、直达远程设置）', () => {
+  it('IDE 顶栏提供远程快捷入口浮层（开关、生成配对码、直达远程设置）', async () => {
     render(<App />);
     act(() =>
       applyHostMessage({
@@ -634,7 +634,7 @@ describe('HD-23 本地 QR 编码与远程互通设置页', () => {
     });
 
     fireEvent.click(screen.getByTestId('ide-remote-open-settings'));
-    expect(screen.getByTestId('settings-remote')).toBeTruthy();
+    expect(await screen.findByTestId('settings-remote')).toBeTruthy();
   });
 
   it('RemoteSettings 与顶栏支持自建中转服务配置、开关连接与配对路由同步', () => {
@@ -970,7 +970,7 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     expect(allowBtn.disabled).toBe(true);
   });
 
-  it('手机端推送通知展示渠道厂商图标，并为 Web Push、静默策略与各 Webhook 渠道提供问号使用说明浮窗', () => {
+  it('手机端推送通知展示渠道厂商图标，并为 Web Push、静默策略与各 Webhook 渠道提供问号使用说明浮窗', async () => {
     render(<App />);
     act(() =>
       applyHostMessage({
@@ -997,8 +997,8 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     );
 
     fireEvent.click(screen.getByTestId('settings-button'));
-    fireEvent.click(screen.getByTestId('settings-tab-remote'));
-    fireEvent.click(screen.getByTestId('remote-tab-push'));
+    fireEvent.click(await screen.findByTestId('settings-tab-remote'));
+    fireEvent.click(await screen.findByTestId('remote-tab-push'));
 
     // 渠道触发器内展示对应厂商矢量图标（飞书）
     const presetTrigger = screen.getByTestId('remote-webhook-preset');
@@ -1030,7 +1030,7 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     expect(screen.getByTestId('remote-webhook-validation-warning').textContent).toContain('飞书');
   });
 
-  it('Telegram 渠道展示专属 Bot Token + Chat ID + 可选代理地址表单并支持分字段提交', () => {
+  it('Telegram 渠道展示专属 Bot Token + Chat ID + 可选代理地址表单并支持分字段提交', async () => {
     render(<App />);
     act(() =>
       applyHostMessage({
@@ -1057,8 +1057,8 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     );
 
     fireEvent.click(screen.getByTestId('settings-button'));
-    fireEvent.click(screen.getByTestId('settings-tab-remote'));
-    fireEvent.click(screen.getByTestId('remote-tab-push'));
+    fireEvent.click(await screen.findByTestId('settings-tab-remote'));
+    fireEvent.click(await screen.findByTestId('remote-tab-push'));
 
     expect(screen.getByTestId('remote-webhook-fields-telegram')).toBeTruthy();
     const tokenInput = screen.getByTestId('remote-webhook-secret');
@@ -1083,7 +1083,7 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     });
   });
 
-  it('移动端远程网页在 operate 权限下支持从底部切换器与「设置 -> 项目」切换项目，read-only 权限下禁用切换', () => {
+  it('移动端远程网页在 operate 权限下支持从底部切换器与「设置 -> 项目」切换项目，read-only 权限下禁用切换', async () => {
     const { unmount } = render(<App />);
     act(() =>
       applyHostMessage({
@@ -1126,9 +1126,9 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     // 2. 通过「设置 -> 项目」切换项目
     vscode.reset();
     fireEvent.click(screen.getByTestId('settings-button'));
-    fireEvent.click(screen.getByTestId('settings-tab-projects'));
+    fireEvent.click(await screen.findByTestId('settings-tab-projects'));
     expect(screen.queryByTestId('project-mobile-open-0')).toBeNull();
-    fireEvent.click(screen.getByTestId('project-mobile-open-1'));
+    fireEvent.click(await screen.findByTestId('project-mobile-open-1'));
     expect(vscode.posted).toContainEqual({
       type: 'openProject',
       payload: { path: '/repo/beta', inPlace: true },
@@ -1160,7 +1160,7 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
     unmount();
   });
 
-  it('移动端 operate 权限放开项目配置、远程设置与高级设置，read-only 保持禁用', () => {
+  it('移动端 operate 权限放开项目配置、远程设置与高级设置，read-only 保持禁用', async () => {
     const { unmount } = render(<App />);
     act(() =>
       applyHostMessage({
@@ -1192,8 +1192,8 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
 
     // 1. 设置 -> 项目：支持输入路径添加项目、移除最近项目、编辑保存 Worktree 配置与管理云端环境
     fireEvent.click(screen.getByTestId('settings-button'));
-    fireEvent.click(screen.getByTestId('settings-tab-projects'));
-    expect(screen.getByTestId('settings-cloud-add-btn')).toBeTruthy();
+    fireEvent.click(await screen.findByTestId('settings-tab-projects'));
+    expect(await screen.findByTestId('settings-cloud-add-btn')).toBeTruthy();
     expect((screen.getByTestId('project-copy-files') as HTMLTextAreaElement).disabled).toBe(false);
     expect(screen.getByTestId('project-save-btn')).toBeTruthy();
 
@@ -1218,7 +1218,7 @@ describe('HD-25 内嵌 Diff 审阅与无 IDE 弹窗降级', () => {
 
     // 3. 设置 -> 其他（高级）：后端跟踪开关与 CLI 路径输入在 operate 下可用
     fireEvent.click(screen.getByTestId('settings-tab-other'));
-    expect((screen.getByTestId('adv-claude-path') as HTMLInputElement).disabled).toBe(false);
+    expect(((await screen.findByTestId('adv-claude-path')) as HTMLInputElement).disabled).toBe(false);
 
     // 4. 切回 read-only 后禁用高级配置并隐藏完整远程管理面板
     act(() =>

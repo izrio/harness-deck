@@ -18,6 +18,7 @@ declare module 'electron' {
 
   export interface NativeImage {
     toDataURL(): string;
+    toJPEG(quality: number): Buffer;
     isEmpty(): boolean;
   }
 
@@ -247,6 +248,13 @@ declare module 'electron' {
 
   export const shell: {
     openExternal(url: string): Promise<void>;
+    openPath(path: string): Promise<string>;
+  };
+
+  export const powerSaveBlocker: {
+    start(type: 'prevent-app-suspension' | 'prevent-display-sleep'): number;
+    stop(id: number): void;
+    isStarted(id: number): boolean;
   };
 
   export const contextBridge: {

@@ -147,6 +147,14 @@ Halo 必须将以下运行环境全部视为一等公民，任何涉及网络请
    - 在 WSL2 下自动探测 Node/npm 与各类智能体 CLI 时，必须通过 `packages/extension/src/runtime/wsl.ts`（`isWslEnvironment` / `isWslWindowsPath`）排除 `/mnt/<盘符>` 等 Windows 挂载路径，避免误启动 Windows 二进制或 `.node` 扩展。
    - 调用 Windows 宿主机辅助工具（如 `reg.exe`、`ipconfig.exe`、`netsh.exe`）时，必须显式关闭 `stdin: 'ignore'`、设置短超时并调用 `timer.unref?.()`，失败静默降级，绝不阻塞主流程。
 
+## 事故复盘库（`docs/postmortem/`）
+
+高优先级回归与安全边界问题沉淀在 `docs/postmortem/`（索引见 `docs/postmortem/README.md`），并通过 `scripts/postmortem-check.mjs` 自动匹配受影响复盘与扫描反模式（`antiPatterns`）。
+
+1. **修改前查阅**：改动代理/WSL2、CodeBuddy 凭据交接/技能暂存、中继/E2EE/桌面/JCEF 安全边界或内置浏览器状态同步等相关模块前，先查阅对应复盘文档。
+2. **修复后沉淀**：修复 P0 / P1 级别回归后，按 `docs/postmortem/TEMPLATE.md` 新增复盘文档（补齐 `id`、`title`、`severity`、`paths`、`antiPatterns` frontmatter）并更新 `docs/postmortem/README.md` 索引。
+3. **提交前检查**：执行 `node scripts/postmortem-check.mjs --staged`（或加 `--strict` 在命中反模式时失败退出）；经过审查的合法例外可在同行添加 `postmortem-ignore` 注释标记。
+
 ## 改动自检清单（每个面都改到）
 
 项目同时运行在 VS Code（含 Remote-WSL / Remote-SSH）、JetBrains 与桌面端，界面、宿主与底层分属不同进程。改完一处不代表功能完成；提交前逐项确认，不适用的写「不适用」：

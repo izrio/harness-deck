@@ -2,7 +2,7 @@
  * Claude Code 本地历史会话扫描与读取：
  * Claude Code 将会话以 JSONL 保存在 `~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl`。
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { cleanReplayUserText } from '../vm/context.ts';
@@ -18,6 +18,94 @@ export interface ClaudeDiskSession {
 const MAX_TITLE_CHARS = 80;
 const MAX_SCAN_DIRS = 40;
 const MAX_SESSIONS_PER_DIR = 80;
+const FULL_SUMMARY_READ_LIMIT = 128 * 1024;
+const HEAD_SUMMARY_READ_BYTES = 64 * 1024;
+const TAIL_SUMMARY_READ_BYTES = 32 * 1024;
+const SUMMARY_CACHE_MAX_ENTRIES = 4_000;
+const SUMMARY_READ_CONCURRENCY = 8;
+
+interface CachedClaudeSummary {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly summary: { readonly cwd?: string; readonly title?: string; readonly hasContent: boolean } | undefined;
+}
+
+const summaryCache = new Map<string, CachedClaudeSummary>();
+
+function getCachedSummary(filePath: string, mtimeMs: number, size: number): CachedClaudeSummary | undefined {
+  const hit = summaryCache.get(filePath);
+  if (!hit || hit.mtimeMs !== mtimeMs || hit.size !== size) return undefined;
+  summaryCache.delete(filePath);
+  summaryCache.set(filePath, hit);
+  return hit;
+}
+
+function setCachedSummary(
+  filePath: string,
+  mtimeMs: number,
+  size: number,
+  summary: CachedClaudeSummary['summary'],
+): void {
+  if (summaryCache.has(filePath)) summaryCache.delete(filePath);
+  summaryCache.set(filePath, { mtimeMs, size, summary });
+  if (summaryCache.size > SUMMARY_CACHE_MAX_ENTRIES) {
+    const oldest = summaryCache.keys().next().value;
+    if (oldest !== undefined) summaryCache.delete(oldest);
+  }
+}
+
+type HeadTailResult =
+  | { readonly ok: true; readonly head: readonly string[]; readonly tail: readonly string[] }
+  | { readonly ok: false };
+
+async function readHeadTailLines(filePath: string, fileSize: number): Promise<HeadTailResult> {
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
+    if (fileSize <= FULL_SUMMARY_READ_LIMIT) {
+      const buf = Buffer.allocUnsafe(fileSize);
+      const { bytesRead } = await handle.read(buf, 0, fileSize, 0);
+      if (bytesRead <= 0) return { ok: false };
+      return { ok: true, head: buf.subarray(0, bytesRead).toString('utf8').split('\n'), tail: [] };
+    }
+    const headBuf = Buffer.allocUnsafe(HEAD_SUMMARY_READ_BYTES);
+    const headRes = await handle.read(headBuf, 0, HEAD_SUMMARY_READ_BYTES, 0);
+    const headSlice = headBuf.subarray(0, headRes.bytesRead);
+    const lastNl = headSlice.lastIndexOf(0x0a);
+    const headText = (lastNl >= 0 ? headSlice.subarray(0, lastNl) : headSlice).toString('utf8');
+
+    const tailOffset = Math.max(0, fileSize - TAIL_SUMMARY_READ_BYTES);
+    const tailLen = Math.min(TAIL_SUMMARY_READ_BYTES, fileSize - tailOffset);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const tailRes = await handle.read(tailBuf, 0, tailLen, tailOffset);
+    const tailSlice = tailBuf.subarray(0, tailRes.bytesRead);
+    const firstNl = tailSlice.indexOf(0x0a);
+    const tailText = (firstNl >= 0 ? tailSlice.subarray(firstNl + 1) : tailSlice).toString('utf8');
+
+    return { ok: true, head: headText.split('\n'), tail: tailText.split('\n') };
+  } catch {
+    return { ok: false };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      out[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 
 /** Claude Code 将工作区绝对路径中的非字母数字字符替换为 `-` 作为项目目录名。 */
 export function encodeClaudeProjectDir(workspacePath: string): string {
@@ -96,12 +184,14 @@ export async function scanClaudeSessions(
       .slice(0, MAX_SESSIONS_PER_DIR);
 
     const fallbackCwd = priorityFallback.get(dirName);
-    for (const entry of sorted) {
-      const id = basename(entry.name, '.jsonl');
-      const meta = await readSessionSummary(entry.filePath, fallbackCwd);
+    const summaries = await mapWithConcurrency(sorted, SUMMARY_READ_CONCURRENCY, async (entry) => ({
+      entry,
+      meta: await readSessionSummary(entry.filePath, entry.mtimeMs, entry.size, fallbackCwd),
+    }));
+    for (const { entry, meta } of summaries) {
       if (!meta) continue;
       results.push({
-        id,
+        id: basename(entry.name, '.jsonl'),
         filePath: entry.filePath,
         cwd: meta.cwd,
         updatedAt: Math.round(entry.mtimeMs),
@@ -156,21 +246,43 @@ export async function findClaudeSessionFile(
 
 async function readSessionSummary(
   filePath: string,
+  mtimeMs: number,
+  size: number,
   fallbackCwd?: string,
 ): Promise<{ readonly cwd: string; readonly title?: string } | undefined> {
-  const content = await readFile(filePath, 'utf8').catch(() => '');
-  if (!content.trim()) return undefined;
+  const cached = getCachedSummary(filePath, mtimeMs, size);
+  let raw: CachedClaudeSummary['summary'];
+  if (cached) {
+    raw = cached.summary;
+  } else {
+    const parsed = await parseSessionSummary(filePath, size);
+    if (!parsed.ok) return undefined;
+    raw = parsed.summary;
+    setCachedSummary(filePath, mtimeMs, size, raw);
+  }
+  if (!raw || !raw.hasContent) return undefined;
+  const cwd = raw.cwd ?? fallbackCwd;
+  if (!cwd) return undefined;
+  return { cwd, ...(raw.title ? { title: raw.title } : {}) };
+}
 
-  let cwd = fallbackCwd;
+async function parseSessionSummary(
+  filePath: string,
+  size: number,
+): Promise<{ readonly ok: true; readonly summary: CachedClaudeSummary['summary'] } | { readonly ok: false }> {
+  const slices = await readHeadTailLines(filePath, size);
+  if (!slices.ok) return { ok: false };
+
+  let cwd: string | undefined;
   let customTitle: string | undefined;
   let summaryTitle: string | undefined;
   let firstPrompt: string | undefined;
   let hasConversation = false;
 
-  const lines = content.split('\n');
-  const limit = Math.min(lines.length, 60);
+  const headLines = slices.head;
+  const limit = Math.min(headLines.length, 60);
   for (let i = 0; i < limit; i++) {
-    const trimmed = lines[i]?.trim();
+    const trimmed = headLines[i]?.trim();
     if (!trimmed) continue;
     let rec: Record<string, unknown>;
     try {
@@ -181,7 +293,7 @@ async function readSessionSummary(
     if (!cwd && typeof rec.cwd === 'string' && rec.cwd.trim()) {
       cwd = resolve(rec.cwd.trim());
     }
-    if (rec.isSidechain === true) return undefined;
+    if (rec.isSidechain === true) return { ok: true, summary: undefined };
 
     if (rec.type === 'custom-title' && typeof rec.customTitle === 'string' && rec.customTitle.trim()) {
       customTitle = rec.customTitle.trim();
@@ -203,26 +315,54 @@ async function readSessionSummary(
     }
   }
 
-  // 若末尾被重命名（custom-title 追加在文件尾部），额外扫最后 15 行
-  if (!customTitle && lines.length > limit) {
-    for (let i = Math.max(limit, lines.length - 15); i < lines.length; i++) {
-      const trimmed = lines[i]?.trim();
-      if (!trimmed || !trimmed.includes('custom-title')) continue;
-      try {
-        const rec = JSON.parse(trimmed) as Record<string, unknown>;
-        if (rec.type === 'custom-title' && typeof rec.customTitle === 'string' && rec.customTitle.trim()) {
-          customTitle = rec.customTitle.trim();
+  // 若末尾被重命名（custom-title 追加在文件尾部），或头部因超大首条消息未命中对话/cwd，额外扫尾部最后 30 行
+  const tailLines =
+    slices.tail.length > 0
+      ? slices.tail.slice(-30)
+      : headLines.length > limit
+        ? headLines.slice(Math.max(limit, headLines.length - 30))
+        : [];
+  const needFallbackFromTail = !hasConversation || !cwd;
+  for (let i = 0; i < tailLines.length; i++) {
+    const trimmed = tailLines[i]?.trim();
+    if (!trimmed) continue;
+    if (!needFallbackFromTail && !trimmed.includes('custom-title')) continue;
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!cwd && typeof rec.cwd === 'string' && rec.cwd.trim()) {
+      cwd = resolve(rec.cwd.trim());
+    }
+    if (rec.type === 'custom-title' && typeof rec.customTitle === 'string' && rec.customTitle.trim()) {
+      customTitle = rec.customTitle.trim();
+    } else if (needFallbackFromTail) {
+      if (rec.type === 'summary' && typeof rec.summary === 'string' && rec.summary.trim()) {
+        if (!summaryTitle) summaryTitle = rec.summary.trim();
+      } else if (
+        rec.type === 'user' &&
+        rec.isMeta !== true &&
+        rec.isCompactSummary !== true &&
+        rec.isVisibleInTranscriptOnly !== true
+      ) {
+        const promptText = extractUserPromptTitle(rec.message);
+        if (promptText) {
+          hasConversation = true;
+          if (!firstPrompt) firstPrompt = promptText;
         }
-      } catch {
-        // ignore
+      } else if (rec.type === 'assistant') {
+        hasConversation = true;
       }
     }
   }
 
-  if (!cwd || (!hasConversation && !summaryTitle && !customTitle)) return undefined;
+  const hasContent = hasConversation || Boolean(summaryTitle) || Boolean(customTitle);
+  if (!hasContent) return { ok: true, summary: { hasContent: false } };
   const rawTitle = customTitle ?? summaryTitle ?? firstPrompt;
   const title = rawTitle ? rawTitle.replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE_CHARS) : undefined;
-  return { cwd, ...(title ? { title } : {}) };
+  return { ok: true, summary: { ...(cwd ? { cwd } : {}), ...(title ? { title } : {}), hasContent: true } };
 }
 
 function extractUserPromptTitle(message: unknown): string | undefined {

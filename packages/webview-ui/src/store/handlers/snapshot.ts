@@ -14,7 +14,14 @@ import {
   normalizeWorkbenchTabs,
 } from '../actions/workbench.ts';
 import { computeWorkflowDraftScopePatch } from '../actions/workflowDraft.ts';
-import { clearPendingTerminalCreates, computeWorkspaceBucketSwap, getState, set } from '../core.ts';
+import {
+  clearPendingTerminalCreates,
+  computeWorkspaceBucketSwap,
+  getLedger,
+  getState,
+  recordVanishGuardHit,
+  set,
+} from '../core.ts';
 import { persistActiveBackend } from '../initialState.ts';
 import type { WorkbenchTabItem } from '../types.ts';
 
@@ -147,6 +154,37 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         sessionId: p.session.id,
         tabKey: nextTabs.active,
       });
+      const nextSessionKey = p.session.id ?? '';
+      const reconcileReason = state.ready && state.sessionKey === nextSessionKey ? 'sync' : 'switch';
+      const ledger = getLedger();
+      const reconciled = ledger.reconcileSnapshot({
+        sessionKey: nextSessionKey,
+        prevSessionKey: state.sessionKey,
+        prevItems: state.items,
+        incomingItems: p.items,
+        reason: reconcileReason,
+        snapshotAt: p.snapshotAt,
+      });
+      const guard = ledger.checkVanishGuard({
+        sessionKey: nextSessionKey,
+        prevSessionKey: state.sessionKey,
+        prevItems: state.items,
+        nextItems: reconciled.items,
+        reason: reconcileReason,
+      });
+      let nextItems = reconciled.items;
+      let nextVanishGuardHits: number | undefined;
+      if (guard.triggered) {
+        nextVanishGuardHits = recordVanishGuardHit(guard.vanishedIds);
+        console.warn('[Halo VanishGuard]', {
+          source: 'snapshot',
+          sessionKey: nextSessionKey,
+          reason: reconcileReason,
+          vanishedIds: guard.vanishedIds,
+          totalHits: nextVanishGuardHits,
+        });
+        nextItems = guard.healedItems;
+      }
       set({
         ...(p.hostKind ? { hostKind: p.hostKind } : {}),
         ...(p.clientSurface ? { clientSurface: p.clientSurface } : {}),
@@ -164,8 +202,9 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         paneSnapshots: reconciledSplit.paneSnapshots,
         backends: resolvedBackends,
         session: p.session,
-        sessionKey: p.session.id ?? '',
-        items: p.items,
+        sessionKey: nextSessionKey,
+        items: nextItems,
+        ...(nextVanishGuardHits !== undefined ? { vanishGuardHits: nextVanishGuardHits } : {}),
         models: p.models,
         interactions: p.interactions,
         permissions: p.permissions,
@@ -188,6 +227,8 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         ...(p.projects ? { projects: p.projects } : {}),
         ...(p.workbench ? { workbench: p.workbench } : {}),
         ...(p.subSessions ? { subSessions: p.subSessions } : {}),
+        ...(p.memory !== undefined ? { memory: p.memory } : {}),
+        ...(p.orchestrationBriefing !== undefined ? { orchestrationBriefing: p.orchestrationBriefing } : {}),
         ...draftScopePatch,
         ...(p.remote !== undefined ? { remote: p.remote } : {}),
         ...(p.remoteStorages ? { remoteStorages: p.remoteStorages } : {}),

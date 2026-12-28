@@ -4,7 +4,7 @@
  * - 2/3/4 窗格时：主窗格保持完整 Thread + Composer，次级槽位支持在 Chat / Diff / Terminal / Browser 间自由切换；
  * - 仅 `'chat'` 槽位同步至宿主 `setSplitTabs`，非聊天槽位在 `splitSlotKeys` 中占位为空字符串。
  */
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from 'react';
 import type {
   PaneSessionSnapshot,
   SplitLayoutKind,
@@ -21,7 +21,6 @@ import { setSplitSlotKind } from '../store/actions/chat.ts';
 import { closeSplitPane, setRightPanelOpen, setSplitSlotTab, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import { BackendLogo } from './BackendLogo.tsx';
-import { DiffViewerModal } from './DiffViewerModal.tsx';
 import {
   ChatIcon,
   CloseIcon,
@@ -36,8 +35,14 @@ import {
 import { Markdown } from './Markdown.tsx';
 import { SessionLoading } from './SessionLoading.tsx';
 
+const LazyDiffViewerModal = lazy(() => import('./DiffViewerModal.tsx').then((m) => ({ default: m.DiffViewerModal })));
 const LazyTerminalView = lazy(() => import('./workbench/TerminalView.tsx'));
 const LazyBrowserView = lazy(() => import('./workbench/BrowserView.tsx'));
+
+function DeferredMarkdown({ text, streaming }: { readonly text: string; readonly streaming: boolean }) {
+  const deferredText = useDeferredValue(text);
+  return <Markdown text={deferredText} streaming={streaming} />;
+}
 
 function resolveSlotDescriptor(
   idx: number,
@@ -273,7 +278,9 @@ function SecondaryPane({
       {slot.kind === 'diff' ? (
         diffContent ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid={`split-pane-diff-${slotIndex}`}>
-            <DiffViewerModal embedded />
+            <Suspense fallback={null}>
+              <LazyDiffViewerModal embedded />
+            </Suspense>
           </div>
         ) : (
           <div
@@ -376,7 +383,7 @@ function SecondaryPane({
                   if (item.kind === 'assistant' && item.markdown) {
                     return (
                       <div key={item.id} className="min-w-0 text-body-sm text-ink">
-                        <Markdown text={item.markdown} />
+                        <DeferredMarkdown text={item.markdown} streaming={Boolean(item.streaming)} />
                       </div>
                     );
                   }

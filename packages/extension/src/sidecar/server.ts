@@ -6,7 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { parseWebviewMessage } from '@harness-deck/shared';
+import { parseWebviewMessage } from '@harness-deck/shared/bridge-schema';
 import { createHarnessHostRuntime, type HarnessHostRuntime } from '../host/HarnessHostRuntime.ts';
 import type { HostPlatform, QuickPickOption, WorkspaceFolderItem } from '../host/HostPlatform.ts';
 import { FileKeyValueStore, FileSettingsStore, workspaceStateFilePath } from './fileStores.ts';
@@ -14,6 +14,7 @@ import {
   createIdeRpcClient,
   editorStateChangedParamsSchema,
   executeCommandParamsSchema,
+  type IdeRpcClient,
   JsonRpcPeer,
   sidecarInitParamsSchema,
 } from './protocol.ts';
@@ -54,6 +55,7 @@ export function startSidecarSession(
   options: { readonly onShutdown?: () => void } = {},
 ): SidecarSessionHandle {
   let runtime: HarnessHostRuntime | undefined;
+  let ideClient: IdeRpcClient | undefined;
   let globalStateStore: FileKeyValueStore | undefined;
   let workspaceStateStore: FileKeyValueStore | undefined;
   let settingsStore: FileSettingsStore | undefined;
@@ -77,6 +79,13 @@ export function startSidecarSession(
       const rt = runtime;
       runtime = undefined;
       await rt?.dispose().catch(() => undefined);
+      ideClient?.setKeepAwake(false);
+      ideClient = undefined;
+      await Promise.allSettled([
+        settingsStore?.flush(),
+        globalStateStore?.flush(),
+        workspaceStateStore?.flush(),
+      ]);
       settingsStore?.dispose();
       globalStateStore?.dispose();
       workspaceStateStore?.dispose();
@@ -116,6 +125,7 @@ export function startSidecarSession(
         settingsStore = openedSettings;
 
         const ide = createIdeRpcClient(peer);
+        ideClient = ide;
         workbench = new RemoteWorkbench(ide, init.activeEditor, init.dirtyFiles);
 
         const webviewDistRoot = resolveSidecarWebviewRoot();
@@ -172,7 +182,9 @@ export function startSidecarSession(
           showLogs: () => ide.showLogs(),
           openHostSettings: () => ide.openHostSettings(),
           onStatusUpdate: (snap) => ide.statusUpdate(snap),
+          setKeepAwake: (active) => ide.setKeepAwake(active),
           openExternal: (url) => ide.openExternal(url),
+          openLocalFolder: (folderPath) => ide.openLocalFolder(folderPath),
           resolveExternalOrigin: (origin) => Promise.resolve(origin),
           writeClipboard: (text) => ide.writeClipboard(text),
           showMessage: (level, message, actions) => ide.showMessage(level, message, actions),

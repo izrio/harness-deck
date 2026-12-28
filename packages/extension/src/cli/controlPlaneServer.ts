@@ -53,11 +53,13 @@ export interface SendTerminalInput {
 export interface OpenBrowserInput {
   readonly url: string;
   readonly tabId?: string;
+  readonly target?: 'embedded' | 'chrome';
 }
 
 export interface ScreenshotBrowserInput {
   readonly tabId?: string;
   readonly outputPath?: string;
+  readonly target?: 'embedded' | 'chrome';
 }
 
 export interface WebhookDispatchInput {
@@ -97,6 +99,7 @@ export interface ControlPlaneHandlers {
   readonly screenshotBrowser: (input: ScreenshotBrowserInput) => unknown;
   readonly dispatchWebhook: (ruleId: string, input: WebhookDispatchInput) => Promise<WebhookDispatchResult> | WebhookDispatchResult;
   readonly dispatchGitHook?: (input: GitHookInput) => unknown;
+  readonly getChromeRelayStatus?: () => unknown;
 }
 
 export interface ControlPlaneServerOptions {
@@ -442,7 +445,20 @@ export class ControlPlaneServer {
 
       if (pathname === '/v1/status') {
         if (method !== 'GET') return sendJson(res, 405, { ok: false, error: `Method not allowed: ${method}` });
-        const data = await this.handlers.getStatus();
+        const rawStatus = await this.handlers.getStatus();
+        let data: unknown = rawStatus;
+        if (
+          this.handlers.getChromeRelayStatus &&
+          rawStatus &&
+          typeof rawStatus === 'object' &&
+          !Array.isArray(rawStatus) &&
+          !('chromeRelay' in rawStatus)
+        ) {
+          const chromeRelay = await this.handlers.getChromeRelayStatus();
+          if (chromeRelay !== undefined) {
+            data = { ...(rawStatus as Record<string, unknown>), chromeRelay };
+          }
+        }
         sendJson(res, 200, { ok: true, data });
         return;
       }
@@ -543,6 +559,28 @@ export class ControlPlaneServer {
         return;
       }
 
+      if (pathname === '/v1/browser/status') {
+        if (method !== 'GET') return sendJson(res, 405, { ok: false, error: `Method not allowed: ${method}` });
+        const chromeRelay = this.handlers.getChromeRelayStatus
+          ? await this.handlers.getChromeRelayStatus()
+          : undefined;
+        let fallbackRelay: unknown = undefined;
+        if (chromeRelay === undefined) {
+          const status = await this.handlers.getStatus();
+          if (status && typeof status === 'object' && !Array.isArray(status) && 'chromeRelay' in status) {
+            fallbackRelay = (status as Record<string, unknown>).chromeRelay;
+          }
+        }
+        const resolvedRelay = chromeRelay !== undefined ? chromeRelay : fallbackRelay;
+        sendJson(res, 200, {
+          ok: true,
+          data: {
+            ...(resolvedRelay !== undefined ? { chromeRelay: resolvedRelay } : {}),
+          },
+        });
+        return;
+      }
+
       if (pathname === '/v1/browser/open') {
         if (method !== 'POST') return sendJson(res, 405, { ok: false, error: `Method not allowed: ${method}` });
         const body = await readJsonBody(req);
@@ -551,9 +589,11 @@ export class ControlPlaneServer {
           throw new ControlPlaneError(400, 'Missing required field: url');
         }
         const tabId = asOptionalString(body.tabId);
+        const target = body.target === 'chrome' ? 'chrome' : body.target === 'embedded' ? 'embedded' : undefined;
         const data = await this.handlers.openBrowser({
           url,
           ...(tabId ? { tabId } : {}),
+          ...(target ? { target } : {}),
         });
         sendJson(res, 200, { ok: true, data });
         return;
@@ -596,9 +636,11 @@ export class ControlPlaneServer {
         const body = await readJsonBody(req);
         const tabId = asOptionalString(body.tabId);
         const outputPath = asOptionalString(body.outputPath);
+        const target = body.target === 'chrome' ? 'chrome' : body.target === 'embedded' ? 'embedded' : undefined;
         const data = await this.handlers.screenshotBrowser({
           ...(tabId ? { tabId } : {}),
           ...(outputPath ? { outputPath } : {}),
+          ...(target ? { target } : {}),
         });
         sendJson(res, 200, { ok: true, data });
         return;

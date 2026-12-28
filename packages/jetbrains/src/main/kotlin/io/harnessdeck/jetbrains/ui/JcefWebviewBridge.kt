@@ -21,6 +21,9 @@ import org.cef.handler.CefLoadHandlerAdapter
 import org.cef.handler.CefRequestHandlerAdapter
 import org.cef.network.CefRequest
 import java.net.URI
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JComponent
 
 private val CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u001F\\u007F]")
@@ -36,6 +39,7 @@ private fun isSafeExternalHttpUrl(raw: String): Boolean {
 internal interface WebviewBridge : Disposable {
     val component: JComponent
     fun postMessage(message: JsonElement)
+    fun postSerializedMessage(rawJson: String)
 }
 
 internal object JcefWebviewFactory {
@@ -64,6 +68,12 @@ private class JcefWebviewBridge(
 
     @Volatile
     private var pageLoaded = false
+    private val disposed = AtomicBoolean(false)
+    private val pendingJsonQueue = ConcurrentLinkedQueue<String>()
+    private val drainScheduled = AtomicBoolean(false)
+    private val dispatchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "harness-deck-jcef-dispatch").apply { isDaemon = true }
+    }
 
     private val requestHandler = object : CefRequestHandlerAdapter() {
         override fun onBeforeBrowse(
@@ -158,12 +168,61 @@ private class JcefWebviewBridge(
         url != null && url.startsWith(allowedPrefix)
 
     override fun postMessage(message: JsonElement) {
-        if (!pageLoaded) return
-        val currentUrl = browser.cefBrowser.url
-        if (!isAllowedUrl(currentUrl)) return
-        val json = SidecarGson.instance.toJson(message)
-        val script = "window.__harnessDeckReceiveFromHost && window.__harnessDeckReceiveFromHost($json);"
-        browser.cefBrowser.executeJavaScript(script, currentUrl, 0)
+        if (!pageLoaded || disposed.get()) return
+        postSerializedMessage(SidecarGson.instance.toJson(message))
+    }
+
+    override fun postSerializedMessage(rawJson: String) {
+        if (!pageLoaded || disposed.get()) return
+        pendingJsonQueue.add(rawJson)
+        scheduleDrain()
+    }
+
+    private fun toJsStringLiteral(raw: String): String =
+        SidecarGson.instance.toJson(raw)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+
+    private fun scheduleDrain() {
+        if (drainScheduled.compareAndSet(false, true)) {
+            runCatching {
+                dispatchExecutor.execute { drainQueue() }
+            }.onFailure {
+                drainScheduled.set(false)
+            }
+        }
+    }
+
+    private fun drainQueue() {
+        try {
+            while (!disposed.get() && pageLoaded) {
+                val batch = ArrayList<String>(32)
+                while (batch.size < 64) {
+                    val next = pendingJsonQueue.poll() ?: break
+                    batch += next
+                }
+                if (batch.isEmpty()) break
+                val currentUrl = browser.cefBrowser.url
+                if (!isAllowedUrl(currentUrl)) break
+                val script = if (batch.size == 1) {
+                    val literal = toJsStringLiteral(batch[0])
+                    "window.__harnessDeckReceiveFromHost && window.__harnessDeckReceiveFromHost(JSON.parse($literal));"
+                } else {
+                    val arrayLiteral = toJsStringLiteral(batch.joinToString(prefix = "[", postfix = "]", separator = ","))
+                    "(function(){var fn=window.__harnessDeckReceiveFromHost;if(!fn)return;var arr=JSON.parse($arrayLiteral);for(var i=0;i<arr.length;i++)fn(arr[i]);})();"
+                }
+                browser.cefBrowser.executeJavaScript(script, currentUrl, 0)
+            }
+        } catch (err: Throwable) {
+            if (!disposed.get()) {
+                onError("Failed to dispatch webview message: ${err.message}")
+            }
+        } finally {
+            drainScheduled.set(false)
+            if (!disposed.get() && pageLoaded && pendingJsonQueue.isNotEmpty()) {
+                scheduleDrain()
+            }
+        }
     }
 
     private fun syncThemeClass() {
@@ -181,6 +240,10 @@ private class JcefWebviewBridge(
     }
 
     override fun dispose() {
+        disposed.set(true)
+        pageLoaded = false
+        pendingJsonQueue.clear()
+        dispatchExecutor.shutdownNow()
         runCatching { browser.jbCefClient.removeRequestHandler(requestHandler, browser.cefBrowser) }
         runCatching { browser.jbCefClient.removeLifeSpanHandler(lifeSpanHandler, browser.cefBrowser) }
         runCatching { browser.jbCefClient.removeLoadHandler(loadHandler, browser.cefBrowser) }

@@ -233,7 +233,7 @@ describe('heterogeneous split panes (F4 "Split Anything")', () => {
       });
     });
     expect(screen.getByTestId('split-pane-diff-0')).toBeTruthy();
-    expect(screen.getByTestId('mock-diff-viewer').getAttribute('data-embedded')).toBe('true');
+    expect((await screen.findByTestId('mock-diff-viewer')).getAttribute('data-embedded')).toBe('true');
 
     // 3. Terminal -> lazy embedded TerminalView with terminalId
     act(() => {

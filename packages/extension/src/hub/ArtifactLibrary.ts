@@ -474,17 +474,52 @@ async function readCardPreviewMeta(
   return {};
 }
 
+function areArtifactRecordsEqual(
+  prev: readonly StoredArtifactRecord[],
+  next: readonly StoredArtifactRecord[],
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (
+      a.id !== b.id ||
+      a.path !== b.path ||
+      a.title !== b.title ||
+      a.kind !== b.kind ||
+      a.format !== b.format ||
+      a.relativePath !== b.relativePath ||
+      a.projectPath !== b.projectPath ||
+      a.origin !== b.origin ||
+      a.size !== b.size ||
+      a.version !== b.version ||
+      a.createdAt !== b.createdAt ||
+      a.updatedAt !== b.updatedAt ||
+      a.seenAt !== b.seenAt ||
+      a.deletedAt !== b.deletedAt ||
+      a.mtimeMs !== b.mtimeMs ||
+      a.snippet !== b.snippet ||
+      a.thumbnailDataUrl !== b.thumbnailDataUrl
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function scanProjectArtifacts(
   projectPath: string,
   options?: {
     readonly maxFiles?: number;
     readonly maxVisited?: number;
     readonly maxDepth?: number;
+    readonly existingByPath?: ReadonlyMap<string, StoredArtifactRecord>;
   },
 ): Promise<ScannedArtifactFile[]> {
   const maxFiles = options?.maxFiles ?? MAX_SCAN_FILES_PER_PROJECT;
   const maxVisited = options?.maxVisited ?? MAX_SCAN_VISITED_PER_PROJECT;
   const maxDepth = options?.maxDepth ?? MAX_SCAN_DEPTH;
+  const existingByPath = options?.existingByPath;
   const normalizedProject = normalizeProjectPath(projectPath);
   const results: ScannedArtifactFile[] = [];
   let visited = 0;
@@ -516,7 +551,17 @@ export async function scanProjectArtifacts(
       if (!classified) continue;
       try {
         const info = await stat(fullPath);
-        const meta = await readCardPreviewMeta(fullPath, classified.format, info.size);
+        const existing = existingByPath?.get(fullPath);
+        const unchanged =
+          existing !== undefined &&
+          existing.size === info.size &&
+          Math.abs(existing.mtimeMs - info.mtimeMs) <= 1;
+        const meta = unchanged
+          ? {
+              ...(existing.snippet ? { snippet: existing.snippet } : {}),
+              ...(existing.thumbnailDataUrl ? { thumbnailDataUrl: existing.thumbnailDataUrl } : {}),
+            }
+          : await readCardPreviewMeta(fullPath, classified.format, info.size);
         results.push({
           path: fullPath,
           relativePath: relative(normalizedProject, fullPath).replace(/\\/gu, '/'),
@@ -627,7 +672,10 @@ export class ArtifactLibrary {
         projectPaths.push(normalized);
         if (projectPaths.length >= MAX_SCAN_PROJECTS) break;
       }
-      const groups = await Promise.all(projectPaths.map((projectPath) => scanProjectArtifacts(projectPath)));
+      const existingByPath = new Map(this.records.map((record) => [record.path, record]));
+      const groups = await Promise.all(
+        projectPaths.map((projectPath) => scanProjectArtifacts(projectPath, { existingByPath })),
+      );
       const scanned = groups.flat();
       const merged = mergeScannedArtifacts(this.records, scanned, this.dismissed, now);
       const activeImported = new Set(
@@ -636,7 +684,7 @@ export class ArtifactLibrary {
       this.dismissed = this.dismissed
         .filter((entry) => !activeImported.has(entry.path))
         .slice(-MAX_DISMISSED);
-      const changed = JSON.stringify(merged) !== JSON.stringify(this.records);
+      const changed = !areArtifactRecordsEqual(this.records, merged);
       this.records = merged;
       if (changed) await this.persist();
     })().finally(() => {

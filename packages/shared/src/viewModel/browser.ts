@@ -222,6 +222,27 @@ export interface BrowserNetworkEntry {
   readonly postData?: string;
 }
 
+export interface ChromeRelayTabGroupView {
+  readonly scopeId: string;
+  readonly groupId?: number;
+  readonly title?: string;
+  readonly color?: string;
+  readonly tabCount?: number;
+  readonly lastActiveAt?: number;
+}
+
+export interface ChromeRelayState {
+  readonly enabled: boolean;
+  readonly running: boolean;
+  readonly connected: boolean;
+  readonly port?: number;
+  readonly token?: string;
+  readonly extensionPath?: string;
+  readonly browserName?: string;
+  readonly tabGroups: readonly ChromeRelayTabGroupView[];
+  readonly error?: string;
+}
+
 export interface BrowserState {
   /** 该浏览器实例所属标签页 ID（默认 `'browser'`，多会话独立浏览器为 `session-...`）。 */
   readonly tabId?: string;
@@ -256,5 +277,7 @@ export interface BrowserState {
   readonly networkRequests?: readonly BrowserNetworkEntry[];
   /** 主框架每次重载、跳转或停止时递增的页面代数，供前端可靠感知同 URL 刷新并清理选中态。 */
   readonly pageGeneration?: number;
+  /** Chrome 扩展接管桥接状态（P1-4）。 */
+  readonly chromeRelay?: ChromeRelayState;
   readonly error?: string;
 }

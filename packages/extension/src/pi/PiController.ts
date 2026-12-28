@@ -153,6 +153,8 @@ interface QueuedPrompt {
 }
 
 const MAX_TITLE = 60;
+const MAX_CACHED_CLOSED_PROJECTIONS = 12;
+const MAX_SESSION_PREF_ENTRIES = 200;
 
 const PI_THINKING_EFFORTS = [
   { id: 'off', name: 'Off' },
@@ -203,6 +205,8 @@ export class PiController implements ChatBackendController {
   private readonly interactions: PiInteractionManager;
   private readonly publisher: ViewPublisher;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
+  private diskRefreshInFlight: Promise<void> | undefined;
+  private diskRefreshPending = false;
   /** 当前已连接的 `pi --mode rpc` 子进程启动时的工作区目录。 */
   private linkWorkspacePath: string;
   /** 切项目时若仍有其他标签的会话正在运行，延后重启到运行结束后再对准新目录。 */
@@ -338,6 +342,7 @@ export class PiController implements ChatBackendController {
       this.sessionLinks.delete(target);
       void entry.dispose().catch(() => undefined);
     }
+    this.evictProjections();
     this.scheduleRender();
   }
 
@@ -384,6 +389,7 @@ export class PiController implements ChatBackendController {
     if (wasRunning && !projection.running && event.type === 'agent_end') {
       void this.refreshDiskSessions();
       void this.drainQueue(targetSessionId);
+      this.evictProjections();
       if (!this.spawner && this.pendingWorkspaceRestart && !this.hasRunningSession() && this.linkWorkspacePath !== this.workspacePath) {
         this.pendingWorkspaceRestart = false;
         this.options.restartRuntime();
@@ -977,19 +983,33 @@ export class PiController implements ChatBackendController {
     return this.sessionPaths.get(sessionId) ?? this.diskSessions.find((s) => s.id === sessionId)?.sessionPath;
   }
 
-  private async refreshDiskSessions(): Promise<void> {
-    try {
-      const extraProjects = this.options.projects?.().recent.map((p) => p.path) ?? [];
-      this.diskSessions = await scanPiSessions(this.workspacePath, this.options.piAgentDir?.(), extraProjects);
-      for (const s of this.diskSessions) {
-        if (!this.sessionPaths.has(s.id)) {
-          this.sessionPaths.set(s.id, s.sessionPath);
-        }
-      }
-      this.scheduleRender();
-    } catch (error) {
-      this.options.log(`扫描 Pi 历史会话跳过：${describe(error)}`);
+  private refreshDiskSessions(): Promise<void> {
+    if (this.diskRefreshInFlight) {
+      this.diskRefreshPending = true;
+      return this.diskRefreshInFlight;
     }
+    this.diskRefreshInFlight = (async () => {
+      try {
+        do {
+          this.diskRefreshPending = false;
+          try {
+            const extraProjects = this.options.projects?.().recent.map((p) => p.path) ?? [];
+            this.diskSessions = await scanPiSessions(this.workspacePath, this.options.piAgentDir?.(), extraProjects);
+            for (const s of this.diskSessions) {
+              if (!this.sessionPaths.has(s.id)) {
+                this.sessionPaths.set(s.id, s.sessionPath);
+              }
+            }
+            this.scheduleRender();
+          } catch (error) {
+            this.options.log(`扫描 Pi 历史会话跳过：${describe(error)}`);
+          }
+        } while (this.diskRefreshPending);
+      } finally {
+        this.diskRefreshInFlight = undefined;
+      }
+    })();
+    return this.diskRefreshInFlight;
   }
 
   private async refreshWorkspaceSkills(): Promise<void> {
@@ -1373,7 +1393,14 @@ export class PiController implements ChatBackendController {
 
   private persistSessionModels(): void {
     if (!this.options.saveSessionModels) return;
-    this.options.saveSessionModels(Object.fromEntries(this.sessionModels.entries()));
+    const entries = [...this.sessionModels.entries()];
+    if (entries.length > MAX_SESSION_PREF_ENTRIES) {
+      for (const [sid] of entries.slice(0, entries.length - MAX_SESSION_PREF_ENTRIES)) {
+        this.sessionModels.delete(sid);
+      }
+    }
+    const trimmed = entries.length > MAX_SESSION_PREF_ENTRIES ? entries.slice(-MAX_SESSION_PREF_ENTRIES) : entries;
+    this.options.saveSessionModels(Object.fromEntries(trimmed));
   }
 
   private resolveModelEntry(sessionId: string | undefined = this.activeId): PiPreferredModel | undefined {
@@ -1687,11 +1714,48 @@ export class PiController implements ChatBackendController {
 
   private projectionFor(sessionId: string): PiSessionProjection {
     let p = this.projections.get(sessionId);
-    if (!p) {
-      p = new PiSessionProjection(this.workspacePath);
+    if (p) {
+      this.projections.delete(sessionId);
       this.projections.set(sessionId, p);
+      return p;
     }
+    p = new PiSessionProjection(this.workspacePath);
+    this.projections.set(sessionId, p);
+    this.evictProjections();
     return p;
+  }
+
+  private evictProjections(): void {
+    if (this.projections.size <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+    const pinned = new Set<string>();
+    if (this.activeId) pinned.add(this.activeId);
+    if (this.rpcSessionId) pinned.add(this.rpcSessionId);
+    for (const tab of this.tabs.items) {
+      if (tab.sessionId) pinned.add(tab.sessionId);
+    }
+    for (const id of this.sessionLinks.keys()) pinned.add(id);
+    for (const id of this.loading) pinned.add(id);
+    for (const [id, q] of this.queues) {
+      if (q.length > 0) pinned.add(id);
+    }
+    for (const id of this.interactions.sessionsWaiting()) pinned.add(id);
+
+    let closedCount = 0;
+    for (const [id, proj] of this.projections) {
+      if (!pinned.has(id) && !proj.running) closedCount++;
+    }
+    if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+
+    for (const [id, proj] of [...this.projections.entries()]) {
+      if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) break;
+      if (pinned.has(id) || proj.running) continue;
+      this.projections.delete(id);
+      this.loadedSessions.delete(id);
+      this.sessionCwds.delete(id);
+      this.queues.delete(id);
+      this.skillCatalogInjected.delete(id);
+      closedCount--;
+    }
   }
 
   private remember(sessionId: string, title: string, force = false): void {

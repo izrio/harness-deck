@@ -47,17 +47,29 @@ const catalogs: Record<Locale, Record<MessageKey, string>> = { zh, en };
 
 export type Translate = (key: MessageKey, ...args: (string | number)[]) => string;
 
+const translatorCache = new Map<string, Translate>();
+const MAX_TRANSLATOR_CACHE = 64;
+
 /**
  * @param agent - 当前底层的名称，填进文案里的 `{agent}`（「DeepSeek 想运行这条命令」「正在启动 oh-my-pi…」）。
  */
 export function translator(locale: Locale, agent = 'DeepSeek'): Translate {
+  const cacheKey = `${locale}\0${agent}`;
+  const cached = translatorCache.get(cacheKey);
+  if (cached) return cached;
   const catalog = catalogs[locale];
-  return (key, ...args) =>
+  const fn: Translate = (key, ...args) =>
     catalog[key]
       // {0:file|files}：按第 0 个参数是不是 1 选单数或复数（英文文案用）
       .replace(/\{(\d+):([^|{}]*)\|([^|{}]*)\}/gu, (_, i: string, one: string, many: string) => (Number(args[Number(i)]) === 1 ? one : many))
       .replace(/\{(\d+)\}/gu, (_, i: string) => String(args[Number(i)] ?? ''))
       .replaceAll('{agent}', agent);
+  if (translatorCache.size >= MAX_TRANSLATOR_CACHE) {
+    const oldestKey = translatorCache.keys().next().value;
+    if (oldestKey !== undefined) translatorCache.delete(oldestKey);
+  }
+  translatorCache.set(cacheKey, fn);
+  return fn;
 }
 
 export function useT(): Translate {

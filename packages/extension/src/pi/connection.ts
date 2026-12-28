@@ -8,7 +8,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
 import type { SessionIsolationSpec } from '../daemon/types.ts';
-import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
+import { LineSplitter, spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class PiError extends Error {
   constructor(
@@ -76,11 +76,18 @@ export class PiConnection implements PiLink {
   private child: ChildProcess | undefined;
   private nextId = 0;
   private readonly pending = new Map<string, PendingCommand>();
-  private buffer = '';
+  private readonly stdoutSplitter: LineSplitter;
   private stderrTail: string[] = [];
   private disposed = false;
 
-  constructor(private readonly options: PiConnectionOptions) {}
+  constructor(private readonly options: PiConnectionOptions) {
+    this.stdoutSplitter = new LineSplitter((line) => this.handleLine(line), {
+      maxLineBytes: MAX_STDOUT_BUFFER,
+      onOverflow: () => {
+        this.options.log?.(`Pi：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      },
+    });
+  }
 
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -109,33 +116,22 @@ export class PiConnection implements PiLink {
       });
 
       child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => this.onData(chunk));
+      child.stdout?.on('data', (chunk: string) => this.stdoutSplitter.push(chunk));
 
       child.stderr?.setEncoding('utf8');
-      let stderrBuffer = '';
-      child.stderr?.on('data', (chunk: string) => {
-        stderrBuffer += chunk;
-        let index: number;
-        while ((index = stderrBuffer.indexOf('\n')) >= 0) {
-          const line = stderrBuffer.slice(0, index).replace(/\r$/u, '');
-          stderrBuffer = stderrBuffer.slice(index + 1);
-          if (!line.trim()) continue;
+      const stderrSplitter = new LineSplitter(
+        (line) => {
+          if (!line.trim()) return;
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
-        }
-        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
-          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
-        }
-      });
+        },
+        { maxLineBytes: MAX_STDERR_BUFFER },
+      );
+      child.stderr?.on('data', (chunk: string) => stderrSplitter.push(chunk));
 
       child.once('close', (code, signal) => {
-        if (this.buffer) this.onData('\n');
-        const leftover = stderrBuffer.replace(/\r$/u, '').trim();
-        stderrBuffer = '';
-        if (leftover) {
-          this.stderrTail = [...this.stderrTail, leftover].slice(-STDERR_TAIL);
-          this.options.onStderr?.(leftover);
-        }
+        this.stdoutSplitter.flush();
+        stderrSplitter.flush();
         this.closeAll(new PiClosedError(`Pi 进程已退出（${signal ?? code}）`));
         if (!this.disposed) this.options.onExit(code, signal, this.stderrTail.join('\n'));
       });
@@ -190,45 +186,36 @@ export class PiConnection implements PiLink {
     this.child?.stdin?.write(`${line}\n`);
   }
 
-  private onData(chunk: string): void {
-    this.buffer += chunk;
-    let index: number;
-    while ((index = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, index).trim();
-      this.buffer = this.buffer.slice(index + 1);
-      if (!line) continue;
-      this.options.trace?.('in', line);
-      let frame: Record<string, unknown>;
-      try {
-        frame = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        this.options.log?.(`Pi：跳过无法解析的输出：${line.slice(0, 200)}`);
-        continue;
-      }
-      if (!frame || typeof frame !== 'object') continue;
-
-      if (frame.type === 'response') {
-        this.settleResponse(frame);
-        continue;
-      }
-      if (frame.type === 'extension_ui_request') {
-        const method = typeof frame.method === 'string' ? frame.method : '';
-        if (DIALOG_UI_METHODS.has(method)) {
-          void this.answerUiRequest(frame);
-        } else {
-          this.options.onUiNotify?.(frame);
-        }
-        continue;
-      }
-      try {
-        this.options.onEvent(frame);
-      } catch (error) {
-        this.options.log?.(`Pi：处理事件 ${String(frame.type)} 失败：${describe(error)}`);
-      }
+  private handleLine(rawLine: string): void {
+    const line = rawLine.trim();
+    if (!line) return;
+    this.options.trace?.('in', line);
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      this.options.log?.(`Pi：跳过无法解析的输出：${line.slice(0, 200)}`);
+      return;
     }
-    if (this.buffer.length > MAX_STDOUT_BUFFER) {
-      this.options.log?.(`Pi：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
-      this.buffer = '';
+    if (!frame || typeof frame !== 'object') return;
+
+    if (frame.type === 'response') {
+      this.settleResponse(frame);
+      return;
+    }
+    if (frame.type === 'extension_ui_request') {
+      const method = typeof frame.method === 'string' ? frame.method : '';
+      if (DIALOG_UI_METHODS.has(method)) {
+        void this.answerUiRequest(frame);
+      } else {
+        this.options.onUiNotify?.(frame);
+      }
+      return;
+    }
+    try {
+      this.options.onEvent(frame);
+    } catch (error) {
+      this.options.log?.(`Pi：处理事件 ${String(frame.type)} 失败：${describe(error)}`);
     }
   }
 

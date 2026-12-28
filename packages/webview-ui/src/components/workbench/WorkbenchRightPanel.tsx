@@ -39,10 +39,10 @@ import {
   WorkflowIcon,
   type IconProps,
 } from '../icons.tsx';
-import { ChangesView } from './ChangesView.tsx';
-import { FilesView } from './FilesView.tsx';
 import { matchParentSubSessions } from '../SubSessionBoard.tsx';
 
+const LazyChangesView = lazy(() => import('./ChangesView.tsx').then((m) => ({ default: m.ChangesView })));
+const LazyFilesView = lazy(() => import('./FilesView.tsx').then((m) => ({ default: m.FilesView })));
 const LazyTerminalView = lazy(() => import('./TerminalView.tsx'));
 const LazyBrowserView = lazy(() => import('./BrowserView.tsx'));
 const LazyAgentCanvasView = lazy(() => import('./AgentCanvasView.tsx'));
@@ -457,8 +457,16 @@ export function WorkbenchRightPanel() {
           value={item.id}
           className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden"
         >
-          {item.kind === 'files' ? <FilesView /> : null}
-          {item.kind === 'git' ? <ChangesView compact /> : null}
+          {item.kind === 'files' ? (
+            <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
+              <LazyFilesView />
+            </Suspense>
+          ) : null}
+          {item.kind === 'git' ? (
+            <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
+              <LazyChangesView compact />
+            </Suspense>
+          ) : null}
           {item.kind === 'terminal' && activeTabId === item.id ? (
             <Suspense fallback={<div className="p-4 text-body-sm text-ink-3">{t('thread.opening')}</div>}>
               <LazyTerminalView panelTabId={item.id} />
@@ -530,8 +538,8 @@ export function WorkbenchRightPanel() {
       data-state={panelPresence.shown ? 'expanded' : 'collapsed'}
       style={{ width: panelPresence.shown ? `${effectiveWidth}px` : '0px' }}
       className={cn(
-        'relative flex h-full shrink-0 flex-col overflow-hidden border-l bg-sidebar will-change-[width]',
-        isResizing ? 'transition-none' : 'transition-[width,border-color] duration-[260ms] ease-[var(--ease-drawer)]',
+        'relative flex h-full shrink-0 flex-col overflow-hidden border-l bg-sidebar',
+        isResizing ? 'will-change-[width] transition-none' : 'transition-[width,border-color] duration-[260ms] ease-[var(--ease-drawer)]',
         panelPresence.shown ? 'border-sidebar-border' : 'border-transparent',
       )}
     >
@@ -564,7 +572,7 @@ export function WorkbenchRightPanel() {
       <div
         style={{ width: `${effectiveWidth}px` }}
         className={cn(
-          'flex h-full min-h-0 flex-col overflow-hidden will-change-transform',
+          'flex h-full min-h-0 flex-col overflow-hidden',
           isResizing ? 'transition-none' : 'transition-[transform,opacity] duration-[260ms] ease-[var(--ease-drawer)]',
           panelPresence.shown ? 'translate-x-0 opacity-100' : 'translate-x-full opacity-0',
         )}

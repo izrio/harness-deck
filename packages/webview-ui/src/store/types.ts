@@ -8,6 +8,7 @@ import type {
   BrowserDomTreeNode,
   BrowserElementAnnotation,
   BrowserState,
+  ChatCommand,
   CircleState,
   CliInstallStatus,
   ClientSurface,
@@ -23,7 +24,9 @@ import type {
   Locale,
   MarkdownPreviewData,
   McpMarketDetail,
+  MemoryState,
   ModelState,
+  OrchestrationBriefingView,
   OrchestrationExecutionMode,
   PaneSessionSnapshot,
   PendingInteraction,
@@ -74,6 +77,7 @@ export type SettingsTab =
   | 'accounts'
   | 'providers'
   | 'session'
+  | 'memory'
   | 'commands'
   | 'projects'
   | 'other';
@@ -404,11 +408,19 @@ export interface ViewState {
   >;
   /** Host 要求聚焦输入框的次数，组件据此触发聚焦。 */
   readonly focusRequests: number;
+  /** 设置页等入口请求在 Composer 打开的 Prompt App 参数化命令。 */
+  readonly pendingPromptApp?: ChatCommand;
   readonly appearance: AppearanceState;
   readonly preferences: PreferencesState;
   readonly projects: ProjectsState;
   readonly workbench: WorkbenchState;
   readonly subSessions: SubSessionsState;
+  /** 跨底层本地长期记忆状态（P1-5）。 */
+  readonly memory?: MemoryState;
+  /** 当前待确认的编排战前 Briefing（P1-6）。 */
+  readonly orchestrationBriefing?: OrchestrationBriefingView;
+  /** VanishGuard 累计拦截并自愈的异常消失次数（P0-3）。 */
+  readonly vanishGuardHits?: number;
   readonly focusedSubSessionId?: string;
   readonly workflowDraft?: WorkflowDraftState;
   /** 按会话作用域（`${backendId}:${sessionId}` 或 `tab:${tabKey}`）隔离保存的多智能体编排草稿。 */

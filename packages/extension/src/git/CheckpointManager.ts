@@ -6,15 +6,17 @@
  * - 回滚前自动写入安全备份 `refs/harness-deck/backups/<sessionKey>/<ts>`，避免误操作丢代码。
  */
 import { execFile } from 'node:child_process';
-import { copyFile, lstat, rm, rmdir } from 'node:fs/promises';
+import { copyFile, lstat, realpath, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const TIMEOUT_MS = 15_000;
 const REF_PREFIX = 'refs/harness-deck/checkpoints';
 const BACKUP_PREFIX = 'refs/harness-deck/backups';
+const MAX_CHECKPOINTS_PER_SESSION = 30;
+const MAX_BACKUPS_PER_SESSION = 20;
 
 export function sanitizeCheckpointSessionId(sessionId: string): string {
   const safe = sessionId.replace(/[^a-zA-Z0-9._-]/gu, '_').slice(0, 80);
@@ -39,19 +41,125 @@ async function git(
   return stdout;
 }
 
+async function gitWithStdin(
+  cwd: string,
+  args: readonly string[],
+  stdinData: string,
+  envExtra?: Readonly<Record<string, string>>,
+): Promise<string> {
+  return new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = execFile(
+      'git',
+      ['-C', cwd, '-c', 'core.quotepath=false', ...args],
+      {
+        timeout: TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: envExtra ? { ...process.env, ...envExtra } : process.env,
+      },
+      (error, stdout) => {
+        if (error) rejectPromise(error);
+        else resolvePromise(stdout);
+      },
+    );
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.end(stdinData, 'utf8');
+  });
+}
+
 async function resolveGitRoot(cwd: string): Promise<{ readonly root: string; readonly gitDir: string } | undefined> {
   try {
-    const [rootOut, gitDirOut] = await Promise.all([
-      git(cwd, ['rev-parse', '--show-toplevel']),
-      git(cwd, ['rev-parse', '--absolute-git-dir']),
-    ]);
-    const root = rootOut.trim();
-    const gitDir = gitDirOut.trim();
+    const out = await git(cwd, ['rev-parse', '--show-toplevel', '--absolute-git-dir']);
+    const lines = out.split(/\r?\n/u).map((s) => s.trim()).filter(Boolean);
+    const root = lines[0];
+    const gitDir = lines[1];
     if (!root || !gitDir) return undefined;
     return { root, gitDir };
   } catch {
     return undefined;
   }
+}
+
+async function pruneOldRefs(root: string, sessionId: string): Promise<void> {
+  const safeId = sanitizeCheckpointSessionId(sessionId);
+  const ckptPrefix = `${REF_PREFIX}/${safeId}/`;
+  const backupPrefix = `${BACKUP_PREFIX}/${safeId}/`;
+  try {
+    const out = await git(root, ['for-each-ref', '--format=%(refname)', ckptPrefix, backupPrefix]);
+    const ckpts: { readonly ref: string; readonly turn: number }[] = [];
+    const backups: { readonly ref: string; readonly ts: number }[] = [];
+
+    for (const rawLine of out.split(/\r?\n/u)) {
+      const ref = rawLine.trim();
+      if (!ref) continue;
+      if (ref.startsWith(ckptPrefix)) {
+        const m = /\/turn-(\d+)$/u.exec(ref);
+        if (m?.[1]) ckpts.push({ ref, turn: Number.parseInt(m[1], 10) });
+      } else if (ref.startsWith(backupPrefix)) {
+        const m = /\/(\d+)$/u.exec(ref);
+        backups.push({ ref, ts: m?.[1] ? Number.parseInt(m[1], 10) : 0 });
+      }
+    }
+
+    const toDelete: string[] = [];
+    if (ckpts.length > MAX_CHECKPOINTS_PER_SESSION) {
+      ckpts.sort((a, b) => a.turn - b.turn);
+      const excess = ckpts.length - MAX_CHECKPOINTS_PER_SESSION;
+      for (let i = 0; i < excess; i += 1) {
+        toDelete.push(ckpts[i]!.ref);
+      }
+    }
+    if (backups.length > MAX_BACKUPS_PER_SESSION) {
+      backups.sort((a, b) => a.ts - b.ts);
+      const excess = backups.length - MAX_BACKUPS_PER_SESSION;
+      for (let i = 0; i < excess; i += 1) {
+        toDelete.push(backups[i]!.ref);
+      }
+    }
+
+    if (toDelete.length > 0) {
+      const commands = toDelete.map((ref) => `delete ${ref}`).join('\n') + '\n';
+      await gitWithStdin(root, ['update-ref', '--stdin'], commands);
+    }
+  } catch {
+    // pruning is best-effort
+  }
+}
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/** 验证 delta 路径与祖先目录不通过符号链接逃逸仓库根目录。 */
+async function ensureSafeDeltaPath(
+  repoRoot: string,
+  resolvedRoot: string,
+  realRoot: string,
+  rel: string,
+): Promise<{ readonly safe: boolean; readonly fullPath: string }> {
+  const fullPath = resolve(resolvedRoot, rel);
+  if (!isInsideRoot(resolvedRoot, fullPath)) {
+    return { safe: false, fullPath };
+  }
+  let parent = dirname(fullPath);
+  while (parent !== resolvedRoot && isInsideRoot(resolvedRoot, parent)) {
+    const parentInfo = await lstat(parent).catch(() => undefined);
+    if (parentInfo?.isSymbolicLink()) {
+      const resolvedLink = await realpath(parent).catch(() => undefined);
+      if (!resolvedLink || (!isInsideRoot(realRoot, resolvedLink) && resolvedLink !== realRoot)) {
+        return { safe: false, fullPath };
+      }
+    } else if (parentInfo && !parentInfo.isDirectory()) {
+      await rm(parent, { force: true }).catch(() => undefined);
+    }
+    const nextParent = dirname(parent);
+    if (nextParent === parent) break;
+    parent = nextParent;
+  }
+  // Ignore unused warning on repoRoot while keeping parameter readable
+  void repoRoot;
+  return { safe: true, fullPath };
 }
 
 /** 使用隔离的临时索引将当前工作区（含未跟踪文件，遵循 .gitignore）打包为 commit 对象。 */
@@ -102,6 +210,7 @@ export async function captureTurnCheckpoint(cwd: string, sessionId: string, turn
       checkpointRef(sessionId, turnSeq),
       `harness-deck checkpoint ${sessionId} turn ${turnSeq}`,
     );
+    await pruneOldRefs(repo.root, sessionId);
     return true;
   } catch {
     return false;
@@ -160,21 +269,34 @@ export async function restoreTurnCheckpoint(
     // 1. 先保存当前工作区为安全备份，避免误回滚丢改动
     await snapshotWorkingTreeToRef(repo.root, repo.gitDir, backupRef, `backup before rollback to turn ${turnSeq}`);
 
-    // 2. 对比当前备份树与目标检查点树，找出需要删除的新增文件与需要恢复的文件
-    const [targetListRaw, currentListRaw] = await Promise.all([
-      git(repo.root, ['ls-tree', '-r', '-z', '--name-only', targetRef]),
-      git(repo.root, ['ls-tree', '-r', '-z', '--name-only', backupRef]),
-    ]);
-    const targetFiles = new Set(targetListRaw.split('\0').filter(Boolean));
-    const currentFiles = currentListRaw.split('\0').filter(Boolean);
+    // 2. 仅计算 backupRef -> targetRef 的增量差异路径，避免对全仓库每个文件执行 lstat/checkout
+    const diffRaw = await git(repo.root, ['diff', '--no-renames', '--name-status', '-z', backupRef, targetRef]);
+    const tokens = diffRaw.split('\0');
+    const toRemove: string[] = [];
+    const toRestore: string[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const status = tokens[i];
+      if (!status) continue;
+      const rel = tokens[i + 1];
+      i += 1;
+      if (!rel) continue;
+      const code = status[0]?.toUpperCase();
+      if (code === 'D') {
+        toRemove.push(rel);
+      } else {
+        toRestore.push(rel);
+      }
+    }
 
-    const toRemove = currentFiles.filter((file) => !targetFiles.has(file));
     const resolvedRoot = resolve(repo.root);
+    const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
+
     for (const rel of toRemove) {
-      const targetPath = join(repo.root, rel);
-      await rm(targetPath, { force: true }).catch(() => undefined);
+      const checked = await ensureSafeDeltaPath(repo.root, resolvedRoot, realRoot, rel);
+      if (!checked.safe) continue;
+      await rm(checked.fullPath, { force: true }).catch(() => undefined);
       // 逐级清理删除新增文件后遗留的空父目录
-      let parent = dirname(targetPath);
+      let parent = dirname(checked.fullPath);
       while (resolve(parent) !== resolvedRoot && resolve(parent).startsWith(`${resolvedRoot}${sep}`)) {
         try {
           await rmdir(parent);
@@ -187,33 +309,28 @@ export async function restoreTurnCheckpoint(
       }
     }
 
-    // 2.5 清理与目标树冲突的路径（例如目录占用目标文件路径，或文件占用目标目录路径）
-    for (const rel of targetFiles) {
-      const fullPath = join(repo.root, rel);
-      const info = await lstat(fullPath).catch(() => undefined);
+    // 2.5 仅对增量恢复路径及祖先目录做冲突与符号链接安全检查
+    const safeToRestore: string[] = [];
+    for (const rel of toRestore) {
+      const checked = await ensureSafeDeltaPath(repo.root, resolvedRoot, realRoot, rel);
+      if (!checked.safe) continue;
+      const info = await lstat(checked.fullPath).catch(() => undefined);
       if (info?.isDirectory()) {
-        await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        await rm(checked.fullPath, { recursive: true, force: true }).catch(() => undefined);
       }
-      let parent = dirname(fullPath);
-      while (resolve(parent) !== resolvedRoot && resolve(parent).startsWith(`${resolvedRoot}${sep}`)) {
-        const parentInfo = await lstat(parent).catch(() => undefined);
-        if (parentInfo && !parentInfo.isDirectory()) {
-          await rm(parent, { force: true }).catch(() => undefined);
-        }
-        const nextParent = dirname(parent);
-        if (nextParent === parent) break;
-        parent = nextParent;
-      }
+      safeToRestore.push(rel);
     }
 
-    // 3. 用临时索引把目标树检出到工作区（不破坏用户的 .git/index）
-    const env = { GIT_INDEX_FILE: tempIndex };
-    await git(repo.root, ['read-tree', targetRef], env);
-    await git(repo.root, ['checkout-index', '-a', '-f'], env);
+    // 3. 用临时索引仅检出发生变化的增量文件（不破坏用户的 .git/index）
+    if (safeToRestore.length > 0) {
+      const env = { GIT_INDEX_FILE: tempIndex };
+      await git(repo.root, ['read-tree', targetRef], env);
+      await gitWithStdin(repo.root, ['checkout-index', '-f', '-z', '--stdin'], `${safeToRestore.join('\0')}\0`, env);
+    }
 
     return {
       ok: true,
-      restoredFiles: targetFiles.size,
+      restoredFiles: safeToRestore.length,
       removedFiles: toRemove.length,
       backupRef,
     };

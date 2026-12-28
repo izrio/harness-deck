@@ -9,7 +9,27 @@ import {
   scheduleFrequencySchema,
   scheduleScopeSchema,
 } from './primitives.ts';
-import { workflowStepSpecSchema } from './settings.ts';
+import { orchestrationFormationSchema, standingOrdersSchema, workflowStepSpecSchema } from './settings.ts';
+
+const briefingConflictResolutionSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('assign-owner'),
+    path: z.string().min(1).max(1_024),
+    stepIds: z.array(z.string().min(1).max(64)).min(1).max(12).readonly(),
+    ownerStepId: z.string().min(1).max(64),
+  }),
+  z.object({
+    type: z.literal('serialize'),
+    path: z.string().min(1).max(1_024),
+    stepIds: z.array(z.string().min(1).max(64)).min(1).max(12).readonly(),
+    orderedStepIds: z.array(z.string().min(1).max(64)).max(12).readonly().optional(),
+  }),
+  z.object({
+    type: z.literal('isolate-worktree'),
+    path: z.string().min(1).max(1_024),
+    stepIds: z.array(z.string().min(1).max(64)).min(1).max(12).readonly(),
+  }),
+]);
 
 export const workbenchMessages = [
   /** 在编辑器标签页中打开全宽工作台面板。 */
@@ -230,6 +250,33 @@ export const workbenchMessages = [
     type: z.literal('clearCompletedSubSessions'),
     payload: z.object({
       parentKey: z.string().min(1).max(600).optional(),
+    }),
+  }),
+  /** 多智能体编排战前简报（Briefing）准备、确认与关闭（P1-6）。 */
+  z.object({
+    type: z.literal('prepareOrchestrationBriefing'),
+    payload: z.object({
+      goal: z.string().min(1).max(100_000),
+      formation: orchestrationFormationSchema.optional(),
+      steps: z.array(workflowStepSpecSchema).min(1).max(12).readonly(),
+      standingOrders: standingOrdersSchema.optional(),
+      parentSessionId: z.string().min(1).max(500).optional(),
+      parentTabKey: z.string().min(1).max(100).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('confirmOrchestrationBriefing'),
+    payload: z.object({
+      briefingId: z.string().min(1).max(120),
+      resolutions: z.array(briefingConflictResolutionSchema).max(64).readonly().optional(),
+      standingOrders: standingOrdersSchema.optional(),
+      executeMode: z.enum(['guided', 'direct']).optional(),
+    }),
+  }),
+  z.object({
+    type: z.literal('dismissOrchestrationBriefing'),
+    payload: z.object({
+      briefingId: z.string().min(1).max(120).optional(),
     }),
   }),
 ] as const;

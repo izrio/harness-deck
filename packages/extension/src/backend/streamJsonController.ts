@@ -92,6 +92,8 @@ export type {
 } from './streamJsonHelpers.ts';
 
 const MAX_TITLE = STREAM_JSON_MAX_TITLE;
+const MAX_CACHED_CLOSED_PROJECTIONS = 12;
+const MAX_SESSION_PREF_ENTRIES = 200;
 type QueuedPrompt = StreamJsonQueuedPrompt;
 const nextGlobalDraftId = nextStreamJsonDraftId;
 
@@ -127,6 +129,8 @@ export class StreamJsonController implements ChatBackendController {
   private readonly interactions: StreamJsonInteractionManager;
   private readonly publisher: ViewPublisher;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
+  private diskRefreshInFlight: Promise<void> | undefined;
+  private diskRefreshPending = false;
 
   constructor(
     protected readonly options: StreamJsonControllerBaseOptions,
@@ -186,6 +190,7 @@ export class StreamJsonController implements ChatBackendController {
         if (tab.sessionId) {
           this.interactions.clear(tab.sessionId);
           void this.closeSessionLink(tab.sessionId);
+          this.evictProjections();
         }
       },
       onChange: () => this.scheduleRender(),
@@ -378,19 +383,25 @@ export class StreamJsonController implements ChatBackendController {
 
   private persistSessionModels(): void {
     if (!this.options.saveSessionModels) return;
-    const out: Record<string, StreamJsonPreferredModel> = {};
-    for (const [sid, model] of this.sessionModels.entries()) {
-      if (sid && !sid.startsWith('pending:')) {
-        out[sid] = model;
+    const entries = [...this.sessionModels.entries()].filter(([sid]) => sid && !sid.startsWith('pending:'));
+    if (entries.length > MAX_SESSION_PREF_ENTRIES) {
+      for (const [sid] of entries.slice(0, entries.length - MAX_SESSION_PREF_ENTRIES)) {
+        this.sessionModels.delete(sid);
       }
     }
-    this.options.saveSessionModels(out);
+    const trimmed = entries.length > MAX_SESSION_PREF_ENTRIES ? entries.slice(-MAX_SESSION_PREF_ENTRIES) : entries;
+    this.options.saveSessionModels(Object.fromEntries(trimmed));
   }
 
   private persistSessionModes(): void {
     if (!this.options.saveSessionPermissions) return;
     const entries = [...this.sessionModes.entries()].filter(([sid]) => !sid.startsWith('pending:'));
-    const trimmed = entries.length > 200 ? entries.slice(-200) : entries;
+    if (entries.length > MAX_SESSION_PREF_ENTRIES) {
+      for (const [sid] of entries.slice(0, entries.length - MAX_SESSION_PREF_ENTRIES)) {
+        this.sessionModes.delete(sid);
+      }
+    }
+    const trimmed = entries.length > MAX_SESSION_PREF_ENTRIES ? entries.slice(-MAX_SESSION_PREF_ENTRIES) : entries;
     this.options.saveSessionPermissions(Object.fromEntries(trimmed));
   }
 
@@ -624,18 +635,32 @@ export class StreamJsonController implements ChatBackendController {
     }
   }
 
-  private async refreshDiskSessions(): Promise<void> {
-    try {
-      const extraProjects = this.options.projects?.().recent.map((p) => p.path) ?? [];
-      this.diskSessions = await this.adapter.scanSessions(
-        this.workspacePath,
-        this.adapter.configDir(this.activeId),
-        extraProjects,
-      );
-      this.scheduleRender();
-    } catch (error) {
-      this.options.log(`扫描 ${this.adapter.displayName} 历史会话跳过：${formatErrorMessage(error)}`);
+  private refreshDiskSessions(): Promise<void> {
+    if (this.diskRefreshInFlight) {
+      this.diskRefreshPending = true;
+      return this.diskRefreshInFlight;
     }
+    this.diskRefreshInFlight = (async () => {
+      try {
+        do {
+          this.diskRefreshPending = false;
+          try {
+            const extraProjects = this.options.projects?.().recent.map((p) => p.path) ?? [];
+            this.diskSessions = await this.adapter.scanSessions(
+              this.workspacePath,
+              this.adapter.configDir(this.activeId),
+              extraProjects,
+            );
+            this.scheduleRender();
+          } catch (error) {
+            this.options.log(`扫描 ${this.adapter.displayName} 历史会话跳过：${formatErrorMessage(error)}`);
+          }
+        } while (this.diskRefreshPending);
+      } finally {
+        this.diskRefreshInFlight = undefined;
+      }
+    })();
+    return this.diskRefreshInFlight;
   }
 
   private readonly inFlightSpawns = new Set<string>();
@@ -806,6 +831,7 @@ export class StreamJsonController implements ChatBackendController {
             }
             void this.refreshDiskSessions();
             void this.drainQueue(currentKey);
+            this.evictProjections();
           }
           this.scheduleRender();
         },
@@ -1282,12 +1308,49 @@ export class StreamJsonController implements ChatBackendController {
 
   private projectionFor(sessionKey: string): StreamJsonProjection {
     let p = this.projections.get(sessionKey);
-    if (!p) {
-      p = this.adapter.createProjection(this.workspacePath);
-      this.applyKnownContextWindow(sessionKey, p);
+    if (p) {
+      this.projections.delete(sessionKey);
       this.projections.set(sessionKey, p);
+      return p;
     }
+    p = this.adapter.createProjection(this.workspacePath);
+    this.applyKnownContextWindow(sessionKey, p);
+    this.projections.set(sessionKey, p);
+    this.evictProjections();
     return p;
+  }
+
+  private evictProjections(): void {
+    if (this.projections.size <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+    const pinned = new Set<string>();
+    if (this.activeId) pinned.add(this.activeId);
+    for (const tab of this.tabs.items) {
+      if (tab.sessionId) pinned.add(tab.sessionId);
+    }
+    for (const id of this.links.keys()) pinned.add(id);
+    for (const id of this.loading) pinned.add(id);
+    for (const id of this.inFlightSpawns) pinned.add(id);
+    for (const [id, q] of this.queues) {
+      if (q.length > 0) pinned.add(id);
+    }
+    for (const id of this.interactions.sessionsWaiting()) pinned.add(id);
+
+    let closedCount = 0;
+    for (const [id, proj] of this.projections) {
+      if (!pinned.has(id) && !proj.running) closedCount++;
+    }
+    if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+
+    for (const [id, proj] of [...this.projections.entries()]) {
+      if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) break;
+      if (pinned.has(id) || proj.running) continue;
+      this.projections.delete(id);
+      this.historyLoaded.delete(id);
+      this.sessionCwds.delete(id);
+      this.pendingModes.delete(id);
+      this.queues.delete(id);
+      closedCount--;
+    }
   }
 
   /** 按「实测缓存 > 服务商显式配置 > 模型名推断」优先级解析当前会话模型的上下文窗口。 */

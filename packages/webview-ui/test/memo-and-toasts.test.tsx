@@ -22,7 +22,7 @@ beforeEach(() => {
 });
 
 describe('Toasts 挂载稳定性与 TurnDone memo', () => {
-  it('切换聊天、设置、右侧面板与工作台模块时保持同一个 .toast DOM 节点不卸载重挂载', () => {
+  it('切换聊天、设置、右侧面板与工作台模块时保持同一个 .toast DOM 节点不卸载重挂载', async () => {
     const { container } = render(<App />);
 
     act(() => {
@@ -40,7 +40,7 @@ describe('Toasts 挂载稳定性与 TurnDone memo', () => {
     act(() => {
       openSettingsPage();
     });
-    expect(screen.getByTestId('settings-page')).toBeTruthy();
+    expect(await screen.findByTestId('settings-page')).toBeTruthy();
     expect(container.querySelector('.toast')).toBe(initialToast);
     expect(screen.getByTestId('toast-viewport').className).toContain('top-12');
 

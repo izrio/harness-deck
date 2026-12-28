@@ -43,6 +43,7 @@ export interface ImTurnTrackerOptions {
   readonly getBoundUsers: () => readonly ImBotBoundUserView[];
   readonly log: (line: string) => void;
   readonly now: () => number;
+  readonly isEnabled?: () => boolean;
 }
 
 export class ImTurnTracker {
@@ -58,6 +59,7 @@ export class ImTurnTracker {
 
   /** 观察 HostToWebview 广播流，驱动流式回复与审批/提问双向推送。 */
   observeHostMessage(message: HostToWebview): void {
+    if (this.options.isEnabled && !this.options.isEnabled() && !this.activeReply) return;
     if (message.type === 'snapshot') {
       const snap = message.payload;
       this.mirroredSessionKey = snap.session.id ?? '';
@@ -176,6 +178,10 @@ export class ImTurnTracker {
     }
     for (const item of patch.upsert) {
       this.mirroredItems.set(item.id, item);
+    }
+    const orderSet = new Set(patch.order);
+    for (const id of this.mirroredItems.keys()) {
+      if (!orderSet.has(id)) this.mirroredItems.delete(id);
     }
     this.mirroredItemOrder = [...patch.order];
   }

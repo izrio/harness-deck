@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use tokio::process::Command;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
@@ -45,6 +46,7 @@ struct LandlockPathBeneathAttr {
 }
 
 static MASK_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+static USER_MOUNT_NS_OK: OnceLock<bool> = OnceLock::new();
 
 #[derive(Clone)]
 struct PreparedMount {
@@ -220,6 +222,10 @@ fn prepare_landlock_ruleset(req: &SandboxSpawnRequest) -> Option<i32> {
 }
 
 fn probe_user_mount_ns() -> bool {
+    *USER_MOUNT_NS_OK.get_or_init(probe_user_mount_ns_uncached)
+}
+
+fn probe_user_mount_ns_uncached() -> bool {
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
     let uid_map_buf = format!("{uid} {uid} 1\n").into_bytes();

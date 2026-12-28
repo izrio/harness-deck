@@ -4,7 +4,7 @@ import { requestMarkdownPreview } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
 import { cn } from '../../lib/utils.ts';
 import { CollapsibleDrawer } from '../beautifului/index.ts';
-import { isMarkdownPath } from '../MarkdownPreviewModal.tsx';
+import { isMarkdownPath } from '../../lib/markdownLinks.ts';
 import { ChevronDownIcon, ChevronRightIcon, ErrorIcon, EyeIcon, FileEditIcon, GlobeIcon, PlanIcon, QuestionIcon, SearchIcon, SlashIcon, TerminalIcon, ToolIcon } from '../icons.tsx';
 import { useT } from '../../i18n.ts';
 import type { Of } from './types.ts';

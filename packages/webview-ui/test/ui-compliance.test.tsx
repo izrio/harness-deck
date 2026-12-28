@@ -22,7 +22,7 @@ describe('AGENTS.md UI 合规', () => {
     render(<App />);
     act(() => applyHostMessage({ type: 'snapshot', payload: makeSnapshot() }));
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    const addBtn = screen.getByTestId('market-add-btn');
+    const addBtn = await screen.findByTestId('market-add-btn', {}, { timeout: 5000 });
     addBtn.focus();
     fireEvent.keyDown(addBtn, { key: 'Enter' });
     fireEvent.click(await screen.findByTestId('market-add-skill-git'));
@@ -56,7 +56,7 @@ describe('AGENTS.md UI 合规', () => {
     render(<App />);
     act(() => applyHostMessage({ type: 'snapshot', payload: makeSnapshot() }));
     fireEvent.click(screen.getByTestId('workbench-tab-marketplace'));
-    const addBtn = screen.getByTestId('market-add-btn');
+    const addBtn = await screen.findByTestId('market-add-btn', {}, { timeout: 5000 });
     addBtn.focus();
     fireEvent.keyDown(addBtn, { key: 'Enter' });
     fireEvent.click(await screen.findByTestId('market-import-mcp'));

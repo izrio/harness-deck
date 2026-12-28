@@ -288,16 +288,43 @@ export function useDesktopNativeBrowser({
       }
     };
     check();
-    const mo = new MutationObserver(schedule);
-    mo.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-state', 'style', 'class'],
+    // 仅监听 document.body 直接子节点增删（Radix Portal / Dialog / Popover 挂载与卸载），
+    // 并仅对非 #root 的 Portal 顶层子节点观察属性变化，避免流式聊天 DOM 更新触发全局回调。
+    const portalObservers = new Map<Element, MutationObserver>();
+    const syncPortalObservers = () => {
+      const rootEl = document.getElementById('root');
+      const liveChildren = new Set<Element>();
+      for (const child of Array.from(document.body.children)) {
+        if (child === rootEl || child.id === 'root') continue;
+        liveChildren.add(child);
+        if (!portalObservers.has(child)) {
+          const childObserver = new MutationObserver(schedule);
+          childObserver.observe(child, {
+            attributes: true,
+            attributeFilter: ['data-state', 'style', 'class'],
+            childList: true,
+          });
+          portalObservers.set(child, childObserver);
+        }
+      }
+      for (const [el, childObserver] of portalObservers) {
+        if (!liveChildren.has(el)) {
+          childObserver.disconnect();
+          portalObservers.delete(el);
+        }
+      }
+    };
+    const bodyMo = new MutationObserver(() => {
+      syncPortalObservers();
+      schedule();
     });
+    syncPortalObservers();
+    bodyMo.observe(document.body, { childList: true, subtree: false });
     window.addEventListener('resize', schedule);
     return () => {
-      mo.disconnect();
+      bodyMo.disconnect();
+      for (const childObserver of portalObservers.values()) childObserver.disconnect();
+      portalObservers.clear();
       window.removeEventListener('resize', schedule);
       if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
@@ -332,12 +359,30 @@ export function useDesktopNativeBrowser({
       ro = new ResizeObserver(syncBounds);
       ro.observe(el);
     }
+    const scrollAncestors: HTMLElement[] = [];
+    let parent = el?.parentElement ?? null;
+    while (parent && parent !== document.body && parent !== document.documentElement) {
+      const style = window.getComputedStyle(parent);
+      const overflowY = style.overflowY;
+      const overflowX = style.overflowX;
+      if (
+        overflowY === 'auto' ||
+        overflowY === 'scroll' ||
+        overflowX === 'auto' ||
+        overflowX === 'scroll'
+      ) {
+        parent.addEventListener('scroll', syncBounds, { passive: true });
+        scrollAncestors.push(parent);
+      }
+      parent = parent.parentElement;
+    }
     window.addEventListener('resize', syncBounds);
-    window.addEventListener('scroll', syncBounds, true);
     return () => {
       ro?.disconnect();
+      for (const ancestor of scrollAncestors) {
+        ancestor.removeEventListener('scroll', syncBounds);
+      }
       window.removeEventListener('resize', syncBounds);
-      window.removeEventListener('scroll', syncBounds, true);
     };
   }, [bridge, panelTabId, isNativeActive, viewportBoxRef, syncBounds]);
 

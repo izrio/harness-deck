@@ -16,6 +16,16 @@ import { inputFilePath, type AcpDiff, type FileChange } from '../acp/projection.
 
 const OUTPUT_LIMIT = 4_000;
 
+const diffStatsCache = new WeakMap<ZcodeDiff, LineStats>();
+function cachedLineStats(d: ZcodeDiff): LineStats {
+  let stats = diffStatsCache.get(d);
+  if (!stats) {
+    stats = lineStats(d.oldText ?? '', d.newText);
+    diffStatsCache.set(d, stats);
+  }
+  return stats;
+}
+
 export type ZcodeDiff = AcpDiff;
 export type ZcodeFileChange = FileChange;
 
@@ -38,7 +48,8 @@ export class ZcodeSessionProjection {
   private readonly tools = new Map<string, ZcodeToolState>();
   private readonly imageDataUrls = new Map<string, string>();
   private counter = 0;
-  private changesCache: { readonly version: number; readonly value: readonly ZcodeFileChange[] } | undefined;
+  private changesCache: { readonly editChangesVersion: number; readonly value: readonly ZcodeFileChange[] } | undefined;
+  private editChangesVersion = 0;
 
   version = 0;
   title?: string;
@@ -74,9 +85,9 @@ export class ZcodeSessionProjection {
   }
 
   fileChanges(): readonly ZcodeFileChange[] {
-    if (this.changesCache?.version === this.version) return this.changesCache.value;
+    if (this.changesCache?.editChangesVersion === this.editChangesVersion) return this.changesCache.value;
     const value = this.computeFileChanges();
-    this.changesCache = { version: this.version, value };
+    this.changesCache = { editChangesVersion: this.editChangesVersion, value };
     return value;
   }
 
@@ -86,7 +97,7 @@ export class ZcodeSessionProjection {
       if (call.status !== 'ok' || toolVariant(call.toolName) !== 'edit') continue;
       const fallbackPath = inputFilePath(call.input);
       const entries: { path: string; diff?: ZcodeDiff; stats: LineStats }[] = call.diffs.length
-        ? call.diffs.map((d) => ({ path: d.path, diff: d, stats: lineStats(d.oldText ?? '', d.newText) }))
+        ? call.diffs.map((d) => ({ path: d.path, diff: d, stats: cachedLineStats(d) }))
         : fallbackPath && typeof call.input.content === 'string'
           ? [{ path: fallbackPath, stats: { additions: countLines(call.input.content), deletions: 0 } }]
           : [];
@@ -117,6 +128,7 @@ export class ZcodeSessionProjection {
     this.usage = undefined;
     this.pendingTurnBreakdown = undefined;
     this.usageTracker.reset();
+    this.editChangesVersion++;
     this.changed();
   }
 
@@ -345,6 +357,7 @@ export class ZcodeSessionProjection {
     this.toolIndex.clear();
     this.tools.clear();
     this.imageDataUrls.clear();
+    this.editChangesVersion++;
 
     for (let msgIdx = 0; msgIdx < rawMessages.length; msgIdx++) {
       const msg = rawMessages[msgIdx]!;
@@ -537,12 +550,15 @@ export class ZcodeSessionProjection {
         }
       : call;
     this.tools.set(merged.toolCallId, merged);
+    const variant = toolVariant(merged.toolName);
+    if (variant === 'edit' || (previous && toolVariant(previous.toolName) === 'edit')) {
+      this.editChangesVersion++;
+    }
 
     const canon = canonicalTool(merged.toolName);
     if (canon === 'todo_write' || canon === 'create_goal' || canon === 'update_goal') return;
 
     const existingAt = this.toolIndex.get(merged.toolCallId);
-    const variant = toolVariant(merged.toolName);
 
     if (!existingAt) {
       this.settleText();
@@ -623,7 +639,7 @@ export class ZcodeSessionProjection {
       let stats: LineStats | undefined;
       let created = false;
       if (call.diffs.length > 0) {
-        stats = sumStats(call.diffs.map((d) => lineStats(d.oldText ?? '', d.newText)));
+        stats = sumStats(call.diffs.map((d) => cachedLineStats(d)));
         created = call.diffs.every((d) => d.oldText === null);
       } else if (call.status === 'ok' && typeof call.input.content === 'string') {
         stats = { additions: countLines(call.input.content), deletions: 0 };

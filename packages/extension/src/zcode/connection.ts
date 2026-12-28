@@ -8,7 +8,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawnManagedChild } from '../daemon/RuntimeBridge.ts';
 import type { SessionIsolationSpec } from '../daemon/types.ts';
-import { spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
+import { LineSplitter, spawnSpec, stopRuntime, trackChild } from '../runtime/launch.ts';
 
 export class ZcodeError extends Error {
   constructor(
@@ -78,11 +78,18 @@ export class ZcodeConnection implements ZcodeLink {
   private child: ChildProcess | undefined;
   private nextId = 0;
   private readonly pending = new Map<string, PendingRequest>();
-  private buffer = '';
+  private readonly stdoutSplitter: LineSplitter;
   private stderrTail: string[] = [];
   private disposed = false;
 
-  constructor(private readonly options: ZcodeConnectionOptions) {}
+  constructor(private readonly options: ZcodeConnectionOptions) {
+    this.stdoutSplitter = new LineSplitter((line) => this.handleLine(line), {
+      maxLineBytes: MAX_STDOUT_BUFFER,
+      onOverflow: () => {
+        this.options.log?.(`ZCode：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      },
+    });
+  }
 
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -110,33 +117,22 @@ export class ZcodeConnection implements ZcodeLink {
       });
 
       child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => this.onData(chunk));
+      child.stdout?.on('data', (chunk: string) => this.stdoutSplitter.push(chunk));
 
       child.stderr?.setEncoding('utf8');
-      let stderrBuffer = '';
-      child.stderr?.on('data', (chunk: string) => {
-        stderrBuffer += chunk;
-        let index: number;
-        while ((index = stderrBuffer.indexOf('\n')) >= 0) {
-          const line = stderrBuffer.slice(0, index).replace(/\r$/u, '');
-          stderrBuffer = stderrBuffer.slice(index + 1);
-          if (!line.trim()) continue;
+      const stderrSplitter = new LineSplitter(
+        (line) => {
+          if (!line.trim()) return;
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
-        }
-        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
-          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
-        }
-      });
+        },
+        { maxLineBytes: MAX_STDERR_BUFFER },
+      );
+      child.stderr?.on('data', (chunk: string) => stderrSplitter.push(chunk));
 
       child.once('close', (code, signal) => {
-        if (this.buffer) this.onData('\n');
-        const trailing = stderrBuffer.replace(/\r$/u, '').trim();
-        stderrBuffer = '';
-        if (trailing) {
-          this.stderrTail = [...this.stderrTail, trailing].slice(-STDERR_TAIL);
-          this.options.onStderr?.(trailing);
-        }
+        this.stdoutSplitter.flush();
+        stderrSplitter.flush();
         const stderr = this.stderrTail.join('\n');
         const detail = stderr ? `${signal ?? code}：${stderr}` : `${signal ?? code}`;
         this.closeAll(new ZcodeClosedError(`ZCode 进程已退出（${detail}）`, code, signal, stderr));
@@ -190,51 +186,42 @@ export class ZcodeConnection implements ZcodeLink {
     this.child?.stdin?.write(`${line}\n`);
   }
 
-  private onData(chunk: string): void {
-    this.buffer += chunk;
-    let index: number;
-    while ((index = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, index).trim();
-      this.buffer = this.buffer.slice(index + 1);
-      if (!line) continue;
-      this.options.trace?.('in', line);
-      let message: {
-        id?: number | string;
-        method?: string;
-        params?: unknown;
-        result?: unknown;
-        error?: { code?: number; message?: string; data?: unknown } | string;
-        type?: string;
-      };
-      try {
-        message = JSON.parse(line) as typeof message;
-      } catch {
-        this.options.log?.(`ZCode：跳过无法解析的输出：${line.slice(0, 200)}`);
-        continue;
-      }
-      if (!message || typeof message !== 'object') continue;
-      if (message.method === undefined && message.id !== undefined) {
-        this.settle(message);
-      } else if (message.method !== undefined && message.id !== undefined) {
-        void this.answer(message.id, message.method, message.params);
-      } else if (message.method !== undefined) {
-        try {
-          this.options.onNotification(message.method, message.params);
-        } catch (error) {
-          this.options.log?.(`ZCode：处理 ${message.method} 失败：${describe(error)}`);
-        }
-      } else if (typeof message.type === 'string') {
-        // 兼容直接推送无 method 外壳的事件帧
-        try {
-          this.options.onNotification('session/event', message);
-        } catch (error) {
-          this.options.log?.(`ZCode：处理事件 ${message.type} 失败：${describe(error)}`);
-        }
-      }
+  private handleLine(rawLine: string): void {
+    const line = rawLine.trim();
+    if (!line) return;
+    this.options.trace?.('in', line);
+    let message: {
+      id?: number | string;
+      method?: string;
+      params?: unknown;
+      result?: unknown;
+      error?: { code?: number; message?: string; data?: unknown } | string;
+      type?: string;
+    };
+    try {
+      message = JSON.parse(line) as typeof message;
+    } catch {
+      this.options.log?.(`ZCode：跳过无法解析的输出：${line.slice(0, 200)}`);
+      return;
     }
-    if (this.buffer.length > MAX_STDOUT_BUFFER) {
-      this.options.log?.(`ZCode：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
-      this.buffer = '';
+    if (!message || typeof message !== 'object') return;
+    if (message.method === undefined && message.id !== undefined) {
+      this.settle(message);
+    } else if (message.method !== undefined && message.id !== undefined) {
+      void this.answer(message.id, message.method, message.params);
+    } else if (message.method !== undefined) {
+      try {
+        this.options.onNotification(message.method, message.params);
+      } catch (error) {
+        this.options.log?.(`ZCode：处理 ${message.method} 失败：${describe(error)}`);
+      }
+    } else if (typeof message.type === 'string') {
+      // 兼容直接推送无 method 外壳的事件帧
+      try {
+        this.options.onNotification('session/event', message);
+      } catch (error) {
+        this.options.log?.(`ZCode：处理事件 ${message.type} 失败：${describe(error)}`);
+      }
     }
   }
 

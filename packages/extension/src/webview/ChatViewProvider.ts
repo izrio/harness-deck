@@ -4,7 +4,8 @@
  */
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import { parseWebviewMessage, type HostToWebview, type WebviewToHost } from '@harness-deck/shared';
+import type { HostToWebview, WebviewToHost } from '@harness-deck/shared';
+import { parseWebviewMessage } from '@harness-deck/shared/bridge-schema';
 
 export interface ChatViewHost {
   /** 已校验的 Webview 消息；第二个参数在工作台面板时传入独立客户端标识，避免与侧边栏单播响应串台。 */
@@ -18,6 +19,15 @@ export interface ChatViewHost {
   readonly log: (line: string) => void;
 }
 
+const VISIBILITY_GATED_TYPES: ReadonlySet<HostToWebview['type']> = new Set([
+  'items',
+  'workbench',
+  'paneUpdate',
+  'session',
+  'context',
+  'workspace',
+]);
+
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   static readonly viewId = 'harnessDeck.chatView';
   static readonly panelId = 'harnessDeck.workbenchPanel';
@@ -25,6 +35,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | undefined;
   private panel: vscode.WebviewPanel | undefined;
   private disposePanelClient: (() => void) | undefined;
+  private viewDirty = false;
+  private panelDirty = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -35,11 +47,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.view = view;
     this.mountWebview(view.webview, 'ide');
     view.onDidDispose(() => {
-      if (this.view === view) this.view = undefined;
+      if (this.view === view) {
+        this.view = undefined;
+        this.viewDirty = false;
+      }
     });
-    // 隐藏后重新显示：resolveWebviewView 不会再调用，这里补上（面板隐藏期间切换的底层在这时启动）
+    // 隐藏后重新显示：resolveWebviewView 不会再调用，这里补上（面板隐藏期间切换的底层在这时启动，脏标记时请求新快照）
     view.onDidChangeVisibility(() => {
-      if (view.visible) this.host.onViewVisible();
+      if (view.visible) {
+        const wasDirty = this.viewDirty;
+        this.viewDirty = false;
+        this.host.onViewVisible();
+        if (wasDirty) {
+          this.host.onMessage({ type: 'ready', payload: {} });
+        }
+      }
     });
     this.host.onViewVisible();
   }
@@ -62,18 +84,30 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.panel = panel;
     this.disposePanelClient?.();
     this.disposePanelClient = this.host.onPanelOpen?.(ChatViewProvider.panelClientId, (message) => {
+      if (panel.visible === false && VISIBILITY_GATED_TYPES.has(message.type)) {
+        this.panelDirty = true;
+        return;
+      }
       void panel.webview.postMessage(message);
     });
     this.mountWebview(panel.webview, ChatViewProvider.panelClientId);
     panel.onDidDispose(() => {
       if (this.panel === panel) {
         this.panel = undefined;
+        this.panelDirty = false;
         this.disposePanelClient?.();
         this.disposePanelClient = undefined;
       }
     });
     panel.onDidChangeViewState(() => {
-      if (panel.visible) this.host.onViewVisible();
+      if (panel.visible) {
+        const wasDirty = this.panelDirty;
+        this.panelDirty = false;
+        this.host.onViewVisible();
+        if (wasDirty) {
+          this.host.onMessage({ type: 'ready', payload: {} }, ChatViewProvider.panelClientId);
+        }
+      }
     });
     this.host.onViewVisible();
   }
@@ -99,10 +133,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** 视图还没打开时丢弃消息：Webview 加载后会发 ready 取完整快照。 */
   post(message: HostToWebview): void {
-    void this.view?.webview.postMessage(message);
+    const gatable = VISIBILITY_GATED_TYPES.has(message.type);
+    if (this.view) {
+      if (this.view.visible === false && gatable) {
+        this.viewDirty = true;
+      } else {
+        void this.view.webview.postMessage(message);
+      }
+    }
     // 若宿主已通过 onPanelOpen 将工作台面板注册为独立 ClientHub 客户端，广播由 ClientHub 直接投递，不再重复转发
-    if (!this.host.onPanelOpen) {
-      void this.panel?.webview.postMessage(message);
+    if (!this.host.onPanelOpen && this.panel) {
+      if (this.panel.visible === false && gatable) {
+        this.panelDirty = true;
+      } else {
+        void this.panel.webview.postMessage(message);
+      }
     }
   }
 }

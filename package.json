@@ -12,6 +12,8 @@
     "typecheck": "pnpm -r run typecheck",
     "lint": "oxlint --type-aware",
     "test": "vitest run",
+    "test:contract": "vitest run packages/extension/test/contract/",
+    "postmortem:check": "node scripts/postmortem-check.mjs --staged --strict",
     "check:i18n": "node scripts/check-i18n.mjs",
     "check:changed": "node scripts/check-changed.mjs",
     "eval": "tsx evals/run.mjs",

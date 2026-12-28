@@ -24,6 +24,7 @@ import {
 
 const MAX_CACHED_SESSIONS = 10;
 const HEIGHT_EPSILON = 0.5;
+const WIDTH_RESIZE_THRESHOLD_PX = 16;
 const LOAD_OLDER_ERROR_GRACE_MS = 1_500;
 const LOAD_OLDER_ERROR_COOLDOWN_MS = 2_000;
 const LOAD_OLDER_SAFETY_TIMEOUT_MS = 5_000;
@@ -95,7 +96,10 @@ export function useVirtualThread({
 
   const heightCacheRef = useRef(new Map<string, Map<string, number>>());
   const rowElementsRef = useRef(new Map<string, HTMLDivElement>());
+  const dirtyRowIdsRef = useRef(new Set<string>());
   const itemObserverRef = useRef<ResizeObserver | null>(null);
+  const measureRafRef = useRef<number | undefined>(undefined);
+  const scrollRafRef = useRef<number | undefined>(undefined);
 
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
   const [listOffsetTop, setListOffsetTop] = useState(0);
@@ -111,6 +115,7 @@ export function useVirtualThread({
   const smoothScrollTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const viewportHeightRef = useRef(DEFAULT_VIEWPORT_HEIGHT);
   const lastClientWidthRef = useRef(0);
+  const lastInvalidatedWidthRef = useRef(0);
   const lastClientHeightRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
@@ -124,8 +129,15 @@ export function useVirtualThread({
 
   const prevCommitRef = useRef<CommittedSnapshot | undefined>(undefined);
   const prevAppearanceKeyRef = useRef(appearanceKey);
-  const prevRowShapeRef = useRef<{ sessionKey: string; shapes: Map<string, string> }>({
+  const prevRowShapeRef = useRef<{
+    sessionKey: string;
+    rows: readonly ThreadRow[] | undefined;
+    expanded: ReadonlySet<string> | undefined;
+    shapes: Map<string, string>;
+  }>({
     sessionKey,
+    rows: undefined,
+    expanded: undefined,
     shapes: new Map(),
   });
 
@@ -152,6 +164,10 @@ export function useVirtualThread({
   // 在 render 阶段同步感知会话切换与向前追加，避免先卸载旧窗口再重新挂载导致闪烁或丢失局部状态
   const prevCommit = prevCommitRef.current;
   const isSessionSwitch = prevCommit !== undefined && prevCommit.sessionKey !== sessionKey;
+  if (isSessionSwitch) {
+    // 在子 VirtualRow 挂载并通过 ref 回调注册新条目之前清空旧会话的脏 ID
+    dirtyRowIdsRef.current.clear();
+  }
   const effectiveStick = isSessionSwitch ? true : stickToBottom;
 
   let pendingPrependDelta = 0;
@@ -199,6 +215,39 @@ export function useVirtualThread({
     }
   }, []);
 
+  const cancelMeasureRaf = useCallback(() => {
+    if (measureRafRef.current !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(measureRafRef.current);
+      }
+      measureRafRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleMeasureVersion = useCallback(() => {
+    if (measureRafRef.current !== undefined) return;
+    if (typeof requestAnimationFrame === 'function') {
+      let ran = false;
+      const handle = requestAnimationFrame(() => {
+        ran = true;
+        measureRafRef.current = undefined;
+        setMeasureVersion((v) => v + 1);
+      });
+      if (!ran) measureRafRef.current = handle;
+    } else {
+      setMeasureVersion((v) => v + 1);
+    }
+  }, []);
+
+  const cancelScrollRaf = useCallback(() => {
+    if (scrollRafRef.current !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+      scrollRafRef.current = undefined;
+    }
+  }, []);
+
   const triggerLoadOlder = useCallback(() => {
     if (!hasOlderRef.current || loadingOlderRef.current) return;
     if (loadOlderPendingRef.current) return;
@@ -237,8 +286,8 @@ export function useVirtualThread({
     }
   }, [triggerLoadOlder]);
 
-  /** 测量已挂载条目的真实高度，更新缓存并在必要时做向上滚锚定补偿或贴底跟随。 */
-  const measureRows = useCallback((targetIds?: readonly string[]) => {
+  /** 测量指定或新挂载/未测量条目的真实高度，更新缓存并在必要时做向上滚锚定补偿或贴底跟随。 */
+  const measureRows = useCallback((targetIds?: readonly string[], options?: { readonly sync?: boolean }) => {
     const scroller = scrollerRef.current;
     if (!scroller || scroller.clientHeight <= 0) return;
 
@@ -246,6 +295,10 @@ export function useVirtualThread({
     const currentLayout = layoutRef.current;
     const currentRange = rangeRef.current;
     if (currentRows.length === 0 || currentRange.endIndex < currentRange.startIndex) return;
+
+    const dirtyIds = dirtyRowIdsRef.current;
+    const idsToCheck = targetIds ?? (dirtyIds.size > 0 ? Array.from(dirtyIds) : []);
+    if (idsToCheck.length === 0) return;
 
     const currentHeightMap = getOrCreateHeightMap(heightCacheRef.current, sessionKeyRef.current);
     const idToIndex = new Map<string, number>();
@@ -262,20 +315,23 @@ export function useVirtualThread({
       preLayoutScrollTop > scroller.scrollTop ? preLayoutScrollTop : scroller.scrollTop;
     const scrollOffset = Math.max(0, referenceScrollTop - currentListOffset);
 
-    const idsToCheck = targetIds ?? Array.from(rowElementsRef.current.keys());
     let changed = false;
     let scrollAdjustment = 0;
 
     for (const id of idsToCheck) {
       const index = idToIndex.get(id);
-      if (index === undefined) continue;
       const el = rowElementsRef.current.get(id);
-      if (!el) continue;
+      if (index === undefined || !el) {
+        dirtyIds.delete(id);
+        continue;
+      }
       const rectHeight = el.getBoundingClientRect().height;
       if (rectHeight <= 0) continue;
+      dirtyIds.delete(id);
 
-      const wasMeasured = currentHeightMap.has(id);
-      const oldHeight = currentLayout.sizes[index]!;
+      const prevMeasured = currentHeightMap.get(id);
+      const wasMeasured = prevMeasured !== undefined;
+      const oldHeight = prevMeasured ?? currentLayout.sizes[index]!;
       const delta = rectHeight - oldHeight;
       if (wasMeasured && Math.abs(delta) < HEIGHT_EPSILON) continue;
 
@@ -298,6 +354,7 @@ export function useVirtualThread({
       return;
     }
 
+    let didAdjustScroll = false;
     if (stickRef.current) {
       if (scrollingToBottomRef.current) {
         scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
@@ -305,6 +362,7 @@ export function useVirtualThread({
         scroller.scrollTop = scroller.scrollHeight;
       }
     } else if (Math.abs(scrollAdjustment) >= HEIGHT_EPSILON) {
+      didAdjustScroll = true;
       const baseScrollTop =
         scrollAdjustment < 0 && preLayoutScrollTop > scroller.scrollTop
           ? preLayoutScrollTop
@@ -326,13 +384,26 @@ export function useVirtualThread({
 
     lastScrollTopRef.current = scroller.scrollTop;
     lastScrollHeightRef.current = scroller.scrollHeight;
-    setMeasureVersion((v) => v + 1);
-  }, []);
+    if (options?.sync || didAdjustScroll) {
+      cancelMeasureRaf();
+      setMeasureVersion((v) => v + 1);
+    } else {
+      scheduleMeasureVersion();
+    }
+  }, [cancelMeasureRaf, scheduleMeasureVersion]);
 
   // 会话切换时重置贴底、未读与顶部加载状态
   useLayoutEffect(() => {
     clearSmoothScroll();
     resetLoadOlderState();
+    cancelMeasureRaf();
+    cancelScrollRaf();
+    // 仅清理已卸载条目的脏标记，避免误清子 VirtualRow 刚刚注册的新会话条目
+    for (const id of dirtyRowIdsRef.current) {
+      if (!rowElementsRef.current.has(id)) {
+        dirtyRowIdsRef.current.delete(id);
+      }
+    }
     stickRef.current = true;
     setStickToBottom(true);
     setFarFromBottom(false);
@@ -344,13 +415,17 @@ export function useVirtualThread({
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
     }
-  }, [sessionKey, clearSmoothScroll, resetLoadOlderState]);
+  }, [sessionKey, clearSmoothScroll, resetLoadOlderState, cancelMeasureRaf, cancelScrollRaf]);
 
   // 排版外观变化（字号、行高、段落间距、内容宽度）时清空高度缓存以重新测量
   useLayoutEffect(() => {
     if (prevAppearanceKeyRef.current === appearanceKey) return;
     prevAppearanceKeyRef.current = appearanceKey;
     heightCacheRef.current.clear();
+    for (const id of rowElementsRef.current.keys()) {
+      dirtyRowIdsRef.current.add(id);
+    }
+    cancelMeasureRaf();
     setMeasureVersion((v) => v + 1);
     const el = scrollerRef.current;
     if (el && stickRef.current) {
@@ -358,9 +433,9 @@ export function useVirtualThread({
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
     }
-  }, [appearanceKey]);
+  }, [appearanceKey, cancelMeasureRaf]);
 
-  // 每次渲染后在绘制前：处理向前追加的滚动锚定、顶部横幅高度变化、同步测量与贴底保持
+  // 仅在关键布局输入变化时执行：处理向前追加的滚动锚定、顶部横幅高度变化、未测量条目增量测量与贴底保持
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
     const listEl = listRef.current;
@@ -416,27 +491,46 @@ export function useVirtualThread({
       listOffsetTop: nextListOffsetTop,
     };
 
-    // 若未挂载行的分组/展开形态发生变化，清除其过期高度缓存，避免滚回时按旧形态高度产生跳动
+    // 仅在 rows 或 expandedRowIds 变化时更新分组行形态映射（跳过普通单行）
     const prevShapes = prevRowShapeRef.current;
-    const nextShapes = new Map<string, string>();
     const sameShapeSession = prevShapes.sessionKey === sessionKey;
-    let shapeInvalidated = false;
-    for (const row of rows) {
-      const shape = row.grouped ? (expandedRowIds.has(row.id) ? 'g1' : 'g0') : 's';
-      nextShapes.set(row.id, shape);
-      if (sameShapeSession) {
-        const prevShape = prevShapes.shapes.get(row.id);
-        if (prevShape !== undefined && prevShape !== shape && !rowElementsRef.current.has(row.id)) {
-          if (heightMap.delete(row.id)) shapeInvalidated = true;
+    if (!sameShapeSession || prevShapes.rows !== rows || prevShapes.expanded !== expandedRowIds) {
+      const nextShapes = new Map<string, string>();
+      let shapeInvalidated = false;
+      for (const row of rows) {
+        if (!row.grouped) continue;
+        const shape = expandedRowIds.has(row.id) ? 'g1' : 'g0';
+        nextShapes.set(row.id, shape);
+        if (sameShapeSession) {
+          const prevShape = prevShapes.shapes.get(row.id);
+          if (prevShape !== undefined && prevShape !== shape && !rowElementsRef.current.has(row.id)) {
+            if (heightMap.delete(row.id)) shapeInvalidated = true;
+          }
         }
       }
+      prevRowShapeRef.current = { sessionKey, rows, expanded: expandedRowIds, shapes: nextShapes };
+      if (shapeInvalidated) {
+        cancelMeasureRaf();
+        setMeasureVersion((v) => v + 1);
+      }
     }
-    prevRowShapeRef.current = { sessionKey, shapes: nextShapes };
-    if (shapeInvalidated) setMeasureVersion((v) => v + 1);
 
-    // 同步测量本轮新挂载的条目，避免向上滚入未测量条目时出现单帧跳动
+    // 仅测量本轮新挂载/脏标记的条目；测量结果经 rAF 合批提交，避免同步二次渲染
     measureRows();
-  });
+  }, [
+    sessionKey,
+    rows,
+    layout,
+    pendingPrependDelta,
+    expandedRowIds,
+    heightMap,
+    hasOlder,
+    range.startIndex,
+    range.endIndex,
+    measureRows,
+    resetLoadOlderState,
+    cancelMeasureRaf,
+  ]);
 
   // 监听 hasOlder / loadingOlder / 首行 变化，管理无限加载状态机与首屏不满时的自动补齐
   useEffect(() => {
@@ -467,13 +561,15 @@ export function useVirtualThread({
     maybeLoadOlder();
   }, [hasOlder, loadingOlder, rows, sessionKey, viewportHeight, measureVersion, maybeLoadOlder, resetLoadOlderState, clearLoadOlderTimer]);
 
-  // 组件卸载时清理定时器
+  // 组件卸载时清理定时器与 rAF
   useEffect(() => {
     return () => {
       clearLoadOlderTimer();
       clearSmoothScroll();
+      cancelMeasureRaf();
+      cancelScrollRaf();
     };
-  }, [clearLoadOlderTimer, clearSmoothScroll]);
+  }, [clearLoadOlderTimer, clearSmoothScroll, cancelMeasureRaf, cancelScrollRaf]);
 
   // 未读新内容提示（仅在尾部新增消息或交互卡片、且用户未贴底时亮起）
   const lastId = rows.at(-1)?.items.at(-1)?.id;
@@ -515,6 +611,7 @@ export function useVirtualThread({
     if (!scroller || typeof ResizeObserver !== 'function') return;
 
     lastClientWidthRef.current = scroller.clientWidth;
+    lastInvalidatedWidthRef.current = scroller.clientWidth;
     lastClientHeightRef.current = scroller.clientHeight;
     if (scroller.clientHeight > 0) {
       viewportHeightRef.current = scroller.clientHeight;
@@ -527,7 +624,7 @@ export function useVirtualThread({
           const nextHeight = scroller.clientHeight;
           const nextWidth = scroller.clientWidth;
           const prevHeight = lastClientHeightRef.current;
-          const prevWidth = lastClientWidthRef.current;
+          const prevInvalidatedWidth = lastInvalidatedWidthRef.current;
           lastClientHeightRef.current = nextHeight;
           lastClientWidthRef.current = nextWidth;
 
@@ -538,9 +635,18 @@ export function useVirtualThread({
             setViewportHeight(nextHeight);
           }
 
-          if (prevWidth > 0 && nextWidth > 0 && Math.abs(nextWidth - prevWidth) >= 2) {
-            getOrCreateHeightMap(heightCacheRef.current, sessionKeyRef.current).clear();
-            setMeasureVersion((v) => v + 1);
+          if (nextWidth > 0) {
+            if (prevInvalidatedWidth <= 0) {
+              lastInvalidatedWidthRef.current = nextWidth;
+            } else if (Math.abs(nextWidth - prevInvalidatedWidth) >= WIDTH_RESIZE_THRESHOLD_PX) {
+              lastInvalidatedWidthRef.current = nextWidth;
+              getOrCreateHeightMap(heightCacheRef.current, sessionKeyRef.current).clear();
+              for (const id of rowElementsRef.current.keys()) {
+                dirtyRowIdsRef.current.add(id);
+              }
+              cancelMeasureRaf();
+              setMeasureVersion((v) => v + 1);
+            }
           }
 
           if ((prevHeight === 0 || stickRef.current) && stickRef.current && !scrollingToBottomRef.current) {
@@ -563,7 +669,7 @@ export function useVirtualThread({
     observer.observe(scroller);
     if (footer) observer.observe(footer);
     return () => observer.disconnect();
-  }, [maybeLoadOlder]);
+  }, [maybeLoadOlder, cancelMeasureRaf]);
 
   // 滚动事件监听：更新虚拟窗口（仅在区间或贴底态变化时触发重渲染）、回底按钮与顶部无限加载
   useEffect(() => {
@@ -595,6 +701,52 @@ export function useVirtualThread({
       setStickToBottom(true);
       setFarFromBottom(false);
       setUnseen(false);
+    };
+
+    const flushScroll = () => {
+      scrollRafRef.current = undefined;
+      const scrollTop = el.scrollTop;
+      const scrollHeight = el.scrollHeight;
+      const clientHeight = el.clientHeight;
+      const distance = scrollHeight - scrollTop - clientHeight;
+      const nextStick = stickRef.current;
+
+      setFarFromBottom(distance > BUTTON_THRESHOLD);
+      if (nextStick) setUnseen(false);
+
+      if (!nextStick) {
+        const nextOffset = Math.max(0, scrollTop - listOffsetTopRef.current);
+        const nextRange = computeVisibleRange(
+          layoutRef.current,
+          nextOffset,
+          clientHeight > 0 ? clientHeight : viewportHeightRef.current,
+          OVERSCAN_PX,
+          MIN_OVERSCAN_COUNT,
+        );
+        const currentRange = rangeRef.current;
+        if (
+          nextRange.startIndex !== currentRange.startIndex ||
+          nextRange.endIndex !== currentRange.endIndex
+        ) {
+          setAnchorScrollTop(scrollTop);
+        }
+      }
+
+      maybeLoadOlder();
+    };
+
+    const scheduleScrollFlush = () => {
+      if (scrollRafRef.current !== undefined) return;
+      if (typeof requestAnimationFrame === 'function') {
+        let ran = false;
+        const handle = requestAnimationFrame(() => {
+          ran = true;
+          flushScroll();
+        });
+        if (!ran) scrollRafRef.current = handle;
+      } else {
+        flushScroll();
+      }
     };
 
     const onScroll = () => {
@@ -647,33 +799,12 @@ export function useVirtualThread({
       const prevStick = stickRef.current;
       stickRef.current = nextStick;
 
-      setFarFromBottom(distance > BUTTON_THRESHOLD);
-      if (nextStick) setUnseen(false);
-
       if (nextStick !== prevStick) {
         setStickToBottom(nextStick);
+        if (!nextStick) setAnchorScrollTop(el.scrollTop);
       }
 
-      if (!nextStick) {
-        const nextOffset = Math.max(0, el.scrollTop - listOffsetTopRef.current);
-        const nextRange = computeVisibleRange(
-          layoutRef.current,
-          nextOffset,
-          el.clientHeight > 0 ? el.clientHeight : viewportHeightRef.current,
-          OVERSCAN_PX,
-          MIN_OVERSCAN_COUNT,
-        );
-        const currentRange = rangeRef.current;
-        if (
-          prevStick ||
-          nextRange.startIndex !== currentRange.startIndex ||
-          nextRange.endIndex !== currentRange.endIndex
-        ) {
-          setAnchorScrollTop(el.scrollTop);
-        }
-      }
-
-      maybeLoadOlder();
+      scheduleScrollFlush();
     };
 
     el.addEventListener('scroll', onScroll, { passive: true });
@@ -687,8 +818,9 @@ export function useVirtualThread({
       el.removeEventListener('touchstart', cancelSmoothScroll);
       el.removeEventListener('pointerdown', cancelSmoothScroll);
       el.removeEventListener('scrollend', onScrollEnd);
+      cancelScrollRaf();
     };
-  }, [clearSmoothScroll, maybeLoadOlder]);
+  }, [clearSmoothScroll, maybeLoadOlder, cancelScrollRaf]);
 
   const registerRow = useCallback((id: string, el: HTMLDivElement | null) => {
     const prev = rowElementsRef.current.get(id);
@@ -696,9 +828,11 @@ export function useVirtualThread({
     if (prev) {
       itemObserverRef.current?.unobserve(prev);
       rowElementsRef.current.delete(id);
+      dirtyRowIdsRef.current.delete(id);
     }
     if (el) {
       rowElementsRef.current.set(id, el);
+      dirtyRowIdsRef.current.add(id);
       itemObserverRef.current?.observe(el);
     }
   }, []);

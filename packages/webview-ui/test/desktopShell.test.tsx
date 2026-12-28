@@ -57,7 +57,7 @@ describe('Windows 独立桌面端直连与方案二沉浸式窗口', () => {
     });
   };
 
-  it('免配对直连内置 Sidecar 并渲染方案二通顶侧栏与圆角悬浮画布', () => {
+  it('免配对直连内置 Sidecar 并渲染方案二通顶侧栏与圆角悬浮画布', async () => {
     render(<App />);
 
     // 独立桌面端直接发送 ready，绝不出现手机配对拦截页或远程连接胶囊
@@ -129,7 +129,7 @@ describe('Windows 独立桌面端直连与方案二沉浸式窗口', () => {
 
     // 打开设置页同样渲染桌面端可拖拽悬浮顶栏
     fireEvent.click(screen.getByTestId('settings-button'));
-    expect(screen.getByTestId('settings-page')).toBeTruthy();
+    expect(await screen.findByTestId('settings-page')).toBeTruthy();
     expect(screen.getByTestId('desktop-settings-dragbar')).toBeTruthy();
   });
 });

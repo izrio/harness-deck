@@ -1,12 +1,15 @@
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
-import type { HostToWebview, PortsState, RecentProject, WebviewToHost } from '@harness-deck/shared';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { BrowserState, ChromeRelayState, HostToWebview, PortsState, RecentProject, WebviewToHost } from '@harness-deck/shared';
 import { processEnvWithProxy } from '../../backend/host.ts';
 import {
   BrowserMcpServer,
   ensureBrowserMcpBridgeScript,
   type BrowserTabSummary,
 } from '../../browser/BrowserMcpServer.ts';
+import { ChromeRelayBridge, type ChromeRelayStatus } from '../../browser/ChromeRelayBridge.ts';
 import { EmbeddedBrowserManager } from '../../browser/EmbeddedBrowserManager.ts';
 import { t } from '../../i18n.ts';
 import {
@@ -25,6 +28,7 @@ import { EmbeddedTerminalManager } from '../../terminal/EmbeddedTerminalManager.
 import type { HostPlatform } from '../HostPlatform.ts';
 
 const BROWSER_AI_ENABLED_KEY = 'harnessDeck.browserAiEnabled';
+const CHROME_RELAY_ENABLED_KEY = 'harnessDeck.chromeRelayEnabled';
 const DEFAULT_BROWSER_TAB_ID = 'browser';
 
 function sanitizeBrowserTabDir(tabId: string): string {
@@ -50,6 +54,9 @@ export interface TerminalBrowserModule {
   readonly listBrowsers: () => readonly BrowserTabSummary[];
   readonly resolveBrowserForSession: (scopeId?: string) => { readonly tabId: string; readonly browser: EmbeddedBrowserManager };
   readonly closeBrowserTab: (tabId: string) => Promise<boolean>;
+  readonly getBrowserState: () => BrowserState;
+  readonly getChromeRelayState: () => ChromeRelayState;
+  readonly chromeRelayBridge: ChromeRelayBridge;
   readonly getPortsState: () => PortsState;
   readonly handleMessage: (message: WebviewToHost) => boolean;
   readonly dispose: () => Promise<void>;
@@ -70,24 +77,34 @@ interface CachedWorktreeMeta {
   readonly branch?: string;
 }
 
+const WORKTREE_NEGATIVE_TTL_MS = 60_000;
+
 export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): TerminalBrowserModule {
   const { platform, post, log } = deps;
   const effectiveStorageRoot = platform.storageRoot || join(homedir(), '.halo');
 
   const worktreeCache = new Map<string, CachedWorktreeMeta>();
+  const worktreeNegativeCache = new Map<string, number>();
   const worktreeRefreshInFlight = new Set<string>();
 
   const scheduleWorktreeRefresh = (cwd: string): void => {
     const normCwd = normalizeProjectPath(cwd);
     if (!normCwd || worktreeRefreshInFlight.has(normCwd)) return;
+    const negExpiry = worktreeNegativeCache.get(normCwd);
+    if (negExpiry !== undefined && negExpiry > Date.now()) return;
     worktreeRefreshInFlight.add(normCwd);
     void listGitWorktrees(cwd)
       .then((entries) => {
         const mainRepoPath = entries[0]?.path;
-        if (!mainRepoPath) return;
+        if (!mainRepoPath) {
+          worktreeNegativeCache.set(normCwd, Date.now() + WORKTREE_NEGATIVE_TTL_MS);
+          return;
+        }
+        worktreeNegativeCache.delete(normCwd);
         for (const entry of entries) {
           const normEntry = normalizeProjectPath(entry.path);
           if (!normEntry) continue;
+          worktreeNegativeCache.delete(normEntry);
           worktreeCache.set(normEntry, {
             mainRepoPath,
             worktreePath: entry.path,
@@ -95,7 +112,9 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
           });
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        worktreeNegativeCache.set(normCwd, Date.now() + WORKTREE_NEGATIVE_TTL_MS);
+      })
       .finally(() => {
         worktreeRefreshInFlight.delete(normCwd);
       });
@@ -151,7 +170,14 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
   let portsAggregatorRef: ActivePortsAggregator | undefined;
 
   const terminalManager = new EmbeddedTerminalManager({
-    onStateChange: (state) => post({ type: 'terminalState', payload: state }),
+    onStateChange: (state) => {
+      post({ type: 'terminalState', payload: state });
+      if (state.sessions.length > 0) {
+        portsAggregatorRef?.startPolling();
+      } else {
+        portsAggregatorRef?.stopPolling();
+      }
+    },
     onOutput: (event) => post({ type: 'terminalOutput', payload: event }),
     onUrlsChanged: () => {
       void portsAggregatorRef?.refresh();
@@ -192,16 +218,105 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
     },
   });
   portsAggregatorRef = portsAggregator;
-  portsAggregator.startPolling();
+  // Polling starts lazily when the first terminal session is created and stops when count hits 0.
 
   let browserMcpBridgePath: string | undefined;
   let browserAiEnabled = platform.globalState.get<boolean>(BROWSER_AI_ENABLED_KEY) ?? true;
+  let chromeRelayEnabled = platform.globalState.get<boolean>(CHROME_RELAY_ENABLED_KEY) === true;
+  let chromeRelayError: string | undefined;
   let activeBrowserTabId = DEFAULT_BROWSER_TAB_ID;
   let isolatedTabSeq = 0;
   const browserManagers = new Map<string, EmbeddedBrowserManager>();
   const sessionToTabId = new Map<string, string>();
   const tabOwnerSession = new Map<string, string>();
   let mcpServerRef: BrowserMcpServer | undefined;
+
+  let chromeExtensionPathResolved = false;
+  let cachedChromeExtensionPath: string | undefined;
+
+  const resolveChromeExtensionPath = (forceRetryIfMissing = false): string | undefined => {
+    if (chromeExtensionPathResolved && (!forceRetryIfMissing || cachedChromeExtensionPath)) {
+      return cachedChromeExtensionPath;
+    }
+    const candidates: string[] = [];
+    if (platform.extensionDir) {
+      candidates.push(join(platform.extensionDir, 'dist', 'chrome-extension'));
+      candidates.push(join(platform.extensionDir, 'chrome-extension'));
+    }
+    try {
+      const moduleDir =
+        typeof __dirname === 'string' && __dirname ? __dirname : dirname(fileURLToPath(import.meta.url));
+      candidates.push(join(moduleDir, 'chrome-extension'));
+      candidates.push(resolve(moduleDir, '../../../../chrome-extension'));
+    } catch {
+      // ignore if unavailable in bundled runtime
+    }
+    if (platform.extensionDir) {
+      candidates.push(join(platform.extensionDir, '..', 'chrome-extension'));
+    }
+    let found: string | undefined;
+    for (const dir of candidates) {
+      if (existsSync(dir)) {
+        found = dir;
+        break;
+      }
+    }
+    cachedChromeExtensionPath = found;
+    chromeExtensionPathResolved = true;
+    return found;
+  };
+
+  const chromeRelayBridge = new ChromeRelayBridge({
+    configPath: join(effectiveStorageRoot, 'chrome-relay.json'),
+    log,
+  });
+
+  const buildChromeRelayState = (status: ChromeRelayStatus = chromeRelayBridge.getStatus()): ChromeRelayState => {
+    const extensionPath = resolveChromeExtensionPath();
+    return {
+      enabled: chromeRelayEnabled,
+      running: status.running,
+      connected: status.connected,
+      ...(status.port !== undefined ? { port: status.port } : {}),
+      ...(status.token ? { token: status.token } : {}),
+      ...(extensionPath ? { extensionPath } : {}),
+      ...(status.extensionId ? { browserName: status.extensionId } : {}),
+      tabGroups: status.groups.map((g) => ({
+        scopeId: g.scopeId,
+        ...(g.groupId !== undefined ? { groupId: g.groupId } : {}),
+        ...(g.title ? { title: g.title } : {}),
+        ...(g.color ? { color: g.color } : {}),
+        ...(g.tabCount !== undefined ? { tabCount: g.tabCount } : {}),
+        ...(g.lastActiveAt !== undefined ? { lastActiveAt: g.lastActiveAt } : {}),
+      })),
+      ...(chromeRelayError ? { error: chromeRelayError } : {}),
+    };
+  };
+
+  const pushChromeRelayState = (status?: ChromeRelayStatus): void => {
+    post({ type: 'chromeRelay', payload: buildChromeRelayState(status) });
+  };
+
+  const unsubscribeChromeRelay = chromeRelayBridge.onStatusChange((status) => {
+    pushChromeRelayState(status);
+  });
+
+  const startChromeRelay = async (): Promise<void> => {
+    chromeRelayError = undefined;
+    try {
+      const status = await chromeRelayBridge.start();
+      pushChromeRelayState(status);
+    } catch (error) {
+      chromeRelayError = error instanceof Error ? error.message : String(error);
+      log(`启动 Chrome Relay 桥接失败：${chromeRelayError}`);
+      pushChromeRelayState();
+      post({ type: 'toast', payload: { level: 'error', text: chromeRelayError } });
+    }
+  };
+
+  if (chromeRelayEnabled && platform.isWorkspaceTrusted()) {
+    void startChromeRelay();
+  }
 
   const getOrCreateBrowser = (rawTabId?: string): EmbeddedBrowserManager => {
     const tabId = rawTabId?.trim() || activeBrowserTabId || DEFAULT_BROWSER_TAB_ID;
@@ -218,7 +333,11 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
       configuredExecutablePath: () => platform.settings.get<string>('browser.executablePath', '') || undefined,
       onStateChange: (state) => {
         // 所有会话的独立浏览器均上报轻量状态，便于右侧栏自动出现对应标签并实时更新状态点
-        post({ type: 'browserState', tabId, payload: state });
+        post({
+          type: 'browserState',
+          tabId,
+          payload: tabId === activeBrowserTabId ? { ...state, chromeRelay: buildChromeRelayState() } : state,
+        });
       },
       onFrame: (frame) => {
         if (tabId === activeBrowserTabId) {
@@ -339,7 +458,11 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
       const remaining = [...browserManagers.keys()];
       activeBrowserTabId = remaining[remaining.length - 1] ?? DEFAULT_BROWSER_TAB_ID;
       const fallback = getOrCreateBrowser(activeBrowserTabId);
-      post({ type: 'browserState', tabId: activeBrowserTabId, payload: fallback.getState() });
+      post({
+        type: 'browserState',
+        tabId: activeBrowserTabId,
+        payload: { ...fallback.getState(), chromeRelay: buildChromeRelayState() },
+      });
       const frame = fallback.getLastFrame();
       if (frame) {
         post({ type: 'browserFrame', tabId: activeBrowserTabId, payload: frame });
@@ -362,6 +485,7 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
     },
     {
       version: platform.extensionVersion,
+      chromeRelay: chromeRelayBridge,
       log,
     },
   );
@@ -471,7 +595,11 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
       const nextTabId = message.payload.tabId.trim() || DEFAULT_BROWSER_TAB_ID;
       activeBrowserTabId = nextTabId;
       const target = getOrCreateBrowser(nextTabId);
-      post({ type: 'browserState', tabId: nextTabId, payload: target.getState() });
+      post({
+        type: 'browserState',
+        tabId: nextTabId,
+        payload: { ...target.getState(), chromeRelay: buildChromeRelayState() },
+      });
       const frame = target.getLastFrame();
       if (frame) {
         post({ type: 'browserFrame', tabId: nextTabId, payload: frame });
@@ -808,7 +936,12 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
       if (target.isAiEnabled() && !browserMcpServer.url) {
         void ensureBrowserMcpReady();
       }
-      post({ type: 'browserState', tabId: targetTabId, payload: target.getState() });
+      void target.refreshAvailable();
+      post({
+        type: 'browserState',
+        tabId: targetTabId,
+        payload: { ...target.getState(), chromeRelay: buildChromeRelayState() },
+      });
       const frame = target.getLastFrame();
       if (frame) {
         post({ type: 'browserFrame', tabId: targetTabId, payload: frame });
@@ -818,6 +951,78 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
 
     if (message.type === 'browserFrameAck') {
       browserManager.ackFrame(message.payload.timestamp);
+      return true;
+    }
+
+    if (message.type === 'setChromeRelayEnabled') {
+      if (message.payload.enabled && !platform.isWorkspaceTrusted()) {
+        post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+        return true;
+      }
+      chromeRelayEnabled = message.payload.enabled;
+      void platform.globalState.update(CHROME_RELAY_ENABLED_KEY, chromeRelayEnabled);
+      if (chromeRelayEnabled) {
+        void startChromeRelay().then(() => {
+          if (!chromeRelayError) {
+            post({ type: 'toast', payload: { level: 'info', text: t('chromeRelay.enabled') } });
+          }
+        });
+      } else {
+        chromeRelayError = undefined;
+        void chromeRelayBridge.stop().then(() => {
+          pushChromeRelayState();
+          post({ type: 'toast', payload: { level: 'info', text: t('chromeRelay.disabled') } });
+        });
+      }
+      return true;
+    }
+
+    if (message.type === 'regenerateChromeRelayToken') {
+      if (!platform.isWorkspaceTrusted()) {
+        post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
+        return true;
+      }
+      void (async () => {
+        try {
+          await chromeRelayBridge.regenerateToken();
+          chromeRelayError = undefined;
+          pushChromeRelayState();
+          post({ type: 'toast', payload: { level: 'info', text: t('chromeRelay.tokenRegenerated') } });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          chromeRelayError = msg;
+          pushChromeRelayState();
+          post({ type: 'toast', payload: { level: 'error', text: msg } });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === 'openChromeExtensionFolder') {
+      const extPath = resolveChromeExtensionPath(true);
+      if (!extPath) {
+        post({ type: 'toast', payload: { level: 'error', text: t('chromeRelay.extensionFolderMissing') } });
+        return true;
+      }
+      const openPromise = platform.openLocalFolder
+        ? platform.openLocalFolder(extPath)
+        : platform.openExternal(pathToFileURL(extPath).toString());
+      void openPromise
+        .catch(() => false)
+        .then(async (opened) => {
+          if (opened) {
+            post({
+              type: 'toast',
+              payload: { level: 'info', text: t('chromeRelay.extensionFolderOpened', extPath) },
+            });
+            return;
+          }
+          await platform.writeClipboard(extPath).catch(() => undefined);
+          post({
+            type: 'toast',
+            payload: { level: 'info', text: extPath },
+          });
+        });
       return true;
     }
 
@@ -835,9 +1040,14 @@ export function createTerminalBrowserModule(deps: TerminalBrowserModuleDeps): Te
     listBrowsers,
     resolveBrowserForSession,
     closeBrowserTab,
+    getBrowserState: () => ({ ...activeBrowser().getState(), chromeRelay: buildChromeRelayState() }),
+    getChromeRelayState: () => buildChromeRelayState(),
+    chromeRelayBridge,
     getPortsState: () => portsAggregator.getState(),
     handleMessage,
     dispose: async () => {
+      unsubscribeChromeRelay();
+      await chromeRelayBridge.stop().catch(() => undefined);
       portsAggregator.dispose();
       await terminalManager.flushScrollback().catch(() => undefined);
       terminalManager.dispose();

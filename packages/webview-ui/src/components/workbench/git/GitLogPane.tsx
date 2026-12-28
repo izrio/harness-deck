@@ -22,7 +22,6 @@ import {
   ChevronRightIcon,
   CloseIcon,
   CopyIcon,
-  FileTypeIcon,
   FolderTreeIcon,
   GitBranchIcon,
   GitCommitIcon,
@@ -33,9 +32,12 @@ import {
   SpinnerIcon,
   TagIcon,
   UndoIcon,
+} from '../../icons.tsx';
+import {
+  FileTypeIcon,
   VscodeFolderIcon,
   VscodeFolderOpenIcon,
-} from '../../icons.tsx';
+} from '../../materialFileIcons.tsx';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -237,6 +239,11 @@ export function GitLogPane({
   const pendingLogReqRef = useRef<number | undefined>(undefined);
   const pendingDetailReqRef = useRef<number | undefined>(undefined);
   const dragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
+
+  useEffect(() => () => {
+    cleanupDragRef.current?.();
+  }, []);
 
   const fetchLog = useCallback((opts: { readonly query: string; readonly branch: string; readonly skip: number }) => {
     const reqId = ++logReqSeq;
@@ -297,6 +304,7 @@ export function GitLogPane({
 
   const startSplitDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    cleanupDragRef.current?.();
     dragRef.current = { startY: e.clientY, startH: inspectorHeight };
     setDraggingSplit(true);
     const onMove = (ev: MouseEvent) => {
@@ -304,12 +312,17 @@ export function GitLogPane({
       if (!d) return;
       setInspectorHeight(Math.max(120, Math.min(440, d.startH - (ev.clientY - d.startY))));
     };
-    const onUp = () => {
+    const cleanup = () => {
       dragRef.current = null;
-      setDraggingSplit(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (cleanupDragRef.current === cleanup) cleanupDragRef.current = undefined;
     };
+    const onUp = () => {
+      cleanup();
+      setDraggingSplit(false);
+    };
+    cleanupDragRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };

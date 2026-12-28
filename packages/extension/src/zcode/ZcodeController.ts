@@ -115,6 +115,8 @@ interface ListedSession {
 }
 
 const MAX_TITLE = 60;
+const MAX_CACHED_CLOSED_PROJECTIONS = 12;
+const MAX_SESSION_PREF_ENTRIES = 200;
 const OPEN_SESSION_TIMEOUT_MS = 25_000;
 const RESUME_RETRY_DELAY_MS = 400;
 
@@ -159,6 +161,8 @@ export class ZcodeController implements ChatBackendController {
   private readonly interactions: ZcodeInteractionManager;
   private readonly publisher: ViewPublisher;
   private renderTimer: ReturnType<typeof setTimeout> | undefined;
+  private listRefreshInFlight: Promise<void> | undefined;
+  private listRefreshPending = false;
 
   constructor(private readonly options: ZcodeControllerOptions) {
     this.workspacePath = options.workspacePath;
@@ -190,7 +194,12 @@ export class ZcodeController implements ChatBackendController {
       load: () => this.options.loadOpenTabs?.(),
       save: (ids) => this.options.saveOpenTabs?.(ids),
       onActivate: (sessionId) => this.setActive(sessionId),
-      onClose: (tab) => tab.sessionId && this.interactions.clear(tab.sessionId),
+      onClose: (tab) => {
+        if (tab.sessionId) {
+          this.interactions.clear(tab.sessionId);
+          this.evictProjections();
+        }
+      },
       onChange: () => this.scheduleRender(),
     });
     this.tabs.restore(this.activeId);
@@ -248,6 +257,7 @@ export class ZcodeController implements ChatBackendController {
     const eventType = typeof inner?.type === 'string' ? inner.type : typeof obj.type === 'string' ? obj.type : method;
     if (wasRunning && !projection.running && (eventType === 'turn.completed' || eventType === 'turn/end')) {
       void this.drainQueue(sessionId);
+      this.evictProjections();
     }
     this.scheduleRender();
   }
@@ -803,41 +813,57 @@ export class ZcodeController implements ChatBackendController {
     if (this.link === link) this.subscribed.add(sessionId);
   }
 
-  private async refreshList(): Promise<void> {
+  private refreshList(): Promise<void> {
     const link = this.link;
-    if (!link) return;
-    try {
-      const res = await link.request<{ sessions?: Record<string, unknown>[]; items?: Record<string, unknown>[] }>('session/list', { limit: 100 });
-      const raw = res?.sessions ?? res?.items ?? [];
-      this.listed = raw.flatMap((s): ListedSession[] => {
-        const id = typeof s?.sessionId === 'string' ? s.sessionId : typeof s?.id === 'string' ? s.id : '';
-        if (!id || s?.archived === true) return [];
-        const ws = s?.workspace;
-        const wsObj = ws && typeof ws === 'object' ? (ws as { workspacePath?: unknown; path?: unknown }) : undefined;
-        const cwd =
-          typeof ws === 'string'
-            ? ws
-            : typeof wsObj?.workspacePath === 'string'
-              ? wsObj.workspacePath
-              : typeof wsObj?.path === 'string'
-                ? wsObj.path
-                : typeof s?.cwd === 'string'
-                  ? s.cwd
-                  : undefined;
-        const updatedRaw = s?.updatedAt;
-        const updatedAt =
-          typeof updatedRaw === 'number'
-            ? updatedRaw
-            : typeof updatedRaw === 'string'
-              ? Date.parse(updatedRaw) || 0
-              : 0;
-        const title = typeof s?.title === 'string' && s.title.trim() ? s.title.trim() : undefined;
-        return [{ id, ...(cwd ? { cwd } : {}), updatedAt, ...(title ? { title } : {}) }];
-      });
-      this.scheduleRender();
-    } catch (error) {
-      this.options.log(`读取 ZCode 会话列表跳过：${describe(error)}`);
+    if (!link) return Promise.resolve();
+    if (this.listRefreshInFlight) {
+      this.listRefreshPending = true;
+      return this.listRefreshInFlight;
     }
+    this.listRefreshInFlight = (async () => {
+      try {
+        do {
+          this.listRefreshPending = false;
+          const activeLink = this.link;
+          if (!activeLink) break;
+          try {
+            const res = await activeLink.request<{ sessions?: Record<string, unknown>[]; items?: Record<string, unknown>[] }>('session/list', { limit: 100 });
+            const raw = res?.sessions ?? res?.items ?? [];
+            this.listed = raw.flatMap((s): ListedSession[] => {
+              const id = typeof s?.sessionId === 'string' ? s.sessionId : typeof s?.id === 'string' ? s.id : '';
+              if (!id || s?.archived === true) return [];
+              const ws = s?.workspace;
+              const wsObj = ws && typeof ws === 'object' ? (ws as { workspacePath?: unknown; path?: unknown }) : undefined;
+              const cwd =
+                typeof ws === 'string'
+                  ? ws
+                  : typeof wsObj?.workspacePath === 'string'
+                    ? wsObj.workspacePath
+                    : typeof wsObj?.path === 'string'
+                      ? wsObj.path
+                      : typeof s?.cwd === 'string'
+                        ? s.cwd
+                        : undefined;
+              const updatedRaw = s?.updatedAt;
+              const updatedAt =
+                typeof updatedRaw === 'number'
+                  ? updatedRaw
+                  : typeof updatedRaw === 'string'
+                    ? Date.parse(updatedRaw) || 0
+                    : 0;
+              const title = typeof s?.title === 'string' && s.title.trim() ? s.title.trim() : undefined;
+              return [{ id, ...(cwd ? { cwd } : {}), updatedAt, ...(title ? { title } : {}) }];
+            });
+            this.scheduleRender();
+          } catch (error) {
+            this.options.log(`读取 ZCode 会话列表跳过：${describe(error)}`);
+          }
+        } while (this.listRefreshPending);
+      } finally {
+        this.listRefreshInFlight = undefined;
+      }
+    })();
+    return this.listRefreshInFlight;
   }
 
   private async refreshWorkspaceSkills(): Promise<void> {
@@ -1161,7 +1187,14 @@ export class ZcodeController implements ChatBackendController {
 
   private persistSessionModels(): void {
     if (!this.options.saveSessionModels) return;
-    this.options.saveSessionModels(Object.fromEntries(this.sessionModels.entries()));
+    const entries = [...this.sessionModels.entries()];
+    if (entries.length > MAX_SESSION_PREF_ENTRIES) {
+      for (const [sid] of entries.slice(0, entries.length - MAX_SESSION_PREF_ENTRIES)) {
+        this.sessionModels.delete(sid);
+      }
+    }
+    const trimmed = entries.length > MAX_SESSION_PREF_ENTRIES ? entries.slice(-MAX_SESSION_PREF_ENTRIES) : entries;
+    this.options.saveSessionModels(Object.fromEntries(trimmed));
   }
 
   private resolveModelEntry(sessionId: string | undefined = this.activeId): ZcodePreferredModel | undefined {
@@ -1479,12 +1512,48 @@ export class ZcodeController implements ChatBackendController {
 
   private projectionFor(sessionId: string): ZcodeSessionProjection {
     let p = this.projections.get(sessionId);
-    if (!p) {
-      p = new ZcodeSessionProjection(this.workspacePath);
+    if (p) {
+      this.projections.delete(sessionId);
       this.projections.set(sessionId, p);
-      if (!this.sessionCwds.has(sessionId)) this.sessionCwds.set(sessionId, this.workspacePath);
+      return p;
     }
+    p = new ZcodeSessionProjection(this.workspacePath);
+    this.projections.set(sessionId, p);
+    if (!this.sessionCwds.has(sessionId)) this.sessionCwds.set(sessionId, this.workspacePath);
+    this.evictProjections();
     return p;
+  }
+
+  private evictProjections(): void {
+    if (this.projections.size <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+    const pinned = new Set<string>();
+    if (this.activeId) pinned.add(this.activeId);
+    for (const tab of this.tabs.items) {
+      if (tab.sessionId) pinned.add(tab.sessionId);
+    }
+    for (const id of this.loading) pinned.add(id);
+    for (const [id, q] of this.queues) {
+      if (q.length > 0) pinned.add(id);
+    }
+    for (const id of this.interactions.sessionsWaiting()) pinned.add(id);
+
+    let closedCount = 0;
+    for (const [id, proj] of this.projections) {
+      if (!pinned.has(id) && !proj.running) closedCount++;
+    }
+    if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) return;
+
+    for (const [id, proj] of [...this.projections.entries()]) {
+      if (closedCount <= MAX_CACHED_CLOSED_PROJECTIONS) break;
+      if (pinned.has(id) || proj.running) continue;
+      this.projections.delete(id);
+      this.subscribed.delete(id);
+      this.sessionCwds.delete(id);
+      this.pendingModes.delete(id);
+      this.queues.delete(id);
+      this.skillCatalogInjected.delete(id);
+      closedCount--;
+    }
   }
 
   private remember(sessionId: string, title: string, force = false): void {

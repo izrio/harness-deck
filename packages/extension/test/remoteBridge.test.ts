@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import type { HostSnapshot, HostToWebview, WebviewToHost } from '@harness-deck/shared';
+import {
+  decodeRelayFramePayload,
+  isCompressedRelayEnvelope,
+  type HostSnapshot,
+  type HostToWebview,
+  type WebviewToHost,
+} from '@harness-deck/shared';
 import { ClientHub } from '../src/host/ClientHub.ts';
 import type { KeyValueStore } from '../src/host/HostPlatform.ts';
 import { DeviceAuthStore, parseCookieHeader } from '../src/remote/DeviceAuthStore.ts';
@@ -1071,6 +1077,345 @@ describe('HD-23/25 RemoteBridgeServer 端到端集成', () => {
       headers: { Origin: 'https://evil.example.com' },
     });
     expect(evilRes.status).toBe(403);
+  });
+
+  it('发送大体积 snapshot 自动启用帧内压缩、严格保持小消息 FIFO 顺序并更新 telemetry.compressionRatio', async () => {
+    const kv = new MemoryKVStore();
+    const deviceAuth = new DeviceAuthStore(kv);
+    const pushService = new PushService(kv, deviceAuth, { isWindowFocused: () => false });
+    const hub = new ClientHub({
+      hostKind: 'vscode',
+      postToIde: () => undefined,
+      isIdeVisible: () => true,
+    });
+
+    const largeItems = Array.from({ length: 40 }, (_, i) => ({
+      id: `item-${i}`,
+      kind: 'assistant' as const,
+      markdown: `Repeated assistant payload block ${i} for compression verification. `.repeat(4),
+      streaming: false,
+    }));
+    const largeSnapshot = makeMinimalSnapshot({ items: largeItems });
+
+    const bridge = new RemoteBridgeServer({
+      hostKind: 'vscode',
+      globalState: kv,
+      clientHub: hub,
+      deviceAuth,
+      pushService,
+      bindHost: '127.0.0.1',
+      port: 0,
+      locale: () => 'zh',
+      onWebviewMessage: (msg, clientId) => {
+        if (msg.type === 'ready') {
+          hub.sendTo(clientId, { type: 'snapshot', payload: largeSnapshot });
+          hub.sendTo(clientId, { type: 'toast', payload: { level: 'info', text: 'after-snapshot' } });
+        }
+      },
+      onStateChange: () => undefined,
+      log: () => undefined,
+    });
+    cleanups.push(() => bridge.stop());
+
+    const state = await bridge.generatePairing({ scope: 'operate', routeKind: 'lan' });
+    // 未发送压缩帧前 telemetry 保持 undefined，不影响旧断言
+    expect(state.telemetry).toBeUndefined();
+
+    const baseUrl = `http://127.0.0.1:${state.port!}`;
+    const pairRes = await fetch(`${baseUrl}/api/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: state.pairing!.code, deviceName: 'Compression Client' }),
+    });
+    const cookiePair = (pairRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+    const ws = new WebSocket(`ws://127.0.0.1:${state.port!}/ws`, { headers: { Cookie: cookiePair } });
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.terminate();
+    });
+    await waitForOpen(ws);
+
+    const rawFrames: string[] = [];
+    const receivedTwo = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for compressed snapshot + toast')), 5_000);
+      ws.on('message', (data) => {
+        rawFrames.push(data.toString());
+        if (rawFrames.length >= 2) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    ws.send(JSON.stringify({ type: 'ready', payload: {} }));
+    await receivedTwo;
+
+    expect(rawFrames).toHaveLength(2);
+    const firstParsed = JSON.parse(rawFrames[0]!) as unknown;
+    const secondParsed = JSON.parse(rawFrames[1]!) as HostToWebview;
+
+    // 1. 大体积 snapshot 必须被压缩为信封格式，且小消息不得超车
+    expect(isCompressedRelayEnvelope(firstParsed)).toBe(true);
+    expect(secondParsed).toEqual({ type: 'toast', payload: { level: 'info', text: 'after-snapshot' } });
+
+    // 2. 客户端用 decodeRelayFramePayload 可无损还原完整 snapshot
+    const restored = JSON.parse(await decodeRelayFramePayload(rawFrames[0]!)) as HostToWebview;
+    expect(restored.type).toBe('snapshot');
+    if (restored.type === 'snapshot') {
+      expect(restored.payload.items).toHaveLength(40);
+      expect(restored.payload.items[0]).toEqual(largeItems[0]);
+      expect(restored.payload.items[39]).toEqual(largeItems[39]);
+    }
+
+    // 3. 遥测更新：compressionRatio 严格落在 (0, 1)
+    const afterState = bridge.getState();
+    expect(afterState.telemetry?.compressionRatio).toBeTypeOf('number');
+    expect(afterState.telemetry!.compressionRatio!).toBeGreaterThan(0);
+    expect(afterState.telemetry!.compressionRatio!).toBeLessThan(1);
+    expect(afterState.telemetry?.reconnectCount).toBe(0);
+  });
+
+  it('严格保持 items/workbench 合并槽位与 snapshot/session 的 FIFO 顺序，并在背压超限时断开慢消费者', async () => {
+    const kv = new MemoryKVStore();
+    const deviceAuth = new DeviceAuthStore(kv);
+    const pushService = new PushService(kv, deviceAuth, { isWindowFocused: () => false });
+    const hub = new ClientHub({
+      hostKind: 'vscode',
+      postToIde: () => undefined,
+      isIdeVisible: () => true,
+    });
+
+    const emptyWb = {
+      overview: { waiting: [], todos: [], running: [], upcoming: [], unread: [] },
+      artifacts: [],
+      deletedArtifacts: [],
+      schedules: [],
+      agents: [],
+      sessionGroups: [],
+    };
+    const bigPad = 'x'.repeat(1200);
+    let scenario = '';
+    const bridge = new RemoteBridgeServer({
+      hostKind: 'vscode',
+      globalState: kv,
+      clientHub: hub,
+      deviceAuth,
+      pushService,
+      bindHost: '127.0.0.1',
+      port: 0,
+      locale: () => 'zh',
+      onWebviewMessage: (msg, clientId) => {
+        if (msg.type !== 'ready') return;
+        if (scenario === 'items-snapshot-items') {
+          // 先入队一帧大消息让 drainLoop 异步进入压缩，确保后续 frames 在同一队列窗口内交互
+          hub.sendTo(clientId, { type: 'toast', payload: { level: 'info', text: `gate:${bigPad}` } });
+          hub.sendTo(clientId, {
+            type: 'items',
+            payload: {
+              sessionKey: 's1',
+              reset: false,
+              order: ['i1'],
+              upsert: [{ id: 'i1', kind: 'user', text: 'stale-1' }],
+              revision: 1,
+            },
+          });
+          hub.sendTo(clientId, {
+            type: 'snapshot',
+            payload: makeMinimalSnapshot({ items: [{ id: 'snap-1', kind: 'user', text: 'from-snap' }] }),
+          });
+          hub.sendTo(clientId, {
+            type: 'items',
+            payload: {
+              sessionKey: 's1',
+              reset: false,
+              order: ['i2'],
+              upsert: [{ id: 'i2', kind: 'user', text: 'fresh-2' }],
+              revision: 2,
+            },
+          });
+        } else if (scenario === 'wb-snapshot-wb') {
+          hub.sendTo(clientId, { type: 'toast', payload: { level: 'info', text: `gate:${bigPad}` } });
+          hub.sendTo(clientId, {
+            type: 'workbench',
+            payload: { ...emptyWb, artifacts: [{ id: 'w1' } as never] },
+          });
+          hub.sendTo(clientId, {
+            type: 'snapshot',
+            payload: makeMinimalSnapshot({ workbench: { ...emptyWb, artifacts: [{ id: 'w2' } as never] } }),
+          });
+          hub.sendTo(clientId, {
+            type: 'workbench',
+            payload: { ...emptyWb, artifacts: [{ id: 'w3' } as never] },
+          });
+        } else if (scenario === 'items-session-reset') {
+          hub.sendTo(clientId, { type: 'toast', payload: { level: 'info', text: `gate:${bigPad}` } });
+          hub.sendTo(clientId, {
+            type: 'items',
+            payload: {
+              sessionKey: 's1',
+              reset: false,
+              order: ['old-s1'],
+              upsert: [{ id: 'old-s1', kind: 'user', text: 's1-msg' }],
+              revision: 1,
+            },
+          });
+          hub.sendTo(clientId, {
+            type: 'session',
+            sessionKey: 's2',
+            payload: { id: 's2', title: 'S2', running: false, hasOlder: false, loadingOlder: false, sync: 'live' },
+          });
+          hub.sendTo(clientId, {
+            type: 'items',
+            payload: {
+              sessionKey: 's2',
+              reset: true,
+              order: ['new-s2'],
+              upsert: [{ id: 'new-s2', kind: 'user', text: 's2-reset' }],
+              revision: 1,
+            },
+          });
+        } else if (scenario === 'backpressure-droppable') {
+          // 塞满 droppable 帧 + 一帧 toast；因为 droppable 被压缩丢弃，连接不会断开
+          for (let i = 0; i < 600; i += 1) {
+            hub.sendTo(clientId, {
+              type: 'browserFrame',
+              payload: { data: 'a', format: 'jpeg', metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: 1, deviceHeight: 1, scrollOffsetX: 0, scrollOffsetY: 0 } },
+            } as unknown as HostToWebview);
+          }
+          hub.sendTo(clientId, { type: 'toast', payload: { level: 'info', text: 'survived-drop' } });
+        } else if (scenario === 'backpressure-close') {
+          for (let i = 0; i < 600; i += 1) {
+            hub.sendTo(clientId, { type: 'toast', payload: { level: 'info', text: `msg-${i}-${bigPad}` } });
+          }
+        }
+      },
+      onStateChange: () => undefined,
+      log: () => undefined,
+    });
+    cleanups.push(() => bridge.stop());
+
+    const connectClient = async () => {
+      const state = await bridge.generatePairing({ scope: 'operate', routeKind: 'lan' });
+      const baseUrl = `http://127.0.0.1:${state.port!}`;
+      const pairRes = await fetch(`${baseUrl}/api/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: state.pairing!.code, deviceName: 'Order Client' }),
+      });
+      const cookiePair = (pairRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+      const ws = new WebSocket(`ws://127.0.0.1:${state.port!}/ws`, { headers: { Cookie: cookiePair } });
+      cleanups.push(async () => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.terminate();
+      });
+      await waitForOpen(ws);
+      return ws;
+    };
+
+    const collectDecoded = (ws: WebSocket, count: number): Promise<HostToWebview[]> =>
+      new Promise((resolve, reject) => {
+        const out: HostToWebview[] = [];
+        let chain: Promise<void> = Promise.resolve();
+        const timer = setTimeout(() => reject(new Error(`Timed out after ${out.length}/${count} frames`)), 5_000);
+        ws.on('message', (data) => {
+          const text = data.toString();
+          chain = chain
+            .then(() => decodeRelayFramePayload(text))
+            .then((json) => {
+              out.push(JSON.parse(json) as HostToWebview);
+              if (out.length >= count) {
+                clearTimeout(timer);
+                resolve(out);
+              }
+            })
+            .catch((err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+        });
+      });
+
+    // 1. items(1) -> snapshot -> items(2)
+    scenario = 'items-snapshot-items';
+    const ws1 = await connectClient();
+    const p1 = collectDecoded(ws1, 3);
+    ws1.send(JSON.stringify({ type: 'ready', payload: {} }));
+    const frames1 = await p1;
+    expect(frames1.map((f) => f.type)).toEqual(['toast', 'snapshot', 'items']);
+    if (frames1[2]!.type === 'items') {
+      expect(frames1[2]!.payload.order).toEqual(['i2']);
+    }
+
+    // 2. workbench(W1) -> snapshot(W2) -> workbench(W3)
+    scenario = 'wb-snapshot-wb';
+    const ws2 = await connectClient();
+    const p2 = collectDecoded(ws2, 3);
+    ws2.send(JSON.stringify({ type: 'ready', payload: {} }));
+    const frames2 = await p2;
+    expect(frames2.map((f) => f.type)).toEqual(['toast', 'snapshot', 'workbench']);
+    if (frames2[1]!.type === 'snapshot') {
+      expect(frames2[1]!.payload.workbench?.artifacts.map((a) => a.id)).toEqual(['w2']);
+    }
+    if (frames2[2]!.type === 'workbench') {
+      expect(frames2[2]!.payload.artifacts.map((a) => a.id)).toEqual(['w3']);
+    }
+
+    // 3. items(S1) -> session(S2) -> items(S2, reset: true)
+    scenario = 'items-session-reset';
+    const ws3 = await connectClient();
+    const p3 = collectDecoded(ws3, 4);
+    ws3.send(JSON.stringify({ type: 'ready', payload: {} }));
+    const frames3 = await p3;
+    expect(frames3.map((f) => f.type)).toEqual(['toast', 'items', 'session', 'items']);
+    if (frames3[1]!.type === 'items' && frames3[3]!.type === 'items') {
+      expect(frames3[1]!.payload.sessionKey).toBe('s1');
+      expect(frames3[1]!.payload.order).toEqual(['old-s1']);
+      expect(frames3[3]!.payload.sessionKey).toBe('s2');
+      expect(frames3[3]!.payload.reset).toBe(true);
+      expect(frames3[3]!.payload.order).toEqual(['new-s2']);
+    }
+
+    // 4. 背压下超限关闭慢消费者（1008）且 clearOutbound 唤醒 drainWait
+    const origBufferedDesc = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'bufferedAmount')!;
+    let forceHighWater = false;
+    Object.defineProperty(WebSocket.prototype, 'bufferedAmount', {
+      configurable: true,
+      get(this: WebSocket) {
+        return forceHighWater ? 3 * 1024 * 1024 : (origBufferedDesc.get!.call(this) as number);
+      },
+    });
+    try {
+      scenario = 'backpressure-droppable';
+      forceHighWater = true;
+      const ws4 = await connectClient();
+      ws4.send(JSON.stringify({ type: 'ready', payload: {} }));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(ws4.readyState).toBe(WebSocket.OPEN);
+      forceHighWater = false;
+      const survivedMsg = await new Promise<HostToWebview>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for survived-drop toast')), 5_000);
+        const onMsg = (raw: WebSocket.RawData) => {
+          const parsed = JSON.parse(raw.toString()) as HostToWebview;
+          if (parsed.type === 'toast') {
+            clearTimeout(timer);
+            ws4.off('message', onMsg);
+            resolve(parsed);
+          }
+        };
+        ws4.on('message', onMsg);
+      });
+      expect(survivedMsg).toEqual({ type: 'toast', payload: { level: 'info', text: 'survived-drop' } });
+
+      scenario = 'backpressure-close';
+      forceHighWater = true;
+      const ws5 = await connectClient();
+      const closedPromise = waitForClose(ws5);
+      ws5.send(JSON.stringify({ type: 'ready', payload: {} }));
+      const closed = await closedPromise;
+      expect(closed.code).toBe(1008);
+    } finally {
+      forceHighWater = false;
+      Object.defineProperty(WebSocket.prototype, 'bufferedAmount', origBufferedDesc);
+    }
   });
 });
 

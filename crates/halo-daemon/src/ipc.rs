@@ -15,11 +15,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
 const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const OUTBOUND_CHANNEL_CAPACITY: usize = 1024;
+const MAX_CONCURRENT_STATELESS_RPCS: usize = 64;
 
 enum BoundedLine {
     Line(String),
@@ -190,7 +191,7 @@ pub async fn serve_tcp_loopback(
 
 async fn handle_connection<R, W>(
     reader: R,
-    mut writer: W,
+    writer: W,
     ctx: Arc<DaemonContext>,
     required_auth_token: Option<String>,
 )
@@ -199,14 +200,22 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
+    let mut writer = tokio::io::BufWriter::new(writer);
 
     let write_task = tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            if writer.write_all(line.as_bytes()).await.is_err() {
+        'outer: while let Some(line) = out_rx.recv().await {
+            if writer.write_all(line.as_bytes()).await.is_err()
+                || writer.write_all(b"\n").await.is_err()
+            {
                 break;
             }
-            if writer.write_all(b"\n").await.is_err() {
-                break;
+            // Coalesce queued outbound messages before issuing a single flush syscall.
+            while let Ok(next_line) = out_rx.try_recv() {
+                if writer.write_all(next_line.as_bytes()).await.is_err()
+                    || writer.write_all(b"\n").await.is_err()
+                {
+                    break 'outer;
+                }
             }
             if writer.flush().await.is_err() {
                 break;
@@ -214,8 +223,25 @@ where
         }
     });
 
+    // Dedicated FIFO queue for session.write / pty.write so writes stay ordered per
+    // connection while never head-of-line blocking fast RPCs (ping/list/attach/spawn).
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<RpcRequest>(OUTBOUND_CHANNEL_CAPACITY);
+    let stdin_ctx = Arc::clone(&ctx);
+    let stdin_out = out_tx.clone();
+    let stdin_task = tokio::spawn(async move {
+        while let Some(req) = stdin_rx.recv().await {
+            let response = dispatch_stateless_request(req, &stdin_ctx).await;
+            if let Ok(encoded) = serde_json::to_string(&response) {
+                if stdin_out.send(encoded).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
     let mut session_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut pty_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STATELESS_RPCS));
     let mut reader = BufReader::new(reader);
     let mut authenticated = required_auth_token.is_none();
 
@@ -274,6 +300,44 @@ where
             continue;
         }
 
+        if matches!(req.method.as_str(), "session.write" | "pty.write") {
+            if stdin_tx.send(req).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if matches!(
+            req.method.as_str(),
+            "daemon.ping"
+                | "daemon.setProxy"
+                | "vault.put"
+                | "vault.delete"
+                | "vault.list"
+                | "session.spawn"
+                | "session.kill"
+                | "session.list"
+                | "pty.spawn"
+                | "pty.resize"
+                | "pty.kill"
+                | "pty.list"
+        ) {
+            let task_ctx = Arc::clone(&ctx);
+            let task_out = out_tx.clone();
+            let permit = match Arc::clone(&rpc_semaphore).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let response = dispatch_stateless_request(req, &task_ctx).await;
+                if let Ok(encoded) = serde_json::to_string(&response) {
+                    let _ = task_out.send(encoded).await;
+                }
+            });
+            continue;
+        }
+
         let is_shutdown = req.method == "daemon.shutdown";
         let response =
             dispatch_request(&req, &ctx, &out_tx, &mut session_subs, &mut pty_subs).await;
@@ -291,6 +355,8 @@ where
         }
     }
 
+    drop(stdin_tx);
+    let _ = stdin_task.await;
     for (_, handle) in session_subs.drain() {
         handle.abort();
     }
@@ -301,6 +367,91 @@ where
     let _ = write_task.await;
     if shutdown_requested {
         let _ = ctx.shutdown_tx.send(true);
+    }
+}
+
+async fn dispatch_stateless_request(req: RpcRequest, ctx: &Arc<DaemonContext>) -> RpcResponse {
+    match req.method.as_str() {
+        "session.kill" => {
+            let params: KillSessionParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => return RpcResponse::err(req.id, -32602, err.to_string()),
+            };
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || {
+                ctx_bg.supervisor.kill(&params.session_id, params.force)
+            })
+            .await
+            {
+                Ok(Ok(info)) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap()),
+                Ok(Err(err)) => RpcResponse::err(req.id, -32005, err.to_string()),
+                Err(err) => RpcResponse::err(req.id, -32005, err.to_string()),
+            }
+        }
+        "pty.spawn" => {
+            let params: SpawnPtyParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => return RpcResponse::err(req.id, -32602, err.to_string()),
+            };
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || ctx_bg.ptys.spawn(params)).await {
+                Ok(Ok(info)) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap()),
+                Ok(Err(err)) => RpcResponse::err(req.id, -32010, err.to_string()),
+                Err(err) => RpcResponse::err(req.id, -32010, err.to_string()),
+            }
+        }
+        "pty.write" => {
+            let params: WritePtyParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => return RpcResponse::err(req.id, -32602, err.to_string()),
+            };
+            let decoded = match BASE64.decode(&params.data_base64) {
+                Ok(b) => b,
+                Err(err) => return RpcResponse::err(req.id, -32602, err.to_string()),
+            };
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || ctx_bg.ptys.write(&params.pty_id, &decoded))
+                .await
+            {
+                Ok(Ok(())) => RpcResponse::ok(req.id, json!({ "ok": true })),
+                Ok(Err(err)) => RpcResponse::err(req.id, -32012, err.to_string()),
+                Err(err) => RpcResponse::err(req.id, -32012, err.to_string()),
+            }
+        }
+        "pty.resize" => {
+            let params: ResizePtyParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => return RpcResponse::err(req.id, -32602, err.to_string()),
+            };
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || {
+                ctx_bg.ptys.resize(&params.pty_id, params.cols, params.rows)
+            })
+            .await
+            {
+                Ok(Ok(())) => RpcResponse::ok(req.id, json!({ "ok": true })),
+                Ok(Err(err)) => RpcResponse::err(req.id, -32013, err.to_string()),
+                Err(err) => RpcResponse::err(req.id, -32013, err.to_string()),
+            }
+        }
+        "pty.kill" => {
+            let params: KillPtyParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => return RpcResponse::err(req.id, -32602, err.to_string()),
+            };
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || ctx_bg.ptys.kill(&params.pty_id)).await {
+                Ok(Ok(info)) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap()),
+                Ok(Err(err)) => RpcResponse::err(req.id, -32014, err.to_string()),
+                Err(err) => RpcResponse::err(req.id, -32014, err.to_string()),
+            }
+        }
+        _ => {
+            let (unused_tx, _) = mpsc::channel(1);
+            let mut s_subs = HashMap::new();
+            let mut p_subs = HashMap::new();
+            dispatch_request(&req, ctx, &unused_tx, &mut s_subs, &mut p_subs).await
+        }
     }
 }
 
@@ -462,8 +613,14 @@ async fn dispatch_request(
                 Ok(p) => p,
                 Err(err) => return RpcResponse::err(req.id.clone(), -32602, err.to_string()),
             };
-            match ctx.supervisor.kill(&params.session_id, params.force) {
-                Ok(info) => RpcResponse::ok(req.id.clone(), serde_json::to_value(info).unwrap()),
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || {
+                ctx_bg.supervisor.kill(&params.session_id, params.force)
+            })
+            .await
+            {
+                Ok(Ok(info)) => RpcResponse::ok(req.id.clone(), serde_json::to_value(info).unwrap()),
+                Ok(Err(err)) => RpcResponse::err(req.id.clone(), -32005, err.to_string()),
                 Err(err) => RpcResponse::err(req.id.clone(), -32005, err.to_string()),
             }
         }
@@ -476,8 +633,10 @@ async fn dispatch_request(
                 Ok(p) => p,
                 Err(err) => return RpcResponse::err(req.id.clone(), -32602, err.to_string()),
             };
-            match ctx.ptys.spawn(params) {
-                Ok(info) => RpcResponse::ok(req.id.clone(), serde_json::to_value(info).unwrap()),
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || ctx_bg.ptys.spawn(params)).await {
+                Ok(Ok(info)) => RpcResponse::ok(req.id.clone(), serde_json::to_value(info).unwrap()),
+                Ok(Err(err)) => RpcResponse::err(req.id.clone(), -32010, err.to_string()),
                 Err(err) => RpcResponse::err(req.id.clone(), -32010, err.to_string()),
             }
         }
@@ -555,8 +714,12 @@ async fn dispatch_request(
                 Ok(b) => b,
                 Err(err) => return RpcResponse::err(req.id.clone(), -32602, err.to_string()),
             };
-            match ctx.ptys.write(&params.pty_id, &decoded) {
-                Ok(()) => RpcResponse::ok(req.id.clone(), json!({ "ok": true })),
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || ctx_bg.ptys.write(&params.pty_id, &decoded))
+                .await
+            {
+                Ok(Ok(())) => RpcResponse::ok(req.id.clone(), json!({ "ok": true })),
+                Ok(Err(err)) => RpcResponse::err(req.id.clone(), -32012, err.to_string()),
                 Err(err) => RpcResponse::err(req.id.clone(), -32012, err.to_string()),
             }
         }
@@ -565,8 +728,14 @@ async fn dispatch_request(
                 Ok(p) => p,
                 Err(err) => return RpcResponse::err(req.id.clone(), -32602, err.to_string()),
             };
-            match ctx.ptys.resize(&params.pty_id, params.cols, params.rows) {
-                Ok(()) => RpcResponse::ok(req.id.clone(), json!({ "ok": true })),
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || {
+                ctx_bg.ptys.resize(&params.pty_id, params.cols, params.rows)
+            })
+            .await
+            {
+                Ok(Ok(())) => RpcResponse::ok(req.id.clone(), json!({ "ok": true })),
+                Ok(Err(err)) => RpcResponse::err(req.id.clone(), -32013, err.to_string()),
                 Err(err) => RpcResponse::err(req.id.clone(), -32013, err.to_string()),
             }
         }
@@ -575,8 +744,10 @@ async fn dispatch_request(
                 Ok(p) => p,
                 Err(err) => return RpcResponse::err(req.id.clone(), -32602, err.to_string()),
             };
-            match ctx.ptys.kill(&params.pty_id) {
-                Ok(info) => RpcResponse::ok(req.id.clone(), serde_json::to_value(info).unwrap()),
+            let ctx_bg = Arc::clone(ctx);
+            match tokio::task::spawn_blocking(move || ctx_bg.ptys.kill(&params.pty_id)).await {
+                Ok(Ok(info)) => RpcResponse::ok(req.id.clone(), serde_json::to_value(info).unwrap()),
+                Ok(Err(err)) => RpcResponse::err(req.id.clone(), -32014, err.to_string()),
                 Err(err) => RpcResponse::err(req.id.clone(), -32014, err.to_string()),
             }
         }

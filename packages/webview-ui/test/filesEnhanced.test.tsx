@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe('文件模块 Kettu 风格升级（内容搜索、内联创建、多标签与审阅批注）', () => {
-  it('支持 ? 前缀自动切换内容搜索、点击命中行跳转并携带 startLine、内联新建文件与本轮改动过滤', () => {
+  it('支持 ? 前缀自动切换内容搜索、点击命中行跳转并携带 startLine、内联新建文件与本轮改动过滤', async () => {
     render(<WorkbenchRightPanel />);
     act(() => {
       setRightPanelOpen(true);
@@ -42,6 +42,9 @@ describe('文件模块 Kettu 风格升级（内容搜索、内联创建、多标
       });
     });
 
+    vi.useRealTimers();
+    await screen.findByTestId('right-panel-files-scope');
+    vi.useFakeTimers();
     const listMsg = vscode.posted.find((m) => m.type === 'listWorkspaceFiles');
     const listReqId = listMsg && listMsg.type === 'listWorkspaceFiles' ? listMsg.payload.requestId : 1;
     act(() => {
@@ -185,7 +188,7 @@ describe('文件模块 Kettu 风格升级（内容搜索、内联创建、多标
     });
   });
 
-  it('文件模块内直接展示已打开文件（多标签、侧栏抽屉切换、审阅批注与 Material 文件夹/文件图标）', () => {
+  it('文件模块内直接展示已打开文件（多标签、侧栏抽屉切换、审阅批注与 Material 文件夹/文件图标）', async () => {
     render(<WorkbenchRightPanel />);
     act(() => {
       setRightPanelOpen(true);
@@ -196,6 +199,8 @@ describe('文件模块 Kettu 风格升级（内容搜索、内联创建、多标
       });
     });
 
+    vi.useRealTimers();
+    await screen.findByTestId('right-panel-files');
     const listMsg = vscode.posted.find((m) => m.type === 'listWorkspaceFiles');
     const listReqId = listMsg && listMsg.type === 'listWorkspaceFiles' ? listMsg.payload.requestId : 1;
     act(() => {

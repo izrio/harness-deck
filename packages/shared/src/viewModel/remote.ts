@@ -170,6 +170,24 @@ export interface ImBotsState {
   readonly pairing?: ImBotPairingView;
 }
 
+/** 远程弱网传输遥测视图（P2-7）。 */
+export interface RemoteTransportTelemetryView {
+  readonly rttMs?: number;
+  readonly minRttMs?: number;
+  readonly jitterMs?: number;
+  readonly quality?: 'good' | 'fair' | 'poor' | 'offline';
+  readonly reconnectCount?: number;
+  readonly queuedOutgoing?: number;
+  readonly compressionSavedBytes?: number;
+  readonly compressionRatio?: number;
+  readonly rawBytesSent?: number;
+  readonly wireBytesSent?: number;
+  readonly rawBytesReceived?: number;
+  readonly wireBytesReceived?: number;
+  readonly lastPongAt?: number;
+  readonly updatedAt?: number;
+}
+
 export interface RemoteState {
   readonly enabled: boolean;
   readonly running: boolean;
@@ -188,5 +206,6 @@ export interface RemoteState {
   readonly push?: RemotePushConfig;
   readonly bots?: ImBotsState;
   readonly wslNat?: RemoteWslNatInfo;
+  readonly telemetry?: RemoteTransportTelemetryView;
   readonly error?: string;
 }

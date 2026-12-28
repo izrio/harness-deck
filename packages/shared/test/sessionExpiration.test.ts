@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseWebviewMessage } from '../src/bridge.ts';
 import {
   DEFAULT_SESSION_EXPIRATION_DAYS,
   MAX_SESSION_EXPIRATION_DAYS,
@@ -6,7 +7,6 @@ import {
   filterUnexpiredSessions,
   isSessionExpired,
   normalizeSessionExpirationDays,
-  parseWebviewMessage,
 } from '../src/index.ts';
 
 describe('sessionExpiration', () => {

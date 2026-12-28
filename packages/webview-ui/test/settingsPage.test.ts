@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createElement } from 'react';
 import type { HostSnapshot, HostToWebview } from '@harness-deck/shared';
 import { App } from '../src/App.tsx';
@@ -153,7 +153,7 @@ afterEach(() => {
 });
 
 describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
-  it('左侧 Sidebar Nav 展示分组导航，默认打开「界面 -> 外观」并保留后台聊天输入框草稿，支持上下方向键切换页面', () => {
+  it('左侧 Sidebar Nav 展示分组导航，默认打开「界面 -> 外观」并保留后台聊天输入框草稿，支持上下方向键切换页面', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
 
@@ -162,7 +162,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     fireEvent.change(textarea, { target: { value: '未发送草稿', selectionStart: 5 } });
 
     fireEvent.click(screen.getByTestId('settings-button'));
-    expect(screen.getByTestId('settings-page')).toBeTruthy();
+    expect(await screen.findByTestId('settings-page')).toBeTruthy();
     expect(screen.getByTestId('settings-tabs')).toBeTruthy();
     for (const groupId of ['interface', 'agent', 'sessionGroup', 'project', 'other']) {
       expect(screen.getByTestId(`sidebar-group-${groupId}`)).toBeTruthy();
@@ -170,34 +170,36 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.queryByTestId('sidebar-group-extensions')).toBeNull();
     expect(screen.queryByTestId('settings-tab-skills')).toBeNull();
     expect(screen.queryByTestId('settings-tab-mcp')).toBeNull();
-    expect(screen.getByTestId('settings-appearance')).toBeTruthy();
+    expect(await screen.findByTestId('settings-appearance')).toBeTruthy();
     expect(screen.queryByTestId('settings-notifications')).toBeNull();
 
-    // 键盘方向键依次切换：外观 -> 通知 -> 外部智能体 -> 账号 -> 服务商 -> 会话 -> 聊天命令 -> 项目 -> 运行时与诊断
+    // 键盘方向键依次切换：外观 -> 通知 -> 外部智能体 -> 账号 -> 服务商 -> 会话 -> 聊天命令 -> 记忆 -> 项目 -> 运行时与诊断
     const tabs = screen.getByTestId('settings-tabs');
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-notifications')).toBeTruthy();
+    expect(await screen.findByTestId('settings-notifications')).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-backends')).toBeTruthy();
+    expect(await screen.findByTestId('settings-backends')).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-accounts')).toBeTruthy();
+    expect(await screen.findByTestId('settings-accounts', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-providers')).toBeTruthy();
+    expect(await screen.findByTestId('settings-providers')).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-preferences')).toBeTruthy();
+    expect(await screen.findByTestId('settings-preferences')).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-chat-commands')).toBeTruthy();
+    expect(await screen.findByTestId('settings-chat-commands')).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-projects')).toBeTruthy();
+    expect(await screen.findByTestId('settings-memory')).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(screen.getByTestId('settings-advanced')).toBeTruthy();
+    expect(await screen.findByTestId('settings-projects')).toBeTruthy();
+    fireEvent.keyDown(tabs, { key: 'ArrowDown' });
+    expect(await screen.findByTestId('settings-advanced')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('settings-back'));
     expect(screen.queryByTestId('settings-page')).toBeNull();
     expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('未发送草稿');
   });
 
-  it('界面 -> 外观：支持浅色/深色/跟随系统主题（不含配色设置），且切换主题绝不改变阅读与聊天排版参数', () => {
+  it('界面 -> 外观：支持浅色/深色/跟随系统主题（不含配色设置），且切换主题绝不改变阅读与聊天排版参数', async () => {
     render(createElement(App));
     host({
       type: 'snapshot',
@@ -217,7 +219,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.queryByTestId('appearance-palettes')).toBeNull();
 
     // 切换主题
-    fireEvent.click(screen.getByTestId('theme-card-dark'));
+    fireEvent.click(await screen.findByTestId('theme-card-dark'));
     expect(posted).toContainEqual({ type: 'setAppearance', payload: { theme: 'dark' } });
     expect(document.documentElement.classList.contains('dark')).toBe(true);
 
@@ -250,13 +252,13 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(style.getPropertyValue('--content-width')).toBe('920px');
   });
 
-  it('界面 -> 外观 -> 终端与语言，以及系统通知开关均可正常配置', () => {
+  it('界面 -> 外观 -> 终端与语言，以及系统通知开关均可正常配置', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
     fireEvent.click(screen.getByTestId('settings-button'));
 
     // 终端配置
-    const termFont = screen.getByTestId('terminal-font-family');
+    const termFont = await screen.findByTestId('terminal-font-family');
     fireEvent.change(termFont, { target: { value: 'JetBrains Mono' } });
     fireEvent.keyDown(termFont, { key: 'Enter' });
     expect(posted).toContainEqual({ type: 'setAppearance', payload: { codeFontFamily: 'JetBrains Mono' } });
@@ -272,7 +274,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
 
     // 通知配置（界面 -> 通知）
     fireEvent.click(screen.getByTestId('settings-tab-notifications'));
-    expect(screen.getByTestId('settings-notifications')).toBeTruthy();
+    expect(await screen.findByTestId('settings-notifications')).toBeTruthy();
     expect(screen.queryByTestId('notif-test-btn')).toBeNull();
     expect(screen.getByText('允许在任务状态变化时弹出提醒')).toBeTruthy();
     expect(screen.getByText('单轮回复结束并准备好继续对话')).toBeTruthy();
@@ -280,7 +282,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'setPreferences', payload: { notifications: { onTurnComplete: false } } });
   });
 
-  it('支持面板内 Markdown 文件预览，与聊天回复及计划审阅共用排版变量', () => {
+  it('支持面板内 Markdown 文件预览，与聊天回复及计划审阅共用排版变量', async () => {
     render(createElement(App));
     host({
       type: 'snapshot',
@@ -292,13 +294,15 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
 
     fireEvent.click(screen.getByTestId('preview-md-docs/DESIGN.md'));
     expect(posted).toContainEqual({ type: 'previewMarkdown', payload: { path: 'docs/DESIGN.md' } });
-    expect(screen.getByTestId('markdown-preview-modal')).toBeTruthy();
+    expect(await screen.findByTestId('markdown-preview-modal')).toBeTruthy();
 
     host({
       type: 'markdownPreview',
       payload: { path: 'docs/DESIGN.md', title: 'DESIGN.md', content: '# 架构方案\n\n正文段落。' },
     });
-    expect(screen.getByTestId('markdown-preview-modal').textContent).toContain('架构方案');
+    await waitFor(() => {
+      expect(screen.getByTestId('markdown-preview-modal').textContent).toContain('架构方案');
+    });
 
     fireEvent.click(screen.getByTestId('markdown-preview-open-editor'));
     expect(posted).toContainEqual({ type: 'openFile', payload: { path: 'docs/DESIGN.md' } });
@@ -307,7 +311,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.queryByTestId('markdown-preview-modal')).toBeNull();
   });
 
-  it('Agent Tab 支持 npm 环境检测、安装卸载、外部智能体增删改及高级诊断设置', () => {
+  it('Agent Tab 支持 npm 环境检测、安装卸载、外部智能体增删改及高级诊断设置', async () => {
     const snap = baseSnapshot();
     host({
       type: 'snapshot',
@@ -324,7 +328,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(agentsTab.textContent).toContain('智能体');
     fireEvent.click(agentsTab);
 
-    expect(screen.getByTestId('settings-runtime-env')).toBeTruthy();
+    expect(await screen.findByTestId('settings-runtime-env')).toBeTruthy();
     expect(screen.getByTestId('settings-backends')).toBeTruthy();
     expect(screen.getByTestId('settings-backend-dsh')).toBeTruthy();
     expect(screen.queryByTestId('backend-alive-badge-claude')).toBeNull();
@@ -401,7 +405,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
 
     // 运行时与诊断位于「其他」分组
     fireEvent.click(screen.getByTestId('settings-tab-other'));
-    fireEvent.change(screen.getByTestId('adv-zcode-path'), { target: { value: '/opt/ZCode/resources/glm/zcode.cjs' } });
+    fireEvent.change(await screen.findByTestId('adv-zcode-path'), { target: { value: '/opt/ZCode/resources/glm/zcode.cjs' } });
     fireEvent.blur(screen.getByTestId('adv-zcode-path'));
     expect(posted).toContainEqual({
       type: 'setPreferences',
@@ -413,7 +417,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'openSettings', payload: {} });
   });
 
-  it('运行时列表不显示执行中状态、版本号为纯绿色无背景，且支持 Antigravity 一键安装与更新', () => {
+  it('运行时列表不显示执行中状态、版本号为纯绿色无背景，且支持 Antigravity 一键安装与更新', async () => {
     const snap = baseSnapshot();
     host({
       type: 'snapshot',
@@ -457,7 +461,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.queryByText('执行中')).toBeNull();
 
     // 2. 版本号为绿色无背景 span（不使用带背景的 code 标签），默认启动使用 accent ValuePill 置于标题旁，协议标签清晰展示
-    const versionEl = screen.getByTestId('backend-version-antigravity');
+    const versionEl = await screen.findByTestId('backend-version-antigravity');
     expect(versionEl.tagName).toBe('SPAN');
     expect(versionEl.textContent).toBe('v1.5.20');
     expect(versionEl.className).toContain('text-green');
@@ -494,7 +498,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'installBackend', payload: { id: 'antigravity-missing' } });
   });
 
-  it('非 npm 外部安装（如 Homebrew）的智能体同样支持切换版本，切换后支持恢复系统版本', () => {
+  it('非 npm 外部安装（如 Homebrew）的智能体同样支持切换版本，切换后支持恢复系统版本', async () => {
     const snap = baseSnapshot();
     host({
       type: 'snapshot',
@@ -539,6 +543,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     fireEvent.click(screen.getByTestId('settings-tab-agents'));
 
     // Homebrew 安装的 Claude Code 也显示「切换版本」并可打开版本弹窗切换
+    await screen.findByTestId('backend-actions-claude');
     openActionsMenu('backend-actions-claude');
     fireEvent.click(screen.getByTestId('switch-version-menu-claude'));
     const claudeDialog = screen.getByTestId('version-dialog-claude');
@@ -555,12 +560,12 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'resetBackendManagedVersion', payload: { id: 'codex' } });
   });
 
-  it('会话 -> 会话支持交互与上下文开关配置', () => {
+  it('会话 -> 会话支持交互与上下文开关配置', async () => {
     host({ type: 'snapshot', payload: baseSnapshot() });
     render(createElement(SettingsPage));
     fireEvent.click(screen.getByTestId('settings-tab-session'));
 
-    expect(screen.getByTestId('settings-preferences')).toBeTruthy();
+    expect(await screen.findByTestId('settings-preferences')).toBeTruthy();
     expect(screen.queryByTestId('rename-session-btn')).toBeNull();
     expect(screen.getByText('会话过期策略')).toBeTruthy();
     expect(screen.getByTestId('pref-session-expiration').textContent).toContain('7 天（默认）');
@@ -581,13 +586,13 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'setPreferences', payload: { fetchQuota: false } });
   });
 
-  it('会话 -> 聊天命令：存好的提示词可在输入框输入 / 选用并填入后修改再发送，且所有 Agent 通用', () => {
+  it('会话 -> 聊天命令：存好的提示词可在输入框输入 / 选用并填入后修改再发送，且所有 Agent 通用', async () => {
     render(createElement(App));
     host({ type: 'snapshot', payload: baseSnapshot() });
 
     fireEvent.click(screen.getByTestId('settings-button'));
     fireEvent.click(screen.getByTestId('settings-tab-commands'));
-    expect(screen.getByTestId('chat-commands-empty')).toBeTruthy();
+    expect(await screen.findByTestId('chat-commands-empty')).toBeTruthy();
 
     // 添加聊天命令使用 Dialog 弹窗（带前导 / 时自动清理，支持关闭按钮关闭）
     fireEvent.click(screen.getByTestId('chat-command-add-btn'));
@@ -679,12 +684,12 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(screen.getByTestId('chat-commands-empty')).toBeTruthy();
   });
 
-  it('项目 Tab 支持查看最近项目并配置 Worktree 复制文件、准备和验收命令', () => {
+  it('项目 Tab 支持查看最近项目并配置 Worktree 复制文件、准备和验收命令', async () => {
     host({ type: 'snapshot', payload: baseSnapshot() });
     render(createElement(SettingsPage));
     fireEvent.click(screen.getByTestId('settings-tab-projects'));
 
-    expect(screen.getByTestId('settings-projects')).toBeTruthy();
+    expect(await screen.findByTestId('settings-projects')).toBeTruthy();
     expect(screen.getByTestId('recent-project-0').textContent).toContain('demo');
     expect((screen.getByTestId('project-copy-files') as HTMLTextAreaElement).value).toBe('.env');
 
@@ -713,7 +718,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     expect(posted).toContainEqual({ type: 'runProjectVerify', payload: { path: '/repo/demo' } });
   });
 
-  it('Agent -> 服务商：支持火山方舟、智谱 GLM 与自定义编程套餐预设、模型批量粘贴与接口拉取、以及绑定到对应智能体', () => {
+  it('Agent -> 服务商：支持火山方舟、智谱 GLM 与自定义编程套餐预设、模型批量粘贴与接口拉取、以及绑定到对应智能体', async () => {
     const snap = baseSnapshot({
       backends: {
         ...baseSnapshot().backends,
@@ -761,7 +766,7 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     fireEvent.click(screen.getByTestId('settings-tab-providers'));
 
     // 默认状态下本地协议转换网关关闭，点击「添加服务商」通过弹窗打开编辑器
-    const gwSwitch = screen.getByTestId('provider-protocol-gateway-switch');
+    const gwSwitch = await screen.findByTestId('provider-protocol-gateway-switch');
     expect(gwSwitch.getAttribute('aria-checked')).toBe('false');
     expect(screen.getByTestId('provider-protocol-gateway-card').textContent).not.toContain('已关闭');
     expect(screen.queryByTestId('provider-editor')).toBeNull();

@@ -10,6 +10,8 @@ import type { Duplex } from 'node:stream';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_PAYLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_WS_WRITABLE_BYTES = 16 * 1024 * 1024;
+const MAX_WS_SCREENCAST_WRITABLE_BYTES = 4 * 1024 * 1024;
 
 /** 定长 SHA-256 摘要 + timingSafeEqual，避免按字节短路泄露路径令牌前缀。 */
 function safeEqualToken(actual: string, expected: string): boolean {
@@ -27,8 +29,7 @@ export interface CdpDebuggerLike {
   removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
-export function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
-  const len = payload.length;
+function buildWsFrameHeader(opcode: number, len: number): Buffer {
   let header: Buffer;
   if (len < 126) {
     header = Buffer.allocUnsafe(2);
@@ -45,7 +46,27 @@ export function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
     header[1] = 127;
     header.writeBigUInt64BE(BigInt(len), 2);
   }
-  return Buffer.concat([header, payload]);
+  return header;
+}
+
+export function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
+  return Buffer.concat([buildWsFrameHeader(opcode, payload.length), payload]);
+}
+
+function writeWsFrameParts(socket: Duplex, header: Buffer, payload: Buffer): void {
+  const corkable = socket as Duplex & { cork?: () => void; uncork?: () => void };
+  if (typeof corkable.cork === 'function' && typeof corkable.uncork === 'function') {
+    corkable.cork();
+    try {
+      socket.write(header);
+      if (payload.length > 0) socket.write(payload);
+    } finally {
+      corkable.uncork();
+    }
+    return;
+  }
+  socket.write(header);
+  if (payload.length > 0) socket.write(payload);
 }
 
 interface WsClientSession {
@@ -71,16 +92,28 @@ export class CdpBridgeServer {
   constructor(private readonly dbg: CdpDebuggerLike) {
     this.onDebuggerMessage = (_event, method, params) => {
       if (this.clients.size === 0) return;
-      const payload = Buffer.from(JSON.stringify({ method, params: params ?? {} }), 'utf8');
-      const frame = encodeWsFrame(0x1, payload);
+      const isScreencast = method === 'Page.screencastFrame';
+      let header: Buffer | undefined;
+      let payload: Buffer | undefined;
+      let delivered = false;
       for (const client of this.clients) {
-        if (!client.closed && !client.socket.destroyed) {
-          try {
-            client.socket.write(frame);
-          } catch {
-            // ignore broken pipe; close event will clean up
-          }
+        if (client.closed || client.socket.destroyed) continue;
+        const queued = client.socket.writableLength ?? 0;
+        if (isScreencast && queued > MAX_WS_SCREENCAST_WRITABLE_BYTES) continue;
+        if (queued > MAX_WS_WRITABLE_BYTES) continue;
+        if (!header || !payload) {
+          payload = Buffer.from(JSON.stringify({ method, params: params ?? {} }), 'utf8');
+          header = buildWsFrameHeader(0x1, payload.length);
         }
+        try {
+          writeWsFrameParts(client.socket, header, payload);
+          delivered = true;
+        } catch {
+          // ignore broken pipe; close event will clean up
+        }
+      }
+      if (isScreencast && !delivered && typeof params?.sessionId === 'number') {
+        void this.dbg.sendCommand('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => undefined);
       }
     };
   }
@@ -210,53 +243,55 @@ export class CdpBridgeServer {
   }
 
   private drainFrames(session: WsClientSession): void {
-    while (!session.closed) {
+    if (session.pendingChunks.length > 0) {
       const totalBytes = session.buffer.length + session.pendingBytes;
-      if (totalBytes < session.minBytesNeeded) return;
-      if (session.pendingChunks.length > 0) {
-        session.buffer =
-          session.buffer.length === 0 && session.pendingChunks.length === 1
-            ? session.pendingChunks[0]!
-            : Buffer.concat(
-                session.buffer.length > 0 ? [session.buffer, ...session.pendingChunks] : session.pendingChunks,
-                totalBytes,
-              );
-        session.pendingChunks = [];
-        session.pendingBytes = 0;
-      }
+      session.buffer =
+        session.buffer.length === 0 && session.pendingChunks.length === 1
+          ? session.pendingChunks[0]!
+          : Buffer.concat(
+              session.buffer.length > 0 ? [session.buffer, ...session.pendingChunks] : session.pendingChunks,
+              totalBytes,
+            );
+      session.pendingChunks = [];
+      session.pendingBytes = 0;
+    }
 
-      const buf = session.buffer;
-      if (buf.length < 2) {
+    const buf = session.buffer;
+    let cursor = 0;
+
+    while (!session.closed) {
+      const available = buf.length - cursor;
+      if (available < 2) {
         session.minBytesNeeded = 2;
-        return;
+        break;
       }
-      const b0 = buf[0]!;
-      const b1 = buf[1]!;
+      const b0 = buf[cursor]!;
+      const b1 = buf[cursor + 1]!;
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
-      let offset = 2;
+      let headerLen = 2;
 
       if (payloadLen === 126) {
-        if (buf.length < offset + 2) {
-          session.minBytesNeeded = offset + 2;
-          return;
+        if (available < headerLen + 2) {
+          session.minBytesNeeded = headerLen + 2;
+          break;
         }
-        payloadLen = buf.readUInt16BE(offset);
-        offset += 2;
+        payloadLen = buf.readUInt16BE(cursor + headerLen);
+        headerLen += 2;
       } else if (payloadLen === 127) {
-        if (buf.length < offset + 8) {
-          session.minBytesNeeded = offset + 8;
-          return;
+        if (available < headerLen + 8) {
+          session.minBytesNeeded = headerLen + 8;
+          break;
         }
-        const bigLen = buf.readBigUInt64BE(offset);
+        const bigLen = buf.readBigUInt64BE(cursor + headerLen);
         if (bigLen > BigInt(MAX_FRAME_PAYLOAD_BYTES)) {
           this.closeClient(session);
           return;
         }
         payloadLen = Number(bigLen);
-        offset += 8;
+        headerLen += 8;
       }
 
       if (payloadLen > MAX_FRAME_PAYLOAD_BYTES) {
@@ -265,23 +300,28 @@ export class CdpBridgeServer {
       }
 
       const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + payloadLen) {
-        session.minBytesNeeded = offset + maskLen + payloadLen;
-        return;
+      const frameLen = headerLen + maskLen + payloadLen;
+      if (available < frameLen) {
+        session.minBytesNeeded = frameLen;
+        break;
       }
 
-      const mask = masked ? buf.subarray(offset, offset + 4) : undefined;
-      offset += maskLen;
-      const payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
-      const remaining = buf.subarray(offset + payloadLen);
-      session.buffer = remaining.length === 0 ? Buffer.alloc(0) : Buffer.from(remaining);
-      session.minBytesNeeded = 2;
-
-      if (mask) {
+      const maskOffset = cursor + headerLen;
+      const payloadOffset = maskOffset + maskLen;
+      const payload = Buffer.from(buf.subarray(payloadOffset, payloadOffset + payloadLen));
+      if (masked) {
+        const m0 = buf[maskOffset]!;
+        const m1 = buf[maskOffset + 1]!;
+        const m2 = buf[maskOffset + 2]!;
+        const m3 = buf[maskOffset + 3]!;
+        const mask = [m0, m1, m2, m3];
         for (let i = 0; i < payload.length; i += 1) {
           payload[i] = payload[i]! ^ mask[i & 3]!;
         }
       }
+
+      cursor += frameLen;
+      session.minBytesNeeded = 2;
 
       if (opcode === 0x8) {
         // Close frame
@@ -290,7 +330,7 @@ export class CdpBridgeServer {
       }
       if (opcode === 0x9) {
         // Ping -> Pong
-        this.safeWrite(session, encodeWsFrame(0xa, payload));
+        this.safeWriteParts(session, 0xa, payload);
         continue;
       }
       if (opcode === 0xa) {
@@ -323,6 +363,10 @@ export class CdpBridgeServer {
         }
       }
     }
+
+    if (!session.closed && cursor > 0) {
+      session.buffer = cursor === buf.length ? Buffer.alloc(0) : Buffer.from(buf.subarray(cursor));
+    }
   }
 
   private async handleTextMessage(session: WsClientSession, raw: string): Promise<void> {
@@ -337,23 +381,21 @@ export class CdpBridgeServer {
 
     try {
       const result = await this.dbg.sendCommand(method, params);
-      this.safeWrite(
-        session,
-        encodeWsFrame(0x1, Buffer.from(JSON.stringify({ id, result: result ?? {} }), 'utf8')),
-      );
+      this.safeWriteParts(session, 0x1, Buffer.from(JSON.stringify({ id, result: result ?? {} }), 'utf8'));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.safeWrite(
+      this.safeWriteParts(
         session,
-        encodeWsFrame(0x1, Buffer.from(JSON.stringify({ id, error: { code: -32000, message } }), 'utf8')),
+        0x1,
+        Buffer.from(JSON.stringify({ id, error: { code: -32000, message } }), 'utf8'),
       );
     }
   }
 
-  private safeWrite(session: WsClientSession, frame: Buffer): void {
+  private safeWriteParts(session: WsClientSession, opcode: number, payload: Buffer): void {
     if (session.closed || session.socket.destroyed) return;
     try {
-      session.socket.write(frame);
+      writeWsFrameParts(session.socket, buildWsFrameHeader(opcode, payload.length), payload);
     } catch {
       this.closeClient(session);
     }
@@ -365,7 +407,7 @@ export class CdpBridgeServer {
     this.clients.delete(session);
     if (!session.socket.destroyed) {
       try {
-        session.socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
+        writeWsFrameParts(session.socket, buildWsFrameHeader(0x8, 0), Buffer.alloc(0));
       } catch {
         // ignore
       }

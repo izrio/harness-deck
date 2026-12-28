@@ -14,6 +14,11 @@ const SAFE_DATA_IMAGE_RE =
 const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/u;
 const FILE_WITH_LINE_SUFFIX_RE = /^[^:/?#\s]+\.[A-Za-z0-9]{1,10}:\d+(?:-\d+|:\d+(?:-\d+(?::\d+)?)?)?$/u;
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif|svg)$/iu;
+const MARKDOWN_FILE_EXT_RE = /\.(?:md|markdown|mdx)$/iu;
+
+export function isMarkdownPath(path: string): boolean {
+  return MARKDOWN_FILE_EXT_RE.test(path);
+}
 
 export type MarkdownLinkTarget =
   | { readonly kind: 'external'; readonly url: string }

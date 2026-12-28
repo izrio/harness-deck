@@ -1,12 +1,64 @@
 import { useDeferredValue, useState } from 'react';
+import bookmarkIcon from '@iconify-icons/lucide/bookmark';
+import bookmarkCheckIcon from '@iconify-icons/lucide/bookmark-check';
+import { Button } from '@/components/ui/button';
 import { cn } from '../../lib/utils.ts';
+import { useView } from '../../store.ts';
+import { postToHost } from '../../vscode.ts';
 import { CollapsibleDrawer } from '../beautifului/index.ts';
 import { Markdown } from '../Markdown.tsx';
 import { AssistantActions } from '../RunStatus.tsx';
-import { BrainIcon, ChevronDownIcon, ChevronRightIcon } from '../icons.tsx';
+import { AppIcon, BrainIcon, ChevronDownIcon, ChevronRightIcon } from '../icons.tsx';
 import { useT } from '../../i18n.ts';
 import { TimelineEllipsis, TimelineNode } from './ActivityRows.tsx';
 import type { Of } from './types.ts';
+
+function RememberMessageButton({
+  text,
+  className,
+}: {
+  readonly text: string;
+  readonly className?: string;
+}) {
+  const t = useT();
+  const incognito = useView((s) => s.session.incognito ?? s.memory?.incognito ?? false);
+  const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
+  const [remembered, setRemembered] = useState(false);
+
+  const trimmed = text.trim();
+  if (!trimmed || incognito || remoteReadOnly) return null;
+
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-xs"
+      disabled={remembered}
+      data-testid="assistant-remember-btn"
+      aria-label={remembered ? t('message.remembered') : t('message.rememberThis')}
+      title={remembered ? t('message.remembered') : t('message.rememberThis')}
+      onClick={() => {
+        if (remembered) return;
+        postToHost({
+          type: 'memoryAdd',
+          payload: {
+            content: trimmed.slice(0, 4_000),
+            scope: 'project',
+            source: 'chat',
+          },
+        });
+        setRemembered(true);
+      }}
+      className={cn(
+        'text-ink-3 hover:bg-hover-2 hover:text-ink-2 disabled:opacity-100',
+        remembered && 'text-green',
+        className,
+      )}
+    >
+      <AppIcon icon={remembered ? bookmarkCheckIcon : bookmarkIcon} className="size-3.5" />
+    </Button>
+  );
+}
 
 export function AssistantMessage({
   item,
@@ -18,12 +70,26 @@ export function AssistantMessage({
   timeline?: boolean;
 }) {
   const markdown = useDeferredValue(item.markdown);
+  const canShowActions = !item.streaming && Boolean(item.markdown);
   return (
     <div className={cn('assistant group/assistant relative min-w-0', item.streaming && item.markdown && 'assistant--streaming')}>
       {item.reasoning ? <Reasoning text={item.reasoning} active={item.streaming && !item.markdown} timeline={timeline} /> : null}
-      {markdown ? <Markdown text={markdown} /> : null}
+      {markdown ? <Markdown text={markdown} streaming={Boolean(item.streaming)} /> : null}
       {item.streaming && item.markdown ? <span className="cursor" aria-hidden /> : null}
-      {!item.streaming && item.markdown && !hideActions ? <AssistantActions text={item.markdown} /> : null}
+      {canShowActions && !hideActions ? (
+        <div className="mt-1.5 flex items-center gap-0.5">
+          <AssistantActions text={item.markdown} inline />
+          <RememberMessageButton text={item.markdown} />
+        </div>
+      ) : null}
+      {canShowActions && hideActions ? (
+        <div className="absolute right-0 -bottom-6 z-10 flex items-center">
+          <RememberMessageButton
+            text={item.markdown}
+            className="opacity-45 transition-opacity duration-150 group-hover/assistant:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

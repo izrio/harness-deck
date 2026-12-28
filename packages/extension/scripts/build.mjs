@@ -24,6 +24,25 @@ function stageDaemonBinary() {
   console.log(`Staged halo-daemon -> ${dest}`);
 }
 
+/** 将 `packages/chrome-extension/` 核心文件同步到 `dist/chrome-extension/`，随 VSIX / Sidecar / 桌面端一并分发。 */
+function stageChromeExtension() {
+  const srcDir = join(repoRoot, 'packages', 'chrome-extension');
+  if (!existsSync(srcDir)) return;
+  const files = ['manifest.json', 'background.js', 'popup.html', 'popup.js', 'README.md'];
+  const targetDir = join(extRoot, 'dist', 'chrome-extension');
+  mkdirSync(targetDir, { recursive: true });
+  let staged = 0;
+  for (const file of files) {
+    const src = join(srcDir, file);
+    if (!existsSync(src)) continue;
+    copyFileSync(src, join(targetDir, file));
+    staged += 1;
+  }
+  if (staged > 0) {
+    console.log(`Staged chrome-extension (${staged} files) -> ${targetDir}`);
+  }
+}
+
 const common = {
   bundle: true,
   platform: 'node',
@@ -117,4 +136,5 @@ if (watch) {
   ]);
   makeCliExecutable();
   stageDaemonBinary();
+  stageChromeExtension();
 }

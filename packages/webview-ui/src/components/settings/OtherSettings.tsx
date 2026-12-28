@@ -15,10 +15,11 @@ import { useT } from '../../i18n.ts';
 import { copyTextToClipboard } from '../../lib/clipboard.ts';
 import { setPreferencesLocal, useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
-import { AlertTriangleIcon, CheckIcon, CopyIcon, LogIcon, RefreshIcon, TerminalIcon } from '../icons.tsx';
+import { AlertTriangleIcon, CheckIcon, CopyIcon, LogIcon, QuestionIcon, RefreshIcon, TerminalIcon } from '../icons.tsx';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { ConfigSyncSection } from './ConfigSyncSection.tsx';
@@ -241,6 +242,39 @@ export function AdvancedSettings() {
               disabled={remoteReadOnly}
               checked={advanced.backendTrace}
               onCheckedChange={(checked) => updateAdvanced({ backendTrace: checked })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-6 py-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-[13px] leading-5 text-ink">{t('settings.other.keepAwake')}</span>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="text-ink-3 hover:text-ink"
+                    aria-label={t('settings.other.keepAwakeHint')}
+                    data-testid="adv-keep-awake-help"
+                  >
+                    <QuestionIcon className="size-3.5" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-72 p-3 text-caption leading-relaxed text-ink-2">
+                  {t('settings.other.keepAwakeHint')}
+                </PopoverContent>
+              </Popover>
+            </div>
+            <Switch
+              data-testid="adv-keep-awake"
+              aria-label={t('settings.other.keepAwake')}
+              disabled={remoteReadOnly}
+              checked={preferences.keepAwakeWhileRunning ?? true}
+              onCheckedChange={(checked) => {
+                setPreferencesLocal({ ...preferences, keepAwakeWhileRunning: checked });
+                postToHost({ type: 'setPreferences', payload: { keepAwakeWhileRunning: checked } });
+              }}
             />
           </div>
         </div>

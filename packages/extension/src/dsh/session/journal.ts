@@ -31,6 +31,8 @@ type StreamFrame = Extract<FollowFrame, { type: 'assistant-stream' }>['frame'];
 
 export class SessionJournal {
   private visible: WireEvent[] = [];
+  private visibleSnapshot: readonly WireEvent[] = [];
+  private visibleSnapshotDirty = false;
   private cursor = -1;
   private revision = 0;
   private active: LiveAttempt | undefined;
@@ -39,9 +41,13 @@ export class SessionJournal {
   private older = false;
   private changeVersion = 0;
 
-  /** 已发布的持久事件，按 seq 升序。 */
+  /** 已发布的持久事件，按 seq 升序（惰性快照：突发写入 O(1)，读取时引用随变化更新）。 */
   get events(): readonly WireEvent[] {
-    return this.visible;
+    if (this.visibleSnapshotDirty) {
+      this.visibleSnapshot = this.visible.slice();
+      this.visibleSnapshotDirty = false;
+    }
+    return this.visibleSnapshot;
   }
 
   /** 正在流式输出、尚未结算的内容。 */
@@ -90,13 +96,17 @@ export class SessionJournal {
     const oldest = this.oldestSeq ?? Number.POSITIVE_INFINITY;
     const older = records.filter((event) => event.seq < oldest && !this.publishedSeqs.has(event.seq));
     for (const event of older) this.publishedSeqs.add(event.seq);
-    this.visible = [...older, ...this.visible];
+    if (older.length > 0) {
+      this.visible = [...older, ...this.visible];
+      this.visibleSnapshotDirty = true;
+    }
     this.older = hasMore;
     this.changed();
   }
 
   private replace(frame: SnapshotFrame): void {
     this.visible = frame.records.map((record) => record.event);
+    this.visibleSnapshotDirty = true;
     this.publishedSeqs.clear();
     for (const event of this.visible) this.publishedSeqs.add(event.seq);
     this.pending.clear();
@@ -203,11 +213,12 @@ export class SessionJournal {
     // 暂存的结算可能晚于后续事件发布，按 seq 插回正确位置
     const last = this.visible.at(-1);
     if (!last || last.seq < event.seq) {
-      this.visible = [...this.visible, event];
+      this.visible.push(event);
     } else {
       const index = this.visible.findIndex((existing) => existing.seq > event.seq);
-      this.visible = [...this.visible.slice(0, index), event, ...this.visible.slice(index)];
+      this.visible.splice(index, 0, event);
     }
+    this.visibleSnapshotDirty = true;
     this.changed();
   }
 

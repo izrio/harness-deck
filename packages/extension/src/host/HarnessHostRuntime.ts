@@ -9,6 +9,7 @@
  * - 系统通知调度（NotificationDispatcher）与全部 16 个宿主命令
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -26,6 +27,7 @@ import {
   type Item,
   type McpServerConfig,
   type ModelState,
+  type OrchestrationBriefingView,
   type PermissionState,
   type ProjectsState,
   type RecentProject,
@@ -72,7 +74,10 @@ import {
   type AgentOrchestrationParentContext,
 } from '../orchestration/AgentOrchestrationMcpServer.ts';
 import { SubSessionOrchestrator } from '../orchestration/SubSessionOrchestrator.ts';
+import { applyBriefingResolutions, computeExecutionRounds, planBriefing } from '../orchestration/BriefingPlanner.ts';
+import { formatStandingOrdersPrompt } from '../orchestration/FormationPresets.ts';
 import { getLocale, resolveLocale, setLocale, t, type HostMessageKey } from '../i18n.ts';
+import { KeepAwakeManager } from '../runtime/KeepAwakeManager.ts';
 import { NotificationDispatcher } from '../notifications/NotificationService.ts';
 import {
   allocateWorktreePortOffset,
@@ -116,6 +121,7 @@ import { clearQuotaCacheFor, quotaProviderFor, type QuotaServiceOptions } from '
 import { isWslEnvironment } from '../runtime/wsl.ts';
 import { redactSecrets } from '../util/redact.ts';
 import { UnifiedTabsModel } from '../vm/UnifiedTabs.ts';
+import type { WorkbenchWithSummary } from '../vm/EditorContext.ts';
 import {
   createAccountsMessageHandler,
   isAccountReferencedByRunningBackend,
@@ -133,6 +139,7 @@ import {
   type GatewayGovernanceModule,
 } from './modules/gatewayGovernanceModule.ts';
 import { createHostCommandExecutor } from './modules/hostCommandsModule.ts';
+import { createMemoryModule, type MemoryModule } from './modules/memoryModule.ts';
 import { createPreferencesModule } from './modules/preferencesModule.ts';
 import {
   createProjectsTurnsMessageHandler,
@@ -431,12 +438,29 @@ export function createHarnessHostRuntime(
   };
   let startIfNeededRef: () => void = () => undefined;
   let checkGitStateNowRef: () => void = () => undefined;
+  let onDirtyClientVisibleRef: (clientId: string) => void = () => undefined;
   let activeWorkspacePathRef: () => string | undefined = () => undefined;
   let forwardOpenFileToActiveRef: (message: WebviewToHost) => boolean = () => false;
   let readRecentProjectsRef: () => readonly RecentProject[] = () => [];
   let reloadActiveIfExtensionsChangedRef: () => void = () => undefined;
   let refreshSourceControlRef: () => void = () => undefined;
   let orchestratorRef: SubSessionOrchestrator | undefined;
+  let memoryModuleRef: MemoryModule | undefined;
+  let keepAwakeRef: KeepAwakeManager | undefined;
+  let syncKeepAwakeOwnersRef: () => void = () => undefined;
+  let currentMemorySessionKeyRef: () => string = () => '';
+  type StoredPendingBriefing = OrchestrationBriefingView & {
+    readonly projectPath: string;
+    readonly parentKey: string;
+    readonly parentBackendId: string;
+    readonly parentPermission?: string;
+  };
+  let pendingBriefing: StoredPendingBriefing | undefined;
+  const toBriefingView = (b: StoredPendingBriefing | undefined): OrchestrationBriefingView | undefined => {
+    if (!b) return undefined;
+    const { projectPath: _p, parentKey: _pk, parentBackendId: _pb, parentPermission: _pp, ...view } = b;
+    return view;
+  };
   let agentsMcpServerRef: AgentOrchestrationMcpServer | undefined;
   let agentsMcpBridgePathRef: string | undefined;
   let ensureAgentsMcpReadyRef: () => Promise<void> = async () => undefined;
@@ -458,8 +482,11 @@ export function createHarnessHostRuntime(
         clientHub.broadcastIde({ type: 'remote', payload: remoteState });
       }
     },
-    onClientVisible: () => {
+    onClientVisible: (dirtyClientId) => {
       checkGitStateNowRef();
+      if (dirtyClientId) {
+        onDirtyClientVisibleRef(dirtyClientId);
+      }
     },
   });
 
@@ -511,7 +538,30 @@ export function createHarnessHostRuntime(
         return;
       }
     }
-    remoteAccessRef?.observeHostMessage(outgoing);
+    const shouldObserveImBots =
+      outgoing.type === 'snapshot' ||
+      outgoing.type === 'items' ||
+      outgoing.type === 'session' ||
+      outgoing.type === 'interactions';
+    if (shouldObserveImBots && remoteAccessRef) {
+      const channels = remoteAccessRef.imBotManager.getState().channels;
+      const anyBotActive =
+        channels.wecom.enabled ||
+        channels.feishu.enabled ||
+        channels.dingtalk.enabled ||
+        channels.telegram.enabled ||
+        channels.wecom.status === 'connected' ||
+        channels.feishu.status === 'connected' ||
+        channels.dingtalk.status === 'connected' ||
+        channels.telegram.status === 'connected' ||
+        channels.wecom.status === 'connecting' ||
+        channels.feishu.status === 'connecting' ||
+        channels.dingtalk.status === 'connecting' ||
+        channels.telegram.status === 'connecting';
+      if (anyBotActive) {
+        remoteAccessRef.observeHostMessage(outgoing);
+      }
+    }
     clientHub.broadcast(outgoing);
   };
 
@@ -538,6 +588,14 @@ export function createHarnessHostRuntime(
     ...(runtimeOptions.fetchImpl ? { fetchImpl: runtimeOptions.fetchImpl } : {}),
   });
   const { mobileAwareWorkbench, sendInlineFile, sendInlineDiff } = workspaceFilesModule;
+  const rawPlatformWorkbench = platform.workbench as WorkbenchWithSummary;
+  const summaryAwareWorkbench: WorkbenchWithSummary =
+    typeof rawPlatformWorkbench.activeEditorSummary === 'function'
+      ? {
+          ...mobileAwareWorkbench,
+          activeEditorSummary: () => (platform.workbench as WorkbenchWithSummary).activeEditorSummary?.(),
+        }
+      : mobileAwareWorkbench;
 
   const terminalBrowserModule = createTerminalBrowserModule({
     platform,
@@ -553,6 +611,16 @@ export function createHarnessHostRuntime(
   });
   const { terminalManager, browserMcpServer, ensureBrowserMcpReady } = terminalBrowserModule;
 
+  const MAX_SESSION_METADATA_ENTRIES = 128;
+  const setBoundedMapEntry = <K, V>(map: Map<K, V>, key: K, value: V): void => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > MAX_SESSION_METADATA_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const checkpointsBySession = new Map<string, readonly number[]>();
   /** 按 `${backendId}:${sessionId}` 锁定每个会话首次绑定的工作区路径，防止切标签后后台检查点误打到其他仓库。 */
   const sessionBoundWorkspace = new Map<string, string>();
@@ -567,7 +635,7 @@ export function createHarnessHostRuntime(
     const key = checkpointKey(backendId, sessionId);
     const boundCwd = sessionBoundWorkspace.get(key) ?? cwd;
     const turns = await listTurnCheckpoints(boundCwd, sessionId);
-    checkpointsBySession.set(key, turns);
+    setBoundedMapEntry(checkpointsBySession, key, turns);
     post({ type: 'sessionCheckpoints', payload: { sessionId, turns, backendId } });
     return turns;
   };
@@ -675,13 +743,13 @@ export function createHarnessHostRuntime(
     let nextModels = prev.models;
     let nextPermissions = prev.permissions;
     if (patch.models && patch.models.options.length > 0 && !patch.models.needsApiKey) {
-      if (JSON.stringify(prev.models) !== JSON.stringify(patch.models)) {
+      if (prev.models !== patch.models && JSON.stringify(prev.models) !== JSON.stringify(patch.models)) {
         nextModels = patch.models;
         changed = true;
       }
     }
     if (patch.permissions && patch.permissions.options.length > 0) {
-      if (JSON.stringify(prev.permissions) !== JSON.stringify(patch.permissions)) {
+      if (prev.permissions !== patch.permissions && JSON.stringify(prev.permissions) !== JSON.stringify(patch.permissions)) {
         nextPermissions = patch.permissions;
         changed = true;
       }
@@ -804,6 +872,24 @@ export function createHarnessHostRuntime(
     }
   };
 
+  const withAutoMemory = (
+    msg: Extract<WebviewToHost, { type: 'sendMessage' }>,
+    sessionKey?: string,
+  ): Extract<WebviewToHost, { type: 'sendMessage' }> => {
+    const text = msg.payload.text;
+    const trimmedStart = text.trimStart();
+    // 跳过已注入记忆块（防重入）或仍以 `/` 开头的系统斜杠命令，避免破坏各底层命令识别；
+    // 无痕模式下 buildAutoRetrievedContext 严格返回 undefined。
+    const memoryContext =
+      trimmedStart.length > 0 &&
+      !trimmedStart.startsWith('/') &&
+      !trimmedStart.startsWith('<halo_memories>')
+        ? memoryModuleRef?.buildAutoRetrievedContext(text, sessionKey)
+        : undefined;
+    if (!memoryContext) return msg;
+    return { ...msg, payload: { ...msg.payload, text: `${memoryContext}\n\n${text}` } };
+  };
+
   const flushColdSendsForEntry = async (entry: ManagedBackend): Promise<void> => {
     if (entry.flushingColdSends || !isEntryConnected(entry)) return;
     if (
@@ -828,7 +914,15 @@ export function createHarnessHostRuntime(
       while (entry.pendingColdSends && entry.pendingColdSends.length > 0) {
         if (!isEntryConnected(entry)) break;
         const next = entry.pendingColdSends.shift()!;
-        await entry.backend.controller.handle(next.message).catch((error: unknown) => {
+        const memorySessionKey = next.sessionKey
+          ? `${entry.backend.profile.id}:${next.sessionKey}`
+          : next.tabKey
+            ? unifiedTabs.current?.key === next.tabKey
+              ? currentMemorySessionKeyRef()
+              : `tab:${next.tabKey}`
+            : undefined;
+        const effectiveMessage = withAutoMemory(next.message, memorySessionKey);
+        await entry.backend.controller.handle(effectiveMessage).catch((error: unknown) => {
           log(`发送冷启动排队消息失败：${error instanceof Error ? error.message : String(error)}`);
           if (next.message.payload.text.trim()) {
             post({
@@ -988,20 +1082,69 @@ export function createHarnessHostRuntime(
       ),
     );
   };
-  const emitPaneUpdateForTab = (tab: {
-    readonly key: string;
-    readonly backendId: string;
-    readonly sessionId?: string;
-    readonly worktreePath?: string;
-    readonly worktreeBranch?: string;
-  }): void => {
+  interface PaneSentCache {
+    readonly itemsRev: number;
+    readonly sessionRev: number;
+    readonly itemsRef: HostSnapshot['items'];
+    readonly sessionId: string | undefined;
+    readonly running: boolean;
+    readonly title: string;
+    readonly sync: HostSnapshot['session']['sync'];
+    readonly worktreePath: string | undefined;
+    readonly worktreeBranch: string | undefined;
+    readonly interactionsRef: HostSnapshot['interactions'];
+    readonly interactionsLen: number;
+  }
+  const entryItemsRevision = new WeakMap<ManagedBackend, number>();
+  const entrySessionRevision = new WeakMap<ManagedBackend, number>();
+  const lastPaneUpdateByTab = new Map<string, PaneSentCache>();
+  const prunePaneUpdateCache = (): void => {
+    if (splitTabKeys.size === 0) {
+      if (lastPaneUpdateByTab.size > 0) lastPaneUpdateByTab.clear();
+      return;
+    }
+    for (const cachedKey of lastPaneUpdateByTab.keys()) {
+      if (!splitTabKeys.has(cachedKey)) lastPaneUpdateByTab.delete(cachedKey);
+    }
+  };
+  const emitPaneUpdateForTab = (
+    tab: {
+      readonly key: string;
+      readonly backendId: string;
+      readonly sessionId?: string;
+      readonly worktreePath?: string;
+      readonly worktreeBranch?: string;
+    },
+    force = false,
+    targetClientId?: string,
+  ): void => {
     const entry = findManagedForTab(tab);
     if (!entry) return;
     const snap = entry.backend.controller.peekSnapshot?.() ?? entry.backend.controller.snapshot();
     if (!snap) return;
     if (tab.sessionId && snap.session.id && snap.session.id !== tab.sessionId) return;
     if (!tab.sessionId && snap.session.id) return;
-    post({
+    const itemsRev = entryItemsRevision.get(entry) ?? 0;
+    const sessionRev = entrySessionRevision.get(entry) ?? 0;
+    const prev = lastPaneUpdateByTab.get(tab.key);
+    if (
+      !force &&
+      prev &&
+      prev.itemsRev === itemsRev &&
+      prev.sessionRev === sessionRev &&
+      prev.itemsRef === snap.items &&
+      prev.sessionId === snap.session.id &&
+      prev.running === snap.session.running &&
+      prev.title === snap.session.title &&
+      prev.sync === snap.session.sync &&
+      prev.worktreePath === tab.worktreePath &&
+      prev.worktreeBranch === tab.worktreeBranch &&
+      prev.interactionsRef === snap.interactions &&
+      prev.interactionsLen === snap.interactions.length
+    ) {
+      return;
+    }
+    const paneMessage: HostToWebview = {
       type: 'paneUpdate',
       payload: {
         tabKey: tab.key,
@@ -1014,9 +1157,37 @@ export function createHarnessHostRuntime(
         items: snap.items,
         interactions: snap.interactions,
       },
+    };
+    if (targetClientId) {
+      clientHub.sendTo(targetClientId, paneMessage);
+      return;
+    }
+    lastPaneUpdateByTab.set(tab.key, {
+      itemsRev,
+      sessionRev,
+      itemsRef: snap.items,
+      sessionId: snap.session.id,
+      running: snap.session.running,
+      title: snap.session.title,
+      sync: snap.session.sync,
+      worktreePath: tab.worktreePath,
+      worktreeBranch: tab.worktreeBranch,
+      interactionsRef: snap.interactions,
+      interactionsLen: snap.interactions.length,
     });
+    post(paneMessage);
+  };
+  const emitReadySplitPanes = (targetClientId?: string): void => {
+    if (splitTabKeys.size === 0) return;
+    prunePaneUpdateCache();
+    for (const tab of unifiedTabs.items) {
+      if (splitTabKeys.has(tab.key)) {
+        emitPaneUpdateForTab(tab, true, targetClientId);
+      }
+    }
   };
   const emitSplitUpdatesForBackend = (backendId: string, sourceEntry?: ManagedBackend): void => {
+    prunePaneUpdateCache();
     if (splitTabKeys.size === 0) return;
     for (const tab of unifiedTabs.items) {
       if (!splitTabKeys.has(tab.key)) continue;
@@ -1344,12 +1515,17 @@ export function createHarnessHostRuntime(
       bid,
       sid ? { sessionId: sid } : curTab?.backendId === bid ? { tabKey: curTab.key } : undefined,
     );
+    const sessionScopeKey = sid ? `${bid}:${sid}` : curTab ? `tab:${curTab.key}` : `draft:${bid}`;
+    const incognito = memoryModuleRef?.isIncognito(sessionScopeKey) ?? false;
+    const briefingView = toBriefingView(pendingBriefing);
     return {
       ...snapshot,
+      snapshotAt: Date.now(),
       sessions: filterSessionsForBackend(bid, snapshot.sessions, sid),
       session: {
         ...snapshot.session,
         channel: sessionChannel,
+        ...(incognito ? { incognito: true } : {}),
         ...(ckpts && ckpts.length > 0 ? { checkpoints: ckpts } : {}),
         ...(curTab?.worktreePath ? { worktreePath: curTab.worktreePath } : {}),
         ...(curTab?.worktreeBranch ? { worktreeBranch: curTab.worktreeBranch } : {}),
@@ -1358,11 +1534,13 @@ export function createHarnessHostRuntime(
       projects: projectsState(),
       commands: mergePluginCommands(snapshot.commands),
       terminal: terminalManager.getState(),
-      browser: terminalBrowserModule.browserManager.getState(),
+      browser: terminalBrowserModule.getBrowserState(),
       ports: terminalBrowserModule.getPortsState(),
       ...(cachedCliStatus ? { cliStatus: cachedCliStatus } : {}),
       subSessions: orchestratorRef?.getState() ?? { items: [] },
       ...(circleModuleRef ? { circle: circleModuleRef.getState() } : {}),
+      ...(memoryModuleRef ? { memory: memoryModuleRef.getState(sessionScopeKey) } : {}),
+      ...(briefingView ? { orchestrationBriefing: briefingView } : {}),
     };
   };
 
@@ -1399,6 +1577,8 @@ export function createHarnessHostRuntime(
       unifiedTabs.bindCurrentSession(backendId, reportedSessionId, liveTitle, activeProject);
       orchestratorRef?.rebindParentKey(`tab:${cur.key}`, `${backendId}:${reportedSessionId}`, reportedSessionId);
       orchestratorRef?.rebindParentKey(`draft:${backendId}`, `${backendId}:${reportedSessionId}`, reportedSessionId);
+      memoryModuleRef?.rebindSessionKey(`tab:${cur.key}`, `${backendId}:${reportedSessionId}`);
+      memoryModuleRef?.rebindSessionKey(`draft:${backendId}`, `${backendId}:${reportedSessionId}`);
     } else if (cur.sessionId && !reportedSessionId) {
       unifiedTabs.openNew(backendId, { projectPath: activeProject });
     } else if (cur.sessionId && reportedSessionId && cur.sessionId !== reportedSessionId) {
@@ -1514,6 +1694,7 @@ export function createHarnessHostRuntime(
     readNotificationPreferences,
     isQuotaFetchEnabled,
     readSessionExpirationDays,
+    readKeepAwakeWhileRunning,
     readPreferences,
     readAppearance,
     applyAppearancePatch,
@@ -1682,6 +1863,78 @@ export function createHarnessHostRuntime(
   channelForRef = channelFor;
   accountsProviders.startOnBoot();
 
+  // ---- 跨底层长期记忆模块（MemoryStore + MemoryMcpServer + 无痕模式） ----
+  currentMemorySessionKeyRef = (): string => {
+    const curTab = unifiedTabs.current;
+    const bid = active?.backend.profile.id ?? targetBackendId;
+    const sid = active?.backend.controller.peekSnapshot?.()?.session.id ?? curTab?.sessionId;
+    if (sid) return `${bid}:${sid}`;
+    if (curTab?.key) return `tab:${curTab.key}`;
+    return `draft:${bid}`;
+  };
+  const memoryModule = createMemoryModule({
+    storageRoot,
+    version: platform.extensionVersion,
+    post,
+    log,
+    getWorkspacePath: () => active?.workspacePath ?? workspacePath,
+    getCurrentSessionKey: () => currentMemorySessionKeyRef(),
+    isDisposed: () => runtimeDisposed,
+    writeClipboard: (text) => platform.writeClipboard(text),
+    onIncognitoChanged: (_key, incognito) => {
+      const snap = active?.backend.controller.peekSnapshot?.();
+      if (snap && isAnyClientVisible()) {
+        post({
+          type: 'session',
+          payload: { ...snap.session, incognito },
+          sessionKey: snap.session.id ?? '',
+        });
+      }
+    },
+    onEnabledChanged: () => {
+      reloadActiveIfExtensionsChangedRef();
+      extensionsModuleRef?.push();
+    },
+  });
+  memoryModuleRef = memoryModule;
+
+  // ---- 运行期间防系统空闲休眠 ----
+  const keepAwake = new KeepAwakeManager({
+    enabled: readKeepAwakeWhileRunning(),
+    ...(platform.setKeepAwake
+      ? {
+          nativeBlocker: {
+            start: () => platform.setKeepAwake?.(true),
+            stop: () => platform.setKeepAwake?.(false),
+          },
+        }
+      : {}),
+    logger: (msg, detail) => log(`[KeepAwake] ${msg}${detail ? ` ${String(detail)}` : ''}`),
+  });
+  keepAwakeRef = keepAwake;
+  const syncKeepAwakeOwners = (): void => {
+    if (runtimeDisposed) return;
+    const owners = new Set<string>();
+    for (const key of runningSessionKeys) {
+      owners.add(`session:${key}`);
+    }
+    for (const [bid, running] of lastBackendRunning.entries()) {
+      if (running) owners.add(`backend:${bid}`);
+    }
+    for (const entry of allLiveManagedBackends()) {
+      if (isBackendRunningTurn(entry)) {
+        owners.add(`backend:${entry.backend.profile.id}`);
+      }
+    }
+    for (const sub of orchestratorRef?.getState().items ?? []) {
+      if (sub.status === 'running' || sub.status === 'queued') {
+        owners.add(`sub:${sub.id}`);
+      }
+    }
+    keepAwake.syncActiveOwners(owners);
+  };
+  syncKeepAwakeOwnersRef = syncKeepAwakeOwners;
+
   // ---- 扩展模块（Agent Skills 与统一 MCP 服务器管理） ----
   let writeSettingRef: (section: string | undefined, key: string, value: unknown) => Promise<void> = async () => undefined;
   const extensionsModule = createExtensionsModule({
@@ -1709,6 +1962,8 @@ export function createHarnessHostRuntime(
     }),
     isCircleEnabled: () => pluginRegistry.isEnabled('halo.circle'),
     getCircleMcpInfo: () => circleModuleRef?.getMcpInfo() ?? { token: '' },
+    isMemoryEnabled: () => memoryModule.isEnabled(),
+    getMemoryMcpInfo: () => memoryModule.getMcpInfo(),
     getPluginsState: () => pluginRegistry.getState(),
     pluginRegistry,
     onPluginsChanged: () => {
@@ -2133,11 +2388,14 @@ export function createHarnessHostRuntime(
         ...(hub ? { workbench: hub.state() } : {}),
         ...(currentRemoteState() ? { remote: currentRemoteState() } : {}),
         terminal: terminalManager.getState(),
-        browser: terminalBrowserModule.browserManager.getState(),
+        browser: terminalBrowserModule.getBrowserState(),
         ports: terminalBrowserModule.getPortsState(),
         ...(cachedCliStatus ? { cliStatus: cachedCliStatus } : {}),
         subSessions: orchestratorRef?.getState() ?? { items: [] },
         ...(circleModuleRef ? { circle: circleModuleRef.getState() } : {}),
+        snapshotAt: Date.now(),
+        memory: memoryModule.getState(currentMemorySessionKeyRef()),
+        ...(toBriefingView(pendingBriefing) ? { orchestrationBriefing: toBriefingView(pendingBriefing) } : {}),
       },
       targetBackendId,
     );
@@ -2344,6 +2602,12 @@ export function createHarnessHostRuntime(
   const postForBackend = (backendId: string, message: HostToWebview, sourceEntry?: ManagedBackend): void => {
     const resolvedEntry = sourceEntry ?? (active?.backend.profile.id === backendId ? active : managedBackends.get(backendId));
     const isSourceActive = sourceEntry !== undefined ? active === sourceEntry : active?.backend.profile.id === backendId;
+    if (resolvedEntry && (message.type === 'items' || message.type === 'snapshot')) {
+      entryItemsRevision.set(resolvedEntry, (entryItemsRevision.get(resolvedEntry) ?? 0) + 1);
+    }
+    if (resolvedEntry && (message.type === 'session' || message.type === 'snapshot')) {
+      entrySessionRevision.set(resolvedEntry, (entrySessionRevision.get(resolvedEntry) ?? 0) + 1);
+    }
     observeTurnUsageForLedger(backendId, message, resolvedEntry);
     if (message.type === 'snapshot') {
       rememberWarmCatalog(backendId, { models: message.payload.models, permissions: message.payload.permissions });
@@ -2380,7 +2644,7 @@ export function createHarnessHostRuntime(
         if (sid) {
           const ck = checkpointKey(backendId, sid);
           const boundCwd = sourceEntry?.workspacePath ?? active?.workspacePath ?? workspacePath;
-          if (!sessionBoundWorkspace.has(ck)) sessionBoundWorkspace.set(ck, boundCwd);
+          if (!sessionBoundWorkspace.has(ck)) setBoundedMapEntry(sessionBoundWorkspace, ck, boundCwd);
           if (!checkpointsBySession.has(ck)) {
             void refreshSessionCheckpoints(boundCwd, backendId, sid);
           }
@@ -2422,7 +2686,7 @@ export function createHarnessHostRuntime(
         });
         if (sid && ck) {
           const boundCwd = sourceEntry?.workspacePath ?? active?.workspacePath ?? workspacePath;
-          if (!sessionBoundWorkspace.has(ck)) sessionBoundWorkspace.set(ck, boundCwd);
+          if (!sessionBoundWorkspace.has(ck)) setBoundedMapEntry(sessionBoundWorkspace, ck, boundCwd);
           if (!checkpointsBySession.has(ck)) {
             void refreshSessionCheckpoints(boundCwd, backendId, sid);
           }
@@ -2540,7 +2804,7 @@ export function createHarnessHostRuntime(
         getManagedBackend: (id) => managedBackends.get(id),
         getAllManagedForBackend: allManagedForBackend,
         isBackendRunningTurn: (entry) => isBackendRunningTurn(entry as ManagedBackend),
-        mobileAwareWorkbench,
+        mobileAwareWorkbench: summaryAwareWorkbench,
         isAnyClientVisible,
         postForBackend: (backendId, msg, sourceEntry) => postForBackend(backendId, msg, sourceEntry as ManagedBackend | undefined),
         selectFolderCommand,
@@ -2557,8 +2821,11 @@ export function createHarnessHostRuntime(
         resolveMcpServersForLaunch,
         ensureBrowserMcpReady,
         ensureAgentsMcpReady: () => ensureAgentsMcpReadyRef(),
+        ensureMemoryMcpReady: () => memoryModule.ensureMcpReady(),
         rebindOrchestrationParent: (oldKey, newKey, newSessionId) =>
           orchestratorRef?.rebindParentKey(oldKey, newKey, newSessionId),
+        rebindMemorySessionKey: (oldKey, newKey) => memoryModule.rebindSessionKey(oldKey, newKey),
+        onRunningStateChanged: () => syncKeepAwakeOwnersRef(),
         applyAppearancePatch,
         applyPreferencesPatch,
         pushBackends,
@@ -3538,6 +3805,9 @@ export function createHarnessHostRuntime(
   /** 关闭某个会话在所有底层中打开的标签（删除会话时使用）。 */
   const closeUnifiedTabsForSession = (backendId: string, sessionId: string): Promise<void> =>
     enqueueBackendTransition(async () => {
+      const ck = checkpointKey(backendId, sessionId);
+      checkpointsBySession.delete(ck);
+      sessionBoundWorkspace.delete(ck);
       ensureUnifiedTabsRestored(active);
       const keys = unifiedTabs.items
         .filter((tab) => tab.backendId === backendId && tab.sessionId === sessionId)
@@ -3680,6 +3950,7 @@ export function createHarnessHostRuntime(
     },
     ensureBrowserMcpReady,
     ensureAgentsMcpReady: () => ensureAgentsMcpReadyRef(),
+    ensureMemoryMcpReady: () => memoryModule.ensureMcpReady(),
     getInstalledSkills: () => extensionsModule.getInstalledSkills(),
     resolveMcpServersForLaunch,
     channelFor,
@@ -3758,7 +4029,15 @@ export function createHarnessHostRuntime(
     activeSessionKeys: activeSessionKeysForHub,
     getSubSessions: () => orchestratorRef?.getState().items ?? [],
     activeContext: () => (active ? contextForManaged(active) : undefined),
-    liveContexts: () => allLiveManagedBackends().map(contextForManaged),
+    liveContexts: (reuseActive) =>
+      allLiveManagedBackends().map((entry) =>
+        reuseActive &&
+        entry === active &&
+        reuseActive.backendId === entry.backend.profile.id &&
+        reuseActive.workspacePath === entry.workspacePath
+          ? reuseActive
+          : contextForManaged(entry),
+      ),
     backendContext: (backendId) => {
       if (active?.backend.profile.id === backendId) return contextForManaged(active);
       const entry = managedBackends.get(backendId) ?? allManagedForBackend(backendId)[0];
@@ -3957,6 +4236,7 @@ export function createHarnessHostRuntime(
     storagePath: join(storageRoot, 'sub-sessions.json'),
     onChange: (state) => {
       post({ type: 'subSessions', payload: state });
+      syncKeepAwakeOwnersRef();
       hub?.schedulePush();
     },
     onChildSessionCreated: (backendId, sessionId) => {
@@ -4144,6 +4424,10 @@ export function createHarnessHostRuntime(
       pushExtensions,
       reloadActiveIfExtensionsChanged,
       onOrchestrationChanged: () => void handleOrchestrationSettingChanged(),
+      onKeepAwakeChanged: () => {
+        keepAwake.setEnabled(readKeepAwakeWhileRunning());
+        syncKeepAwakeOwners();
+      },
       updateStatusBar,
       syncManagedBackendsForChannelChange,
       getHub: () => hub,
@@ -4389,6 +4673,7 @@ export function createHarnessHostRuntime(
     pushUnifiedTabs,
     buildUnifiedTabsState,
     emitPaneUpdateForTab,
+    prunePaneUpdateCache,
     switchWorkspace,
     switchBackend,
     openNewTabInActive,
@@ -4420,6 +4705,9 @@ export function createHarnessHostRuntime(
     );
   };
   handleWebviewMessageRef = handleWebviewMessage;
+  onDirtyClientVisibleRef = (clientId) => {
+    handleWebviewMessage({ type: 'ready', payload: {} }, clientId);
+  };
 
   const dispatchWebviewMessage = (message: WebviewToHost): void => {
     const commandId = 'commandId' in message ? message.commandId : undefined;
@@ -4524,6 +4812,7 @@ export function createHarnessHostRuntime(
     }
     if (workspaceFilesModule.handleMessage(message)) return;
     if (terminalBrowserModule.handleMessage(message)) return;
+    if (memoryModule.handleMessage(message)) return;
     if (remoteAccessModule.handleMessage(message)) return;
     if (message.type === 'getCliStatus') {
       void refreshCliStatus()
@@ -4685,8 +4974,136 @@ export function createHarnessHostRuntime(
       orchestrator.clearCompleted(message.payload.parentKey);
       return;
     }
+    if (message.type === 'prepareOrchestrationBriefing') {
+      const p = message.payload;
+      const baseCtx = resolveParentContext();
+      const parentBackendId = baseCtx.parentBackendId;
+      const parentSessionId = p.parentSessionId ?? baseCtx.parentSessionId;
+      const parentTabKey = p.parentTabKey ?? baseCtx.parentTabKey;
+      const parentKey = parentSessionId
+        ? `${parentBackendId}:${parentSessionId}`
+        : parentTabKey
+          ? `tab:${parentTabKey}`
+          : baseCtx.parentKey;
+      const defaultOrders = readOrchestrationPreferences().defaultStandingOrders;
+      const plan = planBriefing({
+        goal: p.goal,
+        steps: [...p.steps],
+        ...(p.formation ? { formation: p.formation } : {}),
+        ...(p.standingOrders ? { standingOrders: p.standingOrders } : defaultOrders ? { standingOrders: defaultOrders } : {}),
+      });
+      const stored: StoredPendingBriefing = {
+        id: `briefing-${randomUUID().slice(0, 8)}`,
+        goal: plan.goal,
+        ...(plan.formation ? { formation: plan.formation } : {}),
+        standingOrders: plan.standingOrders,
+        steps: plan.resolvedSteps,
+        rounds: plan.rounds,
+        conflicts: plan.conflicts,
+        unresolvedConflicts: plan.unresolvedConflicts,
+        cycleDetected: plan.cycleDetected,
+        ...(plan.cycleStepIds.length > 0 ? { cycleStepIds: plan.cycleStepIds } : {}),
+        estimatedMinutes: plan.estimate.estimatedMinutes,
+        estimatedMinutesRange: plan.estimate.estimatedMinutesRange,
+        estimatedCostRangeUsd: plan.estimate.estimatedCostRangeUsd,
+        warnings: plan.estimate.warnings,
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(parentTabKey ? { parentTabKey } : {}),
+        createdAt: Date.now(),
+        ...(plan.error ? { error: plan.error } : {}),
+        projectPath: baseCtx.projectPath,
+        parentKey,
+        parentBackendId,
+        ...(baseCtx.parentPermission ? { parentPermission: baseCtx.parentPermission } : {}),
+      };
+      pendingBriefing = stored;
+      post({ type: 'orchestrationBriefing', payload: toBriefingView(stored) });
+      return;
+    }
+    if (message.type === 'confirmOrchestrationBriefing') {
+      const p = message.payload;
+      if (!pendingBriefing || pendingBriefing.id !== p.briefingId) {
+        post({ type: 'toast', payload: { level: 'error', text: t('briefing.missing') } });
+        return;
+      }
+      const target = pendingBriefing;
+      const resolvedSteps = applyBriefingResolutions(target.steps, p.resolutions ?? []);
+      const roundsResult = computeExecutionRounds(resolvedSteps);
+      if (roundsResult.cycleDetected) {
+        const detail =
+          roundsResult.cycleStepIds.length > 0
+            ? `Circular dependency detected in orchestration steps: ${roundsResult.cycleStepIds.join(' -> ')}`
+            : (roundsResult.error ?? 'Circular dependency detected in orchestration steps.');
+        post({
+          type: 'toast',
+          payload: {
+            level: 'error',
+            text: t('subsession.startFailed', detail),
+          },
+        });
+        return;
+      }
+      const orders = p.standingOrders ?? target.standingOrders;
+      const ordersPrompt = formatStandingOrdersPrompt(orders);
+      const executeMode = p.executeMode ?? 'direct';
+      pendingBriefing = undefined;
+      post({ type: 'orchestrationBriefing', payload: undefined });
+      if (executeMode === 'guided') {
+        const summaryLines = [
+          `# Orchestration Plan`,
+          '',
+          `Goal: ${target.goal}`,
+          ...(target.formation ? [`Formation: ${target.formation}`] : []),
+          '',
+          ordersPrompt,
+          '',
+          'Steps:',
+          ...resolvedSteps.map((s) => `- **${s.label}** (\`${s.backendId}\`${s.after?.length ? `, after: ${s.after.join(', ')}` : ''})`),
+        ];
+        post({ type: 'restoreDraft', payload: { text: summaryLines.join('\n') } });
+        post({ type: 'focusComposer', payload: {} });
+        post({ type: 'toast', payload: { level: 'info', text: t('briefing.guidedDrafted') } });
+        return;
+      }
+      void orchestrator
+        .startWorkflow({
+          parentKey: target.parentKey,
+          parentBackendId: target.parentBackendId,
+          ...(target.parentSessionId ? { parentSessionId: target.parentSessionId } : {}),
+          ...(target.parentTabKey ? { parentTabKey: target.parentTabKey } : {}),
+          ...(target.parentPermission ? { parentPermission: target.parentPermission } : {}),
+          projectPath: target.projectPath,
+          goal: `${target.goal}\n\n${ordersPrompt}`,
+          steps: resolvedSteps,
+          standingOrders: orders,
+          origin: 'user-composer',
+        })
+        .then(() => {
+          post({ type: 'toast', payload: { level: 'info', text: t('briefing.confirmed') } });
+        })
+        .catch((error: unknown) => {
+          post({
+            type: 'toast',
+            payload: {
+              level: 'error',
+              text: t('subsession.startFailed', error instanceof Error ? error.message : String(error)),
+            },
+          });
+        });
+      return;
+    }
+    if (message.type === 'dismissOrchestrationBriefing') {
+      if (!message.payload.briefingId || pendingBriefing?.id === message.payload.briefingId) {
+        pendingBriefing = undefined;
+        post({ type: 'orchestrationBriefing', payload: undefined });
+      }
+      return;
+    }
     if (message.type === 'ready') {
-      const isIdeClient = (clientRequestContext.getStore()?.surface ?? 'ide') === 'ide';
+      const reqCtx = clientRequestContext.getStore();
+      const isIdeClient = (reqCtx?.surface ?? 'ide') === 'ide';
+      const unicast = Boolean(reqCtx?.unicastSnapshot);
+      const targetClientId = unicast ? reqCtx?.clientId : undefined;
       if (!backendEnvModule.isCacheComplete()) {
         // 退出请求级 AsyncLocalStorage，避免后台探测/进程继承 unicastSnapshot 上下文
         clientRequestContext.exit(() => {
@@ -4705,6 +5122,20 @@ export function createHarnessHostRuntime(
       });
       if (!active) {
         post({ type: 'snapshot', payload: idleSnapshot() });
+        emitReadySplitPanes(targetClientId);
+        if (isIdeClient && pendingModule) {
+          post({ type: 'switchWorkbenchModule', payload: { module: pendingModule } });
+          pendingModule = undefined;
+        }
+        return;
+      }
+      // 单播快照 resync 走只读 peekSnapshot()，避免调用 controller.snapshot() -> ViewPublisher.reset() 吞掉其他可见客户端尚未刷新的增量
+      if (unicast && active.backend.controller.peekSnapshot) {
+        const peek = active.backend.controller.peekSnapshot();
+        const withWb: HostSnapshot = peek.workbench === undefined ? { ...peek, workbench: readWorkbenchStateSafe() } : peek;
+        const patched = applyWarmCatalogAndColdOverlay(withUnifiedTabs(withWb), active.backend.profile.id, active);
+        post({ type: 'snapshot', payload: patched });
+        emitReadySplitPanes(targetClientId);
         if (isIdeClient && pendingModule) {
           post({ type: 'switchWorkbenchModule', payload: { module: pendingModule } });
           pendingModule = undefined;
@@ -4712,6 +5143,7 @@ export function createHarnessHostRuntime(
         return;
       }
       void active.backend.controller.handle(message).then(() => {
+        emitReadySplitPanes(targetClientId);
         if (isIdeClient && pendingModule) {
           post({ type: 'switchWorkbenchModule', payload: { module: pendingModule } });
           pendingModule = undefined;
@@ -4721,7 +5153,7 @@ export function createHarnessHostRuntime(
     }
     if (message.type === 'sendMessage') {
       const expandedText = expandPluginSlashCommand(message.payload.text);
-      const effectiveMessage: Extract<WebviewToHost, { type: 'sendMessage' }> =
+      const baseMessage: Extract<WebviewToHost, { type: 'sendMessage' }> =
         expandedText !== message.payload.text
           ? { ...message, payload: { ...message.payload, text: expandedText } }
           : message;
@@ -4729,7 +5161,7 @@ export function createHarnessHostRuntime(
       if (!currentEntry) {
         const queued: QueuedColdSend = {
           id: `cold-send-${++coldSendSeq}`,
-          message: effectiveMessage,
+          message: baseMessage,
           createdAt: Date.now(),
           sessionKey: '',
           ...(unifiedTabs.current?.key ? { tabKey: unifiedTabs.current.key } : {}),
@@ -4742,14 +5174,14 @@ export function createHarnessHostRuntime(
       }
       const status = currentEntry.backend.currentStatus();
       if (isBlockingRuntimeStatus(status)) {
-        if (effectiveMessage.payload.text.trim()) {
+        if (baseMessage.payload.text.trim()) {
           const curTabKey = unifiedTabs.current?.key;
           post({
             type: 'restoreDraft',
             payload: { text: message.payload.text, ...(curTabKey ? { tabKey: curTabKey } : {}) },
           });
         }
-        void currentEntry.backend.controller.handle(effectiveMessage);
+        void currentEntry.backend.controller.handle(baseMessage);
         return;
       }
       if (!isEntryConnected(currentEntry)) {
@@ -4757,7 +5189,7 @@ export function createHarnessHostRuntime(
         const curSnap = currentEntry.backend.controller.peekSnapshot?.();
         const queued: QueuedColdSend = {
           id: `cold-send-${++coldSendSeq}`,
-          message: effectiveMessage,
+          message: baseMessage,
           createdAt: Date.now(),
           sessionKey: curSnap?.session.id ?? '',
           ...(unifiedTabs.current?.key ? { tabKey: unifiedTabs.current.key } : {}),
@@ -4774,7 +5206,7 @@ export function createHarnessHostRuntime(
         }
         return;
       }
-      void currentEntry.backend.controller.handle(effectiveMessage);
+      void currentEntry.backend.controller.handle(withAutoMemory(baseMessage));
       return;
     }
     if (message.type === 'selectModel') {
@@ -5041,13 +5473,61 @@ export function createHarnessHostRuntime(
           terminalManager.write(resolvedId, payload);
           return { sent: true, terminalId: resolvedId };
         },
+        getChromeRelayStatus: () => {
+          const relay = terminalBrowserModule.getChromeRelayState();
+          return {
+            enabled: relay.enabled,
+            running: relay.running,
+            connected: relay.connected,
+            ...(relay.port !== undefined ? { port: relay.port } : {}),
+            groupCount: relay.tabGroups.length,
+            tabGroups: relay.tabGroups,
+            ...(relay.error ? { error: relay.error } : {}),
+          };
+        },
         openBrowser: async (input) => {
+          if (input.target === 'chrome') {
+            const scopeId = input.tabId?.trim() || 'cli';
+            const result = await terminalBrowserModule.chromeRelayBridge.sendCommand(scopeId, 'open', {
+              url: input.url,
+            });
+            return { target: 'chrome', scopeId, result };
+          }
           const target = terminalBrowserModule.resolveBrowserForSession(input.tabId);
           await target.browser.ensureRunning(input.url);
           const result = await target.browser.navigate(input.url);
           return { tabId: target.tabId, ...result };
         },
         screenshotBrowser: async (input) => {
+          if (input.target === 'chrome') {
+            const scopeId = input.tabId?.trim() || 'cli';
+            const result = (await terminalBrowserModule.chromeRelayBridge.sendCommand(
+              scopeId,
+              'screenshot',
+              {},
+            )) as { readonly dataBase64?: string; readonly data?: string; readonly mimeType?: string };
+            const base64 = result?.dataBase64 ?? result?.data ?? '';
+            const mimeType = result?.mimeType ?? 'image/png';
+            const buf = Buffer.from(base64, 'base64');
+            if (input.outputPath) {
+              await mkdir(dirname(input.outputPath), { recursive: true });
+              await writeFile(input.outputPath, buf);
+              return {
+                target: 'chrome',
+                scopeId,
+                mimeType,
+                bytes: buf.byteLength,
+                outputPath: input.outputPath,
+              };
+            }
+            return {
+              target: 'chrome',
+              scopeId,
+              mimeType,
+              bytes: buf.byteLength,
+              dataBase64: base64,
+            };
+          }
           const target = terminalBrowserModule.resolveBrowserForSession(input.tabId);
           const shot = await target.browser.aiScreenshot();
           const buf = Buffer.from(shot.data, 'base64');
@@ -5124,7 +5604,6 @@ export function createHarnessHostRuntime(
       hub?.checkGitStateNow();
     },
     onWorkspaceChanged: () => {
-      void reloadPluginsForWorkspace(workspacePath);
       active?.backend.controller.workspaceChanged();
     },
     onExternalGitChanged: () => hub?.checkGitStateNow({ forceRefresh: true }),
@@ -5138,8 +5617,10 @@ export function createHarnessHostRuntime(
     configureTailscaleServe: (enabled) => remoteBridge.configureTailscaleServe(enabled),
     dispose: async () => {
       runtimeDisposed = true;
+      keepAwakeRef?.dispose();
       orchestrator.dispose();
       await agentsMcpServer.stop();
+      await memoryModule.dispose();
       await circleModule.dispose();
       remoteStorageModule.dispose();
       gatewayGovernanceModule.dispose();
@@ -5160,6 +5641,7 @@ export function createHarnessHostRuntime(
       managedBackends.clear();
       worktreeBackends.clear();
       splitTabKeys.clear();
+      lastPaneUpdateByTab.clear();
       lastBackendRunning.clear();
       runningSessionKeys.clear();
       turnUsageSeenTotals.clear();

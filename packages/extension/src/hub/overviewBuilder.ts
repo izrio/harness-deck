@@ -61,6 +61,7 @@ export function buildOverview(input: BuildOverviewInput): WorkbenchOverview {
     ? [activeCtx, ...contexts.filter((c) => c.backendId !== activeCtx.backendId)]
     : contexts;
   for (const ctx of orderedContexts) {
+    if (ctx.snapshot.interactions.length === 0) continue;
     const currentSessionId = ctx.snapshot.session.id;
     const projectName = basename(ctx.workspacePath) || ctx.workspacePath;
     const lastAssistantText = currentSessionId ? ctx.latestAssistantText(currentSessionId)?.slice(0, 600) : undefined;

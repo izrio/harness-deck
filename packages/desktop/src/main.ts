@@ -7,8 +7,8 @@
  * - 提供系统托盘常驻、全局快捷键（默认 Cmd/Ctrl+Shift+H）、系统加密凭据、原生文件夹选择与窗口状态持久化。
  */
 import { existsSync, statSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   app,
@@ -20,6 +20,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerSaveBlocker,
   protocol,
   safeStorage,
   shell,
@@ -70,8 +71,15 @@ const secretsFilePath = join(config.configRoot, 'desktop-secrets.json');
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let sidecar: DesktopSidecarBridge | null = null;
+let pendingSidecar: DesktopSidecarBridge | null = null;
+let pendingWebviewMessages: unknown[] = [];
+let pendingWebviewVisible: boolean | undefined;
+let pendingWindowFocused: boolean | undefined;
+let windowStateWriteChain: Promise<void> = Promise.resolve();
+let windowStateWriteSeq = 0;
 let isQuitting = false;
 let shutdownStarted = false;
+let keepAwakeBlockerId: number | null = null;
 let windowState: DesktopWindowState = sanitizeDesktopWindowState(null);
 const nativeBrowser = new NativeBrowserController(() => mainWindow);
 
@@ -119,7 +127,7 @@ async function loadDesktopWindowState(): Promise<DesktopWindowState> {
   }
 }
 
-async function persistDesktopWindowState(patch?: Partial<DesktopWindowState>): Promise<void> {
+function persistDesktopWindowState(patch?: Partial<DesktopWindowState>): Promise<void> {
   if (patch) {
     windowState = { ...windowState, ...patch };
   }
@@ -131,11 +139,49 @@ async function persistDesktopWindowState(patch?: Partial<DesktopWindowState>): P
       ...(!maximized ? { bounds: mainWindow.getBounds() } : {}),
     };
   }
+  const serialized = `${JSON.stringify(windowState, null, 2)}\n`;
+  const next = windowStateWriteChain.then(async () => {
+    const tmpPath = `${windowStatePath}.${process.pid}.${++windowStateWriteSeq}.tmp`;
+    try {
+      await mkdir(config.configRoot, { recursive: true });
+      await writeFile(tmpPath, serialized, 'utf8');
+      await rename(tmpPath, windowStatePath);
+    } catch {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+    }
+  });
+  windowStateWriteChain = next;
+  return next;
+}
+
+/** 仅阻止系统空闲挂起（prevent-app-suspension），允许息屏；幂等启停并在退出时强制释放。 */
+function setDesktopKeepAwake(active: boolean): void {
+  if (active) {
+    if (isQuitting || shutdownStarted) return;
+    if (keepAwakeBlockerId !== null) {
+      try {
+        if (powerSaveBlocker.isStarted(keepAwakeBlockerId)) return;
+      } catch {
+        // 句柄失效时重新申请
+      }
+      keepAwakeBlockerId = null;
+    }
+    try {
+      keepAwakeBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } catch (error) {
+      keepAwakeBlockerId = null;
+      console.warn('[Halo Desktop] Failed to start powerSaveBlocker:', error);
+    }
+    return;
+  }
+
+  const id = keepAwakeBlockerId;
+  keepAwakeBlockerId = null;
+  if (id === null) return;
   try {
-    await mkdir(config.configRoot, { recursive: true });
-    await writeFile(windowStatePath, `${JSON.stringify(windowState, null, 2)}\n`, 'utf8');
+    if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id);
   } catch {
-    // 忽略窗口状态持久化失败
+    // 退出阶段忽略重复停止
   }
 }
 
@@ -236,6 +282,22 @@ async function startEmbeddedSidecar(locale: 'zh' | 'en'): Promise<DesktopSidecar
         await shell.openExternal(url);
         return true;
       },
+      onOpenLocalFolder: async (folderPath) => {
+        if (typeof folderPath !== 'string' || folderPath.trim().length === 0) return false;
+        const resolved = resolve(folderPath);
+        try {
+          const st = await stat(resolved);
+          if (!st.isDirectory()) return false;
+        } catch {
+          return false;
+        }
+        try {
+          const err = await shell.openPath(resolved);
+          return err === '';
+        } catch {
+          return false;
+        }
+      },
       onWriteClipboard: (text) => {
         clipboard.writeText(text);
       },
@@ -310,11 +372,25 @@ async function startEmbeddedSidecar(locale: 'zh' | 'en'): Promise<DesktopSidecar
       onOpenProjectWindow: async (projectPath) => {
         await persistDesktopWindowState({ lastProjectPath: projectPath });
       },
+      onSetKeepAwake: (active) => {
+        setDesktopKeepAwake(active);
+      },
     },
   });
 
-  await bridge.start();
-  return bridge;
+  pendingSidecar = bridge;
+  if (shutdownStarted || isQuitting) {
+    pendingSidecar = null;
+    void bridge.shutdown();
+    return bridge;
+  }
+  try {
+    await bridge.start();
+    return bridge;
+  } catch (err) {
+    if (pendingSidecar === bridge) pendingSidecar = null;
+    throw err;
+  }
 }
 
 async function createMainWindow(): Promise<void> {
@@ -371,10 +447,12 @@ async function createMainWindow(): Promise<void> {
   });
 
   win.on('focus', () => {
-    sidecar?.setWindowFocused(true);
+    if (sidecar) sidecar.setWindowFocused(true);
+    else pendingWindowFocused = true;
   });
   win.on('blur', () => {
-    sidecar?.setWindowFocused(false);
+    if (sidecar) sidecar.setWindowFocused(false);
+    else pendingWindowFocused = false;
   });
   win.on('maximize', () => {
     win.webContents.send('hd:window:maximized-changed', true);
@@ -470,12 +548,20 @@ if (!app.requestSingleInstanceLock()) {
         void persistDesktopWindowState({ lastProjectPath: m.payload.path.trim() });
       }
     }
-    sidecar?.sendWebviewMessage(message);
+    if (sidecar) {
+      sidecar.sendWebviewMessage(message);
+    } else if (pendingWebviewMessages.length < 256) {
+      pendingWebviewMessages.push(message);
+    }
   });
 
   ipcMain.on('hd:webview-visibility', (event, visible: unknown) => {
     if (!isTrustedIpcEvent(event)) return;
-    sidecar?.setWebviewVisible(visible === true);
+    if (sidecar) {
+      sidecar.setWebviewVisible(visible === true);
+    } else {
+      pendingWebviewVisible = visible === true;
+    }
   });
 
   // ── 沉浸式窗口控制与主题色同步 IPC ──
@@ -583,6 +669,7 @@ if (!app.requestSingleInstanceLock()) {
       Menu.setApplicationMenu(null);
     }
     windowState = await loadDesktopWindowState();
+    if (shutdownStarted || isQuitting) return;
     const rawLocale = typeof app.getLocale === 'function' ? app.getLocale().toLowerCase() : 'zh';
     const locale: 'zh' | 'en' = rawLocale.startsWith('zh') ? 'zh' : 'en';
 
@@ -590,11 +677,44 @@ if (!app.requestSingleInstanceLock()) {
     setupTray();
     globalShortcut.register(config.globalShortcut, () => toggleMainWindow());
 
-    sidecar = await startEmbeddedSidecar(locale);
-    await createMainWindow();
+    const sidecarPromise = startEmbeddedSidecar(locale)
+      .then((bridge) => {
+        if (pendingSidecar === bridge) pendingSidecar = null;
+        if (shutdownStarted || isQuitting) {
+          void bridge.shutdown();
+          return null;
+        }
+        sidecar = bridge;
+        if (pendingWindowFocused !== undefined) {
+          bridge.setWindowFocused(pendingWindowFocused);
+          pendingWindowFocused = undefined;
+        }
+        if (pendingWebviewVisible !== undefined) {
+          bridge.setWebviewVisible(pendingWebviewVisible);
+          pendingWebviewVisible = undefined;
+        }
+        if (pendingWebviewMessages.length > 0) {
+          const queued = pendingWebviewMessages;
+          pendingWebviewMessages = [];
+          for (const msg of queued) {
+            bridge.sendWebviewMessage(msg);
+          }
+        }
+        return bridge;
+      })
+      .catch((error) => {
+        console.error('[Halo Desktop] Failed to start embedded sidecar:', error);
+        return null;
+      });
+    await Promise.all([createMainWindow(), sidecarPromise]);
+  });
+
+  app.on('will-quit', () => {
+    setDesktopKeepAwake(false);
   });
 
   app.on('before-quit', (event) => {
+    setDesktopKeepAwake(false);
     if (shutdownStarted) return;
     shutdownStarted = true;
     isQuitting = true;
@@ -609,7 +729,8 @@ if (!app.requestSingleInstanceLock()) {
         const timer = setTimeout(resolve, 4_000);
         timer.unref?.();
       });
-      await Promise.race([Promise.allSettled([nativeBrowser.destroy(), sidecar?.shutdown()]), timeout]);
+      const targetSidecar = sidecar ?? pendingSidecar;
+      await Promise.race([Promise.allSettled([nativeBrowser.destroy(), targetSidecar?.shutdown()]), timeout]);
       if (typeof app.exit === 'function') {
         app.exit(0);
       } else {

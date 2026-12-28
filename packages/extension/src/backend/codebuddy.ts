@@ -170,6 +170,7 @@ export function createCodebuddyBackend(
       let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
       let accountPatchCleanup: (() => Promise<void>) | undefined;
       let handoverInfo: { readonly accountKey: string; readonly token: string } | undefined;
+      const trackedHandoverKeys = new Set<string>();
       const sessionId = spawnParams.sessionId;
       const boundProvider = host.boundProvider?.(profile.id, sessionId);
       if (boundProvider && host.ensureProviderProxy) {
@@ -217,7 +218,10 @@ export function createCodebuddyBackend(
                 token: accountPatch.codebuddyHandoverAccessToken,
               };
               latestHandoverInfo = handoverInfo;
-              if (sessionId) sessionHandoverInfo.set(sessionId, handoverInfo);
+              if (sessionId) {
+                sessionHandoverInfo.set(sessionId, handoverInfo);
+                trackedHandoverKeys.add(sessionId);
+              }
             }
             if (!sessionId) currentCodebuddyConfigDir = accountPatch.configDir;
           }
@@ -241,8 +245,15 @@ export function createCodebuddyBackend(
       }
       const extraArgs = [...(launchPrepared?.extraArgs ?? [])];
       const cleanupLaunch = createOnceCleanup(async () => {
-        if (sessionId && handoverInfo && sessionHandoverInfo.get(sessionId) === handoverInfo) {
-          sessionHandoverInfo.delete(sessionId);
+        if (handoverInfo) {
+          for (const key of trackedHandoverKeys) {
+            if (sessionHandoverInfo.get(key) === handoverInfo) {
+              sessionHandoverInfo.delete(key);
+            }
+          }
+          if (latestHandoverInfo === handoverInfo) {
+            latestHandoverInfo = undefined;
+          }
         }
         await Promise.all([
           launchPrepared?.cleanup?.().catch(() => undefined),
@@ -272,7 +283,10 @@ export function createCodebuddyBackend(
                 : typeof event.sessionId === 'string' && event.sessionId
                   ? event.sessionId
                   : undefined;
-            if (emittedId) sessionHandoverInfo.set(emittedId, handoverInfo);
+            if (emittedId) {
+              sessionHandoverInfo.set(emittedId, handoverInfo);
+              trackedHandoverKeys.add(emittedId);
+            }
           }
           spawnParams.onEvent(event);
         },
@@ -309,6 +323,8 @@ export function createCodebuddyBackend(
   const stopAll = async (): Promise<void> => {
     generation++;
     controller.setSpawner(undefined);
+    sessionHandoverInfo.clear();
+    latestHandoverInfo = undefined;
     status = { kind: 'idle' };
   };
 

@@ -91,9 +91,14 @@ export function resolveLanguage(lang: string | undefined): string | undefined {
 
 /**
  * 把代码切成带颜色的 token，按行组织。
+ * @param options.cache - 设为 false 时跳过写入全局 LRU 缓存（避免流式半成品片段冲刷缓存）。
  * @returns 语言不支持时返回 undefined，调用方显示纯文本。
  */
-export async function highlight(code: string, lang: string | undefined): Promise<HighlightedLines | undefined> {
+export async function highlight(
+  code: string,
+  lang: string | undefined,
+  options?: { readonly cache?: boolean },
+): Promise<HighlightedLines | undefined> {
   const name = resolveLanguage(lang);
   if (!name) return undefined;
   const core = await getHighlighter();
@@ -109,8 +114,10 @@ export async function highlight(code: string, lang: string | undefined): Promise
   const lines: HighlightedLines = result.tokens.map((line) =>
     line.map((token) => ({ content: token.content, style: (token.htmlStyle ?? {}) as Record<string, string> })),
   );
-  const key = `${lang ?? ''}\u0000${code}`;
-  cache.set(key, lines);
-  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+  if (options?.cache !== false) {
+    const key = `${lang ?? ''}\u0000${code}`;
+    cache.set(key, lines);
+    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+  }
   return lines;
 }

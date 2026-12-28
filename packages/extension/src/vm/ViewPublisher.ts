@@ -36,25 +36,62 @@ export class ViewPublisher {
   private sentItems = new Map<string, string>();
   private sentObjects = new Map<string, Item>();
   private sentOrder: readonly string[] = [];
+  private revision = 0;
   private sentJson = { sessions: '', tabs: '', session: '', models: '', interactions: '', permissions: '', workspace: '', context: '', commands: '' };
+  private sentRefs: Partial<{
+    sessions: SessionListItem[];
+    tabs: TabsState;
+    session: SessionHeader;
+    models: ModelState;
+    interactions: PendingInteraction[];
+    permissions: PermissionState;
+    workspace: WorkspaceState;
+    context: ContextState;
+    commands: CommandView[];
+  }> = {};
+  private cachedTurns: { readonly items: readonly Item[]; readonly running: boolean; readonly turns: NonNullable<SessionHeader['turns']> } | undefined;
+  private sentSessionTurns: SessionHeader['turns'] | undefined;
 
   constructor(
     private readonly post: (message: HostToWebview) => void,
     private readonly onModelChange?: (label: string | undefined) => void,
   ) {}
 
-  /** 保证快照与增量推送中的 session.turns 始终一致。 */
-  private sessionWithTurns(view: ControllerView): SessionHeader {
-    return view.session.turns !== undefined ? view.session : { ...view.session, turns: deriveTurns(view.items, view.session.running) };
+  /** 保证快照与增量推送中的 session.turns 始终一致，按 (items, running) 缓存结果避免重复计算。 */
+  private resolveTurns(view: ControllerView): NonNullable<SessionHeader['turns']> {
+    if (view.session.turns !== undefined) return view.session.turns;
+    if (this.cachedTurns && this.cachedTurns.items === view.items && this.cachedTurns.running === view.session.running) {
+      return this.cachedTurns.turns;
+    }
+    const turns = deriveTurns(view.items, view.session.running);
+    this.cachedTurns = { items: view.items, running: view.session.running, turns };
+    return turns;
+  }
+
+  private sessionWithTurns(view: ControllerView, turns: NonNullable<SessionHeader['turns']>): SessionHeader {
+    return view.session.turns !== undefined ? view.session : { ...view.session, turns };
   }
 
   /** Webview 取了完整快照：之后的增量都相对于它。 */
   reset(view: ControllerView): void {
-    const session = this.sessionWithTurns(view);
+    const turns = this.resolveTurns(view);
+    const session = this.sessionWithTurns(view, turns);
     this.sentSessionKey = view.sessionKey;
     this.sentItems = new Map(view.items.map((item) => [item.id, JSON.stringify(item)]));
     this.sentObjects = new Map(view.items.map((item) => [item.id, item]));
     this.sentOrder = view.items.map((item) => item.id);
+    this.sentSessionTurns = turns;
+    this.sentRefs = {
+      sessions: view.sessions,
+      tabs: view.tabs,
+      session: view.session,
+      context: view.context,
+      commands: view.commands,
+      models: view.models,
+      interactions: view.interactions,
+      permissions: view.permissions,
+      workspace: view.workspace,
+    };
     this.sentJson = {
       sessions: JSON.stringify(view.sessions),
       tabs: JSON.stringify(view.tabs),
@@ -70,61 +107,91 @@ export class ViewPublisher {
 
   /** 推送和上次相比变化的部分。 */
   publish(view: ControllerView): void {
-    const sessionsJson = JSON.stringify(view.sessions);
-    if (sessionsJson !== this.sentJson.sessions) {
-      this.sentJson.sessions = sessionsJson;
-      this.post({ type: 'sessions', payload: view.sessions });
+    if (view.sessions !== this.sentRefs.sessions) {
+      const sessionsJson = JSON.stringify(view.sessions);
+      this.sentRefs.sessions = view.sessions;
+      if (sessionsJson !== this.sentJson.sessions) {
+        this.sentJson.sessions = sessionsJson;
+        this.post({ type: 'sessions', payload: view.sessions });
+      }
     }
-    const tabsJson = JSON.stringify(view.tabs);
-    if (tabsJson !== this.sentJson.tabs) {
-      this.sentJson.tabs = tabsJson;
-      this.post({ type: 'tabs', payload: view.tabs });
+    if (view.tabs !== this.sentRefs.tabs) {
+      const tabsJson = JSON.stringify(view.tabs);
+      this.sentRefs.tabs = view.tabs;
+      if (tabsJson !== this.sentJson.tabs) {
+        this.sentJson.tabs = tabsJson;
+        this.post({ type: 'tabs', payload: view.tabs });
+      }
     }
-    const modelsJson = JSON.stringify(view.models);
-    if (modelsJson !== this.sentJson.models) {
-      this.sentJson.models = modelsJson;
-      this.post({ type: 'models', payload: view.models, sessionKey: view.sessionKey });
-      const current = view.models.current;
-      const option = view.models.options.find((o) => o.provider === current?.provider && o.model === current?.model);
-      this.onModelChange?.(option?.name ?? current?.model);
+    if (view.models !== this.sentRefs.models) {
+      const modelsJson = JSON.stringify(view.models);
+      this.sentRefs.models = view.models;
+      if (modelsJson !== this.sentJson.models) {
+        this.sentJson.models = modelsJson;
+        this.post({ type: 'models', payload: view.models, sessionKey: view.sessionKey });
+        const current = view.models.current;
+        const option = view.models.options.find((o) => o.provider === current?.provider && o.model === current?.model);
+        this.onModelChange?.(option?.name ?? current?.model);
+      }
     }
-    const session = this.sessionWithTurns(view);
-    const sessionJson = JSON.stringify(session);
-    if (sessionJson !== this.sentJson.session) {
-      this.sentJson.session = sessionJson;
-      this.post({ type: 'session', payload: session, sessionKey: view.sessionKey });
+    const turns = this.resolveTurns(view);
+    if (view.session !== this.sentRefs.session || turns !== this.sentSessionTurns) {
+      const session = this.sessionWithTurns(view, turns);
+      const sessionJson = JSON.stringify(session);
+      this.sentRefs.session = view.session;
+      this.sentSessionTurns = turns;
+      if (sessionJson !== this.sentJson.session) {
+        this.sentJson.session = sessionJson;
+        this.post({ type: 'session', payload: session, sessionKey: view.sessionKey });
+      }
     }
     this.postItems(view.sessionKey, view.items);
     // 卡片放在条目之后推送：Webview 先有条目，再显示末尾的审批
-    const interactionsJson = JSON.stringify(view.interactions);
-    if (interactionsJson !== this.sentJson.interactions) {
-      this.sentJson.interactions = interactionsJson;
-      this.post({ type: 'interactions', payload: view.interactions, sessionKey: view.sessionKey });
+    if (view.interactions !== this.sentRefs.interactions) {
+      const interactionsJson = JSON.stringify(view.interactions);
+      this.sentRefs.interactions = view.interactions;
+      if (interactionsJson !== this.sentJson.interactions) {
+        this.sentJson.interactions = interactionsJson;
+        this.post({ type: 'interactions', payload: view.interactions, sessionKey: view.sessionKey });
+      }
     }
-    const permissionsJson = JSON.stringify(view.permissions);
-    if (permissionsJson !== this.sentJson.permissions) {
-      this.sentJson.permissions = permissionsJson;
-      this.post({ type: 'permissions', payload: view.permissions, sessionKey: view.sessionKey });
+    if (view.permissions !== this.sentRefs.permissions) {
+      const permissionsJson = JSON.stringify(view.permissions);
+      this.sentRefs.permissions = view.permissions;
+      if (permissionsJson !== this.sentJson.permissions) {
+        this.sentJson.permissions = permissionsJson;
+        this.post({ type: 'permissions', payload: view.permissions, sessionKey: view.sessionKey });
+      }
     }
-    const contextJson = JSON.stringify(view.context);
-    if (contextJson !== this.sentJson.context) {
-      this.sentJson.context = contextJson;
-      this.post({ type: 'context', payload: view.context, sessionKey: view.sessionKey });
+    if (view.context !== this.sentRefs.context) {
+      const contextJson = JSON.stringify(view.context);
+      this.sentRefs.context = view.context;
+      if (contextJson !== this.sentJson.context) {
+        this.sentJson.context = contextJson;
+        this.post({ type: 'context', payload: view.context, sessionKey: view.sessionKey });
+      }
     }
-    const commandsJson = JSON.stringify(view.commands);
-    if (commandsJson !== this.sentJson.commands) {
-      this.sentJson.commands = commandsJson;
-      this.post({ type: 'commands', payload: view.commands });
+    if (view.commands !== this.sentRefs.commands) {
+      const commandsJson = JSON.stringify(view.commands);
+      this.sentRefs.commands = view.commands;
+      if (commandsJson !== this.sentJson.commands) {
+        this.sentJson.commands = commandsJson;
+        this.post({ type: 'commands', payload: view.commands });
+      }
     }
-    const workspaceJson = JSON.stringify(view.workspace);
-    if (workspaceJson !== this.sentJson.workspace) {
-      this.sentJson.workspace = workspaceJson;
-      this.post({ type: 'workspace', payload: view.workspace, sessionKey: view.sessionKey });
+    if (view.workspace !== this.sentRefs.workspace) {
+      const workspaceJson = JSON.stringify(view.workspace);
+      this.sentRefs.workspace = view.workspace;
+      if (workspaceJson !== this.sentJson.workspace) {
+        this.sentJson.workspace = workspaceJson;
+        this.post({ type: 'workspace', payload: view.workspace, sessionKey: view.sessionKey });
+      }
     }
   }
 
   private postItems(sessionKey: string, items: readonly Item[]): void {
-    const reset = sessionKey !== this.sentSessionKey;
+    const prevSessionKey = this.sentSessionKey;
+    const reset = sessionKey !== prevSessionKey;
     const order = items.map((item) => item.id);
     const upsert: Item[] = [];
     const next = new Map<string, string>();
@@ -142,6 +209,20 @@ export class ViewPublisher {
     this.sentItems = next;
     this.sentOrder = order;
     if (!reset && !orderChanged && upsert.length === 0) return;
-    this.post({ type: 'items', payload: { sessionKey, reset, order, upsert } });
+    this.revision += 1;
+    const reason: 'switch' | 'reset' | 'sync' =
+      reset ? (prevSessionKey !== undefined ? 'switch' : 'reset') : 'sync';
+    this.post({
+      type: 'items',
+      payload: {
+        sessionKey,
+        reset,
+        order,
+        upsert,
+        revision: this.revision,
+        snapshotAt: Date.now(),
+        reason,
+      },
+    });
   }
 }

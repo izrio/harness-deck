@@ -20,13 +20,14 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { useT } from '../i18n.ts';
 import { cn } from '../lib/utils.ts';
 import { getProjectOptions } from '../lib/workbenchOptions.ts';
-import { useView } from '../store.ts';
+import { setMemoryIncognitoLocal, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
 import {
   CheckIcon,
   ChevronDownIcon,
   CloudIcon,
   CloudOffIcon,
+  EyeOffIcon,
   PencilIcon,
   FolderIcon,
   GitBranchIcon,
@@ -62,6 +63,7 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
   const activeTab = useView((s) => s.tabs.items.find((item) => item.key === s.tabs.active));
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
+  const incognito = useView((s) => s.session.incognito ?? s.memory?.incognito ?? false);
 
   const [projectOpen, setProjectOpen] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
@@ -728,7 +730,30 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center">
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant={incognito ? 'secondary' : 'ghost'}
+          size="xs"
+          disabled={remoteReadOnly}
+          aria-pressed={incognito}
+          data-testid="composer-incognito-toggle"
+          title={t('composer.incognito.title')}
+          onClick={() => {
+            const next = !incognito;
+            setMemoryIncognitoLocal(next);
+            postToHost({ type: 'setSessionIncognito', payload: { incognito: next } });
+          }}
+          className={cn(
+            'gap-1 px-2 text-ink-3 hover:bg-hover hover:text-ink max-md:px-1.5',
+            incognito && 'bg-accent-tint text-accent-ink hover:bg-accent-tint/85 hover:text-accent-ink',
+          )}
+        >
+          <EyeOffIcon className="size-3 shrink-0" />
+          <span className="whitespace-nowrap max-sm:hidden">
+            {incognito ? t('composer.incognito.on') : t('composer.incognito.label')}
+          </span>
+        </Button>
         <UsageBadge />
       </div>
 

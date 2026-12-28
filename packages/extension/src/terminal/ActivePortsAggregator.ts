@@ -138,13 +138,16 @@ async function collectLinuxSocketInodes(pid: number): Promise<Set<string>> {
   } catch {
     return inodes;
   }
-  for (const fd of fds) {
-    try {
-      const target = await readlink(`/proc/${pid}/fd/${fd}`);
+  const CHUNK_SIZE = 16;
+  for (let i = 0; i < fds.length; i += CHUNK_SIZE) {
+    const chunk = fds.slice(i, i + CHUNK_SIZE);
+    const results = await Promise.all(
+      chunk.map((fd) => readlink(`/proc/${pid}/fd/${fd}`).catch(() => '')),
+    );
+    for (const target of results) {
+      if (!target) continue;
       const m = /^socket:\[(\d+)\]$/u.exec(target);
       if (m) inodes.add(m[1]!);
-    } catch {
-      // fd closed during scan
     }
   }
   return inodes;
@@ -332,6 +335,8 @@ export class ActivePortsAggregator {
   private state: PortsState = { items: [], updatedAt: 0 };
   private lastSignature = '[]';
   private pollTimer?: ReturnType<typeof setInterval>;
+  private pollingInFlight = false;
+  private refreshPromise?: Promise<PortsState>;
   private disposed = false;
 
   constructor(private readonly options: ActivePortsAggregatorOptions) {
@@ -343,9 +348,35 @@ export class ActivePortsAggregator {
     return this.state;
   }
 
-  async refresh(): Promise<PortsState> {
+  refresh(): Promise<PortsState> {
+    if (this.disposed) return Promise.resolve(this.state);
+    if (this.pollingInFlight && this.refreshPromise) {
+      return this.refreshPromise;
+    }
+    this.pollingInFlight = true;
+    const promise = this.doRefresh().finally(() => {
+      this.pollingInFlight = false;
+      if (this.refreshPromise === promise) {
+        this.refreshPromise = undefined;
+      }
+    });
+    this.refreshPromise = promise;
+    return promise;
+  }
+
+  private async doRefresh(): Promise<PortsState> {
     if (this.disposed) return this.state;
     const sessions = this.options.getSessions();
+    if (sessions.length === 0) {
+      const timestamp = this.now();
+      this.firstSeenAt.clear();
+      this.state = { items: [], updatedAt: timestamp };
+      if (this.lastSignature !== '[]') {
+        this.lastSignature = '[]';
+        this.options.onStateChange?.(this.state);
+      }
+      return this.state;
+    }
     const probeHits = await this.probe(sessions).catch(() => [] as readonly ListenerProbeHit[]);
     if (this.disposed) return this.state;
 
@@ -480,7 +511,8 @@ export class ActivePortsAggregator {
     if (this.disposed || this.pollTimer) return;
     const interval = Math.max(500, intervalMs);
     this.pollTimer = setInterval(() => {
-      if (this.disposed) return;
+      if (this.disposed || this.pollingInFlight) return;
+      if (this.options.getSessions().length === 0 && this.state.items.length === 0) return;
       void this.refresh();
     }, interval);
     this.pollTimer.unref?.();

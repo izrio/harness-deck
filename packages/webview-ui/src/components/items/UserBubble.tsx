@@ -14,7 +14,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Textarea } from '@/components/ui/textarea';
 import { SentBrowserAnnotationChips } from '../BrowserAnnotationChips.tsx';
 import { attachmentLabel, openAttachment } from '../ContextChips.tsx';
-import { isMarkdownPath } from '../MarkdownPreviewModal.tsx';
+import { isMarkdownPath } from '../../lib/markdownLinks.ts';
 import { IconAction } from '../RunStatus.tsx';
 import { ImageThumbGroup } from '../Images.tsx';
 import { CheckIcon, ChevronDownIcon, CloseIcon, CopyIcon, EyeIcon, FastForwardIcon, FileIcon, GitForkIcon, PencilIcon, RefreshIcon, SelectionIcon, SendIcon, SpinnerIcon, TrashIcon } from '../icons.tsx';
@@ -212,7 +212,7 @@ export function UserActions({
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timerRef.current), []);
   return (
-    <div className="mt-0.5 flex items-center gap-0.5 opacity-70 transition-opacity duration-150 sm:pointer-events-none sm:absolute sm:top-[calc(100%+2px)] sm:right-0 sm:z-10 sm:mt-0 sm:rounded-lg sm:bg-canvas/90 sm:px-0.5 sm:opacity-0 sm:backdrop-blur-xs sm:group-hover/user:pointer-events-auto sm:group-hover/user:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:static [@media(hover:none)]:mt-0.5 [@media(hover:none)]:opacity-65">
+    <div className="mt-0.5 flex items-center gap-0.5 opacity-70 transition-opacity duration-150 sm:pointer-events-none sm:absolute sm:top-[calc(100%+2px)] sm:right-0 sm:z-10 sm:mt-0 sm:rounded-lg sm:bg-canvas/95 sm:px-0.5 sm:opacity-0 sm:group-hover/user:pointer-events-auto sm:group-hover/user:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:static [@media(hover:none)]:mt-0.5 [@media(hover:none)]:opacity-65">
       <IconAction
         label={copied ? t('user.copied') : t('user.copy')}
         onClick={() =>

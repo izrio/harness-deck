@@ -5,12 +5,12 @@
  * 展开后以 1px 分段竖轨 + 几何状态圆点串联各条步骤行，不叠加卡片边框。
  * 加载动效与总耗时统一由底部 RunStatus 承担，避免同一画面出现多个 loading 与冲突计时。
  */
-import { useId, type ReactNode } from 'react';
+import { memo, useId, type ReactNode } from 'react';
 import { cn } from '../../lib/utils.ts';
 import { ChevronDownIcon } from '../icons.tsx';
 import { CollapsibleDrawer } from './CollapsibleDrawer.tsx';
 
-export function ThinkingTrace({
+export const ThinkingTrace = memo(function ThinkingTrace({
   label,
   active = false,
   open,
@@ -69,4 +69,4 @@ export function ThinkingTrace({
       </CollapsibleDrawer>
     </div>
   );
-}
+});

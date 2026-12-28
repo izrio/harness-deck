@@ -12,6 +12,7 @@ import { clampScale, touchDistance, wheelScaleFactor } from '../lib/imageZoom.ts
 import { cn } from '../lib/utils.ts';
 import { useT } from '../i18n.ts';
 import { CodeBlock } from './CodeBlock.tsx';
+import { useMarkdownStreaming } from './markdownContext.ts';
 import {
   CheckIcon,
   CodeIcon,
@@ -48,23 +49,46 @@ function computeStageMinWidth(rendered: RenderedMermaid): number | undefined {
   return Math.min(rendered.width, Math.max(640, scaledWidth));
 }
 
+const mermaidThemeListeners = new Set<(theme: MermaidTheme) => void>();
+let mermaidThemeObserver: MutationObserver | undefined;
+let currentMermaidTheme: MermaidTheme | undefined;
+
 function readDocumentTheme(): MermaidTheme {
   if (typeof document === 'undefined') return 'dark';
   return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
 }
 
-/** 响应 `html.dark` 主题变化，让 Mermaid 图表与当前浅/深色主题保持一致。 */
+function subscribeMermaidTheme(listener: (theme: MermaidTheme) => void): () => void {
+  if (typeof document === 'undefined') return () => undefined;
+  mermaidThemeListeners.add(listener);
+  if (!mermaidThemeObserver) {
+    currentMermaidTheme = readDocumentTheme();
+    const observer = new MutationObserver(() => {
+      const next = readDocumentTheme();
+      if (next === currentMermaidTheme) return;
+      currentMermaidTheme = next;
+      for (const fn of mermaidThemeListeners) fn(next);
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    mermaidThemeObserver = observer;
+  }
+  return () => {
+    mermaidThemeListeners.delete(listener);
+    if (mermaidThemeListeners.size === 0 && mermaidThemeObserver) {
+      mermaidThemeObserver.disconnect();
+      mermaidThemeObserver = undefined;
+      currentMermaidTheme = undefined;
+    }
+  };
+}
+
+/** 响应 `html.dark` 主题变化（模块级共享单个 MutationObserver），让 Mermaid 图表与当前浅/深色主题保持一致。 */
 function useMermaidTheme(): MermaidTheme {
   const [theme, setTheme] = useState<MermaidTheme>(readDocumentTheme);
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const root = document.documentElement;
-    const sync = () => setTheme(readDocumentTheme());
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
-    return () => observer.disconnect();
+    setTheme(readDocumentTheme());
+    return subscribeMermaidTheme(setTheme);
   }, []);
 
   return theme;
@@ -81,16 +105,26 @@ function summarizeMermaidError(error: unknown): string {
 }
 
 /** Beautiful UI MermaidBlock：将 ```mermaid 代码块渲染为离线 SVG 图表，支持源码切换、复制与缩放预览。 */
-export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string }) {
+export const MermaidBlock = memo(function MermaidBlock({
+  code,
+  streaming: streamingProp,
+}: {
+  code: string;
+  streaming?: boolean;
+}) {
   const t = useT();
+  const contextStreaming = useMarkdownStreaming();
+  const isStreaming = streamingProp ?? contextStreaming;
   const theme = useMermaidTheme();
   const trimmed = code.trim();
 
   const [mode, setMode] = useState<'diagram' | 'source'>('diagram');
   const [rendered, setRendered] = useState<RenderedMermaid | undefined>(() =>
-    trimmed ? cachedMermaid(trimmed, theme) : undefined,
+    trimmed && !isStreaming ? cachedMermaid(trimmed, theme) : undefined,
   );
-  const [loading, setLoading] = useState<boolean>(() => Boolean(trimmed && !cachedMermaid(trimmed, theme)));
+  const [loading, setLoading] = useState<boolean>(() =>
+    Boolean(trimmed && (isStreaming || !cachedMermaid(trimmed, theme))),
+  );
   /** `undefined` 表示无错；字符串表示本次渲染失败的简短错误原因（空串表示仅展示默认文案）。 */
   const [errorDetail, setErrorDetail] = useState<string | undefined>(undefined);
   const [copied, setCopied] = useState(false);
@@ -186,6 +220,12 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
       return;
     }
 
+    if (isStreaming) {
+      setLoading(true);
+      setErrorDetail(undefined);
+      return;
+    }
+
     const hit = cachedMermaid(trimmed, theme);
     if (hit) {
       setRendered(hit);
@@ -217,7 +257,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [trimmed, theme]);
+  }, [trimmed, theme, isStreaming]);
 
   const copySource = () => {
     void copyTextToClipboard(code).then((ok) => {

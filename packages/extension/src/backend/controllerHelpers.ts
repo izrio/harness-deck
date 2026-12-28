@@ -24,7 +24,7 @@ import { parseSlash, templatePrompt, type ContextAttachment, type TemplateName }
 import { proposedContent, reverseToolDiffs, type ToolDiff } from '../vm/diffs.ts';
 import type { EditorContext } from '../vm/EditorContext.ts';
 import { displayPath } from '../vm/paths.ts';
-import { attachPickedPaths } from '../vm/pickedFiles.ts';
+import { attachPickedPathsAsync } from '../vm/pickedFiles.ts';
 import type { TabsModel } from '../vm/TabsModel.ts';
 import type { Workbench } from '../vm/workbench.ts';
 import type { ControllerHostOptions } from './types.ts';
@@ -508,7 +508,7 @@ export function tryHandleCommonWebviewMessage(
     case 'pickFiles':
       return (async () => {
         const picked = await ctx.options.pickFiles?.(message.payload.kind);
-        attachPickedPaths(picked, ctx.editorContext, {
+        await attachPickedPathsAsync(picked, ctx.editorContext, {
           post: (msg) => ctx.options.post(msg),
           toast: (level, text) => ctx.toast(level, text),
           scheduleRender: () => ctx.scheduleRender(),

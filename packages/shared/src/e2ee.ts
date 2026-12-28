@@ -87,6 +87,8 @@ export interface DerivedE2eeKey {
 }
 
 const E2EE_INFO = 'halo-e2ee-v1';
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 function getGlobalCrypto(): GlobalCryptoLike {
   const c = (globalThis as { crypto?: GlobalCryptoLike }).crypto;
@@ -129,7 +131,10 @@ export function base64UrlToBytes(b64: string): Uint8Array<ArrayBuffer> {
 }
 
 function utf8Bytes(str: string): Uint8Array<ArrayBuffer> {
-  const encoded = new TextEncoder().encode(str);
+  const encoded = textEncoder.encode(str);
+  if (encoded.buffer instanceof ArrayBuffer) {
+    return encoded as Uint8Array<ArrayBuffer>;
+  }
   const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
   out.set(encoded);
   return out;
@@ -263,5 +268,5 @@ export async function decryptE2eeEnvelope(
     key,
     ct,
   );
-  return new TextDecoder().decode(ptBuf);
+  return textDecoder.decode(ptBuf);
 }

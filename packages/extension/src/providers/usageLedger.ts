@@ -694,7 +694,7 @@ export function summarizeUsageRecords(
     if (recDateKey === todayKey) {
       todayCostUsd += record.costUsd;
     }
-    if (utcMonthKey(record.timestamp) === currentMonthKey) {
+    if (recDateKey.slice(0, 7) === currentMonthKey) {
       monthCostUsd += record.costUsd;
     }
 
@@ -996,13 +996,23 @@ function normalizeAppendInput(input: UsageLedgerAppendInput): UsageLedgerRecord 
   };
 }
 
-/** 本地持久化用量账本存储（append-only JSONL，带串行写队列、内存缓存与去重环）。 */
+/** 本地持久化用量账本存储（append-only JSONL，带串行写队列、内存缓存、汇总缓存与去重环）。 */
 export class UsageLedgerStore {
   readonly filePath: string;
   private cache: UsageLedgerRecord[] | undefined;
   private loading: Promise<UsageLedgerRecord[]> | undefined;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly recentDedupe = new Map<string, UsageLedgerRecord>();
+  private ledgerVersion = 0;
+  private readonly summaryCache = new Map<
+    string,
+    {
+      readonly version: number;
+      readonly dayKey: string;
+      readonly cachedAt: number;
+      readonly summary: UsageSummaryView;
+    }
+  >();
 
   constructor(storageRoot: string) {
     this.filePath = join(storageRoot, LEDGER_FILE_NAME);
@@ -1089,6 +1099,8 @@ export class UsageLedgerStore {
       await appendFile(this.filePath, `${JSON.stringify(record)}\n`, 'utf8');
       records.push(record);
       this.rememberDedupe(record);
+      this.ledgerVersion += 1;
+      this.summaryCache.clear();
       return record;
     });
   }
@@ -1100,18 +1112,44 @@ export class UsageLedgerStore {
     return [...records];
   }
 
-  /** 生成指定时间窗口的汇总快照（含日/月支出、预算告警与各维度明细）。 */
+  /** 生成指定时间窗口的汇总快照（含日/月支出、预算告警与各维度明细）；带版本与日期桶缓存避免重复全量扫描。 */
   async summarize(
     range: UsageLedgerRange,
     budget?: UsageBudgetConfig,
     now?: number,
   ): Promise<UsageSummaryView> {
-    const records = await this.readAll();
-    return summarizeUsageRecords(records, {
+    await this.writeChain;
+    const records = await this.ensureLoaded();
+    const effectiveNow = now ?? Date.now();
+    const dayKey = utcDateKey(effectiveNow);
+    const budgetKey = budget ? `${budget.dailyUsd ?? ''}:${budget.monthlyUsd ?? ''}` : '';
+    const cacheable = now === undefined;
+    const cacheKey = `${range}\0${dayKey}\0${budgetKey}`;
+    if (cacheable) {
+      const hit = this.summaryCache.get(cacheKey);
+      if (
+        hit &&
+        hit.version === this.ledgerVersion &&
+        hit.dayKey === dayKey &&
+        (range === 'all' || effectiveNow - hit.cachedAt < 5_000)
+      ) {
+        return hit.summary;
+      }
+    }
+    const summary = summarizeUsageRecords(records, {
       range,
       ...(budget ? { budget } : {}),
-      ...(now !== undefined ? { now } : {}),
+      now: effectiveNow,
     });
+    if (cacheable) {
+      this.summaryCache.set(cacheKey, {
+        version: this.ledgerVersion,
+        dayKey,
+        cachedAt: effectiveNow,
+        summary,
+      });
+    }
+    return summary;
   }
 
   /** 导出指定时间窗口的 CSV 文本与记录条数。 */
@@ -1119,7 +1157,8 @@ export class UsageLedgerStore {
     range: UsageLedgerRange,
     now?: number,
   ): Promise<{ readonly csv: string; readonly count: number }> {
-    const records = await this.readAll();
+    await this.writeChain;
+    const records = await this.ensureLoaded();
     return formatUsageCsv(records, {
       range,
       ...(now !== undefined ? { now } : {}),
@@ -1133,6 +1172,8 @@ export class UsageLedgerStore {
       this.cache = [];
       this.loading = undefined;
       this.recentDedupe.clear();
+      this.ledgerVersion += 1;
+      this.summaryCache.clear();
     });
   }
 }

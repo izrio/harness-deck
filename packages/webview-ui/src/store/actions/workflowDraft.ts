@@ -1,6 +1,8 @@
 import type {
   OrchestrationExecutionMode,
+  OrchestrationFormation,
   OrchestrationPreferences,
+  StandingOrders,
   SubSessionPermissionPreset,
   WorkflowRecipe,
   WorkflowStepSpec,
@@ -210,6 +212,10 @@ export function updateWorkflowDraftStep(
     const rolePrompt = patch.rolePrompt !== undefined ? patch.rolePrompt : step.rolePrompt;
     const rawAfter = patch.after !== undefined ? patch.after : step.after;
     const after = dedupeIds(rawAfter, validIds, id);
+    const rawTargetPaths = patch.targetPaths !== undefined ? patch.targetPaths : step.targetPaths;
+    const targetPaths = rawTargetPaths
+      ? [...new Set(rawTargetPaths.map((p) => p.trim()).filter((p) => p.length > 0))]
+      : undefined;
 
     return {
       id: step.id,
@@ -221,6 +227,7 @@ export function updateWorkflowDraftStep(
       ...(permission ? { permission } : {}),
       ...(rolePrompt ? { rolePrompt } : {}),
       ...(after.length > 0 ? { after } : {}),
+      ...(targetPaths && targetPaths.length > 0 ? { targetPaths } : {}),
     };
   });
 
@@ -281,6 +288,8 @@ export function saveWorkflowRecipe(input: {
   readonly description?: string;
   readonly mode: OrchestrationExecutionMode;
   readonly steps: readonly WorkflowStepSpec[];
+  readonly formation?: OrchestrationFormation;
+  readonly standingOrders?: StandingOrders;
 }): WorkflowRecipe | undefined {
   const slug = normalizeRecipeSlug(input.name);
   if (!slug || input.steps.length === 0) return undefined;
@@ -295,10 +304,16 @@ export function saveWorkflowRecipe(input: {
     title: cleanTitle,
     ...(cleanDesc ? { description: cleanDesc } : {}),
     mode: input.mode,
-    steps: input.steps.map((s) => ({
-      ...s,
-      label: s.label.trim() || s.backendId,
-    })),
+    steps: input.steps.map((s) => {
+      const targetPaths = s.targetPaths?.filter((p) => p.trim().length > 0);
+      return {
+        ...s,
+        label: s.label.trim() || s.backendId,
+        ...(targetPaths && targetPaths.length > 0 ? { targetPaths: [...targetPaths] } : {}),
+      };
+    }),
+    ...(input.formation ? { formation: input.formation } : {}),
+    ...(input.standingOrders ? { standingOrders: input.standingOrders } : {}),
     builtin: false,
   };
 

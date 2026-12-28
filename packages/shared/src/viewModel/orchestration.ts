@@ -13,6 +13,48 @@ export type SubSessionPermissionPolicy =
 
 export type OrchestrationExecutionMode = 'guided' | 'direct';
 
+export type OrchestrationFormation = 'relay' | 'pincer' | 'race' | 'cover';
+
+export interface StandingOrders {
+  readonly maxBudgetUsd?: number;
+  readonly maxDurationMinutes?: number;
+  readonly isolatedWorktreePerMember: boolean;
+  readonly forbidPushToMain: boolean;
+  readonly objectives: readonly string[];
+}
+
+export interface BriefingConflict {
+  readonly path: string;
+  readonly stepIds: readonly string[];
+  readonly severity: 'high' | 'medium';
+  readonly suggestion: 'serialize' | 'isolate-worktree' | 'assign-owner';
+  readonly resolvedOwnerStepId?: string;
+}
+
+export type BriefingConflictResolution =
+  | {
+      readonly type: 'assign-owner';
+      readonly path: string;
+      readonly stepIds: readonly string[];
+      readonly ownerStepId: string;
+    }
+  | {
+      readonly type: 'serialize';
+      readonly path: string;
+      readonly stepIds: readonly string[];
+      readonly orderedStepIds?: readonly string[];
+    }
+  | {
+      readonly type: 'isolate-worktree';
+      readonly path: string;
+      readonly stepIds: readonly string[];
+    };
+
+export interface BriefingRoundView {
+  readonly round: number;
+  readonly stepIds: readonly string[];
+}
+
 export interface WorkflowStepSpec {
   readonly id: string;
   readonly label: string;
@@ -23,6 +65,32 @@ export interface WorkflowStepSpec {
   readonly permission?: SubSessionPermissionPreset;
   readonly rolePrompt?: string;
   readonly after?: readonly string[];
+  readonly targetPaths?: readonly string[];
+}
+
+export interface OrchestrationBriefingView {
+  readonly id: string;
+  readonly goal: string;
+  readonly formation?: OrchestrationFormation;
+  readonly standingOrders: StandingOrders;
+  readonly steps: readonly WorkflowStepSpec[];
+  readonly rounds: readonly BriefingRoundView[];
+  readonly conflicts: readonly BriefingConflict[];
+  readonly unresolvedConflicts?: readonly BriefingConflict[];
+  readonly cycleDetected?: boolean;
+  readonly cycleStepIds?: readonly string[];
+  readonly estimatedMinutes?: number;
+  readonly estimatedMinutesRange?: readonly [number, number];
+  readonly estimatedCostRangeUsd?: { readonly min: number; readonly max: number };
+  readonly warnings?: readonly {
+    readonly code: string;
+    readonly severity: 'warn' | 'error';
+    readonly message: string;
+  }[];
+  readonly parentSessionId?: string;
+  readonly parentTabKey?: string;
+  readonly createdAt: number;
+  readonly error?: string;
 }
 
 export interface WorkflowRecipe {
@@ -33,6 +101,8 @@ export interface WorkflowRecipe {
   readonly mode: OrchestrationExecutionMode;
   readonly steps: readonly WorkflowStepSpec[];
   readonly builtin?: boolean;
+  readonly formation?: OrchestrationFormation;
+  readonly standingOrders?: StandingOrders;
 }
 
 export interface OrchestrationPreferences {
@@ -44,6 +114,8 @@ export interface OrchestrationPreferences {
   readonly maxConcurrency: number;
   /** 用户保存的可复用多智能体编排配方列表（支持 /配方名 唤起与画布一键保存）。 */
   readonly recipes?: readonly WorkflowRecipe[];
+  /** 新编排任务默认的常驻红线规则（Standing Orders）。 */
+  readonly defaultStandingOrders?: StandingOrders;
 }
 
 export type SubSessionStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';

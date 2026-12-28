@@ -70,6 +70,7 @@ import {
   type BrowserDevToolsTab,
 } from './BrowserDevTools.tsx';
 import { ElementAnnotatePopover } from './ElementAnnotatePopover.tsx';
+import { ChromeRelayGuideCard } from './ChromeRelayGuideCard.tsx';
 import { BrowserFindBar } from './browser/BrowserFindBar.tsx';
 import { BrowserToolbar } from './browser/BrowserToolbar.tsx';
 import {
@@ -734,9 +735,10 @@ export default function BrowserView({
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas" data-testid="right-panel-browser">
       {/* 顶部地址栏与工具条：首次空白页不展示，仅打开网页后展示（严格统一 size="xs" / "icon-xs"，右侧仅保留 5 个核心操作） */}
       {hasOpenPage ? (
-        !embedded ? (
-          <div className="flex h-ctl-lg shrink-0 items-center border-b border-sidebar-border bg-sidebar/60 pr-1.5 [&>*:first-child]:min-w-0 [&>*:first-child]:flex-1 [&>*:first-child]:border-b-0 [&>*:first-child]:bg-transparent">
-            {toolbar}
+        <div className="flex h-ctl-lg shrink-0 items-center gap-0.5 border-b border-sidebar-border bg-sidebar/60 pr-1.5 [&>*:first-child]:min-w-0 [&>*:first-child]:flex-1 [&>*:first-child]:border-b-0 [&>*:first-child]:bg-transparent">
+          {toolbar}
+          <ChromeRelayGuideCard relay={browser.chromeRelay} disabled={remoteReadOnly} />
+          {!embedded ? (
             <Button
               type="button"
               variant="ghost"
@@ -749,10 +751,8 @@ export default function BrowserView({
             >
               <ColumnsIcon className="size-3.5" />
             </Button>
-          </div>
-        ) : (
-          toolbar
-        )
+          ) : null}
+        </div>
       ) : null}
 
       {/* 页面导航错误提示条（浏览器保持运行，不阻断重新输入地址或重试） */}
@@ -879,19 +879,24 @@ export default function BrowserView({
               hasOpenPage ? 'bg-inset/60' : 'bg-canvas',
             )}
           >
-            {!hasOpenPage && !embedded ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                data-testid="browser-dock-split-btn"
-                aria-label={t('split.dockToSplit')}
-                title={t('split.dockToSplit')}
-                className="absolute top-2 right-2 z-10 text-ink-3 hover:text-ink"
-                onClick={() => dockToSplitPane({ kind: 'browser', tabId: panelTabId })}
-              >
-                <ColumnsIcon className="size-3.5" />
-              </Button>
+            {!hasOpenPage ? (
+              <div className="absolute top-2 right-2 z-10 flex items-center gap-1">
+                <ChromeRelayGuideCard relay={browser.chromeRelay} disabled={remoteReadOnly} />
+                {!embedded ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    data-testid="browser-dock-split-btn"
+                    aria-label={t('split.dockToSplit')}
+                    title={t('split.dockToSplit')}
+                    className="text-ink-3 hover:text-ink"
+                    onClick={() => dockToSplitPane({ kind: 'browser', tabId: panelTabId })}
+                  >
+                    <ColumnsIcon className="size-3.5" />
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
             {hasOpenPage ? (
               desktopNative.isNativeActive && !desktopNative.isCovered ? (

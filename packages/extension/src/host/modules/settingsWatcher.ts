@@ -61,6 +61,7 @@ export interface SettingsWatcherDeps {
   readonly pushExtensions: () => void;
   readonly reloadActiveIfExtensionsChanged: () => void;
   readonly onOrchestrationChanged?: () => void;
+  readonly onKeepAwakeChanged?: () => void;
   readonly updateStatusBar: () => void;
   readonly syncManagedBackendsForChannelChange: (onlyBackendId?: string) => void;
   readonly getHub: () => WorkbenchHub | undefined;
@@ -260,6 +261,11 @@ export function registerHostSettingsWatcher(deps: SettingsWatcherDeps): () => vo
     if (affects('orchestration')) {
       pushPreferences();
       deps.onOrchestrationChanged?.();
+    }
+
+    if (affects('power') || affects('power.keepAwakeWhileRunning')) {
+      pushPreferences();
+      deps.onKeepAwakeChanged?.();
     }
 
     if (affects('projects')) {

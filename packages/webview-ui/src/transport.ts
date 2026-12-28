@@ -4,7 +4,22 @@
  * - 页面切回前台（visibilitychange）与恢复联网（online）立即探测重连
  * - 从 URL `#code=` 提取一次性配对码并立即清理地址栏，换取 HttpOnly 会话 Cookie
  */
-import type { HostToWebview, RemoteRouteKind, RemoteScope, WebviewToHost } from '@harness-deck/shared';
+import {
+  decodeRelayFramePayload,
+  isCompressedRelayEnvelope,
+  type HostToWebview,
+  type RemoteRouteKind,
+  type RemoteScope,
+  type WebviewToHost,
+} from '@harness-deck/shared';
+import {
+  hedgedDial,
+  LinkDropJournal,
+  type DialCandidate,
+  type DialRouteKind,
+  type HedgedDialResult,
+  type LinkDropEntry,
+} from './lib/hedgedDial.ts';
 
 export type TransportStatus =
   | 'ide'
@@ -38,6 +53,9 @@ export interface TransportState {
   readonly pendingOutboxCount: number;
   readonly error?: string;
   readonly reconnectAttempt: number;
+  readonly activeRouteKind?: RemoteRouteKind;
+  readonly activeRouteRttMs?: number;
+  readonly recentDropsCount?: number;
 }
 
 export interface SocketLike {
@@ -140,9 +158,64 @@ export interface ConnectionSupervisorDeps {
   readonly decodeIncoming?: (rawParsed: unknown) => Promise<unknown>;
   /** 每次建立新 WebSocket 连接或主动停止时调用，用于重置 E2EE 序号等连接级状态。 */
   readonly onConnectionReset?: () => void;
+  /** 可选断链日志记录器（默认写入全局共享 LinkDropJournal）。 */
+  readonly journal?: LinkDropJournal;
+  /** 当前连接所属路由类型（写入断链日志与遥测）。 */
+  readonly routeKind?: RemoteRouteKind;
+  /** 发生非主动断连时通知上层更新遥测计数。 */
+  readonly onDrop?: (entry: LinkDropEntry, totalCount: number) => void;
   readonly random?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
+}
+
+const defaultLinkDropJournal = new LinkDropJournal();
+
+let lastRouteTelemetry: {
+  readonly activeRouteKind?: RemoteRouteKind;
+  readonly activeRouteRttMs?: number;
+} = {};
+
+function toDialRouteKind(kind: RemoteRouteKind): DialRouteKind {
+  return kind === 'tunnel' ? 'relay' : kind;
+}
+
+async function decompressEnvelopeIfNeeded(raw: string): Promise<unknown> {
+  const plain = await decodeRelayFramePayload(raw);
+  return JSON.parse(plain) as unknown;
+}
+
+export function getLinkDropJournal(): LinkDropJournal {
+  return defaultLinkDropJournal;
+}
+
+export function getRecentLinkDrops(): readonly LinkDropEntry[] {
+  return defaultLinkDropJournal.entries();
+}
+
+export function getRecentDropsCount(): number {
+  return defaultLinkDropJournal.size;
+}
+
+export function clearLinkDropJournal(): void {
+  defaultLinkDropJournal.clear();
+  lastRouteTelemetry = {};
+}
+
+export function getTransportTelemetrySnapshot(): {
+  readonly activeRouteKind?: RemoteRouteKind;
+  readonly activeRouteRttMs?: number;
+  readonly recentDropsCount: number;
+} {
+  return {
+    ...(lastRouteTelemetry.activeRouteKind !== undefined
+      ? { activeRouteKind: lastRouteTelemetry.activeRouteKind }
+      : {}),
+    ...(lastRouteTelemetry.activeRouteRttMs !== undefined
+      ? { activeRouteRttMs: lastRouteTelemetry.activeRouteRttMs }
+      : {}),
+    recentDropsCount: defaultLinkDropJournal.size,
+  };
 }
 
 export class ConnectionSupervisor {
@@ -157,15 +230,18 @@ export class ConnectionSupervisor {
   private started = false;
   private sendChain: Promise<void> = Promise.resolve();
   private receiveChain: Promise<void> = Promise.resolve();
+  private receiveInFlight = 0;
 
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private readonly random: () => number;
+  private readonly journal: LinkDropJournal;
 
   constructor(private readonly deps: ConnectionSupervisorDeps) {
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.random = deps.random ?? (() => Math.random());
+    this.journal = deps.journal ?? defaultLinkDropJournal;
   }
 
   getStatus(): TransportStatus {
@@ -197,6 +273,7 @@ export class ConnectionSupervisor {
     this.clearTimers();
     this.sendChain = Promise.resolve();
     this.receiveChain = Promise.resolve();
+    this.receiveInFlight = 0;
     this.deps.onConnectionReset?.();
     const sock = this.socket;
     this.socket = undefined;
@@ -321,6 +398,7 @@ export class ConnectionSupervisor {
 
     this.sendChain = Promise.resolve();
     this.receiveChain = Promise.resolve();
+    this.receiveInFlight = 0;
     this.deps.onConnectionReset?.();
     this.setStatus(this.attempt > 0 ? 'reconnecting' : 'connecting');
     let sock: SocketLike;
@@ -347,25 +425,51 @@ export class ConnectionSupervisor {
       if (this.socket !== sock || this.disposed) return;
       this.resetPongTimeout();
       let parsed: unknown;
-      try {
-        parsed = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
-      } catch {
-        return;
+      let rawCompressedString: string | undefined;
+      if (typeof event.data === 'string') {
+        try {
+          parsed = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (event.data.includes('"compressed":true') && isCompressedRelayEnvelope(parsed)) {
+          rawCompressedString = event.data;
+        }
+      } else {
+        parsed = event.data;
       }
       if (!parsed || typeof parsed !== 'object') return;
-      if ((parsed as { type?: unknown }).type === 'pong') return;
-      if (this.deps.decodeIncoming) {
+      if (!rawCompressedString && (parsed as { type?: unknown }).type === 'pong') return;
+      if (rawCompressedString || this.deps.decodeIncoming || this.receiveInFlight > 0) {
         const decoder = this.deps.decodeIncoming;
+        this.receiveInFlight += 1;
         this.receiveChain = this.receiveChain
           .then(async () => {
             if (this.socket !== sock || this.disposed) return;
-            const decoded = await decoder(parsed);
+            let current: unknown = rawCompressedString
+              ? await decompressEnvelopeIfNeeded(rawCompressedString)
+              : parsed;
             if (this.socket !== sock || this.disposed) return;
-            if (decoded && typeof decoded === 'object') {
-              this.deps.onHostMessage(decoded as HostToWebview);
+            if (!current || typeof current !== 'object') return;
+            if ((current as { type?: unknown }).type === 'pong') return;
+            if (decoder) {
+              current = await decoder(current);
+              if (this.socket !== sock || this.disposed) return;
+              if (isCompressedRelayEnvelope(current)) {
+                current = await decompressEnvelopeIfNeeded(JSON.stringify(current));
+                if (this.socket !== sock || this.disposed) return;
+              }
+            }
+            if (current && typeof current === 'object') {
+              this.deps.onHostMessage(current as HostToWebview);
             }
           })
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => {
+            if (this.socket === sock) {
+              this.receiveInFlight = Math.max(0, this.receiveInFlight - 1);
+            }
+          });
         return;
       }
       this.deps.onHostMessage(parsed as HostToWebview);
@@ -383,11 +487,20 @@ export class ConnectionSupervisor {
         this.setStatus('offline');
         return;
       }
+      const dropEntry: LinkDropEntry = {
+        timestamp: Date.now(),
+        route: toDialRouteKind(this.deps.routeKind ?? 'relay'),
+        reason: event?.reason || (event?.code === WS_REVOKED_CODE ? 'revoked' : 'socket closed'),
+        ...(event?.code !== undefined ? { code: event.code } : {}),
+      };
+      this.journal.record(dropEntry);
+      this.deps.onDrop?.(dropEntry, this.journal.size);
       if (event?.code === WS_REVOKED_CODE) {
         this.started = false;
         this.attempt = 0;
         this.sendChain = Promise.resolve();
         this.receiveChain = Promise.resolve();
+        this.receiveInFlight = 0;
         this.deps.onConnectionReset?.();
         this.clearOutbox();
         this.setStatus('unauthenticated');
@@ -515,37 +628,100 @@ export function loadKnownRoutes(): readonly RemoteRouteEntry[] {
 
 const ROUTE_PRIORITY: Readonly<Record<RemoteRouteKind, number>> = {
   lan: 0,
-  tailscale: 1,
+  tailscale: 0,
+  'quick-tunnel': 1,
   relay: 2,
-  'quick-tunnel': 3,
-  tunnel: 4,
+  tunnel: 2,
 };
 
-/** 按 LAN -> Tailscale -> 自定义隧道 顺序探测除当前入口外首个可达的备用路由（HD-26）。 */
+export interface RaceFallbackRouteOptions {
+  readonly staggerDelayMs?: number;
+  readonly totalTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly journal?: LinkDropJournal;
+}
+
+export interface RaceFallbackRouteResult {
+  readonly route: RemoteRouteEntry;
+  readonly rttMs: number;
+  readonly result: HedgedDialResult<RemoteRouteEntry>;
+  readonly recentDropsCount: number;
+}
+
+/**
+ * 基于 hedgedDial 的多候选路由竞速探测：
+ * - 同层级低延迟直连（LAN / Tailscale）并行竞速；
+ * - 超过错峰延迟或前层全部失败时自动拉起 Quick Tunnel / Relay / Tunnel；
+ * - 胜出后立即中止落败探测并记录 RTT 与断链日志摘要。
+ */
+export async function raceFallbackRoute(
+  routes: readonly RemoteRouteEntry[],
+  currentOrigin: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+  options: RaceFallbackRouteOptions = {},
+): Promise<RaceFallbackRouteResult | undefined> {
+  const normalizedCurrent = currentOrigin.replace(/\/+$/u, '').toLowerCase();
+  const eligible = routes.filter((r) => r.url.replace(/\/+$/u, '').toLowerCase() !== normalizedCurrent);
+  if (eligible.length === 0) return undefined;
+
+  const byCandidateId = new Map<string, RemoteRouteEntry>();
+  const candidates: DialCandidate[] = eligible.map((route, idx) => {
+    const id = `${route.kind}:${idx}`;
+    byCandidateId.set(id, route);
+    return {
+      id,
+      kind: toDialRouteKind(route.kind),
+      url: route.url,
+      priority: ROUTE_PRIORITY[route.kind],
+    };
+  });
+
+  const journal = options.journal ?? defaultLinkDropJournal;
+  try {
+    const result = await hedgedDial<RemoteRouteEntry>(candidates, {
+      staggerDelayMs: options.staggerDelayMs,
+      totalTimeoutMs: options.totalTimeoutMs,
+      signal: options.signal,
+      journal,
+      dial: async (candidate, signal) => {
+        const entry = byCandidateId.get(candidate.id)!;
+        const target = `${entry.url.replace(/\/+$/u, '')}/api/health`;
+        const res = await fetchImpl(target, {
+          method: 'GET',
+          cache: 'no-store',
+          mode: 'cors',
+          signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return entry;
+      },
+    });
+    const rttMs = Math.round(result.rttMs);
+    lastRouteTelemetry = {
+      activeRouteKind: result.handle.kind,
+      activeRouteRttMs: rttMs,
+    };
+    return {
+      route: result.handle,
+      rttMs,
+      result,
+      recentDropsCount: journal.size,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 按 LAN/Tailscale 优先、错峰回退 Quick Tunnel/Relay/Tunnel 的顺序竞速探测可用备用路由（HD-26 / P2-7）。 */
 export async function probeFallbackRoute(
   routes: readonly RemoteRouteEntry[],
   currentOrigin: string,
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<RemoteRouteEntry | undefined> {
-  const normalizedCurrent = currentOrigin.replace(/\/+$/u, '').toLowerCase();
-  const candidates = [...routes]
-    .filter((r) => r.url.replace(/\/+$/u, '').toLowerCase() !== normalizedCurrent)
-    .sort((a, b) => ROUTE_PRIORITY[a.kind] - ROUTE_PRIORITY[b.kind]);
-
-  for (const route of candidates) {
-    try {
-      const target = `${route.url.replace(/\/+$/u, '')}/api/health`;
-      const res = await fetchImpl(target, {
-        method: 'GET',
-        cache: 'no-store',
-        mode: 'cors',
-      });
-      if (res.ok) return route;
-    } catch {
-      // 当前候选不可达，继续尝试下一路由
-    }
-  }
-  return undefined;
+  const raced = await raceFallbackRoute(routes, currentOrigin, fetchImpl);
+  return raced?.route;
 }
 
 export function urlBase64ToUint8Array(base64String: string): Uint8Array {

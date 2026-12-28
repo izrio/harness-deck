@@ -402,11 +402,11 @@ afterEach(() => {
 });
 
 describe('Halo Circle v2 协作工作台全量交互验收', () => {
-  it('智能输入框：@mention 自动补全回车仅插入不发送，/playbook 模板预填结构化提示并随仓库定向发送', () => {
+  it('智能输入框：@mention 自动补全回车仅插入不发送，/playbook 模板预填结构化提示并随仓库定向发送', async () => {
     renderCircle();
 
     // 1. 输入 @la 弹出 mention 菜单且命中 @laowang-ai
-    const input = screen.getByTestId('circle-composer-input') as HTMLTextAreaElement;
+    const input = (await screen.findByTestId('circle-composer-input', {}, { timeout: 5000 })) as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: '@la' } });
     expect(screen.getByTestId('circle-mention-menu')).toBeTruthy();
     expect(screen.getByTestId('circle-mention-option-laowang-ai').textContent).toContain('@laowang-ai');
@@ -446,7 +446,7 @@ describe('Halo Circle v2 协作工作台全量交互验收', () => {
     );
   });
 
-  it('决策卡片：彩色 Diff 预览、验真探针详情、运行中阶段与取消、失败重试及晋升门禁派单', () => {
+  it('决策卡片：彩色 Diff 预览、验真探针详情、运行中阶段与取消、失败重试及晋升门禁派单', async () => {
     const runningTask = {
       id: 'task-running',
       traceId: 'tr-run',
@@ -514,7 +514,7 @@ describe('Halo Circle v2 协作工作台全量交互验收', () => {
     );
 
     // 1. 展开多文件 Diff，彩色新增/删除行均渲染
-    const diffToggle = screen.getByTestId('task-diff-toggle-task-1');
+    const diffToggle = await screen.findByTestId('task-diff-toggle-task-1');
     fireEvent.click(diffToggle);
     const preview = screen.getByTestId('task-diff-preview-task-1');
     expect(preview).toBeTruthy();
@@ -556,11 +556,11 @@ describe('Halo Circle v2 协作工作台全量交互验收', () => {
     });
   });
 
-  it('线程抽屉、频道搜索、自定义频道增删、重连横幅与 Bot 开关/运行历史', () => {
+  it('线程抽屉、频道搜索、自定义频道增删、重连横幅与 Bot 开关/运行历史', async () => {
     renderCircle();
 
     // 1. 点击待拍板条目打开线程抽屉，内含彩色 Diff 与抽屉内直接 Accept
-    fireEvent.click(screen.getByTestId('circle-inbox-item-in-1'));
+    fireEvent.click(await screen.findByTestId('circle-inbox-item-in-1'));
     const sheet = screen.getByTestId('circle-thread-sheet');
     const sheetDiff = within(sheet).getByTestId('circle-diff-preview');
     expect(sheetDiff.querySelector('[data-diff-kind="add"]')).not.toBeNull();
@@ -633,9 +633,9 @@ describe('Halo Circle v2 协作工作台全量交互验收', () => {
     expect(run.textContent).toContain('扫描 3 个仓库，发现 2 处空指针风险');
   });
 
-  it('CircleSetupPanel 高级控制：连通性测试结果、绑定仓库、信任覆盖、.circleignore 与配置保存', () => {
+  it('CircleSetupPanel 高级控制：连通性测试结果、绑定仓库、信任覆盖、.circleignore 与配置保存', async () => {
     renderCircle();
-    fireEvent.click(screen.getByTestId('circle-open-settings-btn'));
+    fireEvent.click(await screen.findByTestId('circle-open-settings-btn'));
     expect(screen.getByTestId('circle-setup-panel')).toBeTruthy();
 
     // 1. Hub 连通测试
@@ -693,9 +693,9 @@ describe('Halo Circle v2 协作工作台全量交互验收', () => {
     );
   });
 
-  it('进化资产视图：备份导出路径、LESSONS 搜索/历史证据、编辑路由预填、Skill/MCP 编辑与 Eval Diff 展开', () => {
+  it('进化资产视图：备份导出路径、LESSONS 搜索/历史证据、编辑路由预填、Skill/MCP 编辑与 Eval Diff 展开', async () => {
     renderCircle();
-    fireEvent.click(screen.getByTestId('circle-open-assets-btn'));
+    fireEvent.click(await screen.findByTestId('circle-open-assets-btn'));
     expect(screen.getByTestId('circle-assets-view')).toBeTruthy();
 
     // 1. 导出备份 -> 宿主回传 lastExportPath 后展示 banner

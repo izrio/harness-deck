@@ -16,6 +16,16 @@ import { costOf, normalizeUsage, UsageTracker } from '../vm/usage.ts';
 const OUTPUT_LIMIT = 4_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
+const diffStatsCache = new WeakMap<PiDiff, LineStats>();
+function cachedLineStats(d: PiDiff): LineStats {
+  let stats = diffStatsCache.get(d);
+  if (!stats) {
+    stats = lineStats(d.oldText ?? '', d.newText);
+    diffStatsCache.set(d, stats);
+  }
+  return stats;
+}
+
 export type PiDiff = AcpDiff;
 export type PiFileChange = FileChange;
 
@@ -37,7 +47,8 @@ export class PiSessionProjection {
   private readonly toolIndex = new Map<string, { index: number; entry?: number }>();
   private readonly tools = new Map<string, PiToolState>();
   private counter = 0;
-  private changesCache: { readonly version: number; readonly value: readonly PiFileChange[] } | undefined;
+  private changesCache: { readonly editChangesVersion: number; readonly value: readonly PiFileChange[] } | undefined;
+  private editChangesVersion = 0;
   private streamedText = false;
   private streamedThinking = false;
   private pendingTurnError?: string;
@@ -100,9 +111,9 @@ export class PiSessionProjection {
   }
 
   fileChanges(): readonly PiFileChange[] {
-    if (this.changesCache?.version === this.version) return this.changesCache.value;
+    if (this.changesCache?.editChangesVersion === this.editChangesVersion) return this.changesCache.value;
     const value = this.computeFileChanges();
-    this.changesCache = { version: this.version, value };
+    this.changesCache = { editChangesVersion: this.editChangesVersion, value };
     return value;
   }
 
@@ -115,7 +126,7 @@ export class PiSessionProjection {
       if (call.status !== 'ok' || toolVariant(call.toolName) !== 'edit') continue;
       const fallbackPath = inputFilePath(call.input);
       const entries: { path: string; diff?: PiDiff; stats: LineStats }[] = call.diffs.length
-        ? call.diffs.map((d) => ({ path: d.path, diff: d, stats: lineStats(d.oldText ?? '', d.newText) }))
+        ? call.diffs.map((d) => ({ path: d.path, diff: d, stats: cachedLineStats(d) }))
         : fallbackPath && typeof call.input.content === 'string'
           ? [{ path: fallbackPath, stats: { additions: countLines(call.input.content), deletions: 0 } }]
           : [];
@@ -145,6 +156,7 @@ export class PiSessionProjection {
     this.streamedText = false;
     this.streamedThinking = false;
     this.pendingTurnError = undefined;
+    this.editChangesVersion++;
     this.changed();
   }
 
@@ -522,12 +534,15 @@ export class PiSessionProjection {
         }
       : call;
     this.tools.set(merged.toolCallId, merged);
+    const variant = toolVariant(merged.toolName);
+    if (variant === 'edit' || (previous && toolVariant(previous.toolName) === 'edit')) {
+      this.editChangesVersion++;
+    }
 
     const canon = canonicalTool(merged.toolName);
     if (canon === 'todo_write' || canon === 'create_goal' || canon === 'update_goal') return;
 
     const existingAt = this.toolIndex.get(merged.toolCallId);
-    const variant = toolVariant(merged.toolName);
 
     if (!existingAt) {
       this.settleText();
@@ -610,7 +625,7 @@ export class PiSessionProjection {
       let stats: LineStats | undefined;
       let created = false;
       if (call.diffs.length > 0) {
-        stats = sumStats(call.diffs.map((d) => lineStats(d.oldText ?? '', d.newText)));
+        stats = sumStats(call.diffs.map((d) => cachedLineStats(d)));
         created = call.diffs.every((d) => d.oldText === null);
       } else if (call.status === 'ok' && typeof call.input.content === 'string') {
         stats = { additions: countLines(call.input.content), deletions: 0 };

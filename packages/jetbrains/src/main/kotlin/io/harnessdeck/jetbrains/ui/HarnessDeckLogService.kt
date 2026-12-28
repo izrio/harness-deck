@@ -10,25 +10,29 @@ import java.awt.Dimension
 import java.awt.Font
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.ArrayDeque
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JTextArea
 
 class HarnessDeckLogService(private val project: Project) {
-    private val entries = CopyOnWriteArrayList<String>()
+    private val entries = ArrayDeque<String>(1_501)
+    private val entriesLock = Any()
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss")
 
     fun append(channel: String, line: String, stream: String? = null) {
         val ts = LocalTime.now().format(timeFmt)
         val tag = if (stream != null) "$channel/$stream" else channel
-        entries.add("[$ts] [$tag] $line")
-        while (entries.size > 1_500) {
-            entries.removeAt(0)
+        val formatted = "[$ts] [$tag] $line"
+        synchronized(entriesLock) {
+            entries.addLast(formatted)
+            while (entries.size > 1_500) {
+                entries.removeFirst()
+            }
         }
     }
 
-    fun dumpText(): String = entries.joinToString("\n")
+    fun dumpText(): String = synchronized(entriesLock) { entries.joinToString("\n") }
 
     fun showDialog() {
         ApplicationManager.getApplication().invokeLater {

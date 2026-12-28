@@ -6,15 +6,14 @@ import { useEffect } from 'react';
 import { useT } from '../i18n.ts';
 import { closeMarkdownPreview, injectAnnotationToComposer, useView } from '../store.ts';
 import { postToHost } from '../vscode.ts';
-import { ArrowLeftIcon, FileTypeIcon, SpinnerIcon } from './icons.tsx';
+import { ArrowLeftIcon, SpinnerIcon } from './icons.tsx';
+import { FileTypeIcon } from './materialFileIcons.tsx';
 import { Markdown } from './Markdown.tsx';
 import { SelectionAnnotationWrapper } from './SelectionAnnotationWrapper.tsx';
 import { ValuePill } from './beautifului/index.ts';
 import { Button } from '@/components/ui/button';
 
-export function isMarkdownPath(path: string): boolean {
-  return /\.(?:md|markdown|mdx)$/iu.test(path);
-}
+export { isMarkdownPath } from '../lib/markdownLinks.ts';
 
 export function MarkdownPreviewModal() {
   const preview = useView((s) => s.markdownPreview);

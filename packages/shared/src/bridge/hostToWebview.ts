@@ -11,6 +11,7 @@ import type {
   BrowserDomElement,
   BrowserDomTreeNode,
   BrowserState,
+  ChromeRelayState,
   CircleState,
   CliInstallStatus,
   ClientSurface,
@@ -25,7 +26,9 @@ import type {
   Locale,
   MarkdownPreviewData,
   McpMarketDetail,
+  MemoryState,
   ModelState,
+  OrchestrationBriefingView,
   PaneSessionSnapshot,
   PendingInteraction,
   PermissionState,
@@ -99,6 +102,12 @@ export interface HostSnapshot {
   readonly circle?: CircleState;
   readonly ports?: PortsState;
   readonly cliStatus?: CliInstallStatus;
+  /** 快照生成时间戳（ms），供 ThreadStateLedger 判定陈旧快照（P0-3）。 */
+  readonly snapshotAt?: number;
+  /** 跨底层本地长期记忆状态（P1-5）。 */
+  readonly memory?: MemoryState;
+  /** 当前待确认的编排战前 Briefing（P1-6）。 */
+  readonly orchestrationBriefing?: OrchestrationBriefingView;
 }
 
 /**
@@ -110,6 +119,9 @@ export interface ItemsPatch {
   readonly reset: boolean;
   readonly order: readonly string[];
   readonly upsert: readonly Item[];
+  readonly snapshotAt?: number;
+  readonly revision?: number;
+  readonly reason?: 'reset' | 'sync' | 'switch';
 }
 
 export type HostToWebview =
@@ -427,4 +439,7 @@ export type HostToWebview =
       readonly payload: {
         readonly dirPath?: string;
       };
-    };
+    }
+  | { readonly type: 'chromeRelay'; readonly payload: ChromeRelayState }
+  | { readonly type: 'memory'; readonly payload: MemoryState }
+  | { readonly type: 'orchestrationBriefing'; readonly payload: OrchestrationBriefingView | undefined };

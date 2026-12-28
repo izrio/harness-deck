@@ -35,10 +35,12 @@ function isSafeHttpUrl(raw: string | undefined): boolean {
   }
 }
 
+const EMPTY_PLUGINS: readonly InstalledPluginView[] = [];
+
 export function PluginPanelView({ pluginId, onClose }: PluginPanelViewProps) {
   const t = useT();
   const locale = useView((s) => s.locale);
-  const plugins = useView((s) => s.extensions.plugins?.items ?? []);
+  const plugins = useView((s) => s.extensions.plugins?.items ?? EMPTY_PLUGINS);
   const plugin = plugins.find((p) => p.id === pluginId);
 
   const sourceLabel = (source: HaloPluginSource) => {

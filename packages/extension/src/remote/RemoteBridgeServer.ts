@@ -11,14 +11,16 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   decryptE2eeEnvelope,
+  encodeRelayFramePayload,
   encryptE2eeEnvelope,
   generateE2eeKeyPair,
   importE2eeRawKey,
   isE2eeEnvelope,
-  parseWebviewMessage,
   type E2eeCryptoKey,
   type HostIdeKind,
   type HostToWebview,
+  type Item,
+  type ItemsPatch,
   type RemoteQuickTunnelView,
   type RemoteRelayView,
   type RemoteRouteKind,
@@ -27,6 +29,7 @@ import {
   type RemoteTailscaleView,
   type WebviewToHost,
 } from '@harness-deck/shared';
+import { parseWebviewMessage } from '@harness-deck/shared/bridge-schema';
 import type { ClientHub } from '../host/ClientHub.ts';
 import type { KeyValueStore, SecretStore } from '../host/HostPlatform.ts';
 import {
@@ -52,6 +55,7 @@ export { DEFAULT_REMOTE_PORT } from './RemoteRouteCoordinator.ts';
 
 const REMOTE_CONFIG_KEY = 'harnessDeck.remote.config';
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const COMPRESSION_THRESHOLD_BYTES = 1024;
 
 export interface RemoteBridgeServerOptions {
   readonly hostKind: HostIdeKind;
@@ -91,6 +95,11 @@ export class RemoteBridgeServer {
   private webhookHandler: RemoteWebhookHandler | undefined;
   private staticAuthToken: string | undefined;
   private staticAuthScope: RemoteScope;
+  private totalRawBytesSent = 0;
+  private totalWireBytesSent = 0;
+  private reconnectCount = 0;
+  private readonly activeDeviceCounts = new Map<string, number>();
+  private readonly previouslyConnectedDevices = new Set<string>();
 
   constructor(private readonly options: RemoteBridgeServerOptions) {
     this.webhookHandler = options.onWebhook;
@@ -365,6 +374,13 @@ export class RemoteBridgeServer {
     const connectedDevices = this.options.clientHub.connectedDeviceIds();
     const pairing = this.pairing.current();
     const quickTunnel = this.routes.quickTunnel.getView();
+    const telemetry =
+      this.totalRawBytesSent > 0
+        ? {
+            compressionRatio: Number((this.totalWireBytesSent / this.totalRawBytesSent).toFixed(4)),
+            reconnectCount: this.reconnectCount,
+          }
+        : undefined;
     return {
       enabled: this.config.enabled,
       running: this.isRunning,
@@ -382,6 +398,7 @@ export class RemoteBridgeServer {
       ...(this.config.tunnelUrl ? { tunnelUrl: this.config.tunnelUrl } : {}),
       push: this.options.pushService.getConfig(),
       ...(wslNat ? { wslNat } : {}),
+      ...(telemetry ? { telemetry } : {}),
       ...(this.errorMessage ? { error: this.errorMessage } : {}),
     };
   }
@@ -584,39 +601,294 @@ export class RemoteBridgeServer {
     wss.handleUpgrade(req, socket, head, (ws) => {
       const clientId = `remote:${device.id}:${randomUUID()}`;
       this.options.deviceAuth.touchDevice(device.id);
+      const prevActiveCount = this.activeDeviceCounts.get(device.id) ?? 0;
+      if (prevActiveCount === 0 && this.previouslyConnectedDevices.has(device.id)) {
+        this.reconnectCount += 1;
+      }
+      this.activeDeviceCounts.set(device.id, prevActiveCount + 1);
+      this.previouslyConnectedDevices.add(device.id);
+      let connectionReleased = false;
+      const releaseDeviceConnection = () => {
+        if (connectionReleased) return;
+        connectionReleased = true;
+        const nextCount = Math.max(0, (this.activeDeviceCounts.get(device.id) ?? 1) - 1);
+        if (nextCount === 0) {
+          this.activeDeviceCounts.delete(device.id);
+        } else {
+          this.activeDeviceCounts.set(device.id, nextCount);
+        }
+      };
+
       const requireE2ee = Boolean(device.e2eeFingerprint);
       const e2eeKeyPromise: Promise<E2eeCryptoKey | undefined> = this.options.deviceAuth
         .getDeviceE2eeKey(device.id)
         .then((rec) => (rec ? importE2eeRawKey(rec.keyB64) : undefined))
         .catch(() => undefined);
-      let sendChain: Promise<void> = Promise.resolve();
+      const HIGH_WATERMARK_BYTES = 2 * 1024 * 1024;
+      const MAX_OUTBOUND_QUEUE_LENGTH = 512;
+      const DROPPABLE_FRAME_TYPES: ReadonlySet<string> = new Set(['browserFrame', 'terminalOutput']);
+      interface PendingItemsBatch {
+        sessionKey: string;
+        reset: boolean;
+        order: readonly string[];
+        upsert: Map<string, Item>;
+        revision: number;
+        snapshotAt: number;
+        reason?: ItemsPatch['reason'];
+      }
+      type WorkbenchSlot = { readonly kind: 'workbench'; payload?: unknown };
+      type ItemsSlot = { readonly kind: 'items'; batch?: PendingItemsBatch };
+      type OutboundSlot =
+        | { readonly kind: 'other'; readonly payload: unknown; readonly msgType?: string }
+        | WorkbenchSlot
+        | ItemsSlot;
+      let sendQueue: OutboundSlot[] = [];
+      let sendHead = 0;
+      let sendLoopRunning = false;
+      let activeWorkbenchSlot: WorkbenchSlot | undefined;
+      let activeItemsSlot: ItemsSlot | undefined;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      let resolveDrainWait: (() => void) | undefined;
       let receiveChain: Promise<void> = Promise.resolve();
       let sendSeq = 0;
       let lastRecvSeq = 0;
 
-      const sendPayload = (payload: unknown) => {
+      const clearOutbound = () => {
+        sendQueue = [];
+        sendHead = 0;
+        activeWorkbenchSlot = undefined;
+        activeItemsSlot = undefined;
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+          drainTimer = undefined;
+        }
+        if (resolveDrainWait) {
+          const resolveWait = resolveDrainWait;
+          resolveDrainWait = undefined;
+          resolveWait();
+        }
+      };
+
+      const ensureQueueCapacity = (incomingMsgType: string | undefined): boolean => {
+        if (sendQueue.length - sendHead < MAX_OUTBOUND_QUEUE_LENGTH) {
+          return true;
+        }
+        if (incomingMsgType && DROPPABLE_FRAME_TYPES.has(incomingMsgType)) {
+          return false;
+        }
+        const compacted: OutboundSlot[] = [];
+        for (let i = sendHead; i < sendQueue.length; i += 1) {
+          const slot = sendQueue[i]!;
+          if (slot.kind === 'other' && slot.msgType && DROPPABLE_FRAME_TYPES.has(slot.msgType)) {
+            continue;
+          }
+          if (slot.kind === 'workbench' && slot.payload === undefined) {
+            continue;
+          }
+          if (slot.kind === 'items' && slot.batch === undefined) {
+            continue;
+          }
+          compacted.push(slot);
+        }
+        sendQueue = compacted;
+        sendHead = 0;
+        if (sendQueue.length < MAX_OUTBOUND_QUEUE_LENGTH) {
+          return true;
+        }
+        clearOutbound();
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(1008, 'Slow consumer');
+        }
+        return false;
+      };
+
+      const sendEncoded = async (payload: unknown) => {
         if (ws.readyState !== WebSocket.OPEN) return;
         const json = JSON.stringify(payload);
+        const isPong = Boolean(payload && typeof payload === 'object' && (payload as { type?: unknown }).type === 'pong');
+        const shouldTryCompress = !isPong && json.length >= COMPRESSION_THRESHOLD_BYTES;
+        let wire = json;
+        if (shouldTryCompress) {
+          const encoded = await encodeRelayFramePayload(json, {
+            thresholdBytes: COMPRESSION_THRESHOLD_BYTES,
+          });
+          this.totalRawBytesSent += Buffer.byteLength(json, 'utf8');
+          this.totalWireBytesSent += Buffer.byteLength(encoded, 'utf8');
+          wire = encoded;
+        }
+        if (ws.readyState !== WebSocket.OPEN) return;
         if (!requireE2ee) {
-          ws.send(json);
+          ws.send(wire);
           return;
         }
-        sendChain = sendChain
-          .then(async () => {
-            if (ws.readyState !== WebSocket.OPEN) return;
-            const key = await e2eeKeyPromise;
-            if (!key) {
-              // E2EE 已启用但密钥不可用时拒绝明文回退，防止泄密
-              ws.close(4002, 'E2EE key unavailable');
-              return;
+        const key = await e2eeKeyPromise;
+        if (!key) {
+          // E2EE 已启用但密钥不可用时拒绝明文回退，防止泄密
+          ws.close(4002, 'E2EE key unavailable');
+          return;
+        }
+        const seq = ++sendSeq;
+        // 先压缩再加密（compress-then-encrypt）
+        const envelope = await encryptE2eeEnvelope(key, wire, { kid: device.id, aad: 'h2w', seq });
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(envelope));
+        }
+      };
+
+      const startDrainLoop = () => {
+        if (sendLoopRunning) return;
+        sendLoopRunning = true;
+        void (async () => {
+          try {
+            while (ws.readyState === WebSocket.OPEN && sendHead < sendQueue.length) {
+              if (ws.bufferedAmount > HIGH_WATERMARK_BYTES) {
+                await new Promise<void>((resolveWait) => {
+                  resolveDrainWait = resolveWait;
+                  drainTimer = setTimeout(() => {
+                    drainTimer = undefined;
+                    if (resolveDrainWait === resolveWait) {
+                      resolveDrainWait = undefined;
+                    }
+                    resolveWait();
+                  }, 25);
+                  drainTimer.unref?.();
+                });
+                continue;
+              }
+              const slot = sendQueue[sendHead]!;
+              sendQueue[sendHead] = undefined as unknown as OutboundSlot;
+              sendHead++;
+              if (sendHead > 64 && sendHead * 2 >= sendQueue.length) {
+                sendQueue = sendQueue.slice(sendHead);
+                sendHead = 0;
+              }
+              if (slot.kind === 'workbench') {
+                if (activeWorkbenchSlot === slot) activeWorkbenchSlot = undefined;
+                const payload = slot.payload;
+                slot.payload = undefined;
+                if (payload === undefined) continue;
+                await sendEncoded(payload);
+              } else if (slot.kind === 'items') {
+                if (activeItemsSlot === slot) activeItemsSlot = undefined;
+                const batch = slot.batch;
+                slot.batch = undefined;
+                if (!batch) continue;
+                await sendEncoded({
+                  type: 'items',
+                  payload: {
+                    sessionKey: batch.sessionKey,
+                    reset: batch.reset,
+                    order: batch.order,
+                    upsert: [...batch.upsert.values()],
+                    revision: batch.revision,
+                    snapshotAt: batch.snapshotAt,
+                    ...(batch.reason ? { reason: batch.reason } : {}),
+                  },
+                });
+              } else {
+                await sendEncoded(slot.payload);
+              }
             }
-            const seq = ++sendSeq;
-            const envelope = await encryptE2eeEnvelope(key, json, { kid: device.id, aad: 'h2w', seq });
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify(envelope));
+          } catch {
+            // 忽略单帧发送异常
+          } finally {
+            sendLoopRunning = false;
+            if (ws.readyState === WebSocket.OPEN && sendHead < sendQueue.length) {
+              startDrainLoop();
+            } else if (ws.readyState !== WebSocket.OPEN) {
+              clearOutbound();
             }
-          })
-          .catch(() => undefined);
+          }
+        })();
+      };
+
+      const sendPayload = (payload: unknown) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const msgType =
+          payload && typeof payload === 'object' ? (payload as { type?: unknown }).type : undefined;
+        const msgTypeStr = typeof msgType === 'string' ? msgType : undefined;
+
+        if (msgType === 'workbench') {
+          if (activeWorkbenchSlot) {
+            activeWorkbenchSlot.payload = payload;
+          } else {
+            if (!ensureQueueCapacity(msgTypeStr)) return;
+            const slot: WorkbenchSlot = { kind: 'workbench', payload };
+            activeWorkbenchSlot = slot;
+            sendQueue.push(slot);
+          }
+          startDrainLoop();
+          return;
+        }
+
+        if (msgType === 'items') {
+          const patch = (payload as Extract<HostToWebview, { type: 'items' }>).payload;
+          const activeBatch = activeItemsSlot?.batch;
+          if (activeBatch && !patch.reset && activeBatch.sessionKey === patch.sessionKey) {
+            for (const item of patch.upsert) {
+              activeBatch.upsert.set(item.id, item);
+            }
+            const orderSet = new Set(patch.order);
+            for (const id of activeBatch.upsert.keys()) {
+              if (!orderSet.has(id)) activeBatch.upsert.delete(id);
+            }
+            activeBatch.order = patch.order;
+            if (patch.revision !== undefined) activeBatch.revision = patch.revision;
+            if (patch.snapshotAt !== undefined) activeBatch.snapshotAt = patch.snapshotAt;
+            if (patch.reason !== undefined) activeBatch.reason = patch.reason;
+          } else {
+            if (activeItemsSlot && activeBatch?.sessionKey === patch.sessionKey && patch.reset) {
+              activeItemsSlot.batch = undefined;
+            }
+            activeItemsSlot = undefined;
+            if (!ensureQueueCapacity(msgTypeStr)) return;
+            const slot: ItemsSlot = {
+              kind: 'items',
+              batch: {
+                sessionKey: patch.sessionKey,
+                reset: patch.reset,
+                order: patch.order,
+                upsert: new Map(patch.upsert.map((it) => [it.id, it])),
+                revision: patch.revision ?? 0,
+                snapshotAt: patch.snapshotAt ?? Date.now(),
+                ...(patch.reason ? { reason: patch.reason } : {}),
+              },
+            };
+            activeItemsSlot = slot;
+            sendQueue.push(slot);
+          }
+          startDrainLoop();
+          return;
+        }
+
+        if (msgType === 'snapshot') {
+          // 完整快照覆盖先前尚未发出的增量 items 与 workbench，并使旧槽位失效
+          if (activeItemsSlot) {
+            activeItemsSlot.batch = undefined;
+            activeItemsSlot = undefined;
+          }
+          if (activeWorkbenchSlot) {
+            activeWorkbenchSlot.payload = undefined;
+            activeWorkbenchSlot = undefined;
+          }
+        } else if (msgType === 'session' || msgType === 'interactions') {
+          // 终止当前 items 合并槽位，保证后续 items 严格排在 session/interactions 之后
+          activeItemsSlot = undefined;
+        }
+
+        const isPong = msgType === 'pong';
+        // 非 E2EE、小消息且无队列在途且未触发高水位时走同步快路径；否则入队保证严格 FIFO 顺序与背压控制
+        if (!requireE2ee && !sendLoopRunning && sendHead >= sendQueue.length && ws.bufferedAmount <= HIGH_WATERMARK_BYTES) {
+          const json = JSON.stringify(payload);
+          if (isPong || json.length < COMPRESSION_THRESHOLD_BYTES) {
+            ws.send(json);
+            return;
+          }
+        }
+
+        if (!ensureQueueCapacity(msgTypeStr)) return;
+        sendQueue.push({ kind: 'other', payload, ...(msgTypeStr ? { msgType: msgTypeStr } : {}) });
+        startDrainLoop();
       };
 
       const unregister = this.options.clientHub.registerClient({
@@ -712,11 +984,15 @@ export class RemoteBridgeServer {
       });
 
       ws.on('close', () => {
+        clearOutbound();
+        releaseDeviceConnection();
         unregister();
         this.options.onStateChange();
       });
 
       ws.on('error', () => {
+        clearOutbound();
+        releaseDeviceConnection();
         unregister();
         this.options.onStateChange();
       });

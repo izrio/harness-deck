@@ -19,6 +19,8 @@ use tokio::task::JoinHandle;
 const BROADCAST_CAPACITY: usize = 512;
 const IO_CHUNK_BYTES: usize = 8192;
 const MAX_EXITED_SESSIONS: usize = 64;
+const REPLAY_ENTRY_OVERHEAD_BYTES: usize = 64;
+const MAX_REPLAY_ENTRIES: usize = 8192;
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,6 +50,11 @@ pub enum SessionEvent {
     Exit(SessionExitEvent),
 }
 
+struct ReplayEntry {
+    chunk: OutputChunk,
+    accounted_bytes: usize,
+}
+
 struct SessionState {
     pid: u32,
     status: SessionStatus,
@@ -60,7 +67,7 @@ struct SessionState {
     next_seq: u64,
     replay_capacity_bytes: usize,
     replay_bytes: usize,
-    replay: VecDeque<OutputChunk>,
+    replay: VecDeque<ReplayEntry>,
 }
 
 impl SessionState {
@@ -79,23 +86,35 @@ impl SessionState {
         }
     }
 
-    fn push_output(&mut self, session_id: &str, stream: OutputStream, raw: &[u8]) -> OutputChunk {
+    fn push_output(
+        &mut self,
+        session_id: &str,
+        stream: OutputStream,
+        data_base64: String,
+        raw_len: usize,
+        timestamp_ms: u64,
+    ) -> OutputChunk {
         let seq = self.next_seq;
         self.next_seq += 1;
         let chunk = OutputChunk {
             session_id: session_id.to_string(),
             seq,
             stream,
-            data_base64: BASE64.encode(raw),
-            timestamp_ms: now_ms(),
+            data_base64,
+            timestamp_ms,
         };
-        let approx_bytes = raw.len();
-        self.replay.push_back(chunk.clone());
-        self.replay_bytes += approx_bytes;
-        while self.replay_bytes > self.replay_capacity_bytes && self.replay.len() > 1 {
+        let accounted_bytes = raw_len.saturating_add(REPLAY_ENTRY_OVERHEAD_BYTES);
+        self.replay.push_back(ReplayEntry {
+            chunk: chunk.clone(),
+            accounted_bytes,
+        });
+        self.replay_bytes = self.replay_bytes.saturating_add(accounted_bytes);
+        while (self.replay_bytes > self.replay_capacity_bytes
+            || self.replay.len() > MAX_REPLAY_ENTRIES)
+            && self.replay.len() > 1
+        {
             if let Some(evicted) = self.replay.pop_front() {
-                let evicted_raw_len = (evicted.data_base64.len() * 3) / 4;
-                self.replay_bytes = self.replay_bytes.saturating_sub(evicted_raw_len);
+                self.replay_bytes = self.replay_bytes.saturating_sub(evicted.accounted_bytes);
             }
         }
         chunk
@@ -204,19 +223,23 @@ impl SessionSupervisor {
             minted_tokens.push(token);
         }
 
-        let spawned = match spawn_isolated(SandboxSpawnRequest {
+        let spawn_req = SandboxSpawnRequest {
             command: params.command,
             args: params.args,
             cwd: PathBuf::from(&params.cwd),
             env,
             isolation: params.isolation.clone(),
             windows_verbatim_arguments: params.windows_verbatim_arguments,
-        }) {
+        };
+        let spawned_join = tokio::task::spawn_blocking(move || spawn_isolated(spawn_req))
+            .await
+            .map_err(|err| SupervisorError::Io(std::io::Error::other(err)));
+        let spawned = match spawned_join.and_then(|res| res.map_err(SupervisorError::from)) {
             Ok(s) => s,
             Err(err) => {
                 self.vault.revoke_tokens(&minted_tokens);
                 self.revoke_privacy_session(&params.session_id);
-                return Err(err.into());
+                return Err(err);
             }
         };
 
@@ -353,8 +376,8 @@ impl SessionSupervisor {
         let replayed: Vec<OutputChunk> = st
             .replay
             .iter()
-            .filter(|chunk| chunk.seq > after_seq)
-            .cloned()
+            .filter(|entry| entry.chunk.seq > after_seq)
+            .map(|entry| entry.chunk.clone())
             .collect();
         let info = st.info(session_id);
         Ok((info, replayed, rx))
@@ -430,8 +453,11 @@ impl SessionSupervisor {
     }
 
     pub fn kill_all(&self) {
-        let guard = self.sessions.read().expect("sessions lock poisoned");
-        for (id, sess) in guard.iter() {
+        let sessions: Vec<Arc<ManagedSession>> = {
+            let guard = self.sessions.read().expect("sessions lock poisoned");
+            guard.values().cloned().collect()
+        };
+        for sess in sessions {
             let pid = {
                 let mut st = sess.state.lock().expect("session state lock poisoned");
                 if st.status == SessionStatus::Running {
@@ -443,7 +469,7 @@ impl SessionSupervisor {
             };
             if pid > 0 {
                 self.vault.revoke_tokens(&sess.minted_tokens);
-                self.revoke_privacy_session(id);
+                self.revoke_privacy_session(&sess.session_id);
                 let _ = kill_process_tree(pid, true);
             }
         }
@@ -469,9 +495,12 @@ async fn pump_stream<R: AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
+                // Encode base64 and sample timestamp before locking state to minimize lock hold time.
+                let encoded = BASE64.encode(&buf[..n]);
+                let timestamp_ms = now_ms();
                 let chunk = {
                     let mut st = session.state.lock().expect("session state lock poisoned");
-                    st.push_output(&session.session_id, stream, &buf[..n])
+                    st.push_output(&session.session_id, stream, encoded, n, timestamp_ms)
                 };
                 let _ = session.events.send(SessionEvent::Output(chunk));
             }
@@ -563,6 +592,24 @@ mod tests {
         assert!(!map.contains_key("exit-old"));
         assert!(map.contains_key("exit-mid"));
         assert!(map.contains_key("exit-new"));
+    }
+
+    #[test]
+    fn replay_buffer_bounds_one_byte_chunks_and_tracks_exact_bytes() {
+        let sess = dummy_session("sess-replay", SessionStatus::Running, None);
+        let mut st = sess.state.lock().expect("session state lock poisoned");
+        st.replay_capacity_bytes = 16 * 1024;
+        for i in 0..10_000u32 {
+            let raw = [i as u8];
+            let encoded = BASE64.encode(raw);
+            st.push_output("sess-replay", OutputStream::Stdout, encoded, raw.len(), 1);
+        }
+        let max_expected = (16 * 1024) / (1 + REPLAY_ENTRY_OVERHEAD_BYTES);
+        assert!(st.replay.len() <= max_expected, "replay len {} > {}", st.replay.len(), max_expected);
+        assert!(st.replay.len() <= MAX_REPLAY_ENTRIES);
+        assert!(st.replay_bytes <= st.replay_capacity_bytes);
+        let exact_sum: usize = st.replay.iter().map(|e| e.accounted_bytes).sum();
+        assert_eq!(st.replay_bytes, exact_sum);
     }
 
     #[cfg(unix)]

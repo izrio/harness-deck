@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "io.harnessdeck"
-version = "0.33.2"
+version = "0.34.0"
 
 repositories {
     mavenCentral()
@@ -46,10 +46,16 @@ val syncBundleAssets by tasks.registering(Sync::class) {
     }
     from(extensionDistDir.dir("webview")) {
         into("harness-deck/webview")
+        exclude("**/*.map")
     }
     if (extensionDistDir.dir("bin").asFile.exists()) {
         from(extensionDistDir.dir("bin")) {
             into("harness-deck/bin")
+        }
+    }
+    if (extensionDistDir.dir("chrome-extension").asFile.exists()) {
+        from(extensionDistDir.dir("chrome-extension")) {
+            into("harness-deck/chrome-extension")
         }
     }
     into(generatedAssetsDir)

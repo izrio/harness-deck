@@ -1,5 +1,12 @@
 import { useSyncExternalStore } from 'react';
-import type { DiffContentData, ProjectsState, SessionHeader, TabsState } from '@harness-deck/shared';
+import {
+  createThreadStateLedger,
+  type DiffContentData,
+  type ProjectsState,
+  type SessionHeader,
+  type TabsState,
+  type ThreadStateLedger,
+} from '@harness-deck/shared';
 import { resetChannelsForTests } from './channels.ts';
 import { createEmptyPanelFiles, initialState } from './initialState.ts';
 import type { FileReviewNote, MarkdownImageEntry, OpenFileTab, PanelFilesState, ViewState } from './types.ts';
@@ -40,8 +47,55 @@ function resolveActiveWorkspaceKey(
 let state: ViewState = initialState;
 const listeners = new Set<() => void>();
 
+let ledger: ThreadStateLedger = createThreadStateLedger();
+let vanishGuardCount = 0;
+let lastVanishGuardIds: readonly string[] = [];
+
+export function getLedger(): ThreadStateLedger {
+  return ledger;
+}
+
+export function recordVanishGuardHit(vanishedIds: readonly string[]): number {
+  vanishGuardCount += 1;
+  lastVanishGuardIds = [...vanishedIds];
+  return vanishGuardCount;
+}
+
+export function getVanishGuardCount(): number {
+  return vanishGuardCount;
+}
+
+export function getLastVanishGuardIds(): readonly string[] {
+  return lastVanishGuardIds;
+}
+
+export function getVanishGuardDiagnostics(): {
+  readonly count: number;
+  readonly lastIds: readonly string[];
+} {
+  return { count: vanishGuardCount, lastIds: lastVanishGuardIds };
+}
+
+const MAX_WORKSPACE_BUCKETS = 12;
 let activeWorkspaceBucketKey = '__default__';
 const workspaceBuckets = new Map<string, WorkspaceScopedBucket>();
+
+function saveWorkspaceBucket(key: string, bucket: WorkspaceScopedBucket): void {
+  workspaceBuckets.delete(key);
+  workspaceBuckets.set(key, bucket);
+  while (workspaceBuckets.size > MAX_WORKSPACE_BUCKETS) {
+    const oldestKey = workspaceBuckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    workspaceBuckets.delete(oldestKey);
+  }
+}
+
+function subscribeView(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 const PENDING_TERMINAL_CREATE_TTL_MS = 10_000;
 interface PendingTerminalCreateEntry {
@@ -152,7 +206,7 @@ export function computeWorkspaceBucketSwap(
 ): Partial<ViewState> | undefined {
   const nextKey = resolveActiveWorkspaceKey(nextProjects, nextTabs, nextSession);
   if (nextKey === activeWorkspaceBucketKey) return undefined;
-  workspaceBuckets.set(activeWorkspaceBucketKey, {
+  saveWorkspaceBucket(activeWorkspaceBucketKey, {
     openFileTabs: state.openFileTabs,
     ...(state.activeFileTabKey !== undefined ? { activeFileTabKey: state.activeFileTabKey } : {}),
     ...(state.diffContent !== undefined ? { diffContent: state.diffContent } : {}),
@@ -164,7 +218,13 @@ export function computeWorkspaceBucketSwap(
   minValidPanelRequestId = Math.max(minValidPanelRequestId, nextPanelSearchId);
   latestPanelDirRequestIds.clear();
   revalidatingMarkdownImages.clear();
-  const restored = workspaceBuckets.get(nextKey) ?? createEmptyWorkspaceBucket();
+  const existing = workspaceBuckets.get(nextKey);
+  if (existing) {
+    // 刷新 LRU 顺序
+    workspaceBuckets.delete(nextKey);
+    workspaceBuckets.set(nextKey, existing);
+  }
+  const restored = existing ?? createEmptyWorkspaceBucket();
   return {
     openFileTabs: restored.openFileTabs,
     activeFileTabKey: restored.activeFileTabKey,
@@ -207,13 +267,7 @@ export function getState(): ViewState {
 }
 
 export function useView<T>(selector: (state: ViewState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-  );
+  return useSyncExternalStore(subscribeView, () => selector(state));
 }
 
 /** 仅供测试：恢复初始状态。 */
@@ -221,6 +275,9 @@ export function resetStoreForTests(): void {
   clearPendingTerminalCreates();
   activeWorkspaceBucketKey = '__default__';
   workspaceBuckets.clear();
+  ledger = createThreadStateLedger();
+  vanishGuardCount = 0;
+  lastVanishGuardIds = [];
   state = initialState;
   minValidPanelRequestId = 0;
   minValidAccountsExportRequestId = 0;

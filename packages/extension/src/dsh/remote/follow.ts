@@ -94,19 +94,26 @@ export interface LiveBlock {
 export function applyStreamChunk(blocks: ReadonlyMap<number, LiveBlock>, chunk: unknown): ReadonlyMap<number, LiveBlock> {
   const c = chunk as { type?: unknown; index?: unknown; text?: unknown; name?: unknown; argumentsDelta?: unknown };
   if (typeof c?.index !== 'number') return blocks;
-  const existing = blocks.get(c.index);
-  const next = new Map(blocks);
   if (c.type === 'text-delta' && typeof c.text === 'string') {
+    const existing = blocks.get(c.index);
+    const next = new Map(blocks);
     next.set(c.index, { kind: 'text', text: (existing?.text ?? '') + c.text });
-  } else if (c.type === 'reasoning-delta' && typeof c.text === 'string') {
-    next.set(c.index, { kind: 'reasoning', text: (existing?.text ?? '') + c.text });
-  } else if (c.type === 'tool-call-delta' && typeof c.argumentsDelta === 'string') {
-    const toolName = typeof c.name === 'string' ? c.name : existing?.toolName;
-    next.set(c.index, { kind: 'tool', text: (existing?.text ?? '') + c.argumentsDelta, ...(toolName ? { toolName } : {}) });
-  } else {
-    return blocks;
+    return next;
   }
-  return next;
+  if (c.type === 'reasoning-delta' && typeof c.text === 'string') {
+    const existing = blocks.get(c.index);
+    const next = new Map(blocks);
+    next.set(c.index, { kind: 'reasoning', text: (existing?.text ?? '') + c.text });
+    return next;
+  }
+  if (c.type === 'tool-call-delta' && typeof c.argumentsDelta === 'string') {
+    const existing = blocks.get(c.index);
+    const toolName = typeof c.name === 'string' ? c.name : existing?.toolName;
+    const next = new Map(blocks);
+    next.set(c.index, { kind: 'tool', text: (existing?.text ?? '') + c.argumentsDelta, ...(toolName ? { toolName } : {}) });
+    return next;
+  }
+  return blocks;
 }
 
 /**

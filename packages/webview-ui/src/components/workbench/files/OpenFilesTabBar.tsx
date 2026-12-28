@@ -16,7 +16,8 @@ import {
   selectFileTab,
   type OpenFileTab,
 } from '../../../store.ts';
-import { AtSignIcon, CloseIcon, CopyIcon, FileTypeIcon, FolderTreeIcon } from '../../icons.tsx';
+import { AtSignIcon, CloseIcon, CopyIcon, FolderTreeIcon } from '../../icons.tsx';
+import { FileTypeIcon } from '../../materialFileIcons.tsx';
 import { entryParentDir, normalizeRelPath } from './filesHelpers.tsx';
 
 export interface OpenFilesTabBarProps {

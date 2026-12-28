@@ -8,7 +8,8 @@
  */
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -217,6 +218,51 @@ export function prepareBaselineTestOverlay(params: {
   }
 }
 
+/** 异步版：创建临时 detached git worktree（指向 `baseDir` 的 HEAD）并拷入复现测试，不阻塞事件循环。 */
+export async function prepareBaselineTestOverlayAsync(params: {
+  readonly baseDir: string;
+  readonly worktreeDir: string;
+  readonly testTarget: string;
+}): Promise<BaselineTestOverlay> {
+  const relTarget = normalizeRelativeTarget(params.testTarget, params.worktreeDir);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'halo-red-baseline-'));
+  const worktreeDir = join(tempRoot, 'baseline');
+  let worktreeAdded = false;
+  try {
+    await execFileAsync('git', ['-C', params.baseDir, 'worktree', 'add', '--detach', worktreeDir, 'HEAD'], {
+      timeout: 30_000,
+    });
+    worktreeAdded = true;
+    const sourceFile = join(params.worktreeDir, relTarget);
+    const destFile = join(worktreeDir, relTarget);
+    await mkdir(dirname(destFile), { recursive: true });
+    await copyFile(sourceFile, destFile);
+    return { baseDir: params.baseDir, tempRoot, worktreeDir, testTarget: relTarget };
+  } catch (err) {
+    if (worktreeAdded) {
+      await execFileAsync('git', ['-C', params.baseDir, 'worktree', 'remove', '--force', '--', worktreeDir], {
+        timeout: 30_000,
+      }).catch(() => undefined);
+    }
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+/** 异步版：释放临时基线 worktree。 */
+export async function cleanupBaselineOverlayAsync(overlay: BaselineTestOverlay): Promise<void> {
+  try {
+    await execFileAsync(
+      'git',
+      ['-C', overlay.baseDir, 'worktree', 'remove', '--force', '--', overlay.worktreeDir],
+      { timeout: 30_000 },
+    );
+  } catch {
+    // 清理失败不掩盖验证结果，继续移除临时目录。
+  }
+  await rm(overlay.tempRoot, { recursive: true, force: true }).catch(() => undefined);
+}
+
 /** 释放临时基线 worktree（先 `git worktree remove --force`，再删除临时根目录）。 */
 export function cleanupBaselineOverlay(overlay: BaselineTestOverlay): void {
   try {
@@ -322,11 +368,12 @@ function accumulateUnifiedDiff(
 }
 
 /** 为新建的未跟踪文本文件构造 synthetic unified diff hunk。 */
-function buildUntrackedFileHunk(cwd: string, relPath: string): string | undefined {
+async function buildUntrackedFileHunk(cwd: string, relPath: string): Promise<string | undefined> {
   const absPath = join(cwd, relPath);
   try {
-    if (statSync(absPath).size > MAX_UNTRACKED_FILE_BYTES) return undefined;
-    const buffer = readFileSync(absPath);
+    const info = await stat(absPath);
+    if (info.size > MAX_UNTRACKED_FILE_BYTES) return undefined;
+    const buffer = await readFile(absPath);
     if (buffer.includes(0)) return undefined;
     const lines = buffer.toString('utf8').replace(/\r\n/gu, '\n').split('\n');
     if (lines[lines.length - 1] === '') lines.pop();
@@ -403,8 +450,8 @@ export async function collectWorktreeGitDiff(
   const trackedStats = accumulateUnifiedDiff(trackedDiff, changed, isIgnored);
 
   const syntheticHunks: string[] = [];
-  for (const relPath of untracked) {
-    const hunk = buildUntrackedFileHunk(cwd, relPath);
+  const hunkResults = await Promise.all(untracked.map((relPath) => buildUntrackedFileHunk(cwd, relPath)));
+  for (const hunk of hunkResults) {
     if (!hunk) continue;
     syntheticHunks.push(hunk);
     const stats = accumulateUnifiedDiff(hunk, changed, isIgnored);
@@ -466,7 +513,7 @@ export async function runDeterministicVerification(
         params.baseDir !== params.worktreeDir;
       if (canUseOverlay) {
         try {
-          overlay = prepareBaselineTestOverlay({
+          overlay = await prepareBaselineTestOverlayAsync({
             baseDir: params.baseDir,
             worktreeDir: params.worktreeDir,
             testTarget: params.testTarget,
@@ -482,7 +529,7 @@ export async function runDeterministicVerification(
       try {
         redRun = await runner({ command: cmd, cwd: redCwd });
       } finally {
-        if (overlay) cleanupBaselineOverlay(overlay);
+        if (overlay) await cleanupBaselineOverlayAsync(overlay);
       }
       redExitCode = redRun.exitCode;
       redSnippet = redRun.output.slice(0, 300);

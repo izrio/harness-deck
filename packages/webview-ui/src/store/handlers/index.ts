@@ -71,6 +71,7 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'browserConsoleCompletions':
     case 'browserElementScreenshot':
     case 'browserFindInPageResult':
+    case 'chromeRelay':
       handleTerminalBrowserMessage(message);
       return;
 
@@ -106,6 +107,8 @@ export function applyHostMessage(message: HostToWebview): void {
     case 'worktreeRemoveBlocked':
     case 'pluginActionResult':
     case 'pluginDirPicked':
+    case 'memory':
+    case 'orchestrationBriefing':
       handleSettingsWorkbenchMessage(message);
       return;
 

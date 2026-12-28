@@ -65,6 +65,7 @@ const SCHEDULES_STORAGE_KEY = 'harnessDeck.hub.schedules';
 const AUTOMATION_SEEN_IDS_KEY = 'harnessDeck.hub.automationSeenIds';
 const AGENTS_STORAGE_KEY = 'harnessDeck.hub.agents';
 const TICK_INTERVAL_MS = 15_000;
+const PUSH_DEBOUNCE_MS = 150;
 
 export interface StateStore {
   get<T>(key: string): T | undefined;
@@ -145,7 +146,7 @@ export interface WorkbenchHubHost {
   /** 当前活动及已打开标签页对应的会话 key（`backendId:sessionId`），过期策略豁免它们。 */
   readonly activeSessionKeys?: () => ReadonlySet<string>;
   readonly activeContext: () => ActiveControllerContext | undefined;
-  readonly liveContexts?: () => readonly ActiveControllerContext[];
+  readonly liveContexts?: (reuseActive?: ActiveControllerContext) => readonly ActiveControllerContext[];
   readonly backendContext?: (backendId: string) => ActiveControllerContext | undefined;
   readonly getSubSessions?: () => readonly SubSessionView[];
   readonly switchProjectAndBackend: (projectPath: string, backendId?: string) => Promise<void>;
@@ -175,6 +176,7 @@ export class WorkbenchHub {
   private readonly runningRuleAborts = new Map<string, AbortController>();
   private tickTimer: ReturnType<typeof setInterval> | undefined;
   private pushTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastPushedStateJson: string | undefined;
   private unsubscribeExternalState: (() => void) | undefined;
   private readonly abort = new AbortController();
 
@@ -477,14 +479,22 @@ export class WorkbenchHub {
     await this.sourceControlController.refreshSourceControl(lastAction, options);
   }
 
+  private emitState(): void {
+    const next = this.state();
+    const json = JSON.stringify(next);
+    if (json === this.lastPushedStateJson) return;
+    this.lastPushedStateJson = json;
+    this.host.post({ type: 'workbench', payload: next });
+  }
+
   /** 主动合并推送最新 WorkbenchState 给 Webview。 */
   schedulePush(): void {
     if (this.pushTimer) return;
     this.pushTimer = setTimeout(() => {
       this.pushTimer = undefined;
       if (this.abort.signal.aborted) return;
-      this.host.post({ type: 'workbench', payload: this.state() });
-    }, 30);
+      this.emitState();
+    }, PUSH_DEBOUNCE_MS);
   }
 
   pushNow(): void {
@@ -493,7 +503,7 @@ export class WorkbenchHub {
       this.pushTimer = undefined;
     }
     if (this.abort.signal.aborted) return;
-    this.host.post({ type: 'workbench', payload: this.state() });
+    this.emitState();
   }
 
   /** 同步某个第三方服务商绑定的工作台智能体预设：勾选的预设自动切换为该服务商的默认模型。 */
@@ -991,14 +1001,15 @@ export class WorkbenchHub {
   }
 
   private allContexts(activeCtx?: ActiveControllerContext): readonly ActiveControllerContext[] {
-    if (this.host.liveContexts) return this.host.liveContexts();
+    if (this.host.liveContexts) return this.host.liveContexts(activeCtx);
     return activeCtx ? [activeCtx] : [];
   }
 
   private contextFor(backendId: string, activeCtx?: ActiveControllerContext): ActiveControllerContext | undefined {
-    if (this.host.backendContext) return this.host.backendContext(backendId);
     const active = activeCtx ?? this.host.activeContext();
-    return active?.backendId === backendId ? active : undefined;
+    if (active?.backendId === backendId) return active;
+    if (this.host.backendContext) return this.host.backendContext(backendId);
+    return undefined;
   }
 
   private registerHiddenSession(backendId: string, sessionId: string, ruleId: string, runId: string): void {

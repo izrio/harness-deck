@@ -968,21 +968,21 @@ export async function stageSkillsForBackend(
   const active = skillsForBackend(allSkills, backendId);
   const safeId = normalizeSkillId(backendId);
 
-  if (options?.launchDir) {
-    const bundleDir = join(options.launchDir, 'bundle');
-    const skillsDir = join(bundleDir, 'skills');
-    if (active.length === 0) {
-      return { bundleDir, skillsDir, skillDirs: [], skills: [] };
+  return withBundleLock(`backend:${safeId}`, async () => {
+    if (options?.launchDir) {
+      const bundleDir = join(options.launchDir, 'bundle');
+      const skillsDir = join(bundleDir, 'skills');
+      if (active.length === 0) {
+        return { bundleDir, skillsDir, skillDirs: [], skills: [] };
+      }
+      const skillDirs = await populateSkillBundle(bundleDir, active);
+      return { bundleDir, skillsDir, skillDirs, skills: active };
     }
-    const skillDirs = await populateSkillBundle(bundleDir, active);
-    return { bundleDir, skillsDir, skillDirs, skills: active };
-  }
 
-  const bundlesParent = join(storageRoot, 'runtime', 'bundles');
-  const bundleDir = join(bundlesParent, safeId);
-  const skillsDir = join(bundleDir, 'skills');
+    const bundlesParent = join(storageRoot, 'runtime', 'bundles');
+    const bundleDir = join(bundlesParent, safeId);
+    const skillsDir = join(bundleDir, 'skills');
 
-  return withBundleLock(bundleDir, async () => {
     if (active.length === 0) {
       await rm(bundleDir, { recursive: true, force: true }).catch(() => undefined);
       return { bundleDir, skillsDir, skillDirs: [], skills: [] };
