@@ -492,21 +492,23 @@ mod tests {
         assert_eq!(info.cols, 92);
         assert_eq!(info.rows, 31);
 
-        let (_meta, replayed, mut rx) = mgr.attach("pty-test-1", 0).unwrap();
+        let (meta, replayed, mut rx) = mgr.attach("pty-test-1", 0).unwrap();
         let mut text = String::new();
         for c in replayed {
             let bytes = BASE64.decode(&c.data_base64).unwrap();
             text.push_str(&String::from_utf8_lossy(&bytes));
         }
 
-        loop {
-            match rx.recv().await {
-                Ok(PtyEvent::Output(chunk)) => {
-                    let bytes = BASE64.decode(&chunk.data_base64).unwrap();
-                    text.push_str(&String::from_utf8_lossy(&bytes));
+        if meta.status == SessionStatus::Running {
+            loop {
+                match rx.recv().await {
+                    Ok(PtyEvent::Output(chunk)) => {
+                        let bytes = BASE64.decode(&chunk.data_base64).unwrap();
+                        text.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    Ok(PtyEvent::Exit(_)) => break,
+                    Err(_) => break,
                 }
-                Ok(PtyEvent::Exit(_)) => break,
-                Err(_) => break,
             }
         }
         assert!(text.contains("31 92"), "expected PTY size 31 92, got: {text}");

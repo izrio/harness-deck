@@ -689,10 +689,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let (_, _, mut srx) = ctx.supervisor.attach("sess-done", 0).unwrap();
-        while let Ok(ev) = srx.recv().await {
-            if matches!(ev, SessionEvent::Exit(_)) {
-                break;
+        let (sinfo, _, mut srx) = ctx.supervisor.attach("sess-done", 0).unwrap();
+        if sinfo.status == SessionStatus::Running {
+            while let Ok(ev) = srx.recv().await {
+                if matches!(ev, SessionEvent::Exit(_)) {
+                    break;
+                }
             }
         }
         let req = RpcRequest {
@@ -721,10 +723,12 @@ mod tests {
                 replay_capacity_bytes: 16 * 1024,
             })
             .unwrap();
-        let (_, _, mut prx) = ctx.ptys.attach("pty-done", 0).unwrap();
-        while let Ok(ev) = prx.recv().await {
-            if matches!(ev, PtyEvent::Exit(_)) {
-                break;
+        let (pinfo, _, mut prx) = ctx.ptys.attach("pty-done", 0).unwrap();
+        if pinfo.status == SessionStatus::Running {
+            while let Ok(ev) = prx.recv().await {
+                if matches!(ev, PtyEvent::Exit(_)) {
+                    break;
+                }
             }
         }
         let preq = RpcRequest {

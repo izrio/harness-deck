@@ -565,6 +565,7 @@ mod tests {
         assert!(map.contains_key("exit-new"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn allows_respawn_after_exit_and_revokes_privacy_on_exit() {
         use halo_protocol::{IsolationLevel, SessionGatewayBinding, SessionIsolationSpec};
@@ -606,20 +607,24 @@ mod tests {
 
         // First spawn runs and exits cleanly.
         supervisor.spawn(spawn_params()).await.unwrap();
-        let (_, _, mut rx1) = supervisor.attach("sess-reuse", 0).unwrap();
-        while let Ok(ev) = rx1.recv().await {
-            if matches!(ev, SessionEvent::Exit(_)) {
-                break;
+        let (info1, _, mut rx1) = supervisor.attach("sess-reuse", 0).unwrap();
+        if info1.status == SessionStatus::Running {
+            while let Ok(ev) = rx1.recv().await {
+                if matches!(ev, SessionEvent::Exit(_)) {
+                    break;
+                }
             }
         }
         assert!(revoked_count.load(Ordering::SeqCst) >= 1);
 
         // Second spawn with the exact same `session_id` must succeed (reservation released).
         supervisor.spawn(spawn_params()).await.unwrap();
-        let (_, _, mut rx2) = supervisor.attach("sess-reuse", 0).unwrap();
-        while let Ok(ev) = rx2.recv().await {
-            if matches!(ev, SessionEvent::Exit(_)) {
-                break;
+        let (info2, _, mut rx2) = supervisor.attach("sess-reuse", 0).unwrap();
+        if info2.status == SessionStatus::Running {
+            while let Ok(ev) = rx2.recv().await {
+                if matches!(ev, SessionEvent::Exit(_)) {
+                    break;
+                }
             }
         }
         assert!(revoked_count.load(Ordering::SeqCst) >= 2);
@@ -665,17 +670,24 @@ mod tests {
             .await
             .unwrap();
 
-        let (info, _, mut rx) = supervisor.attach("sess-fd-hold", 0).unwrap();
+        let (info, replayed, mut rx) = supervisor.attach("sess-fd-hold", 0).unwrap();
         let started = std::time::Instant::now();
         let mut token = String::new();
-        while let Ok(ev) = rx.recv().await {
-            match ev {
-                SessionEvent::Output(chunk) => {
-                    if let Ok(raw) = BASE64.decode(&chunk.data_base64) {
-                        token.push_str(&String::from_utf8_lossy(&raw));
+        for chunk in replayed {
+            if let Ok(raw) = BASE64.decode(&chunk.data_base64) {
+                token.push_str(&String::from_utf8_lossy(&raw));
+            }
+        }
+        if info.status == SessionStatus::Running {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    SessionEvent::Output(chunk) => {
+                        if let Ok(raw) = BASE64.decode(&chunk.data_base64) {
+                            token.push_str(&String::from_utf8_lossy(&raw));
+                        }
                     }
+                    SessionEvent::Exit(_) => break,
                 }
-                SessionEvent::Exit(_) => break,
             }
         }
         // Must exit within bounded drain timeout (far below the 30s grandchild sleep).
