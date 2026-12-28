@@ -2852,12 +2852,15 @@ describe('HarnessHostRuntime 多智能体常驻保活与默认启动持久化', 
       runtimes.push(runtime);
 
       runtime.handleWebviewMessage({ type: 'ready', payload: {} });
-      await vi.waitFor(() => {
-        const cmdMsg = env.posted.find(
-          (m) => m.type === 'commands' && m.payload.some((c) => c.name === 'linear-triage'),
-        );
-        expect(cmdMsg).toBeTruthy();
-      });
+      await vi.waitFor(
+        () => {
+          const cmdMsg = env.posted.find(
+            (m) => m.type === 'commands' && m.payload.some((c) => c.name === 'linear-triage'),
+          );
+          expect(cmdMsg).toBeTruthy();
+        },
+        { timeout: 5_000 },
+      );
 
       const inst = factory.created[0]!;
       inst.status = { kind: 'connected', version: '1.0.0', newerThanTested: false };

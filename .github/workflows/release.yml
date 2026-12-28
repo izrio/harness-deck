@@ -1,7 +1,8 @@
-# 发布：分别打包 VS Code 插件（vsix）、JetBrains / IDEA 插件（zip）与 Electron 桌面端安装包（exe / dmg / AppImage），创建 GitHub Release 并附上安装包。
+# 发布：单次构建共享前端/扩展产物 + 并行构建多平台 Rust halo-daemon（含 Cargo 缓存）+ 合并单 macOS runner，
+# 分别打包 VS Code 插件（vsix）、JetBrains / IDEA 插件（zip）与 Electron 桌面端安装包（exe / dmg / AppImage），创建 GitHub Release 并附上安装包。
 # - 推送 v* 标签时自动运行（例如 git tag v0.5.0 && git push origin v0.5.0）；
 # - 也可以在 Actions 页面手动运行，填写标签（标签不存在时在当前提交上创建）。
-# 标签必须与 packages/extension/package.json 及 packages/jetbrains/build.gradle.kts 的版本一致；发布说明取 CHANGELOG.md 里对应版本的一节。
+# 标签必须与 packages/extension/package.json、packages/jetbrains/build.gradle.kts 与 packages/desktop/package.json 的版本一致；发布说明取 CHANGELOG.md 里对应版本的一节。
 name: Release
 
 on:
@@ -28,69 +29,57 @@ env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
-  daemon:
-    name: Build Rust halo-daemon (${{ matrix.platformTag }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            targets: x86_64-unknown-linux-musl
-            platformTag: linux-x64
-            bin: halo-daemon
-            runTests: true
-          - os: macos-15-intel
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            platformTag: darwin
-            bin: halo-daemon
-            runTests: true
-          - os: windows-latest
-            targets: x86_64-pc-windows-msvc
-            platformTag: win32-x64
-            bin: halo-daemon.exe
-            runTests: false
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.targets }}
-      - name: Install musl tools (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Run Rust workspace tests (native host)
-        if: matrix.runTests
-        run: cargo test --workspace
-      - name: Build and stage release halo-daemon
-        shell: bash
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: |
-          if [ "${{ matrix.platformTag }}" = "darwin" ]; then
-            for pair in "aarch64-apple-darwin:darwin-arm64" "x86_64-apple-darwin:darwin-x64"; do
-              target="${pair%%:*}"
-              tag="${pair##*:}"
-              cargo build --release --target "$target" -p halo-daemon
-              mkdir -p "daemon-bin/$tag"
-              cp "target/$target/release/${{ matrix.bin }}" "daemon-bin/$tag/${{ matrix.bin }}"
-            done
-          else
-            cargo build --release --target "${{ matrix.targets }}" -p halo-daemon
-            mkdir -p "daemon-bin/${{ matrix.platformTag }}"
-            cp "target/${{ matrix.targets }}/release/${{ matrix.bin }}" "daemon-bin/${{ matrix.platformTag }}/${{ matrix.bin }}"
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: halo-daemon-${{ matrix.platformTag }}
-          path: daemon-bin/**
-
-  vscode:
-    name: Build VS Code plugin
-    needs: [daemon]
+  # 1. 前置校验三端版本号并只构建一次平台无关的 webview-ui / extension / sidecar / desktop 产物，供下游全平台复用。
+  web-dist:
+    name: Build shared webview & extension dist
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches all package versions
+        id: version
+        run: |
+          EXT_VERSION="$(node -p "require('./packages/extension/package.json').version")"
+          JB_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' packages/jetbrains/build.gradle.kts | head -n 1)"
+          DESKTOP_VERSION="$(node -p "require('./packages/desktop/package.json').version")"
+          if [ "$TAG" != "v$EXT_VERSION" ]; then
+            echo "::error::标签 $TAG 与 packages/extension/package.json 的版本 $EXT_VERSION 不一致"
+            exit 1
+          fi
+          if [ "$TAG" != "v$JB_VERSION" ]; then
+            echo "::error::标签 $TAG 与 packages/jetbrains/build.gradle.kts 的版本 $JB_VERSION 不一致"
+            exit 1
+          fi
+          if [ "$TAG" != "v$DESKTOP_VERSION" ]; then
+            echo "::error::标签 $TAG 与 packages/desktop/package.json 的版本 $DESKTOP_VERSION 不一致"
+            exit 1
+          fi
+          echo "version=$EXT_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm --filter @harness-deck/desktop run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-dist
+          path: |
+            packages/extension/dist/**
+            !packages/extension/dist/**/*.map
+            !packages/extension/dist/bin/**
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-dist
+          path: packages/desktop/dist/**
+
+  # 2. 与构建完全并行的质量门禁（不阻塞下游产物打包）。
+  verify:
+    name: Lint, typecheck & unit tests
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -99,31 +88,221 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  # 3a. Linux Rust halo-daemon（含 Cargo 缓存 + Rust 单元测试）
+  daemon-linux:
+    name: Build Rust halo-daemon (linux-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Build and stage release halo-daemon
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl -p halo-daemon
+          mkdir -p daemon-bin/linux-x64
+          cp target/x86_64-unknown-linux-musl/release/halo-daemon daemon-bin/linux-x64/halo-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo-daemon-linux-x64
+          path: daemon-bin/**
+
+  # 3b. Windows Rust halo-daemon（含 Cargo 缓存）
+  daemon-windows:
+    name: Build Rust halo-daemon (win32-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and stage release halo-daemon
+        shell: bash
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p halo-daemon
+          mkdir -p daemon-bin/win32-x64
+          cp target/x86_64-pc-windows-msvc/release/halo-daemon.exe daemon-bin/win32-x64/halo-daemon.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo-daemon-win32-x64
+          path: daemon-bin/**
+
+  # 3c. macOS 合并任务：整次发版只申请 1 次 macOS runner，一次性完成双架构 Rust halo-daemon 与桌面端 dmg/zip 打包。
+  macos-all:
+    name: Build macOS daemon (arm64 + x64) & desktop app
+    needs: [web-dist]
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Build and stage darwin-arm64 & darwin-x64 halo-daemon
+        shell: bash
+        run: |
+          for pair in "aarch64-apple-darwin:darwin-arm64" "x86_64-apple-darwin:darwin-x64"; do
+            target="${pair%%:*}"
+            tag="${pair##*:}"
+            cargo build --release --target "$target" -p halo-daemon
+            mkdir -p "daemon-bin/$tag"
+            cp "target/$target/release/halo-daemon" "daemon-bin/$tag/halo-daemon"
+            chmod +x "daemon-bin/$tag/halo-daemon"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo-daemon-darwin
+          path: daemon-bin/**
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+          path: packages/extension/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-dist
+          path: packages/desktop/dist
+      - name: Stage macOS daemon binaries and executable bits
+        run: |
+          mkdir -p packages/extension/dist/bin
+          cp -R daemon-bin/* packages/extension/dist/bin/
+          chmod +x packages/extension/dist/halo-cli.mjs
+          find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
+      - name: Package macOS desktop app
+        working-directory: packages/desktop
+        env:
+          # 未配置签名证书：跳过 macOS 代码签名自动发现，产出未签名安装包。
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: pnpm exec electron-builder --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-macos
+          path: |
+            packages/desktop/release/*.dmg
+            packages/desktop/release/Halo-*.zip
+
+  # 4a. Linux 桌面端（直接复用 web-dist，无需重跑 Vite/esbuild）
+  desktop-linux:
+    name: Build desktop app (linux)
+    needs: [web-dist, daemon-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+          path: packages/extension/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-dist
+          path: packages/desktop/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: halo-daemon-linux-x64
+          path: packages/extension/dist/bin
+      - name: Restore executable bits
+        run: |
+          chmod +x packages/extension/dist/halo-cli.mjs
+          find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
+      - name: Package Linux desktop app
+        working-directory: packages/desktop
+        run: pnpm exec electron-builder --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-linux
+          path: packages/desktop/release/*.AppImage
+
+  # 4b. Windows 桌面端（直接复用 web-dist，无需重跑 Vite/esbuild）
+  desktop-windows:
+    name: Build desktop app (windows)
+    needs: [web-dist, daemon-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+          path: packages/extension/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-dist
+          path: packages/desktop/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: halo-daemon-win32-x64
+          path: packages/extension/dist/bin
+      - name: Package Windows desktop app
+        working-directory: packages/desktop
+        run: pnpm exec electron-builder --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-windows
+          path: packages/desktop/release/*.exe
+
+  # 4c. VS Code 插件（复用 web-dist，直接 vsce 打包；若 macOS runner 排队超时仍不阻断发版）
+  vscode:
+    name: Package VS Code plugin
+    needs: [web-dist, daemon-linux, daemon-windows, macos-all]
+    if: ${{ always() && needs.web-dist.result == 'success' && needs.daemon-linux.result == 'success' && needs.daemon-windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.web-dist.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+          path: packages/extension/dist
       - name: Download Rust halo-daemon binaries
         uses: actions/download-artifact@v4
         with:
           pattern: halo-daemon-*
           merge-multiple: true
           path: packages/extension/dist/bin
-      - name: Ensure daemon binaries are executable
-        run: find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
-
-      - name: Check tag matches VS Code package version
-        id: version
+      - name: Restore executable bits
         run: |
-          VERSION="$(node -p "require('./packages/extension/package.json').version")"
-          if [ "$TAG" != "v$VERSION" ]; then
-            echo "::error::标签 $TAG 与 packages/extension/package.json 的版本 $VERSION 不一致"
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-
-      - run: pnpm lint
-      - run: pnpm typecheck
-      - run: pnpm test
-      - run: pnpm package
-
+          chmod +x packages/extension/dist/halo-cli.mjs
+          find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
+      - run: pnpm --filter harness-deck run package
       - name: Prepare VS Code asset
         run: |
           VSIX="packages/extension/Halo-${VERSION}-vscode.vsix"
@@ -131,25 +310,21 @@ jobs:
           mkdir -p release-vscode
           cp "$VSIX" release-vscode/
           (cd release-vscode && sha256sum "Halo-${VERSION}-vscode.vsix" > "Halo-${VERSION}-vscode.vsix.sha256")
-
       - uses: actions/upload-artifact@v4
         with:
           name: release-vscode
           path: release-vscode/*
 
+  # 4d. JetBrains / IDEA 插件（直接复用 web-dist，免 Node/pnpm 安装与前端构建）
   jetbrains:
     name: Build IDEA plugin
-    needs: [daemon]
+    needs: [web-dist, daemon-linux, daemon-windows, macos-all]
+    if: ${{ always() && needs.web-dist.result == 'success' && needs.daemon-linux.result == 'success' && needs.daemon-windows.result == 'success' }}
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    env:
+      JB_VERSION: ${{ needs.web-dist.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -157,33 +332,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+          path: packages/extension/dist
       - name: Download Rust halo-daemon binaries
         uses: actions/download-artifact@v4
         with:
           pattern: halo-daemon-*
           merge-multiple: true
           path: packages/extension/dist/bin
-      - name: Ensure daemon binaries are executable
-        run: find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
-
-      - name: Check tag matches JetBrains plugin version
-        id: version
+      - name: Restore executable bits
         run: |
-          JB_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' packages/jetbrains/build.gradle.kts | head -n 1)"
-          if [ "$TAG" != "v$JB_VERSION" ]; then
-            echo "::error::标签 $TAG 与 packages/jetbrains/build.gradle.kts 的版本 $JB_VERSION 不一致"
-            exit 1
-          fi
-          echo "version=$JB_VERSION" >> "$GITHUB_OUTPUT"
-          echo "JB_VERSION=$JB_VERSION" >> "$GITHUB_ENV"
-
-      - run: pnpm build
-
+          chmod +x packages/extension/dist/halo-cli.mjs
+          find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
       - name: Test and build JetBrains plugin
         working-directory: packages/jetbrains
         run: gradle test buildPlugin
-
       - name: Prepare JetBrains asset
         run: |
           ZIP="packages/jetbrains/build/distributions/Halo-${JB_VERSION}-jetbrains.zip"
@@ -191,85 +356,22 @@ jobs:
           mkdir -p release-jetbrains
           cp "$ZIP" release-jetbrains/
           (cd release-jetbrains && sha256sum "Halo-${JB_VERSION}-jetbrains.zip" > "Halo-${JB_VERSION}-jetbrains.zip.sha256")
-
       - uses: actions/upload-artifact@v4
         with:
           name: release-jetbrains
           path: release-jetbrains/*
 
-  desktop:
-    name: Build desktop app (${{ matrix.os }})
-    needs: [daemon]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: release-desktop-linux
-            daemonPattern: halo-daemon-linux-*
-            paths: |
-              packages/desktop/release/*.AppImage
-          - os: macos-15-intel
-            artifact: release-desktop-macos
-            daemonPattern: halo-daemon-darwin*
-            paths: |
-              packages/desktop/release/*.dmg
-              packages/desktop/release/Halo-*.zip
-          - os: windows-latest
-            artifact: release-desktop-windows
-            daemonPattern: halo-daemon-win32-*
-            paths: |
-              packages/desktop/release/*.exe
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Download Rust halo-daemon binary
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ${{ matrix.daemonPattern }}
-          merge-multiple: true
-          path: packages/extension/dist/bin
-      - name: Ensure daemon binaries are executable
-        if: matrix.os != 'windows-latest'
-        run: find packages/extension/dist/bin -name 'halo-daemon' -exec chmod +x {} +
-
-      - name: Check tag matches desktop package version
-        shell: bash
-        run: |
-          VERSION="$(node -p "require('./packages/desktop/package.json').version")"
-          if [ "$TAG" != "v$VERSION" ]; then
-            echo "::error::标签 $TAG 与 packages/desktop/package.json 的版本 $VERSION 不一致"
-            exit 1
-          fi
-
-      # 桌面端把 sidecar 与 Webview 静态资源作为 extraResources 打进安装包，先构建它们。
-      - run: pnpm build
-
-      - name: Package desktop app
-        working-directory: packages/desktop
-        env:
-          # 未配置签名证书：跳过 macOS 代码签名自动发现，产出未签名安装包。
-          CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: pnpm run package
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.paths }}
-
+  # 5. 发布 GitHub Release（严格要求 verify/web-dist/vscode/jetbrains/desktop-linux/desktop-windows 全部成功；
+  #    macOS 产物成功时一并打包上传，若因 GitHub macOS runner 容量排队超时取消则先发布其余平台，后续重跑可自动补齐）。
   release:
     name: Publish GitHub Release
-    needs: [vscode, jetbrains, desktop]
+    needs: [verify, web-dist, vscode, jetbrains, desktop-linux, desktop-windows, macos-all]
+    if: ${{ always() && needs.verify.result == 'success' && needs.web-dist.result == 'success' && needs.vscode.result == 'success' && needs.jetbrains.result == 'success' && needs.desktop-linux.result == 'success' && needs.desktop-windows.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ needs.vscode.outputs.version }}
+      VERSION: ${{ needs.web-dist.outputs.version }}
+      MACOS_STATUS: ${{ needs.macos-all.result }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -286,11 +388,12 @@ jobs:
           path: release
       - uses: actions/download-artifact@v4
         with:
-          name: release-desktop-macos
+          name: release-desktop-windows
           path: release
       - uses: actions/download-artifact@v4
+        if: ${{ needs.macos-all.result == 'success' }}
         with:
-          name: release-desktop-windows
+          name: release-desktop-macos
           path: release
 
       - name: Checksums for desktop assets
@@ -298,7 +401,9 @@ jobs:
           shopt -s nullglob
           cd release
           for file in *.exe *.dmg *.AppImage Halo-*.zip; do
-            sha256sum "$file" > "$file.sha256"
+            if [ ! -f "$file.sha256" ]; then
+              sha256sum "$file" > "$file.sha256"
+            fi
           done
 
       - name: Prepare release notes
@@ -308,6 +413,11 @@ jobs:
           {
             echo "## 更新内容 / Changes"
             cat release/changes.md
+            if [ "${MACOS_STATUS}" != "success" ]; then
+              echo ""
+              echo "> [!NOTE]"
+              echo "> macOS 桌面安装包因 GitHub Actions macOS runner 排队超时暂未包含在本次首批构建中，待队列恢复后将自动补传至本 Release。"
+            fi
           } > release/notes.md
           cat release/notes.md
 
