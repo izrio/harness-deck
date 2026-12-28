@@ -29,7 +29,9 @@ import {
   antigravityQuotaEnvForAccount,
   antigravityTokensSameAccount,
   codebuddyInternetEnvForRegion,
+  codebuddySnapshotsSameAccount,
   ensureAntigravityIsolatedTokenHydrated,
+  isNotOlderCodebuddySnapshot,
   readAntigravityDiskTokenRaw,
   readAntigravityPrimaryTokenRaw,
   readCodebuddyDiskAuthSnapshot,
@@ -312,9 +314,16 @@ async function inspectCodebuddy(params: {
     if (canReadDisk) {
       const diskRaw = (await readCodebuddyDiskAuthSnapshot(env))?.trim();
       if (diskRaw) {
-        slotRaw = diskRaw;
-        if ((isActiveSlot === true || captureCodebuddyDiskAuth === true) && diskRaw !== storedSlot) {
-          await secrets.store(slotKey, diskRaw).catch(() => undefined);
+        const diskUsableForSlot =
+          captureCodebuddyDiskAuth === true ||
+          !storedSlot ||
+          ((isSystemAccountId(accountId) || codebuddySnapshotsSameAccount(storedSlot, diskRaw)) &&
+            isNotOlderCodebuddySnapshot(diskRaw, storedSlot));
+        if (diskUsableForSlot) {
+          slotRaw = diskRaw;
+          if ((isActiveSlot === true || captureCodebuddyDiskAuth === true) && diskRaw !== storedSlot) {
+            await secrets.store(slotKey, diskRaw).catch(() => undefined);
+          }
         }
       }
     }

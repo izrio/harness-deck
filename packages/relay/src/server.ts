@@ -29,6 +29,11 @@ const DEFAULT_WS_OPEN_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
 const MAX_TUNNEL_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_BROWSER_WS_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_HTTP_PER_TUNNEL = 256;
+const MAX_PENDING_WS_UPGRADES_PER_TUNNEL = 128;
+const MAX_WS_STREAMS_PER_TUNNEL = 256;
+const MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 const HTTP_HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -178,19 +183,39 @@ function filterResponseHeaders(headers: RelayHeaders): Record<string, string | s
   return out;
 }
 
+function safeParseRequestUrl(raw: string | undefined, fallbackPath: string): URL | undefined {
+  try {
+    return new URL(raw ?? fallbackPath, 'http://localhost');
+  } catch {
+    return undefined;
+  }
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let end = text.length;
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > maxBytes) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 function inferRequestProto(req: IncomingMessage, configuredPublicUrl: string | undefined): 'http' | 'https' {
+  if (configuredPublicUrl) {
+    return configuredPublicUrl.startsWith('https://') ? 'https' : 'http';
+  }
   const forwarded = req.headers['x-forwarded-proto'];
   if (typeof forwarded === 'string') {
     const first = forwarded.split(',')[0]?.trim().toLowerCase();
     if (first === 'https' || first === 'http') return first;
   }
-  if (configuredPublicUrl?.startsWith('https://')) return 'https';
   if ((req.socket as { encrypted?: boolean }).encrypted) return 'https';
   return 'http';
 }
 
 function writeRawHttpError(socket: Duplex, status: number, message?: string): void {
-  const reason = message || STATUS_CODES[status] || 'Error';
+  const cleanMessage = message?.replace(/[\r\n\0]+/gu, ' ').trim();
+  const reason = cleanMessage || STATUS_CODES[status] || 'Error';
   try {
     socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   } catch {
@@ -227,6 +252,7 @@ function renderOfflineHtml(): string {
 
 function sendFrame(ws: WebSocket, frame: RelayServerFrame): boolean {
   if (ws.readyState !== WebSocket.OPEN) return false;
+  if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return false;
   try {
     ws.send(JSON.stringify(frame));
     return true;
@@ -246,7 +272,8 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
       if (total > maxBytes) {
         settled = true;
         rejectBody(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
-        req.resume();
+        req.pause();
+        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -277,7 +304,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
 
   const tunnels = new Map<string, TunnelSession>();
   const tunnelWss = new WebSocketServer({ noServer: true, maxPayload: MAX_TUNNEL_WS_PAYLOAD_BYTES });
-  const browserWss = new WebSocketServer({ noServer: true, maxPayload: MAX_TUNNEL_WS_PAYLOAD_BYTES });
+  const browserWss = new WebSocketServer({ noServer: true, maxPayload: MAX_BROWSER_WS_PAYLOAD_BYTES });
 
   const teardownTunnel = (session: TunnelSession, closeCode = 1001, closeReason = 'Tunnel closed'): void => {
     if (session.heartbeatTimer) {
@@ -400,6 +427,10 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         if (!pending) return;
         clearTimeout(pending.timer);
         session.pendingWsUpgrades.delete(frame.streamId);
+        if (session.wsStreams.size >= MAX_WS_STREAMS_PER_TUNNEL) {
+          writeRawHttpError(pending.socket, 503, 'Too many active WebSocket streams');
+          return;
+        }
         browserWss.handleUpgrade(pending.req, pending.socket, pending.head, (clientWs) => {
           session.wsStreams.set(frame.streamId, clientWs);
 
@@ -469,7 +500,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         session.wsStreams.delete(frame.streamId);
         try {
           if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
-            clientWs.close(sanitizeCloseCode(frame.code), frame.reason ?? '');
+            clientWs.close(sanitizeCloseCode(frame.code), truncateUtf8(frame.reason ?? '', 123));
           }
         } catch {
           // ignore
@@ -488,7 +519,11 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       }
     }
 
-    const parsedUrl = new URL(req.url ?? RELAY_CONNECT_PATH, 'http://localhost');
+    const parsedUrl = safeParseRequestUrl(req.url, RELAY_CONNECT_PATH);
+    if (!parsedUrl) {
+      writeRawHttpError(socket, 400, 'Bad Request');
+      return;
+    }
     const rawTunnelId =
       parsedUrl.searchParams.get('tunnelId') ??
       (typeof req.headers['x-halo-tunnel-id'] === 'string' ? req.headers['x-halo-tunnel-id'] : undefined);
@@ -546,7 +581,11 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         const text = rawDataToBuffer(rawData).toString('utf8');
         const frame = parseRelayFrame(text);
         if (!frame) return;
-        handleTunnelFrame(session, frame as RelayHostFrame);
+        try {
+          handleTunnelFrame(session, frame as RelayHostFrame);
+        } catch (error) {
+          log(`Failed to handle relay frame: ${error instanceof Error ? error.message : String(error)}`);
+        }
       });
 
       ws.on('close', () => {
@@ -566,6 +605,10 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       writeRawHttpError(socket, 503, 'Halo Host Offline');
       return;
     }
+    if (tunnel.pendingWsUpgrades.size >= MAX_PENDING_WS_UPGRADES_PER_TUNNEL) {
+      writeRawHttpError(socket, 503, 'Too many pending WebSocket upgrades');
+      return;
+    }
 
     const streamId = randomUUID();
     const headers = toRelayHeaders(req.headers, WS_HANDSHAKE_HEADERS);
@@ -579,13 +622,15 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     }, DEFAULT_WS_OPEN_TIMEOUT_MS);
     timer.unref?.();
 
-    tunnel.pendingWsUpgrades.set(streamId, { req, socket, head, timer });
-    socket.once('close', () => {
+    const clearPending = () => {
       const pending = tunnel.pendingWsUpgrades.get(streamId);
       if (!pending) return;
       clearTimeout(pending.timer);
       tunnel.pendingWsUpgrades.delete(streamId);
-    });
+    };
+    tunnel.pendingWsUpgrades.set(streamId, { req, socket, head, timer });
+    socket.once('error', clearPending);
+    socket.once('close', clearPending);
 
     const ok = sendFrame(tunnel.ws, {
       type: 'ws.open',
@@ -601,7 +646,12 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   };
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+    const parsedUrl = safeParseRequestUrl(req.url, '/');
+    if (!parsedUrl) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'Bad Request' }));
+      return;
+    }
     if (parsedUrl.pathname === RELAY_HEALTH_PATH && (req.method === 'GET' || req.method === 'HEAD')) {
       const payload = JSON.stringify({
         ok: true,
@@ -636,8 +686,16 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       body = await readRequestBody(req, maxBodyBytes);
     } catch (error) {
       const status = (error as { statusCode?: number }).statusCode === 413 ? 413 : 400;
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload too large' : 'Invalid request body' }));
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'Payload too large' : 'Invalid request body' }));
+      }
+      return;
+    }
+
+    if (tunnel.pendingHttp.size >= MAX_PENDING_HTTP_PER_TUNNEL) {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'Too many pending requests' }));
       return;
     }
 
@@ -686,16 +744,44 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   };
 
   const server = createServer((req, res) => {
-    void handleHttpRequest(req, res);
+    void handleHttpRequest(req, res).catch((error) => {
+      log(`HTTP request handling error: ${error instanceof Error ? error.message : String(error)}`);
+      try {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, error: 'Internal relay error' }));
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      } catch {
+        // ignore response errors on aborted requests
+      }
+    });
   });
 
   server.on('upgrade', (req, socket, head) => {
-    const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
-    if (parsedUrl.pathname === RELAY_CONNECT_PATH) {
-      handleTunnelUpgrade(req, socket, head);
-      return;
+    socket.on('error', () => {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    });
+    try {
+      const parsedUrl = safeParseRequestUrl(req.url, '/');
+      if (!parsedUrl) {
+        writeRawHttpError(socket, 400, 'Bad Request');
+        return;
+      }
+      if (parsedUrl.pathname === RELAY_CONNECT_PATH) {
+        handleTunnelUpgrade(req, socket, head);
+        return;
+      }
+      handleBrowserWsUpgrade(req, socket, head);
+    } catch (error) {
+      log(`WebSocket upgrade handling error: ${error instanceof Error ? error.message : String(error)}`);
+      writeRawHttpError(socket, 500, 'Internal relay error');
     }
-    handleBrowserWsUpgrade(req, socket, head);
   });
 
   await new Promise<void>((resolveListen, rejectListen) => {

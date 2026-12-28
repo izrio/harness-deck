@@ -18,8 +18,10 @@ import com.intellij.openapi.wm.WindowManager
 import com.intellij.util.Alarm
 import io.harnessdeck.jetbrains.protocol.EditorSnapshot
 import io.harnessdeck.jetbrains.protocol.EditorStateChangedParams
+import java.awt.Window
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.lang.ref.WeakReference
 
 /**
  * 监听 IntelliJ IDEA 的活动编辑器、选区、诊断信息、未保存文件及窗口焦点变化，
@@ -35,6 +37,12 @@ class EditorStateSync(
     private var lastEditor: EditorSnapshot? = null
     private var lastDirty: List<String>? = null
     private var lastFocused: Boolean? = null
+    @Volatile
+    private var disposed = false
+    @Volatile
+    private var windowRef: WeakReference<Window>? = null
+    @Volatile
+    private var windowAdapter: WindowAdapter? = null
 
     fun install() {
         lastEditor = workbench.captureActiveEditor()
@@ -90,17 +98,20 @@ class EditorStateSync(
         )
 
         ApplicationManager.getApplication().invokeLater {
-            val frame = WindowManager.getInstance().getFrame(project)
-            frame?.addWindowFocusListener(
-                object : WindowAdapter() {
-                    override fun windowGainedFocus(e: WindowEvent?) = scheduleSync()
-                    override fun windowLostFocus(e: WindowEvent?) = scheduleSync()
-                },
-            )
+            if (project.isDisposed || disposed) return@invokeLater
+            val frame = WindowManager.getInstance().getFrame(project) ?: return@invokeLater
+            val adapter = object : WindowAdapter() {
+                override fun windowGainedFocus(e: WindowEvent?) = scheduleSync()
+                override fun windowLostFocus(e: WindowEvent?) = scheduleSync()
+            }
+            windowRef = WeakReference(frame)
+            windowAdapter = adapter
+            frame.addWindowFocusListener(adapter)
         }
     }
 
     private fun scheduleSync() {
+        if (disposed) return
         alarm.cancelAllRequests()
         alarm.addRequest({ emitDiff() }, 100)
     }
@@ -133,6 +144,22 @@ class EditorStateSync(
     }
 
     override fun dispose() {
+        disposed = true
         alarm.cancelAllRequests()
+        val ref = windowRef
+        val adapter = windowAdapter
+        windowRef = null
+        windowAdapter = null
+        if (ref != null && adapter != null) {
+            val removeTask = Runnable {
+                ref.get()?.removeWindowFocusListener(adapter)
+            }
+            val app = ApplicationManager.getApplication()
+            if (app.isDispatchThread) {
+                removeTask.run()
+            } else {
+                app.invokeLater(removeTask)
+            }
+        }
     }
 }

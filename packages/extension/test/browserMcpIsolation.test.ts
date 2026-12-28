@@ -404,4 +404,29 @@ describe('多会话独立浏览器 MCP 隔离', () => {
       await Promise.all([claudeA.cleanup?.(), claudeB.cleanup?.(), piA.cleanup?.()]);
     }
   });
+
+  it('GET /health 严格只读且不调用 resolveBrowser 懒创建或抢占会话，Bearer 鉴权拒绝错误 token', async () => {
+    const resolveBrowser = vi.fn(() => ({ tabId: 'browser', browser: createMockBrowser('browser') }));
+    const server = new BrowserMcpServer({
+      resolveBrowser,
+      listBrowsers: () => [{ tabId: 'browser', active: true, status: 'stopped', url: 'about:blank', title: 'browser' }],
+    });
+    const url = await server.ensureStarted();
+    const baseUrl = url.replace(/\/mcp$/u, '');
+    try {
+      const healthRes = await fetch(`${baseUrl}/health?session=probe-attacker`);
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toEqual({ ok: true, tabCount: 1 });
+      expect(resolveBrowser).not.toHaveBeenCalled();
+
+      const badAuth = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong-token' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      });
+      expect(badAuth.status).toBe(401);
+    } finally {
+      await server.stop();
+    }
+  });
 });

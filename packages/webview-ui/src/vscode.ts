@@ -163,22 +163,49 @@ function buildWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
+let e2eeConnEpoch = 0;
+let e2eeSendSeq = 0;
+let e2eeLastRecvSeq = 0;
+
+function resetMobileE2eeSessionSeq(): void {
+  e2eeConnEpoch += 1;
+  e2eeSendSeq = 0;
+  e2eeLastRecvSeq = 0;
+}
+
 function ensureSupervisor(): ConnectionSupervisor {
   if (!supervisor) {
     supervisor = new ConnectionSupervisor({
       wsUrl: buildWsUrl,
       createSocket: (url) => new WebSocket(url) as unknown as SocketLike,
+      onConnectionReset: resetMobileE2eeSessionSeq,
       encodeOutgoing: async (plaintextJson) => {
+        const epoch = e2eeConnEpoch;
         const ctx = await loadMobileE2eeKey();
         if (!ctx) return plaintextJson;
-        const env = await encryptE2eeEnvelope(ctx.key, plaintextJson, { kid: ctx.deviceId, aad: 'w2h' });
+        if (epoch !== e2eeConnEpoch) {
+          throw new Error('E2EE connection reset');
+        }
+        const seq = ++e2eeSendSeq;
+        const env = await encryptE2eeEnvelope(ctx.key, plaintextJson, { kid: ctx.deviceId, aad: 'w2h', seq });
         return JSON.stringify(env);
       },
       decodeIncoming: async (rawParsed) => {
-        if (!isE2eeEnvelope(rawParsed)) return rawParsed;
+        const epoch = e2eeConnEpoch;
         const ctx = await loadMobileE2eeKey();
-        if (!ctx) return undefined;
+        if (!ctx) {
+          return isE2eeEnvelope(rawParsed) ? undefined : rawParsed;
+        }
+        // 已激活 E2EE 时严格丢弃任何明文帧，阻断中继降级注入
+        if (!isE2eeEnvelope(rawParsed)) return undefined;
+        if (rawParsed.seq === undefined || rawParsed.seq <= e2eeLastRecvSeq) {
+          return undefined;
+        }
         const plain = await decryptE2eeEnvelope(ctx.key, rawParsed, { aad: 'h2w' });
+        if (epoch !== e2eeConnEpoch || rawParsed.seq <= e2eeLastRecvSeq) {
+          return undefined;
+        }
+        e2eeLastRecvSeq = rawParsed.seq;
         return JSON.parse(plain) as unknown;
       },
       onHostMessage: (msg) => messageHandler?.(msg),
@@ -205,6 +232,9 @@ function ensureSupervisor(): ConnectionSupervisor {
         updateTransportState({ pendingOutboxCount: count });
       },
       onRevoked: () => {
+        pendingPairE2eeKey = undefined;
+        saveMobileE2eeRecord(undefined);
+        resetMobileE2eeSessionSeq();
         updateTransportState({
           device: undefined,
           status: 'unauthenticated',
@@ -396,6 +426,11 @@ async function loadMobileE2eeKey(): Promise<{ readonly deviceId: string; readonl
     if (!raw) return undefined;
     const parsed = JSON.parse(raw) as Partial<StoredMobileE2ee>;
     if (!parsed.deviceId || !parsed.keyB64 || !parsed.fingerprint) return undefined;
+    const currentDeviceId = transportState.device?.id;
+    if (currentDeviceId && parsed.deviceId !== currentDeviceId) {
+      saveMobileE2eeRecord(undefined);
+      return undefined;
+    }
     if (cachedMobileE2ee && cachedMobileE2ee.keyB64 === parsed.keyB64 && cachedMobileE2ee.deviceId === parsed.deviceId) {
       return cachedMobileE2ee;
     }
@@ -460,8 +495,9 @@ export async function pairWithHost(
         pendingPairE2eeKey = undefined;
       } catch {
         saveMobileE2eeRecord(undefined);
+        return { ok: false, reason: 'e2ee_mismatch' };
       }
-    } else if (pendingPairE2eeKey) {
+    } else if (pendingPairE2eeKey || data.e2ee) {
       saveMobileE2eeRecord(undefined);
       return { ok: false, reason: 'e2ee_mismatch' };
     } else {
@@ -487,6 +523,9 @@ export async function pairWithHost(
 export async function logoutMobileDevice(): Promise<void> {
   supervisor?.clearOutbox();
   supervisor?.stop('unauthenticated');
+  pendingPairE2eeKey = undefined;
+  saveMobileE2eeRecord(undefined);
+  resetMobileE2eeSessionSeq();
   try {
     await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
   } catch {
@@ -575,7 +614,27 @@ export function startHostBridge(onMessage: (message: HostToWebview) => void): ()
   }
   if (isIdeWebviewEnvironment()) {
     updateTransportState({ mode: 'ide', status: 'ide', reconnectAttempt: 0 });
-    const onWindowMessage = (event: MessageEvent<HostToWebview>) => onMessage(event.data);
+    const onWindowMessage = (event: MessageEvent<HostToWebview>) => {
+      // 拒绝来自子 iframe 的伪造消息（仅允许 null [JetBrains 合成事件]、self 或 parent 窗口）
+      if (event.source !== null && event.source !== window && event.source !== window.parent) {
+        return;
+      }
+      // 拒绝沙箱 srcDoc 等不透明 'null' 来源与不匹配的非空来源
+      if (event.origin === 'null') return;
+      if (event.origin) {
+        const expectedOrigin = typeof window.location?.origin === 'string' ? window.location.origin : '';
+        const isVsCodeOrigin =
+          event.origin.startsWith('vscode-webview://') || event.origin.startsWith('vscode-file://');
+        if (event.origin !== expectedOrigin && !isVsCodeOrigin) {
+          return;
+        }
+      }
+      const data = event.data as unknown;
+      if (!data || typeof data !== 'object' || typeof (data as { type?: unknown }).type !== 'string') {
+        return;
+      }
+      onMessage(data as HostToWebview);
+    };
     window.addEventListener('message', onWindowMessage);
     postToHost({ type: 'ready', payload: {} });
     return () => {

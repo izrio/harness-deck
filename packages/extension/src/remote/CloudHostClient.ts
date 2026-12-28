@@ -12,7 +12,7 @@ import type {
   WebviewToHost,
 } from '@harness-deck/shared';
 import { REMOTE_COOKIE_NAME } from './DeviceAuthStore.ts';
-import type { FetchLike } from '../providers/proxyFetch.ts';
+import { createProxyAwareFetch, describeFetchError, type FetchLike } from '../providers/proxyFetch.ts';
 
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
@@ -64,7 +64,7 @@ export async function pairWithCloudHost(options: {
   readonly deviceName: string;
   readonly fetchImpl?: FetchLike;
 }): Promise<PairCloudHostResult | PairCloudHostError> {
-  const fetchFn = options.fetchImpl ?? fetch;
+  const fetchFn = options.fetchImpl ?? createProxyAwareFetch();
   const base = options.endpointUrl.replace(/\/+$/u, '');
   const pairUrl = `${base}/api/pair`;
   try {
@@ -78,6 +78,7 @@ export async function pairWithCloudHost(options: {
         code: options.code.trim(),
         deviceName: options.deviceName.trim() || 'Halo IDE',
       }),
+      signal: AbortSignal.timeout(15_000),
     });
 
     let body: Record<string, unknown> = {};
@@ -121,7 +122,7 @@ export async function pairWithCloudHost(options: {
   } catch (error) {
     return {
       ok: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: describeFetchError(error),
     };
   }
 }

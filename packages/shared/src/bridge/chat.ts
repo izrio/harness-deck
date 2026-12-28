@@ -119,7 +119,16 @@ export const chatMessages = [
   }),
   z.object({ type: z.literal('retryPending'), payload: z.object({ requestId: z.string().min(1) }) }),
   z.object({ type: z.literal('discardPending'), payload: z.object({ requestId: z.string().min(1) }) }),
-  z.object({ type: z.literal('openExternal'), payload: z.object({ url: z.string().url() }) }),
+  z.object({
+    type: z.literal('openExternal'),
+    payload: z.object({
+      url: z
+        .string()
+        .url()
+        .max(4_096)
+        .refine((u) => /^(?:https?:\/\/|mailto:)/iu.test(u)),
+    }),
+  }),
   /** 将文本写入 IDE 宿主系统剪贴板（VS Code `vscode.env.clipboard` / JetBrains `CopyPasteManager`）。 */
   z.object({ type: z.literal('copyToClipboard'), payload: z.object({ text: z.string().min(1).max(2_000_000) }) }),
   z.object({ type: z.literal('restartRuntime'), payload: empty }),

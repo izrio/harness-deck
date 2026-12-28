@@ -50,7 +50,11 @@ export async function connectApiPeer(
   url.searchParams.set('interactions', interactions);
   let response: Response;
   try {
-    response = await fetchImpl(url.toString(), { method: 'GET', redirect: 'manual' });
+    response = await fetchImpl(url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
   } catch (cause) {
     throw new TransportError('无法连接 dsh Host', { cause });
   }

@@ -5,7 +5,7 @@
  *   透传 `HALO_AGENTS_BACKEND_ID` 到请求头 `X-Halo-Backend-Id`，让任意底层智能体都能精准定位所属父会话与工作区；
  * - 暴露 Kettu 对齐的 5 个核心协作工具：`list_agents`、`start_session`、`get_session`、`wait_session`、`stop_session`。
  */
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -221,15 +221,18 @@ function forward(line) {
   });
 }
 
-let queue = Promise.resolve();
+const inFlight = new Set();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-  queue = queue.then(() => forward(trimmed));
+  const task = forward(trimmed).finally(() => {
+    inFlight.delete(task);
+  });
+  inFlight.add(task);
 });
 rl.on('close', () => {
-  queue.finally(() => process.exit(0));
+  Promise.allSettled(Array.from(inFlight)).finally(() => process.exit(0));
 });
 `;
 
@@ -329,7 +332,16 @@ function readJsonBody(req: IncomingMessage, maxBytes = 1_048_576): Promise<unkno
   });
 }
 
+function isAuthorizedBearer(authHeader: string | undefined, expectedToken: string): boolean {
+  if (!authHeader) return false;
+  const expected = Buffer.from(`Bearer ${expectedToken}`, 'utf8');
+  const actual = Buffer.from(authHeader, 'utf8');
+  if (expected.length !== actual.length) return false;
+  return timingSafeEqual(expected, actual);
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -437,7 +449,7 @@ export class AgentOrchestrationMcpServer {
     }
 
     const auth = req.headers.authorization;
-    if (auth !== `Bearer ${this.token}`) {
+    if (!isAuthorizedBearer(auth, this.token)) {
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
@@ -503,8 +515,19 @@ export class AgentOrchestrationMcpServer {
       if (method === 'tools/call') {
         const toolName = typeof params?.name === 'string' ? params.name : '';
         const toolArgs = (params?.arguments as Record<string, unknown> | undefined) ?? {};
-        const result = await this.callTool(toolName, toolArgs, callerBackendId);
-        sendJson(res, 200, { jsonrpc: '2.0', id, result });
+        const abortController = new AbortController();
+        const onResClose = () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
+        };
+        res.once('close', onResClose);
+        try {
+          const result = await this.callTool(toolName, toolArgs, callerBackendId, abortController.signal);
+          sendJson(res, 200, { jsonrpc: '2.0', id, result });
+        } finally {
+          res.off('close', onResClose);
+        }
         return;
       }
 
@@ -527,6 +550,7 @@ export class AgentOrchestrationMcpServer {
     name: string,
     args: Record<string, unknown>,
     callerBackendId?: string,
+    signal?: AbortSignal,
   ): Promise<{ readonly content: readonly Record<string, unknown>[]; readonly isError?: boolean }> {
     const prefs = this.deps.getPreferences();
     if (!prefs.enabled) {
@@ -650,6 +674,7 @@ export class AgentOrchestrationMcpServer {
             ...(retryOf ? { retryOf } : {}),
             origin: 'agent-mcp',
             wait: args.wait === true,
+            ...(signal ? { waitSignal: signal } : {}),
             ...(rawMinutes !== undefined ? { timeoutMs: Math.round(rawMinutes * 60_000) } : {}),
           });
 
@@ -664,17 +689,17 @@ export class AgentOrchestrationMcpServer {
         }
 
         case 'get_session': {
+          const parentCtx = this.deps.resolveParentContext(callerBackendId);
           const subId = typeof args.subSessionId === 'string' ? args.subSessionId.trim() : '';
           if (subId) {
             const found = this.deps.orchestrator.get(subId);
-            if (!found) {
+            if (!found || found.parentKey !== parentCtx.parentKey) {
               return { isError: true, content: [{ type: 'text', text: `Sub-session not found: ${subId}` }] };
             }
             return {
               content: [{ type: 'text', text: JSON.stringify(summarizeSubSession(found, true), null, 2) }],
             };
           }
-          const parentCtx = this.deps.resolveParentContext(callerBackendId);
           const list = this.deps.orchestrator.list(parentCtx.parentKey).map((v) => summarizeSubSession(v, false));
           return {
             content: [{ type: 'text', text: JSON.stringify({ parentKey: parentCtx.parentKey, sessions: list }, null, 2) }],
@@ -688,6 +713,13 @@ export class AgentOrchestrationMcpServer {
           if (ids.length === 0) {
             return { isError: true, content: [{ type: 'text', text: 'Missing required non-empty array: subSessionIds' }] };
           }
+          const parentCtx = this.deps.resolveParentContext(callerBackendId);
+          for (const id of ids) {
+            const found = this.deps.orchestrator.get(id.trim());
+            if (found && found.parentKey !== parentCtx.parentKey) {
+              return { isError: true, content: [{ type: 'text', text: `Sub-session not found: ${id.trim()}` }] };
+            }
+          }
           const mode = args.mode === 'any' ? 'any' : 'all';
           const timeoutSeconds =
             typeof args.timeoutSeconds === 'number' && Number.isFinite(args.timeoutSeconds)
@@ -696,6 +728,7 @@ export class AgentOrchestrationMcpServer {
           const result = await this.deps.orchestrator.waitFor(ids, {
             mode,
             timeoutMs: Math.round(timeoutSeconds * 1_000),
+            ...(signal ? { signal } : {}),
           });
           return {
             content: [
@@ -704,7 +737,9 @@ export class AgentOrchestrationMcpServer {
                 text: JSON.stringify(
                   {
                     timedOut: result.timedOut,
-                    sessions: result.sessions.map((s) => summarizeSubSession(s, true)),
+                    sessions: result.sessions
+                      .filter((s) => s.parentKey === parentCtx.parentKey)
+                      .map((s) => summarizeSubSession(s, true)),
                   },
                   null,
                   2,
@@ -715,9 +750,14 @@ export class AgentOrchestrationMcpServer {
         }
 
         case 'stop_session': {
+          const parentCtx = this.deps.resolveParentContext(callerBackendId);
           const subId = typeof args.subSessionId === 'string' ? args.subSessionId.trim() : '';
           if (!subId) {
             return { isError: true, content: [{ type: 'text', text: 'Missing required argument: subSessionId' }] };
+          }
+          const found = this.deps.orchestrator.get(subId);
+          if (!found || found.parentKey !== parentCtx.parentKey) {
+            return { isError: true, content: [{ type: 'text', text: `Sub-session not found: ${subId}` }] };
           }
           const cascade = args.cascade !== false;
           const stoppedIds = this.deps.orchestrator.stop(subId, cascade);

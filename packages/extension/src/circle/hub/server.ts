@@ -10,6 +10,7 @@
  *   - `POST /api/webhooks/gitlab/:circleId`  按圈子隔离接收私有 GitLab Webhook（亦兼容 `/api/webhooks/gitlab`）
  * - WebSocket 端点：`/ws`（按 `circleId` 房间隔离广播与派单，支持运行期 `circle.updateSettings` 热更新配置）
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
@@ -257,6 +258,42 @@ function sendWs(ws: WebSocket, frame: HubServerFrame): void {
   }
 }
 
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
+}
+
+const BOT_FORBIDDEN_ADMIN_FRAMES: ReadonlySet<string> = new Set([
+  'bot.upsert',
+  'bot.delete',
+  'mcp.upsert',
+  'mcp.delete',
+  'route.upsert',
+  'route.delete',
+  'circle.updateSettings',
+  'channel.delete',
+  'task.approve',
+]);
+
+function isAllowedWsOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const hostHeader = String(req.headers.host ?? '').trim().toLowerCase();
+  if (!hostHeader) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.host.toLowerCase() === hostHeader;
+  } catch {
+    return false;
+  }
+}
+
+function hasNonEmptyString(obj: Record<string, unknown>, key: string): boolean {
+  return typeof obj[key] === 'string' && (obj[key] as string).trim().length > 0;
+}
+
 export async function startCircleHubServer(options: CircleHubServerOptions): Promise<CircleHubServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
@@ -434,14 +471,8 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
         }
       }
 
-      // 3. 若 Hub 所在容器具备显式配置的 API Key 或指定底层 CLI，执行真实容器内推理
-      const hasExplicitRuntime = Boolean(
-        process.env.CIRCLE_API_KEY?.trim() ||
-          process.env.OPENAI_API_KEY?.trim() ||
-          process.env.CIRCLE_ANTHROPIC_API_KEY?.trim() ||
-          process.env.ANTHROPIC_API_KEY?.trim() ||
-          process.env.CIRCLE_ENABLE_HUB_CLI === 'true',
-      );
+      // 3. 仅在显式开启 CIRCLE_ENABLE_HUB_CLI=true 时允许 Hub 进程内执行推理/CLI（禁止仅凭 API Key 环境变量自动解锁 CLI 进程启动）
+      const hasExplicitRuntime = process.env.CIRCLE_ENABLE_HUB_CLI === 'true';
       if (hasExplicitRuntime) {
         const containerResult = await executeBotEnvelopeInContainer(envelope, {
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
@@ -559,7 +590,7 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
       if (req.method === 'POST' && urlPath === '/api/circles') {
         if (options.createSecret?.trim()) {
           const provided = String(req.headers['x-halo-create-secret'] ?? '').trim();
-          if (provided !== options.createSecret.trim()) {
+          if (!timingSafeStringEqual(provided, options.createSecret.trim())) {
             sendJson(res, 401, { error: '需要正确的服务端建圈口令（CIRCLE_CREATE_SECRET）' });
             return;
           }
@@ -623,13 +654,19 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           sendJson(res, 404, { error: 'Circle not found for webhook' });
           return;
         }
-        const expectedSecret = store.getRuntimeGitlabConfig().gitlabWebhookSecret || options.gitlabWebhookSecret;
-        if (expectedSecret) {
-          const token = String(req.headers['x-gitlab-token'] ?? '');
-          if (token !== expectedSecret) {
-            sendJson(res, 401, { error: 'Invalid GitLab webhook token' });
-            return;
-          }
+        const expectedSecret = (
+          store.getRuntimeGitlabConfig().gitlabWebhookSecret ||
+          options.gitlabWebhookSecret ||
+          ''
+        ).trim();
+        if (!expectedSecret) {
+          sendJson(res, 401, { error: 'GitLab webhook secret is not configured' });
+          return;
+        }
+        const token = String(req.headers['x-gitlab-token'] ?? '');
+        if (!timingSafeStringEqual(token, expectedSecret)) {
+          sendJson(res, 401, { error: 'Invalid GitLab webhook token' });
+          return;
         }
         const body = await readJsonBody(req);
         const eventHeader = typeof req.headers['x-gitlab-event'] === 'string' ? req.headers['x-gitlab-event'] : undefined;
@@ -651,19 +688,37 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
     }
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    maxPayload: 2 * 1024 * 1024,
+    verifyClient: ({ req }, done) => {
+      if (!isAllowedWsOrigin(req)) {
+        done(false, 403, 'Forbidden origin');
+        return;
+      }
+      done(true);
+    },
+  });
 
   wss.on('connection', (ws) => {
     let authedPeer: ConnectedPeer | undefined;
 
     ws.on('message', async (raw) => {
-      let frame: HubClientFrame;
       try {
-        frame = JSON.parse(String(raw)) as HubClientFrame;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(raw));
       } catch {
         sendWs(ws, { type: 'error', message: 'Invalid JSON frame' });
         return;
       }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof (parsed as Record<string, unknown>).type !== 'string') {
+        sendWs(ws, { type: 'error', message: 'Invalid frame format' });
+        return;
+      }
+      const frameObj = parsed as Record<string, unknown>;
+      const frame = parsed as HubClientFrame;
 
       if (frame.type === 'ping') {
         sendWs(ws, { type: 'pong', ts: Date.now() });
@@ -744,6 +799,11 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
         return;
       }
 
+      if (authedPeer.kind === 'bot' && BOT_FORBIDDEN_ADMIN_FRAMES.has(frame.type)) {
+        sendWs(ws, { type: 'error', message: `Forbidden: bot peer cannot execute ${frame.type}` });
+        return;
+      }
+
       switch (frame.type) {
         case 'circle.updateSettings': {
           if (frame.inviteCode?.trim() && registry.isInviteCodeTakenByOther(store.circleId, frame.inviteCode)) {
@@ -762,6 +822,10 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           break;
         }
         case 'message.send': {
+          if (!hasNonEmptyString(frameObj, 'channelId') || typeof frameObj.content !== 'string') {
+            sendWs(ws, { type: 'error', message: 'Invalid message.send frame: channelId and content are required strings' });
+            break;
+          }
           const snap = store.getSnapshot();
           const senderMember = snap.members.find((m) => m.handle === authedPeer!.handle);
           const senderBot = snap.bots.find((b) => b.handle === authedPeer!.handle);
@@ -793,6 +857,10 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           break;
         }
         case 'thread.reply': {
+          if (!hasNonEmptyString(frameObj, 'messageId') || typeof frameObj.content !== 'string') {
+            sendWs(ws, { type: 'error', message: 'Invalid thread.reply frame: messageId and content are required strings' });
+            break;
+          }
           const snap = store.getSnapshot();
           const senderMember = snap.members.find((m) => m.handle === authedPeer!.handle);
           const senderBot = snap.bots.find((b) => b.handle === authedPeer!.handle);
@@ -1040,6 +1108,9 @@ export async function startCircleHubServer(options: CircleHubServerOptions): Pro
           broadcastSnapshot(store.circleId);
           break;
         }
+      }
+      } catch (err) {
+        sendWs(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
       }
     });
 

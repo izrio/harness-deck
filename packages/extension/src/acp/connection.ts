@@ -68,6 +68,8 @@ export class AcpTimeoutError extends Error {
 }
 
 const STDERR_TAIL = 20;
+const MAX_STDOUT_BUFFER = 16 * 1024 * 1024;
+const MAX_STDERR_BUFFER = 1024 * 1024;
 
 export class AcpConnection {
   private child: ChildProcess | undefined;
@@ -119,8 +121,18 @@ export class AcpConnection {
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
         }
+        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
+          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
+        }
       });
-      child.once('exit', (code, signal) => {
+      child.once('close', (code, signal) => {
+        if (this.buffer) this.onData('\n');
+        const leftover = stderrBuffer.replace(/\r$/u, '').trim();
+        stderrBuffer = '';
+        if (leftover) {
+          this.stderrTail = [...this.stderrTail, leftover].slice(-STDERR_TAIL);
+          this.options.onStderr?.(leftover);
+        }
         this.closeAll(new AcpClosedError(`代理进程已退出（${signal ?? code}）`));
         if (!this.disposed) this.options.onExit(code, signal, this.stderrTail.join('\n'));
       });
@@ -199,6 +211,10 @@ export class AcpConnection {
         }
       }
     }
+    if (this.buffer.length > MAX_STDOUT_BUFFER) {
+      this.options.log?.(`ACP：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      this.buffer = '';
+    }
   }
 
   private settle(message: { id?: number | string; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }): void {
@@ -214,8 +230,10 @@ export class AcpConnection {
   private async answer(id: number | string, method: string, params: unknown): Promise<void> {
     try {
       const result = await this.options.onRequest(method, params);
+      if (!this.running) return;
       this.write({ jsonrpc: '2.0', id, result: result ?? null });
     } catch (error) {
+      if (!this.running) return;
       const code = error instanceof AcpError ? error.code : -32603;
       this.write({ jsonrpc: '2.0', id, error: { code, message: describe(error) } });
     }

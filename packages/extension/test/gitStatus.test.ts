@@ -92,4 +92,11 @@ describe('readGitStatus', () => {
     expect(state.available).toBe(true);
     expect(state.branch).toBe('main');
   });
+
+  it('readGitFileAtRef 拒绝以 - 开头或包含换行/空字符的 ref 参数', async () => {
+    const dir = await makeRepo();
+    expect(await readGitFileAtRef(dir, 'a.txt', '--output=/tmp/evil')).toBeUndefined();
+    expect(await readGitFileAtRef(dir, 'a.txt', 'HEAD\n--stat')).toBeUndefined();
+    expect(await readGitFileAtRef(dir, 'a.txt', 'HEAD\0')).toBeUndefined();
+  });
 });

@@ -10,6 +10,8 @@ import { access } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { QuotaView, QuotaWindowView } from '@harness-deck/shared';
+import { processEnvWithProxy } from '../backend/host.ts';
+import { spawnSpec } from '../runtime/launch.ts';
 import { parseEpochMs, rec, roundPercent, type QuotaServiceOptions, type Rec } from './util.ts';
 
 const GROUP_MODELS_PREFIX = /^Models within this group:\s*/iu;
@@ -226,17 +228,24 @@ function defaultRunAgyUsageCli(options: {
   readonly signal?: AbortSignal;
 }): Promise<string | undefined> {
   const env: NodeJS.ProcessEnv = { ...options.env, NO_COLOR: '1' };
+  const spec = spawnSpec(
+    options.command,
+    // 显式使用 `--no-server`，防止多账号并发查额度时误连共享 CLI server 导致跨账号串号或偶发失败
+    ['--no-server', '-p', '/usage', '--output-format', 'json'],
+    process.platform,
+    env,
+  );
   return new Promise<string | undefined>((resolve, reject) => {
     execFile(
-      options.command,
-      // 显式使用 `--no-server`，防止多账号并发查额度时误连共享 CLI server 导致跨账号串号或偶发失败
-      ['--no-server', '-p', '/usage', '--output-format', 'json'],
+      spec.file,
+      spec.args,
       {
         cwd: tmpdir(),
         env,
         timeout: CLI_TIMEOUT_MS,
         maxBuffer: CLI_MAX_BUFFER,
         windowsHide: true,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
       (error, stdout, stderr) => {
@@ -284,10 +293,11 @@ async function queryViaCli(params: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly now: () => number;
   readonly force?: boolean;
+  readonly getHttpProxy?: () => string | undefined;
   readonly runCliUsage?: QuotaServiceOptions['runCliUsage'];
   readonly onDebug?: (detail: string) => void;
 }): Promise<QuotaView | undefined> {
-  const { cliCommand, env, now, force, runCliUsage, onDebug } = params;
+  const { cliCommand, env, now, force, getHttpProxy, runCliUsage, onDebug } = params;
   const cliCacheKey = `cli:${cliCommand}\0${geminiDir(env)}`;
   const cached = force ? undefined : cache.get(cliCacheKey);
   if (cached && now() - cached.at < ANTIGRAVITY_CACHE_MS) return cached.value;
@@ -300,11 +310,12 @@ async function queryViaCli(params: {
       keyGenerations.set(cliCacheKey, localGen);
     }
     const runner = runCliUsage ?? defaultRunAgyUsageCli;
+    const effectiveEnv = processEnvWithProxy(env, getHttpProxy?.());
     const retryDelayMs = runCliUsage ? 0 : CLI_TRANSIENT_RETRY_DELAY_MS;
     let created: Promise<InFlightQuotaResult>;
     const attemptOnce = async (): Promise<{ readonly view?: QuotaView; readonly reason?: string; readonly retryable?: boolean }> => {
       try {
-        const stdout = await runner({ command: cliCommand, env });
+        const stdout = await runner({ command: cliCommand, env: effectiveEnv });
         if (!stdout?.trim()) {
           return { reason: 'cli-empty-output', retryable: true };
         }
@@ -375,6 +386,7 @@ export async function queryAntigravityQuota(
     env,
     now,
     ...(options.force ? { force: true } : {}),
+    ...(options.getHttpProxy ? { getHttpProxy: options.getHttpProxy } : {}),
     ...(options.runCliUsage ? { runCliUsage: options.runCliUsage } : {}),
     ...(options.onDebug ? { onDebug: options.onDebug } : {}),
   });

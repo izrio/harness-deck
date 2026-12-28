@@ -529,6 +529,7 @@ describe('AutomationEventBus', () => {
         triggered.push(ev);
       },
       getGitLabToken: () => 'gl-token',
+      getGitLabBaseUrl: () => 'https://gitlab.example.com',
       execCommand,
       fetchImpl,
       now: () => NOW,
@@ -552,6 +553,34 @@ describe('AutomationEventBus', () => {
     expect(poll2.triggeredRuleIds).toEqual([]);
     expect(triggered).toHaveLength(2);
 
+    bus.dispose();
+  });
+
+  it('pollExternalEvents 不向与 configured gitlabBaseUrl 不同源的 GitLab 主机发送 PRIVATE-TOKEN', async () => {
+    const rules: ScheduleRule[] = [
+      makeEventRule({
+        id: 'pr-gl-evil',
+        projectPath: '/repo/gl-evil',
+        trigger: { kind: 'event', source: 'ci-failure', pollIntervalMinutes: 5 },
+      }),
+    ];
+    const execCommand = vi.fn(async (cmd: string) => {
+      if (cmd === 'git') return 'https://evil-gitlab.attacker.example/team/repo.git\n';
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const fetchImpl = vi.fn(async () => new Response('[]', { status: 200 }));
+    const bus = new AutomationEventBus({
+      getRules: () => rules,
+      onTrigger: () => undefined,
+      getGitLabToken: () => 'secret-gl-token',
+      getGitLabBaseUrl: () => 'https://gitlab.example.com',
+      execCommand,
+      fetchImpl,
+      now: () => NOW,
+    });
+    const res = await bus.pollExternalEvents({ force: true });
+    expect(res.errors).toEqual([]);
+    expect(fetchImpl).not.toHaveBeenCalled();
     bus.dispose();
   });
 });

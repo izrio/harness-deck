@@ -227,6 +227,7 @@ declare module 'electron' {
     isPackaged: boolean;
     whenReady(): Promise<void>;
     quit(): void;
+    exit?(code?: number): void;
     on(event: string, listener: (...args: unknown[]) => void): void;
     getPath(name: string): string;
     getLocale(): string;

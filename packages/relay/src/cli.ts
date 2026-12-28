@@ -33,6 +33,15 @@ async function main(): Promise<void> {
   const requestTimeoutMs = readPositiveInt(process.env.RELAY_REQUEST_TIMEOUT_MS, 30_000);
 
   if (!token) {
+    const isLoopbackHost = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+    const allowInsecure = process.env.RELAY_ALLOW_INSECURE_NO_TOKEN === '1';
+    if (!isLoopbackHost && !allowInsecure) {
+      console.error(
+        `[halo-relay] ERROR: RELAY_TOKEN is required when binding non-loopback host "${host}". ` +
+          'Set RELAY_TOKEN, bind HOST=127.0.0.1, or set RELAY_ALLOW_INSECURE_NO_TOKEN=1 to explicitly allow an unauthenticated tunnel.',
+      );
+      process.exit(1);
+    }
     console.warn('[halo-relay] WARNING: RELAY_TOKEN is not set. Anyone who can reach this server can register a tunnel.');
   }
 

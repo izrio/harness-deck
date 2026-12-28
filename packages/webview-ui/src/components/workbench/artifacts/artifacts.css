@@ -61,7 +61,7 @@
   --shell-edge-active: var(--line-strong);
   --shell-accent: var(--accent);
   --shell-accent-soft: var(--accent-tint);
-  --muted: var(--ink-3);
+  --k-muted: var(--ink-3);
   --faint: var(--ink-4);
   --strong: var(--ink);
   --text: var(--ink-2);

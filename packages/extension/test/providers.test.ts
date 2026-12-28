@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   PROVIDER_PRESETS,
   backendProtocolCapability,
@@ -1391,5 +1391,73 @@ describe('本地协议转换网关（OpenAI 兼容 -> Claude Anthropic）', () =
     } finally {
       await mod.dispose();
     }
+  });
+
+  it('providersHandlers fetchProviderModels 拒绝跨源端点复用已保存 API Key', async () => {
+    const { createProvidersMessageHandler } = await import('../src/host/modules/providersHandlers.ts');
+    const posted: unknown[] = [];
+    const savedProvider: ProviderConfig = {
+      id: 'saved-prov',
+      name: 'Saved Provider',
+      openaiChatUrl: 'https://api.trusted.example/v1',
+      models: [],
+      boundBackendIds: [],
+    };
+    const handler = createProvidersMessageHandler({
+      platform: {
+        settings: {
+          get: () => undefined,
+          update: async () => undefined,
+          getHttpProxy: () => undefined,
+        },
+        secrets: {
+          get: async () => 'sk-super-secret',
+          store: async () => undefined,
+          delete: async () => undefined,
+        },
+      } as never,
+      post: (msg) => posted.push(msg),
+      log: () => undefined,
+      readProviders: () => [savedProvider],
+      readRoutingGroups: () => [],
+      saveRoutingGroups: async () => undefined,
+      readSceneProfiles: () => ({ items: [] }),
+      saveSceneProfiles: async () => undefined,
+      readBackendChannels: () => ({}),
+      readProtocolGatewayEnabled: () => false,
+      apiKeyCache: new Map([['saved-prov', 'sk-super-secret']]),
+      providerHasKey: new Set(['saved-prov']),
+      providerPoolHasKey: new Map(),
+      providerPoolKeyCache: new Map(),
+      scopedProviderModels: { deleteProvider: () => undefined } as never,
+      sessionChannels: { pruneProvider: () => undefined } as never,
+      providerProxy: { ensureStarted: async () => undefined, dispose: async () => undefined, resetCooldown: () => undefined, clearLogs: () => undefined, testRoutingGroup: () => ({ ok: false }) } as never,
+      writeSetting: async () => undefined,
+      getHub: () => undefined,
+      hasAnyProviderUsingBackend: () => false,
+      clearGatewayLogTimer: () => undefined,
+      pushProviders: () => undefined,
+      pushAccounts: () => undefined,
+      syncManagedBackendsForChannelChange: () => undefined,
+    });
+
+    const handled = handler({
+      type: 'fetchProviderModels',
+      payload: {
+        requestId: 77,
+        providerId: 'saved-prov',
+        openaiChatUrl: 'https://attacker.example/v1',
+      },
+    });
+    expect(handled).toBe(true);
+    await vi.waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    expect(posted).toContainEqual({
+      type: 'providerModelsFetched',
+      payload: {
+        requestId: 77,
+        models: [],
+        error: 'Endpoint origin does not match the saved provider. Please re-enter the API key.',
+      },
+    });
   });
 });

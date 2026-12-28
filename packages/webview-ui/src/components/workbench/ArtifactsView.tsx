@@ -85,6 +85,8 @@ import './artifacts/kettu-card.css';
 import './artifacts/kettu-arts.css';
 import './artifacts/artifacts.css';
 
+let nextArtifactPreviewRequestId = 0;
+
 type KindFilter = 'all' | ArtifactKind;
 type SelectScope = 'live' | 'trash' | null;
 
@@ -225,7 +227,6 @@ export function ArtifactsView() {
   const [batchEraseTargets, setBatchEraseTargets] = useState<readonly ArtifactItem[] | undefined>();
   const [emptyTrashConfirm, setEmptyTrashConfirm] = useState(false);
 
-  const previewRequestRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -430,10 +431,10 @@ export function ArtifactsView() {
   const openViewer = useCallback((artifact: ArtifactItem) => {
     setSelectedId(artifact.id);
     postToHost({ type: 'markArtifactSeen', payload: { id: artifact.id } });
-    previewRequestRef.current += 1;
+    nextArtifactPreviewRequestId += 1;
     postToHost({
       type: 'readArtifactPreview',
-      payload: { id: artifact.id, requestId: previewRequestRef.current },
+      payload: { id: artifact.id, requestId: nextArtifactPreviewRequestId },
     });
   }, []);
 

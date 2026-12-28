@@ -6,18 +6,23 @@ use halo_protocol::{
 };
 use halo_sandbox::{kill_process_tree, spawn_isolated, SandboxSpawnRequest};
 use halo_vault::SecretVault;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::ChildStdin;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
 
 const BROADCAST_CAPACITY: usize = 512;
 const IO_CHUNK_BYTES: usize = 8192;
 const MAX_EXITED_SESSIONS: usize = 64;
+const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+type PrivacyRevoker = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -27,6 +32,8 @@ pub enum SupervisorError {
     SessionNotFound(String),
     #[error("session stdin is closed: {0}")]
     StdinClosed(String),
+    #[error("session stdin write timed out: {0}")]
+    WriteTimeout(String),
     #[error("vault error: {0}")]
     Vault(#[from] halo_vault::VaultError),
     #[error("sandbox error: {0}")]
@@ -99,6 +106,7 @@ pub struct ManagedSession {
     session_id: String,
     state: Mutex<SessionState>,
     stdin: AsyncMutex<Option<ChildStdin>>,
+    minted_tokens: Vec<String>,
     events: broadcast::Sender<SessionEvent>,
 }
 
@@ -106,6 +114,9 @@ pub struct SessionSupervisor {
     vault: Arc<SecretVault>,
     gateway_origin: String,
     sessions: Arc<RwLock<HashMap<String, Arc<ManagedSession>>>>,
+    /// Session ids with an in-flight spawn, reserved atomically to prevent TOCTOU races.
+    spawning: Mutex<HashSet<String>>,
+    privacy_revoker: Arc<RwLock<Option<PrivacyRevoker>>>,
 }
 
 impl SessionSupervisor {
@@ -114,35 +125,83 @@ impl SessionSupervisor {
             vault,
             gateway_origin,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            spawning: Mutex::new(HashSet::new()),
+            privacy_revoker: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn set_privacy_revoker(&self, revoker: PrivacyRevoker) {
+        *self
+            .privacy_revoker
+            .write()
+            .expect("privacy revoker lock poisoned") = Some(revoker);
+    }
+
+    fn revoke_privacy_session(&self, session_id: &str) {
+        if let Some(revoker) = self
+            .privacy_revoker
+            .read()
+            .expect("privacy revoker lock poisoned")
+            .as_ref()
+        {
+            revoker(session_id);
         }
     }
 
     pub async fn spawn(&self, params: SpawnSessionParams) -> Result<SessionInfo, SupervisorError> {
+        let session_id = params.session_id.clone();
         {
+            let mut spawning = self.spawning.lock().expect("spawning lock poisoned");
+            if !spawning.insert(session_id.clone()) {
+                return Err(SupervisorError::DuplicateSession(session_id));
+            }
             let guard = self.sessions.read().expect("sessions lock poisoned");
-            if let Some(existing) = guard.get(&params.session_id) {
+            if let Some(existing) = guard.get(&session_id) {
                 let st = existing.state.lock().expect("session state lock poisoned");
                 if st.status == SessionStatus::Running {
-                    return Err(SupervisorError::DuplicateSession(params.session_id));
+                    spawning.remove(&session_id);
+                    return Err(SupervisorError::DuplicateSession(session_id));
                 }
             }
         }
 
+        let result = self.spawn_reserved(params).await;
+        // Always release the reservation: on `Ok`, the new `Running` session is already
+        // registered in `self.sessions`; on `Err`, future spawns may retry cleanly.
+        self.spawning
+            .lock()
+            .expect("spawning lock poisoned")
+            .remove(&session_id);
+        result
+    }
+
+    async fn spawn_reserved(
+        &self,
+        params: SpawnSessionParams,
+    ) -> Result<SessionInfo, SupervisorError> {
         // Mint ephemeral per-session gateway routes before spawn so real secrets never enter child env.
         let mut env = params.env.clone();
+        let mut minted_tokens: Vec<String> = Vec::with_capacity(params.isolation.gateway_bindings.len());
         for binding in &params.isolation.gateway_bindings {
-            let token = self.vault.mint_session_route(
+            let token = match self.vault.mint_session_route(
                 &params.session_id,
                 &binding.secret_id,
                 &binding.upstream_base_url,
                 &binding.auth_header,
                 &binding.auth_prefix,
-            )?;
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.vault.revoke_tokens(&minted_tokens);
+                    return Err(err.into());
+                }
+            };
             let scoped_url = format!("{}/s/{}", self.gateway_origin, token);
             env.insert(binding.url_env_key.clone(), scoped_url);
             if let Some(token_key) = &binding.token_env_key {
-                env.insert(token_key.clone(), token);
+                env.insert(token_key.clone(), token.clone());
             }
+            minted_tokens.push(token);
         }
 
         let spawned = match spawn_isolated(SandboxSpawnRequest {
@@ -155,7 +214,8 @@ impl SessionSupervisor {
         }) {
             Ok(s) => s,
             Err(err) => {
-                self.vault.revoke_session(&params.session_id);
+                self.vault.revoke_tokens(&minted_tokens);
+                self.revoke_privacy_session(&params.session_id);
                 return Err(err.into());
             }
         };
@@ -185,6 +245,7 @@ impl SessionSupervisor {
                 replay: VecDeque::new(),
             }),
             stdin: AsyncMutex::new(stdin),
+            minted_tokens,
             events: tx,
         });
 
@@ -209,23 +270,42 @@ impl SessionSupervisor {
             tokio::spawn(async move { pump_stream(sess, OutputStream::Stderr, r).await })
         });
 
-        // Supervise child lifecycle, revoke vault tokens on exit, and hold cleanup_dirs until exit.
+        // Supervise child lifecycle, revoke ONLY this spawn instance's tokens immediately on exit,
+        // release OS cleanup resources before draining stdout/stderr with a bounded timeout.
         let vault = Arc::clone(&self.vault);
+        let privacy_revoker = Arc::clone(&self.privacy_revoker);
         let sess_wait = Arc::clone(&session);
         let sessions_ref = Arc::clone(&self.sessions);
         tokio::spawn(async move {
             let status_res = spawned.child.wait().await;
-            if let Some(t) = stdout_task {
-                let _ = t.await;
-            }
-            if let Some(t) = stderr_task {
-                let _ = t.await;
+
+            // 1. Immediately revoke only this spawn instance's gateway tokens.
+            vault.revoke_tokens(&sess_wait.minted_tokens);
+
+            // 2. Revoke privacy mappings only if no newer spawn replaced this session id.
+            let is_current = {
+                let guard = sessions_ref.read().expect("sessions lock poisoned");
+                guard
+                    .get(&sess_wait.session_id)
+                    .is_none_or(|cur| Arc::ptr_eq(cur, &sess_wait))
+            };
+            if is_current {
+                if let Some(revoker) = privacy_revoker
+                    .read()
+                    .expect("privacy revoker lock poisoned")
+                    .as_ref()
+                {
+                    revoker(&sess_wait.session_id);
+                }
             }
 
-            // Revoke all ephemeral gateway tokens for this session immediately on exit.
-            vault.revoke_session(&sess_wait.session_id);
-            // Drop SpawnedProcess (cleans up any temporary mask dirs).
+            // 3. Drop SpawnedProcess immediately (cleans up temp mask dirs / Windows JobHandle).
             drop(spawned);
+
+            // 4. Drain stdout/stderr with a bounded timeout so grandchild FD inheritance cannot
+            //    block SessionEvent::Exit indefinitely.
+            drain_task_bounded(stdout_task, EXIT_DRAIN_TIMEOUT).await;
+            drain_task_bounded(stderr_task, EXIT_DRAIN_TIMEOUT).await;
 
             let exit_code = status_res.ok().and_then(|s| s.code());
             let exited_at_ms = now_ms();
@@ -293,17 +373,23 @@ impl SessionSupervisor {
                 .cloned()
                 .ok_or_else(|| SupervisorError::SessionNotFound(session_id.to_string()))?
         };
-        let mut stdin_guard = session.stdin.lock().await;
+        let mut stdin_guard = tokio::time::timeout(STDIN_WRITE_TIMEOUT, session.stdin.lock())
+            .await
+            .map_err(|_| SupervisorError::WriteTimeout(session_id.to_string()))?;
         if !bytes.is_empty() {
             let Some(stdin) = stdin_guard.as_mut() else {
                 return Err(SupervisorError::StdinClosed(session_id.to_string()));
             };
-            stdin.write_all(bytes).await?;
-            stdin.flush().await?;
+            tokio::time::timeout(STDIN_WRITE_TIMEOUT, async {
+                stdin.write_all(bytes).await?;
+                stdin.flush().await
+            })
+            .await
+            .map_err(|_| SupervisorError::WriteTimeout(session_id.to_string()))??;
         }
         if close_stdin {
             if let Some(mut stdin) = stdin_guard.take() {
-                let _ = stdin.shutdown().await;
+                let _ = tokio::time::timeout(STDIN_WRITE_TIMEOUT, stdin.shutdown()).await;
             }
         }
         Ok(())
@@ -324,7 +410,8 @@ impl SessionSupervisor {
             }
             (st.pid, st.info(session_id))
         };
-        self.vault.revoke_session(session_id);
+        self.vault.revoke_tokens(&session.minted_tokens);
+        self.revoke_privacy_session(session_id);
         kill_process_tree(pid, force)?;
         Ok(info)
     }
@@ -355,10 +442,20 @@ impl SessionSupervisor {
                 }
             };
             if pid > 0 {
-                self.vault.revoke_session(id);
+                self.vault.revoke_tokens(&sess.minted_tokens);
+                self.revoke_privacy_session(id);
                 let _ = kill_process_tree(pid, true);
             }
         }
+    }
+}
+
+async fn drain_task_bounded(task: Option<JoinHandle<()>>, timeout: Duration) {
+    let Some(mut handle) = task else {
+        return;
+    };
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        handle.abort();
     }
 }
 
@@ -447,6 +544,7 @@ mod tests {
                 replay: VecDeque::new(),
             }),
             stdin: AsyncMutex::new(None),
+            minted_tokens: Vec::new(),
             events: tx,
         })
     }
@@ -465,5 +563,128 @@ mod tests {
         assert!(!map.contains_key("exit-old"));
         assert!(map.contains_key("exit-mid"));
         assert!(map.contains_key("exit-new"));
+    }
+
+    #[tokio::test]
+    async fn allows_respawn_after_exit_and_revokes_privacy_on_exit() {
+        use halo_protocol::{IsolationLevel, SessionGatewayBinding, SessionIsolationSpec};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vault = Arc::new(SecretVault::new());
+        vault.put_secret("acct:s", "sk-secret-supervisor".into()).unwrap();
+        let supervisor = SessionSupervisor::new(Arc::clone(&vault), "http://127.0.0.1:9".into());
+        let revoked_count = Arc::new(AtomicUsize::new(0));
+        let revoked_clone = Arc::clone(&revoked_count);
+        supervisor.set_privacy_revoker(Arc::new(move |id| {
+            if id == "sess-reuse" {
+                revoked_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let spawn_params = || SpawnSessionParams {
+            session_id: "sess-reuse".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf '%s' \"$TOK\"".into()],
+            cwd: "/tmp".into(),
+            env: BTreeMap::new(),
+            isolation: SessionIsolationSpec {
+                level: IsolationLevel::Off,
+                gateway_bindings: vec![SessionGatewayBinding {
+                    secret_id: "acct:s".into(),
+                    upstream_base_url: "http://127.0.0.1:9".into(),
+                    auth_header: "x-api-key".into(),
+                    auth_prefix: String::new(),
+                    url_env_key: "BASE_URL".into(),
+                    token_env_key: Some("TOK".into()),
+                }],
+                ..Default::default()
+            },
+            replay_capacity_bytes: 16 * 1024,
+            windows_verbatim_arguments: false,
+        };
+
+        // First spawn runs and exits cleanly.
+        supervisor.spawn(spawn_params()).await.unwrap();
+        let (_, _, mut rx1) = supervisor.attach("sess-reuse", 0).unwrap();
+        while let Ok(ev) = rx1.recv().await {
+            if matches!(ev, SessionEvent::Exit(_)) {
+                break;
+            }
+        }
+        assert!(revoked_count.load(Ordering::SeqCst) >= 1);
+
+        // Second spawn with the exact same `session_id` must succeed (reservation released).
+        supervisor.spawn(spawn_params()).await.unwrap();
+        let (_, _, mut rx2) = supervisor.attach("sess-reuse", 0).unwrap();
+        while let Ok(ev) = rx2.recv().await {
+            if matches!(ev, SessionEvent::Exit(_)) {
+                break;
+            }
+        }
+        assert!(revoked_count.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revokes_tokens_promptly_even_when_grandchild_inherits_stdout() {
+        use halo_protocol::{IsolationLevel, SessionGatewayBinding, SessionIsolationSpec};
+        use std::collections::BTreeMap;
+
+        let vault = Arc::new(SecretVault::new());
+        vault.put_secret("acct:fd", "sk-secret-fd-leak".into()).unwrap();
+        let supervisor = SessionSupervisor::new(Arc::clone(&vault), "http://127.0.0.1:9".into());
+
+        // Parent prints its ephemeral token and exits immediately while a background child
+        // keeps stdout open for 30s.
+        supervisor
+            .spawn(SpawnSessionParams {
+                session_id: "sess-fd-hold".into(),
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf '%s\n' \"$TOK\"; (sleep 30) & exit 0".into(),
+                ],
+                cwd: "/tmp".into(),
+                env: BTreeMap::new(),
+                isolation: SessionIsolationSpec {
+                    level: IsolationLevel::Off,
+                    gateway_bindings: vec![SessionGatewayBinding {
+                        secret_id: "acct:fd".into(),
+                        upstream_base_url: "http://127.0.0.1:9".into(),
+                        auth_header: "x-api-key".into(),
+                        auth_prefix: String::new(),
+                        url_env_key: "BASE_URL".into(),
+                        token_env_key: Some("TOK".into()),
+                    }],
+                    ..Default::default()
+                },
+                replay_capacity_bytes: 16 * 1024,
+                windows_verbatim_arguments: false,
+            })
+            .await
+            .unwrap();
+
+        let (info, _, mut rx) = supervisor.attach("sess-fd-hold", 0).unwrap();
+        let started = std::time::Instant::now();
+        let mut token = String::new();
+        while let Ok(ev) = rx.recv().await {
+            match ev {
+                SessionEvent::Output(chunk) => {
+                    if let Ok(raw) = BASE64.decode(&chunk.data_base64) {
+                        token.push_str(&String::from_utf8_lossy(&raw));
+                    }
+                }
+                SessionEvent::Exit(_) => break,
+            }
+        }
+        // Must exit within bounded drain timeout (far below the 30s grandchild sleep).
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let tok = token.trim();
+        assert!(tok.starts_with("sk-halo-s-"), "got token: {tok}");
+        assert!(vault.resolve_route(tok).is_none());
+
+        // Clean up the background sleep process group.
+        let _ = kill_process_tree(info.pid, true);
     }
 }

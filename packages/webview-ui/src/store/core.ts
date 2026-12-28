@@ -43,8 +43,21 @@ const listeners = new Set<() => void>();
 let activeWorkspaceBucketKey = '__default__';
 const workspaceBuckets = new Map<string, WorkspaceScopedBucket>();
 
-let pendingTerminalCreates = 0;
-const pendingTerminalTabQueue: string[] = [];
+const PENDING_TERMINAL_CREATE_TTL_MS = 10_000;
+interface PendingTerminalCreateEntry {
+  readonly tabId: string;
+  readonly createdAt: number;
+}
+const pendingTerminalTabQueue: PendingTerminalCreateEntry[] = [];
+
+function pruneExpiredPendingTerminalCreates(now = Date.now()): void {
+  while (
+    pendingTerminalTabQueue.length > 0 &&
+    now - pendingTerminalTabQueue[0]!.createdAt > PENDING_TERMINAL_CREATE_TTL_MS
+  ) {
+    pendingTerminalTabQueue.shift();
+  }
+}
 
 let toastId = 0;
 let nextPanelSearchId = 1_000_000;
@@ -106,22 +119,30 @@ export function setLatestPanelDirRequestId(key: string, requestId: number): void
   latestPanelDirRequestIds.set(key, requestId);
 }
 
-export function getPendingTerminalCreates(): number {
-  return pendingTerminalCreates;
+export function getPendingTerminalCreates(now = Date.now()): number {
+  pruneExpiredPendingTerminalCreates(now);
+  return pendingTerminalTabQueue.length;
 }
 
-export function enqueuePendingTerminalCreate(tabId: string): void {
-  pendingTerminalCreates += 1;
-  pendingTerminalTabQueue.push(tabId);
+export function enqueuePendingTerminalCreate(tabId: string, now = Date.now()): void {
+  pruneExpiredPendingTerminalCreates(now);
+  pendingTerminalTabQueue.push({ tabId, createdAt: now });
 }
 
-export function consumePendingTerminalCreates(addedCount: number): readonly (string | undefined)[] {
-  pendingTerminalCreates = Math.max(0, pendingTerminalCreates - addedCount);
+export function consumePendingTerminalCreates(
+  addedCount: number,
+  now = Date.now(),
+): readonly (string | undefined)[] {
+  pruneExpiredPendingTerminalCreates(now);
   const targets: (string | undefined)[] = [];
   for (let i = 0; i < addedCount; i += 1) {
-    targets.push(pendingTerminalTabQueue.shift());
+    targets.push(pendingTerminalTabQueue.shift()?.tabId);
   }
   return targets;
+}
+
+export function clearPendingTerminalCreates(): void {
+  pendingTerminalTabQueue.length = 0;
 }
 
 export function computeWorkspaceBucketSwap(
@@ -197,8 +218,7 @@ export function useView<T>(selector: (state: ViewState) => T): T {
 
 /** 仅供测试：恢复初始状态。 */
 export function resetStoreForTests(): void {
-  pendingTerminalCreates = 0;
-  pendingTerminalTabQueue.length = 0;
+  clearPendingTerminalCreates();
   activeWorkspaceBucketKey = '__default__';
   workspaceBuckets.clear();
   state = initialState;

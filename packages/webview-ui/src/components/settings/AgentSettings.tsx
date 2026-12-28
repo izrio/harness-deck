@@ -3,7 +3,7 @@
  * 去线留白：Node 运行环境退居顶部轻量状态条，智能体列表使用无边框柔和色块。
  */
 import { useEffect, useRef, useState } from 'react';
-import type { BackendView, OrchestrationPreferences, SubSessionPermissionPolicy } from '@harness-deck/shared';
+import { backendCapabilities, type BackendView, type OrchestrationPreferences, type SubSessionPermissionPolicy } from '@harness-deck/shared';
 import { useT } from '../../i18n.ts';
 import { useView } from '../../store.ts';
 import { postToHost } from '../../vscode.ts';
@@ -262,6 +262,7 @@ export function AgentSettings() {
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="agent-bento-grid">
           {filteredBackends.map((backend) => {
             const channel = accounts.channels[backend.id] ?? backend.activeChannel;
+            const aliases = backend.capabilities?.bindingAliases ?? backendCapabilities(backend).bindingAliases ?? [];
             const boundProvider =
               channel?.mode === 'provider'
                 ? providers.find((p) => p.id === channel.providerId)
@@ -270,7 +271,7 @@ export function AgentSettings() {
                   : providers.find(
                       (p) =>
                         p.boundBackendIds.includes(backend.id) ||
-                        (backend.id === 'pi' && p.boundBackendIds.includes('oh-my-pi')),
+                        aliases.some((alias) => p.boundBackendIds.includes(alias)),
                     );
             const activeAccount =
               !boundProvider

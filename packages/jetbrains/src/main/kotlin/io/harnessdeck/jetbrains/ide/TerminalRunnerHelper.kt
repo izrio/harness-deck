@@ -5,6 +5,10 @@ import com.intellij.openapi.project.Project
 import java.util.concurrent.CompletableFuture
 
 object TerminalRunnerHelper {
+    private val SAFE_ENV_KEY_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
+    private val STRIP_CONTROL_REGEX = Regex("[\\u0000\\r\\n]")
+    private val PS_SINGLE_QUOTE_REGEX = Regex("['\\u2018\\u2019\\u201A\\u201B]")
+
     fun runCommands(
         project: Project,
         name: String,
@@ -14,14 +18,18 @@ object TerminalRunnerHelper {
     ): CompletableFuture<Void> {
         val future = CompletableFuture<Void>()
         val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
-        val envSetup = if (env.isNotEmpty() && isWindows) {
-            env.entries.map { (k, v) ->
-                val escaped = v.replace("'", "''")
-                "\$env:$k='$escaped'"
+        val envSetup = env.entries
+            .filter { (k, _) -> SAFE_ENV_KEY_REGEX.matches(k) }
+            .map { (k, v) ->
+                val cleaned = STRIP_CONTROL_REGEX.replace(v, "")
+                if (isWindows) {
+                    val escaped = PS_SINGLE_QUOTE_REGEX.replace(cleaned, "''")
+                    "\$env:$k='$escaped'"
+                } else {
+                    val escaped = cleaned.replace("'", "'\\''")
+                    "export $k='$escaped'"
+                }
             }
-        } else {
-            emptyList()
-        }
         val joined = (envSetup + commands).joinToString(if (isWindows) "; " else " && ")
         ApplicationManager.getApplication().invokeLater {
             try {

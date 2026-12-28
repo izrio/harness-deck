@@ -2,7 +2,7 @@
  * 从第三方服务商的 `/models`（或 `/v1/models`）端点实时拉取与解析模型列表。
  */
 import { formatTokenLimit, type ProviderModelItem } from '@harness-deck/shared';
-import { createProxyAwareFetch, type FetchLike } from './proxyFetch.ts';
+import { createProxyAwareFetch, describeFetchError, type FetchLike } from './proxyFetch.ts';
 
 export type FetchImpl = FetchLike;
 
@@ -78,7 +78,7 @@ export async function fetchRemoteProviderModels(params: FetchModelsParams): Prom
       if (parsedModels.length > 0) return parsedModels;
       lastError = 'No models returned by endpoint';
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      lastError = describeFetchError(err);
     }
   }
   throw new Error(lastError);

@@ -228,7 +228,13 @@ export class DshClient {
     const mux = new MuxClient(credential, log);
     await mux.connect();
     const events = new RemoteEvents(mux, unary, log);
-    const ready = await events.start();
+    let ready: ReadyInfo;
+    try {
+      ready = await events.start();
+    } catch (error) {
+      mux.close();
+      throw error;
+    }
     return new DshClient(credential, unary, mux, events, ready, options.fetchImpl ?? ((input, init) => fetch(input, init)));
   }
 

@@ -112,6 +112,8 @@ export function resolveStreamJsonUnattendedPermission(
   return denyReply(`Denied by unattended schedule permission (${permission}).`);
 }
 
+const CODEBUDDY_AUTH_ERROR_RE = /\b401\b|unauthoriz|invalid[_ ]?token|token[_ ]?expired|authentication\s+required|not\s+logged\s+in/iu;
+
 async function runStreamJsonUnattended<TProfile extends BackendProfile>(
   host: UnattendedRunnerHost,
   profile: TProfile,
@@ -140,20 +142,18 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
       ? await preparePromise?.catch(() => undefined)
       : await preparePromise;
     // 账号/渠道隔离环境准备必须 fail-closed：严禁静默吞错后回落宿主默认账号
-    launchCtx = await host.prepareLaunchContext?.(profile, cfg.env, { projectPath: req.projectPath });
+    launchCtx = await host.prepareLaunchContext?.(profile, cfg.env, {
+      projectPath: req.projectPath,
+      command: located.command,
+      signal: runAbort.signal,
+      ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+    });
   } catch (error) {
     cleanupAbort();
     await prepared?.cleanup?.().catch(() => undefined);
     await launchCtx?.cleanup?.().catch(() => undefined);
     return { status: 'failed', error: describeUnattendedError(error) };
   }
-  const launchIsolation = launchCtx?.isolation;
-
-  const projection = spec.createProjection(req.projectPath);
-  const progress = createProgressReporter(req.onProgress);
-  let sessionId: string | undefined;
-  let notifiedHidden = false;
-  const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
 
   const extraMcpFile =
     req.extraMcpServers && req.extraMcpServers.length > 0
@@ -177,95 +177,156 @@ async function runStreamJsonUnattended<TProfile extends BackendProfile>(
 
   const modelArgs = req.model?.trim() ? ['--model', req.model.trim()] : [];
   const mcpArgs = extraMcpFile ? ['--mcp-config', extraMcpFile.filePath] : [];
+  const promptBody =
+    req.permission === 'read-only'
+      ? `[Read-only Unattended Run: Do not modify files, enter plan mode, or execute destructive commands. Answer directly.]\n\n${req.prompt}`
+      : req.prompt;
 
-  const conn = spec.createConnection({
-    command: located.command,
-    // 严禁把无人值守只读任务切到交互式 `plan` 模式（会诱发 Claude/CodeBuddy 写计划文件并死循环调用 `ExitPlanMode`）；
-    // 只读约束由下方 `can_use_tool` 回调严格拦截所有非 explore 工具调用来兜底。
-    permissionMode: 'default',
-    extraArgs: [...(prepared?.extraArgs ?? []), ...(launchCtx?.extraArgs ?? []), ...modelArgs, ...mcpArgs],
-    cwd: req.projectPath,
-    env: launchCtx?.env ?? cfg.env,
-    ...(launchIsolation ? { isolation: launchIsolation } : {}),
-    log: host.log,
-    onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
-    onEvent: (event) => {
-      const sid =
-        typeof event.session_id === 'string' && event.session_id
-          ? event.session_id
-          : typeof event.sessionId === 'string' && event.sessionId
-            ? event.sessionId
-            : undefined;
-      if (sid && !notifiedHidden) {
-        sessionId = sid;
-        notifiedHidden = true;
-        req.onSessionCreated(sid);
-      }
-      projection.applyEvent(event);
-      progress.report(projection.snapshotItems());
-      if (event.type === 'result') {
-        if (event.is_error === true || (typeof event.subtype === 'string' && event.subtype.startsWith('error'))) {
-          const errText =
-            typeof event.result === 'string' && event.result.trim() ? event.result.trim() : spec.turnFailedFallback;
-          rejectTurnDone(new Error(errText));
-        } else {
-          resolveTurnDone();
+  let sessionId: string | undefined;
+  let notifiedHidden = false;
+  let currentLaunchCtx = launchCtx;
+
+  const executeAttempt = async (
+    activeLaunchCtx: UnattendedLaunchContext | undefined,
+  ): Promise<{ readonly outcome: UnattendedRunOutcome; readonly hadSideEffectsOrOutput: boolean }> => {
+    const launchIsolation = activeLaunchCtx?.isolation;
+    const projection = spec.createProjection(req.projectPath);
+    const progress = createProgressReporter(req.onProgress);
+    const { turnDone, resolveTurnDone, rejectTurnDone } = createTurnDeferred();
+
+    const conn = spec.createConnection({
+      command: located.command,
+      // 严禁把无人值守只读任务切到交互式 `plan` 模式（会诱发 Claude/CodeBuddy 写计划文件并死循环调用 `ExitPlanMode`）；
+      // 只读约束由下方 `can_use_tool` 回调严格拦截所有非 explore 工具调用来兜底。
+      permissionMode: 'default',
+      extraArgs: [...(prepared?.extraArgs ?? []), ...(activeLaunchCtx?.extraArgs ?? []), ...modelArgs, ...mcpArgs],
+      cwd: req.projectPath,
+      env: activeLaunchCtx?.env ?? cfg.env,
+      ...(launchIsolation ? { isolation: launchIsolation } : {}),
+      log: host.log,
+      onStderr: (line) => host.runtimeLog?.(line, 'stderr'),
+      onEvent: (event) => {
+        const sid =
+          typeof event.session_id === 'string' && event.session_id
+            ? event.session_id
+            : typeof event.sessionId === 'string' && event.sessionId
+              ? event.sessionId
+              : undefined;
+        if (sid && !notifiedHidden) {
+          sessionId = sid;
+          notifiedHidden = true;
+          req.onSessionCreated(sid);
         }
-      }
-    },
-    onControlRequest: async (_reqId, request) => {
-      if (request.subtype !== 'can_use_tool') return {};
-      return resolveStreamJsonUnattendedPermission(request, req.permission, req.projectPath, spec.replyFormat);
-    },
-    onExit: (code, signal, stderr) => {
-      host.log(`定时 ${spec.label} 进程退出（${signal ?? code}）${stderr ? `：${stderr}` : ''}`);
-      if (code === 0 && !signal && collectAssistantMarkdown(projection.snapshotItems()).length > 0) {
-        resolveTurnDone();
-        return;
-      }
-      rejectTurnDone(new Error(stderr || `${spec.label} exited (${signal ?? code})`));
-    },
-  });
+        projection.applyEvent(event);
+        progress.report(projection.snapshotItems());
+        if (event.type === 'result') {
+          if (event.is_error === true || (typeof event.subtype === 'string' && event.subtype.startsWith('error'))) {
+            const errText =
+              typeof event.result === 'string' && event.result.trim() ? event.result.trim() : spec.turnFailedFallback;
+            rejectTurnDone(new Error(errText));
+          } else {
+            resolveTurnDone();
+          }
+        }
+      },
+      onControlRequest: async (_reqId, request) => {
+        if (request.subtype !== 'can_use_tool') return {};
+        return resolveStreamJsonUnattendedPermission(request, req.permission, req.projectPath, spec.replyFormat);
+      },
+      onExit: (code, signal, stderr) => {
+        host.log(`定时 ${spec.label} 进程退出（${signal ?? code}）${stderr ? `：${stderr}` : ''}`);
+        if (code === 0 && !signal && collectAssistantMarkdown(projection.snapshotItems()).length > 0) {
+          resolveTurnDone();
+          return;
+        }
+        rejectTurnDone(new Error(stderr || `${spec.label} exited (${signal ?? code})`));
+      },
+    });
 
-  const abortListener = () => {
-    if (conn.running) {
-      void conn.sendControlRequest({ subtype: 'interrupt' }, 3_000).catch(() => undefined);
+    const abortListener = () => {
+      if (conn.running) {
+        void conn.sendControlRequest({ subtype: 'interrupt' }, 3_000).catch(() => undefined);
+      }
+      rejectTurnDone(new Error(describeUnattendedError(runAbort.signal.reason ?? 'Scheduled task aborted')));
+      void conn.dispose();
+    };
+    runAbort.signal.addEventListener('abort', abortListener, { once: true });
+
+    try {
+      await conn.start();
+      projection.startTurn(Date.now());
+      conn.sendUserMessage(promptBody);
+      await turnDone;
+
+      return {
+        outcome: {
+          status: 'succeeded',
+          ...(sessionId ? { sessionId } : {}),
+          output: collectAssistantMarkdown(projection.snapshotItems()),
+        },
+        hadSideEffectsOrOutput: true,
+      };
+    } catch (error) {
+      const items = projection.snapshotItems();
+      const hadSideEffectsOrOutput =
+        items.some((item) => item.kind === 'activity') || collectAssistantMarkdown(items).length > 0;
+      return {
+        outcome: {
+          status: 'failed',
+          ...(sessionId ? { sessionId } : {}),
+          error: runAbort.signal.aborted
+            ? describeUnattendedError(runAbort.signal.reason ?? error)
+            : describeUnattendedError(error),
+        },
+        hadSideEffectsOrOutput,
+      };
+    } finally {
+      progress.dispose();
+      runAbort.signal.removeEventListener('abort', abortListener);
+      await conn.dispose().catch(() => undefined);
     }
-    rejectTurnDone(new Error(describeUnattendedError(runAbort.signal.reason ?? 'Scheduled task aborted')));
-    void conn.dispose();
   };
-  runAbort.signal.addEventListener('abort', abortListener, { once: true });
 
   try {
-    await conn.start();
-    projection.startTurn(Date.now());
-    const promptBody =
-      req.permission === 'read-only'
-        ? `[Read-only Unattended Run: Do not modify files, enter plan mode, or execute destructive commands. Answer directly.]\n\n${req.prompt}`
-        : req.prompt;
-    conn.sendUserMessage(promptBody);
-    await turnDone;
+    const first = await executeAttempt(currentLaunchCtx);
+    const failedHandoverToken = currentLaunchCtx?.codebuddyHandoverAccessToken;
+    const canRetryAfterSingleFlightRefresh =
+      spec.replyFormat === 'codebuddy' &&
+      first.outcome.status === 'failed' &&
+      !first.hadSideEffectsOrOutput &&
+      !runAbort.signal.aborted &&
+      Boolean(failedHandoverToken) &&
+      Boolean(first.outcome.error && CODEBUDDY_AUTH_ERROR_RE.test(first.outcome.error)) &&
+      Boolean(host.prepareLaunchContext);
 
-    return {
-      status: 'succeeded',
-      ...(sessionId ? { sessionId } : {}),
-      output: collectAssistantMarkdown(projection.snapshotItems()),
-    };
-  } catch (error) {
-    return {
-      status: 'failed',
-      ...(sessionId ? { sessionId } : {}),
-      error: runAbort.signal.aborted
-        ? describeUnattendedError(runAbort.signal.reason ?? error)
-        : describeUnattendedError(error),
-    };
+    if (!canRetryAfterSingleFlightRefresh || !failedHandoverToken || !host.prepareLaunchContext) {
+      return first.outcome;
+    }
+
+    await currentLaunchCtx?.cleanup?.().catch(() => undefined);
+    currentLaunchCtx = undefined;
+    try {
+      const refreshedCtx = await host.prepareLaunchContext(profile, cfg.env, {
+        projectPath: req.projectPath,
+        command: located.command,
+        signal: runAbort.signal,
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        forceRefreshRejectedToken: failedHandoverToken,
+      });
+      currentLaunchCtx = refreshedCtx;
+      if (!refreshedCtx || refreshedCtx.codebuddyHandoverAccessToken === failedHandoverToken) {
+        return first.outcome;
+      }
+      host.log('CodeBuddy 只读内存凭据返回 401，已完成单飞续期并重试一次后台任务');
+      const retry = await executeAttempt(refreshedCtx);
+      return retry.outcome;
+    } catch {
+      return first.outcome;
+    }
   } finally {
-    progress.dispose();
     cleanupAbort();
-    runAbort.signal.removeEventListener('abort', abortListener);
-    await conn.dispose().catch(() => undefined);
     await prepared?.cleanup?.().catch(() => undefined);
-    await launchCtx?.cleanup?.().catch(() => undefined);
+    await currentLaunchCtx?.cleanup?.().catch(() => undefined);
     await extraMcpFile?.cleanup().catch(() => undefined);
   }
 }

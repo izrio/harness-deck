@@ -124,6 +124,84 @@ export function buildRelayConnectWsUrl(serverUrl: string, tunnelId?: string): st
   return `${wsProto}//${parsed.host}${RELAY_CONNECT_PATH}${query}`;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === 'string';
+}
+
+function isOptionalNumber(value: unknown): value is number | undefined {
+  return value === undefined || isFiniteNumber(value);
+}
+
+function isValidHttpStatus(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
+}
+
+function isRelayHeaders(value: unknown): value is RelayHeaders {
+  if (!isPlainObject(value)) return false;
+  for (const header of Object.values(value)) {
+    if (typeof header === 'string') continue;
+    if (Array.isArray(header) && header.every((item) => typeof item === 'string')) continue;
+    return false;
+  }
+  return true;
+}
+
+function validateRelayFrame(obj: Record<string, unknown>): boolean {
+  switch (obj.type) {
+    case 'registered':
+      return (
+        isFiniteNumber(obj.protocolVersion) &&
+        isNonEmptyString(obj.tunnelId) &&
+        isNonEmptyString(obj.publicUrl)
+      );
+    case 'ping':
+    case 'pong':
+      return isFiniteNumber(obj.ts);
+    case 'http.request':
+      return (
+        isNonEmptyString(obj.id) &&
+        isNonEmptyString(obj.method) &&
+        isNonEmptyString(obj.url) &&
+        isRelayHeaders(obj.headers) &&
+        isOptionalString(obj.bodyBase64)
+      );
+    case 'ws.open':
+      return isNonEmptyString(obj.streamId) && isNonEmptyString(obj.url) && isRelayHeaders(obj.headers);
+    case 'http.response.head':
+      return isNonEmptyString(obj.id) && isValidHttpStatus(obj.status) && isRelayHeaders(obj.headers);
+    case 'http.response.chunk':
+      return isNonEmptyString(obj.id) && typeof obj.dataBase64 === 'string';
+    case 'http.response.end':
+      return isNonEmptyString(obj.id) && isOptionalString(obj.error);
+    case 'ws.opened':
+      return isNonEmptyString(obj.streamId);
+    case 'ws.error':
+      return isNonEmptyString(obj.streamId) && isValidHttpStatus(obj.status) && isOptionalString(obj.reason);
+    case 'ws.data':
+      return (
+        isNonEmptyString(obj.streamId) &&
+        typeof obj.data === 'string' &&
+        (obj.binary === undefined || typeof obj.binary === 'boolean')
+      );
+    case 'ws.close':
+      return isNonEmptyString(obj.streamId) && isOptionalNumber(obj.code) && isOptionalString(obj.reason);
+    default:
+      return false;
+  }
+}
+
 export function parseRelayFrame(raw: string): RelayServerFrame | RelayHostFrame | undefined {
   let parsed: unknown;
   try {
@@ -131,8 +209,7 @@ export function parseRelayFrame(raw: string): RelayServerFrame | RelayHostFrame 
   } catch {
     return undefined;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-  const obj = parsed as Record<string, unknown>;
-  if (typeof obj.type !== 'string') return undefined;
-  return obj as unknown as RelayServerFrame | RelayHostFrame;
+  if (!isPlainObject(parsed)) return undefined;
+  if (!validateRelayFrame(parsed)) return undefined;
+  return parsed as unknown as RelayServerFrame | RelayHostFrame;
 }

@@ -14,7 +14,7 @@ import {
   normalizeWorkbenchTabs,
 } from '../actions/workbench.ts';
 import { computeWorkflowDraftScopePatch } from '../actions/workflowDraft.ts';
-import { computeWorkspaceBucketSwap, getState, set } from '../core.ts';
+import { clearPendingTerminalCreates, computeWorkspaceBucketSwap, getState, set } from '../core.ts';
 import { persistActiveBackend } from '../initialState.ts';
 import type { WorkbenchTabItem } from '../types.ts';
 
@@ -140,7 +140,7 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         resolvedWorkbenchTabs.map((t) => t.id),
         resolvedTabOrder,
       );
-      const reconciledSplit = reconcileSplitState(nextTabs, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
+      const reconciledSplit = reconcileSplitState(nextTabs, state.splitLayout, state.splitSlots, state.paneSnapshots);
       const workspaceSwap = computeWorkspaceBucketSwap(p.projects ?? state.projects, nextTabs, p.session);
       const draftScopePatch = computeWorkflowDraftScopePatch(state, {
         backendId: resolvedBackends.active,
@@ -159,6 +159,7 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
         workbenchTabs: resolvedWorkbenchTabs,
         activeWorkbenchTabId: resolvedActiveWorkbenchTabId,
         tabOrder: resolvedTabOrder,
+        splitSlots: reconciledSplit.splitSlots,
         splitSlotKeys: reconciledSplit.splitSlotKeys,
         paneSnapshots: reconciledSplit.paneSnapshots,
         backends: resolvedBackends,
@@ -213,13 +214,16 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
       set({ runtime: message.payload });
       return;
     case 'connection':
+      if (message.payload === 'idle') {
+        clearPendingTerminalCreates();
+      }
       set({ connection: message.payload });
       return;
     case 'sessions':
       set({ sessions: message.payload });
       return;
     case 'tabs': {
-      const reconciled = reconcileSplitState(message.payload, state.splitLayout, state.splitSlotKeys, state.paneSnapshots);
+      const reconciled = reconcileSplitState(message.payload, state.splitLayout, state.splitSlots, state.paneSnapshots);
       const workspaceSwap = computeWorkspaceBucketSwap(state.projects, message.payload, state.session);
       const activeTabItem = message.payload.items.find((item) => item.key === message.payload.active);
       const draftScopePatch = computeWorkflowDraftScopePatch(state, {
@@ -235,6 +239,7 @@ export function handleSnapshotMessage(message: SnapshotHostMessage): void {
       set({
         tabs: message.payload,
         tabOrder: nextOrder,
+        splitSlots: reconciled.splitSlots,
         splitSlotKeys: reconciled.splitSlotKeys,
         paneSnapshots: reconciled.paneSnapshots,
         ...draftScopePatch,

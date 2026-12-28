@@ -4,6 +4,7 @@
  * - 拒绝 `javascript:`、`vbscript:`、`data:text/html` 等不安全协议
  * - 支持解析 `file://` URI、Windows 盘符路径、`#L10-L20` / `:10` / `:10:5` 行号，以及图片路径判定
  */
+import { getDesktopShell } from './desktopShell.ts';
 import { isIdeWebviewEnvironment } from '../transport.ts';
 import { postToHost } from '../vscode.ts';
 
@@ -175,14 +176,16 @@ export function parseMarkdownLink(href: string | undefined): MarkdownLinkTarget 
 
 /** 打开外部链接：兼容 VS Code / JetBrains IDE、Electron 桌面端与独立浏览器。 */
 export function openExternalUrl(url: string): void {
-  const desktop = (globalThis as { harnessDesktop?: { openExternal?: (target: string) => unknown } }).harnessDesktop;
-  if (desktop?.openExternal) {
-    void desktop.openExternal(url);
+  const trimmed = url.trim();
+  if (!/^(?:https?:\/\/|mailto:)/iu.test(trimmed)) return;
+  const openExternal = getDesktopShell()?.openExternal;
+  if (openExternal) {
+    void openExternal(trimmed);
     return;
   }
   if (!isIdeWebviewEnvironment() && typeof window !== 'undefined' && typeof window.open === 'function') {
-    window.open(url, '_blank', 'noopener,noreferrer');
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
     return;
   }
-  postToHost({ type: 'openExternal', payload: { url } });
+  postToHost({ type: 'openExternal', payload: { url: trimmed } });
 }

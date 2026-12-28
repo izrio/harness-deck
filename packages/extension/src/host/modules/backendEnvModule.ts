@@ -54,7 +54,7 @@ import { locateCodex } from '../../codex/locate.ts';
 import { t } from '../../i18n.ts';
 import { locatePi } from '../../pi/locate.ts';
 import { normalizeProjectPath } from '../../projects/ProjectService.ts';
-import { createProxyAwareFetch } from '../../providers/proxyFetch.ts';
+import { createProxyAwareFetch, describeFetchError } from '../../providers/proxyFetch.ts';
 import { extraSearchDirsForCommand, locateDsh, locateExecutable, verifyExecutableFile } from '../../runtime/locate.ts';
 import { isWslEnvironment } from '../../runtime/wsl.ts';
 import { locateZcode, verifyZcodeTarget } from '../../zcode/locate.ts';
@@ -414,7 +414,7 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
         availableVersions.set(id, versions);
         persistEnvCache();
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = describeFetchError(error);
         versionsError.set(id, message);
         log(`读取 ${id} 官方版本信息失败：${message}`);
       } finally {
@@ -897,7 +897,7 @@ export function createBackendEnvModule(deps: BackendEnvModuleDeps): BackendEnvMo
           acpRegistry = { entries, source: url, fetchedAt: Date.now() };
           post({ type: 'toast', payload: { level: 'info', text: t('backend.registryLoaded', entries.length) } });
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
+          const detail = describeFetchError(error);
           acpRegistry = { entries: [], source: url, error: detail, fetchedAt: Date.now() };
           post({ type: 'toast', payload: { level: 'error', text: t('backend.registryFailed', detail) } });
         }

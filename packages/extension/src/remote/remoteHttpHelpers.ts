@@ -291,7 +291,8 @@ export async function handleRemoteHttpRequest(
       return;
     }
     const headers = flattenRequestHeaders(req.headers);
-    const bearerAuth = Boolean(ctx.verifyStaticBearer?.(req));
+    const bearer = ctx.verifyStaticBearer?.(req);
+    const bearerAuth = Boolean(bearer && bearer.scope !== 'read-only');
     try {
       const result = await ctx.onWebhook({
         ruleId,

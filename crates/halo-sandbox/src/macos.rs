@@ -1,5 +1,7 @@
 use crate::{build_child_env, SandboxError, SandboxSpawnRequest, SpawnedProcess};
 use halo_protocol::{IsolationLevel, IsolationReport, PlatformCapabilities};
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
@@ -20,31 +22,60 @@ fn escape_sbpl(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn push_path_with_canonical(set: &mut BTreeSet<String>, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    set.insert(raw.to_string());
+    if let Ok(canon) = fs::canonicalize(raw) {
+        set.insert(canon.to_string_lossy().into_owned());
+    }
+}
+
 fn build_seatbelt_profile(req: &SandboxSpawnRequest) -> String {
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
         "(deny file-write*)".to_string(),
-        "(allow file-write* (subpath \"/dev\") (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string(),
+        "(allow file-write* (subpath \"/dev\"))".to_string(),
     ];
 
-    let mut writable = Vec::new();
+    // Restrict shared temp directory writes in `strict` mode (matching Linux Landlock).
+    if req.isolation.level == IsolationLevel::Workspace {
+        lines.push(
+            "(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))"
+                .to_string(),
+        );
+    }
+
+    let mut writable = BTreeSet::new();
     if let Some(ws) = &req.isolation.workspace_dir {
-        writable.push(ws.clone());
+        push_path_with_canonical(&mut writable, ws);
+    } else {
+        push_path_with_canonical(&mut writable, &req.cwd.to_string_lossy());
     }
     if let Some(cfg) = &req.isolation.config_dir {
-        writable.push(cfg.clone());
+        push_path_with_canonical(&mut writable, cfg);
     }
     if let Some(tmp) = &req.isolation.temp_dir {
-        writable.push(tmp.clone());
+        push_path_with_canonical(&mut writable, tmp);
     }
-    writable.extend(req.isolation.writable_paths.iter().cloned());
+    for p in &req.isolation.writable_paths {
+        push_path_with_canonical(&mut writable, p);
+    }
 
     for dir in writable {
         lines.push(format!("(allow file-write* (subpath \"{}\"))", escape_sbpl(&dir)));
     }
+
+    let mut denied = BTreeSet::new();
     for deny in &req.isolation.deny_read_paths {
-        lines.push(format!("(deny file-read* (subpath \"{}\"))", escape_sbpl(deny)));
+        push_path_with_canonical(&mut denied, deny);
+    }
+    for deny in denied {
+        let escaped = escape_sbpl(&deny);
+        lines.push(format!("(deny file-read* (subpath \"{escaped}\"))"));
+        lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
     }
     lines.join("\n")
 }
@@ -57,7 +88,11 @@ pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, Sandbo
     let mut cmd = if use_seatbelt {
         let profile = build_seatbelt_profile(&req);
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p").arg(profile).arg(&req.command).args(&req.args);
+        c.arg("-p")
+            .arg(profile)
+            .arg("--")
+            .arg(&req.command)
+            .args(&req.args);
         c
     } else {
         let mut c = Command::new(&req.command);

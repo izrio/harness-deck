@@ -4,12 +4,19 @@
  * - 只暴露当前内置浏览器视图本身，不暴露 Electron 主窗口，确保安全隔离；
  * - 让 sidecar 里的 `EmbeddedBrowserManager` 与 `halo-browser` MCP 工具零改动直连原生 WebContentsView。
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_PAYLOAD_BYTES = 32 * 1024 * 1024;
+
+/** 定长 SHA-256 摘要 + timingSafeEqual，避免按字节短路泄露路径令牌前缀。 */
+function safeEqualToken(actual: string, expected: string): boolean {
+  const actualHash = createHash('sha256').update(actual, 'utf8').digest();
+  const expectedHash = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(actualHash, expectedHash);
+}
 
 export interface CdpDebuggerLike {
   attach(protocolVersion?: string): void;
@@ -44,6 +51,9 @@ export function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
 interface WsClientSession {
   readonly socket: Duplex;
   buffer: Buffer;
+  pendingChunks: Buffer[];
+  pendingBytes: number;
+  minBytesNeeded: number;
   fragments: Buffer[];
   fragmentBytes: number;
   fragmentOpcode: number;
@@ -87,7 +97,7 @@ export class CdpBridgeServer {
     this.dbg.on('message', this.onDebuggerMessage);
 
     const server = createServer((_req, res) => {
-      res.writeHead(426, { 'Content-Type': 'text/plain' });
+      res.writeHead(426, { 'Content-Type': 'text/plain', Connection: 'close' });
       res.end('WebSocket Upgrade Required');
     });
     server.on('upgrade', (req, socket, head) => {
@@ -143,9 +153,12 @@ export class CdpBridgeServer {
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const expectedPath = `/cdp/${this.token}`;
+    const rawUrl = typeof req.url === 'string' ? req.url : '';
     const rawKey = req.headers['sec-websocket-key'];
     const key = typeof rawKey === 'string' ? rawKey.trim() : '';
-    if (this.closed || req.url !== expectedPath || !key) {
+    const rawOrigin = req.headers.origin;
+    const origin = Array.isArray(rawOrigin) ? rawOrigin.join(',') : (rawOrigin ?? '');
+    if (this.closed || !safeEqualToken(rawUrl, expectedPath) || !key || origin.trim().length > 0) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -166,6 +179,9 @@ export class CdpBridgeServer {
     const session: WsClientSession = {
       socket,
       buffer: head.length > 0 ? Buffer.from(head) : Buffer.alloc(0),
+      pendingChunks: [],
+      pendingBytes: 0,
+      minBytesNeeded: 2,
       fragments: [],
       fragmentBytes: 0,
       fragmentOpcode: 0,
@@ -180,9 +196,12 @@ export class CdpBridgeServer {
     socket.on('close', cleanup);
     socket.on('error', cleanup);
     socket.on('data', (chunk: Buffer) => {
-      if (session.closed) return;
-      session.buffer = session.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([session.buffer, chunk]);
-      this.drainFrames(session);
+      if (session.closed || chunk.length === 0) return;
+      session.pendingChunks.push(chunk);
+      session.pendingBytes += chunk.length;
+      if (session.buffer.length + session.pendingBytes >= session.minBytesNeeded) {
+        this.drainFrames(session);
+      }
     });
 
     if (session.buffer.length > 0) {
@@ -192,8 +211,25 @@ export class CdpBridgeServer {
 
   private drainFrames(session: WsClientSession): void {
     while (!session.closed) {
+      const totalBytes = session.buffer.length + session.pendingBytes;
+      if (totalBytes < session.minBytesNeeded) return;
+      if (session.pendingChunks.length > 0) {
+        session.buffer =
+          session.buffer.length === 0 && session.pendingChunks.length === 1
+            ? session.pendingChunks[0]!
+            : Buffer.concat(
+                session.buffer.length > 0 ? [session.buffer, ...session.pendingChunks] : session.pendingChunks,
+                totalBytes,
+              );
+        session.pendingChunks = [];
+        session.pendingBytes = 0;
+      }
+
       const buf = session.buffer;
-      if (buf.length < 2) return;
+      if (buf.length < 2) {
+        session.minBytesNeeded = 2;
+        return;
+      }
       const b0 = buf[0]!;
       const b1 = buf[1]!;
       const fin = (b0 & 0x80) !== 0;
@@ -203,11 +239,17 @@ export class CdpBridgeServer {
       let offset = 2;
 
       if (payloadLen === 126) {
-        if (buf.length < offset + 2) return;
+        if (buf.length < offset + 2) {
+          session.minBytesNeeded = offset + 2;
+          return;
+        }
         payloadLen = buf.readUInt16BE(offset);
         offset += 2;
       } else if (payloadLen === 127) {
-        if (buf.length < offset + 8) return;
+        if (buf.length < offset + 8) {
+          session.minBytesNeeded = offset + 8;
+          return;
+        }
         const bigLen = buf.readBigUInt64BE(offset);
         if (bigLen > BigInt(MAX_FRAME_PAYLOAD_BYTES)) {
           this.closeClient(session);
@@ -223,12 +265,17 @@ export class CdpBridgeServer {
       }
 
       const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + payloadLen) return;
+      if (buf.length < offset + maskLen + payloadLen) {
+        session.minBytesNeeded = offset + maskLen + payloadLen;
+        return;
+      }
 
       const mask = masked ? buf.subarray(offset, offset + 4) : undefined;
       offset += maskLen;
       const payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
-      session.buffer = buf.subarray(offset + payloadLen);
+      const remaining = buf.subarray(offset + payloadLen);
+      session.buffer = remaining.length === 0 ? Buffer.alloc(0) : Buffer.from(remaining);
+      session.minBytesNeeded = 2;
 
       if (mask) {
         for (let i = 0; i < payload.length; i += 1) {

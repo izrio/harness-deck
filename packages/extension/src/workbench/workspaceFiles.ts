@@ -76,6 +76,7 @@ export const DEFAULT_CONTENT_MAX_FILE_BYTES = 512 * 1024;
 export const CONTENT_MATCH_MAX_CHARS = 300;
 export const BINARY_PROBE_BYTES = 8_000;
 export const MAX_MEDIA_PREVIEW_BYTES = 8 * 1024 * 1024;
+export const MAX_TEXT_PREVIEW_BYTES = 4 * 1024 * 1024;
 
 const IMAGE_MIME_MAP: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -595,6 +596,10 @@ export async function readLocalFileForPreview(
       }
     } finally {
       await fh.close();
+    }
+
+    if (info.size > MAX_TEXT_PREVIEW_BYTES) {
+      return { kind: 'binary', fileSize: info.size };
     }
 
     const buf = await readFile(fullPath);

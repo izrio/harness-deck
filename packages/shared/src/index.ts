@@ -355,7 +355,7 @@ export {
   type ProtocolReadinessOptions,
   type ProviderPreset,
 } from './providers.ts';
-export { backendCapabilities, type BackendCapabilityInput } from './capabilities.ts';
+export { backendCapabilities, matchesBackendBinding, type BackendCapabilityInput } from './capabilities.ts';
 export { deriveTurns } from './turns.ts';
 export {
   DEFAULT_SESSION_EXPIRATION_DAYS,

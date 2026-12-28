@@ -491,7 +491,7 @@ export function AccountPoolGroup({
   return (
     <Card
       data-testid={`account-backend-card-${backend.id}`}
-      className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
+      className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65"
     >
       {/* 分组头部：品牌标识 + 账号数 + 内联官方/服务商切换 + 添加按钮 */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3">

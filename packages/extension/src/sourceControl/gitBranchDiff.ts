@@ -53,9 +53,10 @@ function normalizeGitPath(relPath: string): string {
 }
 
 async function refExists(cwd: string, ref: string): Promise<boolean> {
-  if (!ref.trim()) return false;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('-') || /[\0\r\n]/u.test(trimmed)) return false;
   try {
-    await runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], cwd);
+    await runGit(['rev-parse', '--verify', '--quiet', `${trimmed}^{commit}`], cwd);
     return true;
   } catch {
     return false;
@@ -123,7 +124,7 @@ export async function resolveBaseRef(
 /** 计算 `HEAD` 与指定基线引用的 `merge-base` 提交哈希。 */
 export async function computeMergeBase(cwd: string, baseRef: string): Promise<string | undefined> {
   const trimmed = baseRef.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || trimmed.startsWith('-') || /[\0\r\n]/u.test(trimmed)) return undefined;
   try {
     const out = (await runGit(['merge-base', 'HEAD', trimmed], cwd)).trim();
     return out || undefined;
@@ -244,6 +245,7 @@ export async function readGitBinaryAtRef(
   ref = 'HEAD',
 ): Promise<{ readonly dataUrl: string; readonly mimeType: string } | undefined> {
   if (!isSafeRelativePath(root, relPath)) return undefined;
+  if (ref.startsWith('-') || /[\0\r\n]/u.test(ref)) return undefined;
   const mimeType = getImageMimeType(relPath);
   if (!mimeType) return undefined;
   const normalized = normalizeGitPath(relPath);

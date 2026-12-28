@@ -100,7 +100,10 @@ export function WorkbenchRightPanel() {
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const draggingRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const restoreWidthRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => dragCleanupRef.current?.(), []);
 
   const activeTabItem = openTabItems.length > 0
     ? (openTabItems.find((item) => item.id === activeTabIdStored) ?? openTabItems[0])
@@ -156,6 +159,7 @@ export function WorkbenchRightPanel() {
   const startResize = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (isMobile || event.button !== 0) return;
     event.preventDefault();
+    dragCleanupRef.current?.();
     const startX = event.clientX;
     const startW = effectiveWidth;
     draggingRef.current = true;
@@ -168,17 +172,24 @@ export function WorkbenchRightPanel() {
       const nextW = clampRightPanelWidth(startW + (startX - moveEvent.clientX));
       setDragWidth(nextW);
     };
-    const onEnd = (endEvent: MouseEvent) => {
-      if (!draggingRef.current) return;
+    const cleanup = () => {
       draggingRef.current = false;
       document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onEnd);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
+    };
+    const onEnd = (endEvent: MouseEvent) => {
+      if (!draggingRef.current) return;
+      cleanup();
       const finalW = clampRightPanelWidth(startW + (startX - endEvent.clientX));
       setDragWidth(null);
       setRightPanelWidth(finalW);
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onEnd);
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onEnd);
   };

@@ -73,4 +73,26 @@ describe('~/.harness-deck 文件存储（FileSettingsStore & FileKeyValueStore�
     expect(store2.get('dsh.openTabs')).toBeUndefined();
     store2.dispose();
   });
+
+  it('FileSettingsStore 拒绝 __proto__ / constructor / prototype 键防止原型污染，并避免 reloadFromDisk 覆盖并发 update', async () => {
+    const dir = await makeTempDir();
+    const settingsPath = join(dir, 'settings.json');
+    const store = await FileSettingsStore.open(settingsPath);
+    try {
+      await expect(store.update('__proto__.polluted', true)).rejects.toThrow(/Unsafe setting key/u);
+      await expect(store.update('constructor.prototype.polluted', true)).rejects.toThrow(/Unsafe setting key/u);
+      await expect(store.update('a.prototype.polluted', true)).rejects.toThrow(/Unsafe setting key/u);
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      expect(store.get('__proto__.polluted', false)).toBe(false);
+
+      // 并发 update 与 reloadFromDisk：reload 不得丢弃或回滚内存中的新写入
+      await writeFile(settingsPath, JSON.stringify({ ui: { theme: 'stale' } }), 'utf8');
+      const reloadPromise = store.reloadFromDisk();
+      const updatePromise = store.update('ui.theme', 'fresh');
+      await Promise.all([reloadPromise, updatePromise]);
+      expect(store.get('ui.theme', 'fallback')).toBe('fresh');
+    } finally {
+      store.dispose();
+    }
+  });
 });

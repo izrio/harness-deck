@@ -76,7 +76,7 @@ export function RemoteSummaryStrip({
   return (
     <Card
       data-testid="remote-summary-strip"
-      className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
+      className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65"
     >
       <div className="grid grid-cols-1 divide-y divide-line/55 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         {/* 列 1：手机网页 */}

@@ -332,7 +332,7 @@ export function UsageLedgerSection() {
       ) : null}
 
       {/* Magpie 标志性单卡 4 列等分 KPI 汇总卡 */}
-      <Card className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85">
+      <Card className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65">
         <div
           className="grid grid-cols-2 sm:grid-cols-4 sm:divide-x sm:divide-line/55"
           data-testid="usage-metrics-grid"
@@ -413,7 +413,7 @@ export function UsageLedgerSection() {
       {/* 每日堆叠 Token 趋势柱状图 */}
       <Card
         data-testid="usage-daily-chart"
-        className="gap-3 overflow-hidden rounded-2xl border border-line/75 bg-surface p-4 shadow-none dark:bg-surface/85"
+        className="gap-3 overflow-hidden rounded-2xl border-0 bg-field/55 p-4 shadow-none dark:bg-surface/65"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-caption font-medium text-ink-2">
@@ -491,7 +491,7 @@ export function UsageLedgerSection() {
       </Card>
 
       {/* 紧凑行内费用预算告警条 */}
-      <Card className="flex flex-row flex-wrap items-center justify-between gap-3 rounded-2xl border border-line/75 bg-surface px-4 py-3 shadow-none dark:bg-surface/85">
+      <Card className="flex flex-row flex-wrap items-center justify-between gap-3 rounded-2xl border-0 bg-field/55 px-4 py-3 shadow-none dark:bg-surface/65">
         <div className="flex items-center gap-2 text-body-sm font-medium text-ink">
           <CoinsIcon className="size-4 shrink-0 text-ink-3" />
           <span>{t('settings.usage.budgetTitle')}</span>
@@ -565,7 +565,7 @@ export function UsageLedgerSection() {
       </Card>
 
       {/* 四维度明细表格卡片 */}
-      <Card className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85">
+      <Card className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65">
         <div className="border-b border-line/55 px-4 py-3">
           <Tabs value={breakdownTab} onValueChange={(v) => setBreakdownTab(v as BreakdownTab)}>
             <TabsList

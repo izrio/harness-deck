@@ -4,7 +4,7 @@
  * - 同时在 `storageRoot/runtime/browser-mcp-bridge.cjs` 生成零依赖 Node stdio 桥接脚本，
  *   让所有支持 stdio MCP 的 AI 代理（DeepSeek dsh / Claude / Codex / CodeBuddy / ZCode / 全部 ACP 代理）开箱即用直连右侧内置浏览器。
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -526,6 +526,8 @@ export class BrowserMcpServer {
     this.starting = undefined;
     this.resolver.onServerUrlChange?.(undefined);
     if (!server) return;
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
@@ -535,8 +537,16 @@ export class BrowserMcpServer {
     const urlPath = (req.url || '/').split('?')[0];
     const requestScope = extractScopeFromRequest(req);
     if (req.method === 'GET' && urlPath === '/health') {
-      const target = this.resolver.resolveBrowser(requestScope);
-      sendJson(res, 200, { ok: true, tabId: target.tabId, browser: target.browser.getState().status });
+      // 严格只读：不得调用 resolveBrowser()，避免未鉴权探测触发懒创建浏览器实例或抢占 tabOwnerSession
+      const tabs = this.resolver.listBrowsers?.() ?? [];
+      const matched = requestScope
+        ? tabs.find((tab) => tab.tabId === requestScope || tab.ownerSession === requestScope)
+        : (tabs.find((tab) => tab.active) ?? tabs[0]);
+      sendJson(res, 200, {
+        ok: true,
+        tabCount: tabs.length,
+        ...(matched ? { tabId: matched.tabId, browser: matched.status } : {}),
+      });
       return;
     }
 
@@ -545,8 +555,10 @@ export class BrowserMcpServer {
       return;
     }
 
-    const auth = req.headers.authorization;
-    if (auth !== `Bearer ${this.token}`) {
+    const auth = req.headers.authorization ?? '';
+    const expectedHash = createHash('sha256').update(`Bearer ${this.token}`).digest();
+    const actualHash = createHash('sha256').update(auth).digest();
+    if (!timingSafeEqual(expectedHash, actualHash)) {
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }

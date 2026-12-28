@@ -392,12 +392,15 @@ export function createProjectsTurnsMessageHandler(deps: ProjectsTurnsHandlersDep
         const repoPath = normalizeProjectPath(message.payload.path ?? workspacePath) || (message.payload.path ?? workspacePath);
         const httpProxy = platform.settings.getHttpProxy();
         const gitlabToken = (await platform.secrets.get('harnessDeck.circle.gitlabToken'))?.trim();
+        const circleConfig = platform.globalState.get<{ readonly gitlabBaseUrl?: string }>('harnessDeck.circle.config');
+        const gitlabBaseUrl = circleConfig?.gitlabBaseUrl?.trim();
         try {
           const ctx = await fetchIssueOrPrContext({
             cwd: repoPath,
             reference: message.payload.reference,
             ...(httpProxy !== undefined ? { httpProxy } : {}),
             ...(gitlabToken ? { gitlabToken } : {}),
+            ...(gitlabBaseUrl ? { gitlabBaseUrl } : {}),
           });
           const targetBranch = message.payload.branch?.trim() || ctx.suggestedBranch;
           const result = await createWorktreeWithMergedConfig(repoPath, targetBranch);

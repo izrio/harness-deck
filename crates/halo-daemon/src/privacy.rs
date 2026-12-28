@@ -14,10 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::RwLock;
+use zeroize::Zeroizing;
 
 pub const MAX_PRIVACY_TERMS: usize = 200;
 pub const DEFAULT_MAX_MAPPING_ENTRIES: usize = 4096;
 const MAX_PLACEHOLDER_BUFFER_LEN: usize = 24;
+const DEFAULT_SESSION_ID: &str = "";
 
 const PLACEHOLDER_PREFIXES: [&str; 4] = ["SECRET_", "EMAIL_", "IP_", "TERM_"];
 
@@ -120,7 +122,7 @@ const SHA256_H0: [u32; 8] = [
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = SHA256_H0;
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
     while padded.len() % 64 != 56 {
@@ -129,9 +131,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -298,7 +300,7 @@ pub struct MaskedJsonPayload {
 
 struct MappingStore {
     max_entries: usize,
-    placeholder_to_original: HashMap<String, String>,
+    placeholder_to_original: HashMap<String, Zeroizing<String>>,
     order: VecDeque<String>,
 }
 
@@ -312,6 +314,7 @@ impl MappingStore {
     }
 
     fn insert(&mut self, placeholder: String, original: String) {
+        let original = Zeroizing::new(original);
         if self.placeholder_to_original.contains_key(&placeholder) {
             if let Some(pos) = self.order.iter().position(|p| p == &placeholder) {
                 self.order.remove(pos);
@@ -331,13 +334,18 @@ impl MappingStore {
         self.placeholder_to_original.insert(placeholder, original);
     }
 
-    fn get(&self, placeholder: &str) -> Option<&String> {
-        self.placeholder_to_original.get(placeholder)
+    fn get(&self, placeholder: &str) -> Option<&str> {
+        self.placeholder_to_original
+            .get(placeholder)
+            .map(|s| s.as_str())
     }
 
     #[cfg(test)]
     fn snapshot(&self) -> HashMap<String, String> {
-        self.placeholder_to_original.clone()
+        self.placeholder_to_original
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().to_string()))
+            .collect()
     }
 }
 
@@ -347,10 +355,13 @@ impl MappingStore {
 
 pub struct PrivacyMasker {
     config: PrivacyMaskingConfig,
-    hmac_key: String,
+    hmac_key: Zeroizing<String>,
     never_mask_lower: HashSet<String>,
     sorted_custom_terms: Vec<String>,
-    store: RwLock<MappingStore>,
+    max_entries: usize,
+    /// Per-session mapping stores; placeholders registered in one session are never
+    /// discoverable or restorable from another session.
+    stores: RwLock<HashMap<String, MappingStore>>,
 }
 
 impl PrivacyMasker {
@@ -370,18 +381,28 @@ impl PrivacyMasker {
             .map(|t| t.to_ascii_lowercase())
             .collect();
         let mut sorted_custom_terms = config.custom_terms.clone();
-        sorted_custom_terms.sort_by(|a, b| b.len().cmp(&a.len()));
+        sorted_custom_terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
         Self {
             config,
-            hmac_key: hmac_key.into(),
+            hmac_key: Zeroizing::new(hmac_key.into()),
             never_mask_lower,
             sorted_custom_terms,
-            store: RwLock::new(MappingStore::new(max_entries)),
+            max_entries: max_entries.max(1),
+            stores: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    /// Drop all stored placeholder mappings belonging to a revoked session.
+    pub fn revoke_session(&self, session_id: &str) -> bool {
+        self.stores
+            .write()
+            .expect("privacy mapping lock poisoned")
+            .remove(session_id)
+            .is_some()
     }
 
     pub fn placeholder_for(&self, kind: &str, value: &str) -> String {
@@ -396,10 +417,12 @@ impl PrivacyMasker {
 
     #[cfg(test)]
     pub fn snapshot_mappings(&self) -> HashMap<String, String> {
-        self.store
+        self.stores
             .read()
             .expect("privacy mapping lock poisoned")
-            .snapshot()
+            .get(DEFAULT_SESSION_ID)
+            .map(MappingStore::snapshot)
+            .unwrap_or_default()
     }
 
     fn is_never_masked(&self, candidate: &str) -> bool {
@@ -412,13 +435,17 @@ impl PrivacyMasker {
 
     fn register(
         &self,
+        session_id: &str,
         kind: &str,
         value: &str,
         request_mappings: &mut HashMap<String, String>,
     ) -> String {
         let placeholder = self.placeholder_for(kind, value);
         {
-            let mut store = self.store.write().expect("privacy mapping lock poisoned");
+            let mut stores = self.stores.write().expect("privacy mapping lock poisoned");
+            let store = stores
+                .entry(session_id.to_string())
+                .or_insert_with(|| MappingStore::new(self.max_entries));
             store.insert(placeholder.clone(), value.to_string());
         }
         request_mappings.insert(placeholder.clone(), value.to_string());
@@ -427,25 +454,33 @@ impl PrivacyMasker {
 
     fn collect_existing_placeholders(
         &self,
+        session_id: &str,
         text: &str,
         request_mappings: &mut HashMap<String, String>,
     ) {
         if !text.contains("{{") {
             return;
         }
-        let store = self.store.read().expect("privacy mapping lock poisoned");
+        let stores = self.stores.read().expect("privacy mapping lock poisoned");
+        let Some(store) = stores.get(session_id) else {
+            return;
+        };
         let bytes = text.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if let Some(len) = match_placeholder_at(text, i) {
-                let ph = &text[i..i + len];
-                if let Some(orig) = store.get(ph) {
-                    request_mappings.insert(ph.to_string(), orig.clone());
+            // Only inspect ASCII `{` bytes; they are always valid UTF-8 char boundaries,
+            // so slicing `text[i..]` can never panic on multi-byte characters.
+            if bytes[i] == b'{' {
+                if let Some(len) = match_placeholder_at(text, i) {
+                    let ph = &text[i..i + len];
+                    if let Some(orig) = store.get(ph) {
+                        request_mappings.insert(ph.to_string(), orig.to_string());
+                    }
+                    i += len;
+                    continue;
                 }
-                i += len;
-            } else {
-                i += 1;
             }
+            i += 1;
         }
     }
 
@@ -482,8 +517,14 @@ impl PrivacyMasker {
 
     #[allow(dead_code)]
     pub fn mask_text(&self, text: &str) -> MaskResult {
+        self.mask_text_for_session(DEFAULT_SESSION_ID, text)
+    }
+
+    /// Mask text using a session-scoped mapping store.
+    pub fn mask_text_for_session(&self, session_id: &str, text: &str) -> MaskResult {
         let mut request_mappings = HashMap::new();
-        let (masked, count) = self.mask_text_with_map(text, &mut request_mappings);
+        let (masked, count) =
+            self.mask_text_with_map(session_id, text, &mut request_mappings);
         MaskResult {
             text: masked,
             masked_count: count,
@@ -493,13 +534,14 @@ impl PrivacyMasker {
 
     fn mask_text_with_map(
         &self,
+        session_id: &str,
         text: &str,
         request_mappings: &mut HashMap<String, String>,
     ) -> (String, usize) {
         if !self.config.enabled || text.is_empty() {
             return (text.to_string(), 0);
         }
-        self.collect_existing_placeholders(text, request_mappings);
+        self.collect_existing_placeholders(session_id, text, request_mappings);
 
         let mut current = text.to_string();
         let mut masked_count = 0usize;
@@ -507,35 +549,35 @@ impl PrivacyMasker {
         if self.config.mask_secrets {
             if current.contains("PRIVATE KEY-----") {
                 current = self.apply_unmasked_segments(&current, |seg| {
-                    self.mask_pem_blocks(seg, &mut masked_count, request_mappings)
+                    self.mask_pem_blocks(session_id, seg, &mut masked_count, request_mappings)
                 });
             }
             current = self.apply_unmasked_segments(&current, |seg| {
-                self.mask_structured_secrets(seg, &mut masked_count, request_mappings)
+                self.mask_structured_secrets(session_id, seg, &mut masked_count, request_mappings)
             });
             current = self.apply_unmasked_segments(&current, |seg| {
-                self.mask_bearer_tokens(seg, &mut masked_count, request_mappings)
+                self.mask_bearer_tokens(session_id, seg, &mut masked_count, request_mappings)
             });
             current = self.apply_unmasked_segments(&current, |seg| {
-                self.mask_kv_secrets(seg, &mut masked_count, request_mappings)
+                self.mask_kv_secrets(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
         if self.config.mask_emails && current.contains('@') {
             current = self.apply_unmasked_segments(&current, |seg| {
-                self.mask_emails(seg, &mut masked_count, request_mappings)
+                self.mask_emails(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
         if self.config.mask_ips {
             current = self.apply_unmasked_segments(&current, |seg| {
-                self.mask_ips(seg, &mut masked_count, request_mappings)
+                self.mask_ips(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
         if !self.sorted_custom_terms.is_empty() {
             current = self.apply_unmasked_segments(&current, |seg| {
-                self.mask_custom_terms(seg, &mut masked_count, request_mappings)
+                self.mask_custom_terms(session_id, seg, &mut masked_count, request_mappings)
             });
         }
 
@@ -544,6 +586,7 @@ impl PrivacyMasker {
 
     fn mask_pem_blocks(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -572,7 +615,12 @@ impl PrivacyMasker {
                             out.push_str(block);
                         } else {
                             *count += 1;
-                            out.push_str(&self.register("SECRET", block, request_mappings));
+                            out.push_str(&self.register(
+                                session_id,
+                                "SECRET",
+                                block,
+                                request_mappings,
+                            ));
                         }
                         rest = &after_begin[block_len..];
                         matched = true;
@@ -590,6 +638,7 @@ impl PrivacyMasker {
 
     fn mask_structured_secrets(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -604,7 +653,12 @@ impl PrivacyMasker {
                     out.push_str(candidate);
                 } else {
                     *count += 1;
-                    out.push_str(&self.register("SECRET", candidate, request_mappings));
+                    out.push_str(&self.register(
+                        session_id,
+                        "SECRET",
+                        candidate,
+                        request_mappings,
+                    ));
                 }
                 i += len;
                 continue;
@@ -618,6 +672,7 @@ impl PrivacyMasker {
 
     fn mask_bearer_tokens(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -646,7 +701,12 @@ impl PrivacyMasker {
                             out.push_str(token);
                         } else {
                             *count += 1;
-                            out.push_str(&self.register("SECRET", token, request_mappings));
+                            out.push_str(&self.register(
+                                session_id,
+                                "SECRET",
+                                token,
+                                request_mappings,
+                            ));
                         }
                         i = tok_end;
                         continue;
@@ -662,6 +722,7 @@ impl PrivacyMasker {
 
     fn mask_kv_secrets(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -681,7 +742,7 @@ impl PrivacyMasker {
                 } else {
                     out.push_str(&seg[i..m.val_start]);
                     *count += 1;
-                    out.push_str(&self.register("SECRET", val, request_mappings));
+                    out.push_str(&self.register(session_id, "SECRET", val, request_mappings));
                     out.push_str(&seg[m.val_end..m.full_end]);
                 }
                 i = m.full_end;
@@ -696,6 +757,7 @@ impl PrivacyMasker {
 
     fn mask_emails(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -710,7 +772,12 @@ impl PrivacyMasker {
                     out.push_str(candidate);
                 } else {
                     *count += 1;
-                    out.push_str(&self.register("EMAIL", candidate, request_mappings));
+                    out.push_str(&self.register(
+                        session_id,
+                        "EMAIL",
+                        candidate,
+                        request_mappings,
+                    ));
                 }
                 i += len;
                 continue;
@@ -724,6 +791,7 @@ impl PrivacyMasker {
 
     fn mask_ips(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -741,7 +809,7 @@ impl PrivacyMasker {
                     out.push_str(candidate);
                 } else {
                     *count += 1;
-                    out.push_str(&self.register("IP", candidate, request_mappings));
+                    out.push_str(&self.register(session_id, "IP", candidate, request_mappings));
                 }
                 i += len;
                 continue;
@@ -755,6 +823,7 @@ impl PrivacyMasker {
 
     fn mask_custom_terms(
         &self,
+        session_id: &str,
         seg: &str,
         count: &mut usize,
         request_mappings: &mut HashMap<String, String>,
@@ -774,7 +843,12 @@ impl PrivacyMasker {
                     out.push_str(term);
                 } else {
                     *count += 1;
-                    out.push_str(&self.register("TERM", term, request_mappings));
+                    out.push_str(&self.register(
+                        session_id,
+                        "TERM",
+                        term,
+                        request_mappings,
+                    ));
                 }
                 i += term.len();
                 continue;
@@ -786,7 +860,16 @@ impl PrivacyMasker {
         out
     }
 
+    #[allow(dead_code)]
     pub fn mask_json_bytes(&self, raw: &[u8]) -> MaskedJsonPayload {
+        self.mask_json_bytes_for_session(DEFAULT_SESSION_ID, raw)
+    }
+
+    pub fn mask_json_bytes_for_session(
+        &self,
+        session_id: &str,
+        raw: &[u8],
+    ) -> MaskedJsonPayload {
         if !self.config.enabled || raw.is_empty() {
             return MaskedJsonPayload {
                 body: raw.to_vec(),
@@ -807,7 +890,13 @@ impl PrivacyMasker {
 
         let mut request_mappings = HashMap::new();
         let mut total_masked = 0usize;
-        self.walk_mask_json(&mut parsed, true, &mut total_masked, &mut request_mappings);
+        self.walk_mask_json(
+            session_id,
+            &mut parsed,
+            true,
+            &mut total_masked,
+            &mut request_mappings,
+        );
 
         if total_masked == 0 {
             return MaskedJsonPayload {
@@ -827,6 +916,7 @@ impl PrivacyMasker {
 
     fn walk_mask_json(
         &self,
+        session_id: &str,
         node: &mut Value,
         is_root: bool,
         total_masked: &mut usize,
@@ -834,7 +924,8 @@ impl PrivacyMasker {
     ) {
         match node {
             Value::String(s) => {
-                let (masked, count) = self.mask_text_with_map(s, request_mappings);
+                let (masked, count) =
+                    self.mask_text_with_map(session_id, s, request_mappings);
                 if count > 0 {
                     *s = masked;
                     *total_masked += count;
@@ -842,7 +933,13 @@ impl PrivacyMasker {
             }
             Value::Array(items) => {
                 for item in items {
-                    self.walk_mask_json(item, false, total_masked, request_mappings);
+                    self.walk_mask_json(
+                        session_id,
+                        item,
+                        false,
+                        total_masked,
+                        request_mappings,
+                    );
                 }
             }
             Value::Object(map) => {
@@ -860,13 +957,20 @@ impl PrivacyMasker {
                     {
                         continue;
                     }
-                    self.walk_mask_json(value, false, total_masked, request_mappings);
+                    self.walk_mask_json(
+                        session_id,
+                        value,
+                        false,
+                        total_masked,
+                        request_mappings,
+                    );
                 }
             }
             _ => {}
         }
     }
 
+    #[cfg(test)]
     pub fn restore_text(
         &self,
         text: &str,
@@ -875,15 +979,30 @@ impl PrivacyMasker {
         if text.is_empty() || !text.contains("{{") {
             return text.to_string();
         }
-        let store = self.store.read().expect("privacy mapping lock poisoned");
+        let stores = self.stores.read().expect("privacy mapping lock poisoned");
+        let store = stores.get(DEFAULT_SESSION_ID);
         restore_placeholders_in_str(text, false, |ph| {
             extra_mappings
                 .and_then(|m| m.get(ph))
-                .or_else(|| store.get(ph))
                 .map(String::as_str)
+                .or_else(|| store.and_then(|s| s.get(ph)))
         })
     }
 
+    /// Strictly restore placeholders using only the provided per-request mappings.
+    /// Never falls back to any global/per-session mapping store.
+    pub fn restore_text_only(
+        &self,
+        text: &str,
+        mappings: &HashMap<String, String>,
+    ) -> String {
+        if text.is_empty() || !text.contains("{{") || mappings.is_empty() {
+            return text.to_string();
+        }
+        restore_placeholders_in_str(text, false, |ph| mappings.get(ph).map(String::as_str))
+    }
+
+    #[cfg(test)]
     pub fn restore_json_bytes(
         &self,
         raw: &[u8],
@@ -904,6 +1023,32 @@ impl PrivacyMasker {
         serde_json::to_vec(&parsed).unwrap_or_else(|_| raw.to_vec())
     }
 
+    /// Strictly restore JSON placeholders using only the provided per-request mappings.
+    /// Never falls back to any global/per-session mapping store.
+    pub fn restore_json_bytes_only(
+        &self,
+        raw: &[u8],
+        mappings: &HashMap<String, String>,
+    ) -> Vec<u8> {
+        if raw.is_empty()
+            || mappings.is_empty()
+            || !raw.windows(2).any(|w| w == b"{{")
+        {
+            return raw.to_vec();
+        }
+        let mut parsed: Value = match serde_json::from_slice(raw) {
+            Ok(v) => v,
+            Err(_) => return raw.to_vec(),
+        };
+        let mut changed = false;
+        walk_restore_json_only(&mut parsed, mappings, &mut changed);
+        if !changed {
+            return raw.to_vec();
+        }
+        serde_json::to_vec(&parsed).unwrap_or_else(|_| raw.to_vec())
+    }
+
+    #[cfg(test)]
     fn walk_restore_json(
         &self,
         node: &mut Value,
@@ -932,6 +1077,37 @@ impl PrivacyMasker {
             }
             _ => {}
         }
+    }
+}
+
+fn walk_restore_json_only(
+    node: &mut Value,
+    mappings: &HashMap<String, String>,
+    changed: &mut bool,
+) {
+    match node {
+        Value::String(s) => {
+            if s.contains("{{") {
+                let restored = restore_placeholders_in_str(s, false, |ph| {
+                    mappings.get(ph).map(String::as_str)
+                });
+                if restored != *s {
+                    *s = restored;
+                    *changed = true;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_restore_json_only(item, mappings, changed);
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                walk_restore_json_only(value, mappings, changed);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1185,7 +1361,7 @@ fn match_structured_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
     let rem = &bytes[i..];
 
     // 1. JWT: eyJ[A-Za-z0-9_-]{10,}.eyJ[A-Za-z0-9_-]{10,}.[A-Za-z0-9_-]{10,}
-    if rem.starts_with(b"eyJ") && !prev.map_or(false, is_token_char) {
+    if rem.starts_with(b"eyJ") && !prev.is_some_and(is_token_char) {
         let mut p = 3;
         while p < rem.len() && is_token_char(rem[p]) {
             p += 1;
@@ -1210,7 +1386,7 @@ fn match_structured_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
     }
 
     // 2. OpenAI / Anthropic / DeepSeek `sk-...`
-    if rem.starts_with(b"sk-") && !prev.map_or(false, is_token_char) {
+    if rem.starts_with(b"sk-") && !prev.is_some_and(is_token_char) {
         let mut p = 3;
         while p < rem.len() && is_token_char(rem[p]) {
             p += 1;
@@ -1221,7 +1397,7 @@ fn match_structured_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
     }
 
     // 3. GitHub `gh[pousr]_...` or `github_pat_...`
-    if !prev.map_or(false, is_word_byte) {
+    if !prev.is_some_and(is_word_byte) {
         if rem.len() >= 24
             && rem[0] == b'g'
             && rem[1] == b'h'
@@ -1250,20 +1426,20 @@ fn match_structured_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
     // 4. AWS `AKIA[0-9A-Z]{16}`
     if rem.len() >= 20
         && rem.starts_with(b"AKIA")
-        && !prev.map_or(false, |b| b.is_ascii_alphanumeric())
+        && !prev.is_some_and(|b| b.is_ascii_alphanumeric())
         && rem[4..20]
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         && !rem
             .get(20)
             .copied()
-            .map_or(false, |b| b.is_ascii_alphanumeric())
+            .is_some_and(|b| b.is_ascii_alphanumeric())
     {
         return Some(20);
     }
 
     // 5. Google `AIza[0-9A-Za-z_-]{20,}`
-    if rem.starts_with(b"AIza") && !prev.map_or(false, is_token_char) {
+    if rem.starts_with(b"AIza") && !prev.is_some_and(is_token_char) {
         let mut p = 4;
         while p < rem.len() && is_token_char(rem[p]) {
             p += 1;
@@ -1280,7 +1456,7 @@ fn match_structured_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
         && rem[2] == b'x'
         && matches!(rem[3], b'b' | b'a' | b'p' | b'r' | b's')
         && rem[4] == b'-'
-        && !prev.map_or(false, is_token_char)
+        && !prev.is_some_and(is_token_char)
     {
         let mut p = 5;
         while p < rem.len() && (rem[p].is_ascii_alphanumeric() || rem[p] == b'-') {
@@ -1665,8 +1841,12 @@ mod tests {
         // Feed 5 bytes at a time (splits BOTH multi-byte Chinese UTF-8 AND the placeholder!)
         let mut restorer = StreamingRestorer::new(masked.mappings, true);
         let mut out = Vec::new();
-        for chunk in sse_bytes.chunks(5) {
+        let (chunks, tail) = sse_bytes.as_chunks::<5>();
+        for chunk in chunks {
             out.extend_from_slice(&restorer.push_bytes(chunk));
+        }
+        if !tail.is_empty() {
+            out.extend_from_slice(&restorer.push_bytes(tail));
         }
         out.extend_from_slice(&restorer.flush_bytes());
 
@@ -1674,6 +1854,55 @@ mod tests {
         let json_str = restored_sse.strip_prefix("data: ").unwrap().trim();
         let frame: Value = serde_json::from_str(json_str).expect("valid json after PEM restore");
         assert_eq!(frame["text"].as_str().unwrap(), format!("密钥:\n{pem}"));
+    }
+
+    #[test]
+    fn collect_existing_placeholders_handles_multibyte_utf8_without_panic() {
+        let masker = PrivacyMasker::new(enabled_config(), "utf8-key");
+        let secret = "sk-proj-utf8-secret-1234567890";
+        let masked = masker.mask_text_for_session("sess-u", secret);
+        let ph = masked.text.clone();
+        assert!(ph.starts_with("{{SECRET_") && ph.ends_with("}}"));
+
+        // Multi-byte UTF-8 (Chinese + emoji + 4-byte chars) before an existing placeholder
+        // must never slice mid-character or panic.
+        let probe = format!("中文🎉😀前缀 {ph} 后缀🚀");
+        let res = masker.mask_text_for_session("sess-u", &probe);
+        assert_eq!(res.masked_count, 0);
+        assert_eq!(res.mappings.get(&ph).map(String::as_str), Some(secret));
+        assert_eq!(masker.restore_text_only(&probe, &res.mappings), probe.replace(&ph, secret));
+    }
+
+    #[test]
+    fn sessions_cannot_probe_or_restore_each_others_placeholders() {
+        let masker = PrivacyMasker::new(enabled_config(), "isolation-key");
+        let secret_a = "sk-proj-session-a-secret-123456";
+        let res_a = masker.mask_text_for_session("sess-a", secret_a);
+        let ph_a = res_a.text.clone();
+        assert!(ph_a.starts_with("{{SECRET_"));
+
+        // Session B sends Session A's placeholder in its request: must not resolve it.
+        let res_b_probe = masker
+            .mask_text_for_session("sess-b", &format!("echo {ph_a}"));
+        assert!(!res_b_probe.mappings.contains_key(&ph_a));
+        assert_eq!(masker.restore_text_only(&ph_a, &res_b_probe.mappings), ph_a);
+
+        // Session B has its own secret AND receives Session A's placeholder in response.
+        let secret_b = "sk-proj-session-b-secret-654321";
+        let res_b = masker
+            .mask_text_for_session("sess-b", &format!("{secret_b} {ph_a}"));
+        let ph_b = masker.placeholder_for("SECRET", secret_b);
+        assert!(res_b.text.contains(&ph_b));
+        assert!(res_b.mappings.contains_key(&ph_b));
+        assert!(!res_b.mappings.contains_key(&ph_a));
+
+        let restored_b = masker.restore_text_only(&res_b.text, &res_b.mappings);
+        assert!(restored_b.contains(secret_b));
+        assert!(restored_b.contains(&ph_a));
+        assert!(!restored_b.contains(secret_a));
+
+        assert!(masker.revoke_session("sess-a"));
+        assert!(!masker.revoke_session("sess-a"));
     }
 
     #[test]

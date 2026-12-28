@@ -145,7 +145,13 @@ const DSH: BackendCapabilities = {
 const ZCODE: BackendCapabilities = { ...BASIC, account: ACCOUNT_ZCODE, steer: true, questions: true, compact: 'native' };
 
 /** Pi：原生 RPC，支持运行中 `steer` 插队与原生 `compact` 上下文压缩。 */
-const PI: BackendCapabilities = { ...BASIC, account: ACCOUNT_PI, steer: true, compact: 'native' };
+const PI: BackendCapabilities = {
+  ...BASIC,
+  account: ACCOUNT_PI,
+  steer: true,
+  compact: 'native',
+  bindingAliases: ['oh-my-pi'],
+};
 
 /** Claude Code：原生 stream-json，支持订阅额度查询与 `/compact` 上下文压缩。 */
 const CLAUDE: BackendCapabilities = {
@@ -215,10 +221,10 @@ function protocolFor(input: BackendCapabilityInput): BackendProtocolCapability {
   return THREE_PROTOCOLS;
 }
 
-/** 取命令首个 token 的文件名：`/usr/local/bin/agy acp` → `agy`。 */
+/** 取命令首个 token 的文件名：`/usr/local/bin/agy acp` → `agy`，`claude.exe` → `claude`。 */
 function commandBin(command: string | undefined): string {
   const head = command?.trim().split(/\s+/u)[0] ?? '';
-  return (head.split(/[\\/]/u).pop() ?? '').toLowerCase();
+  return (head.split(/[\\/]/u).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat)$/iu, '');
 }
 
 /** 哪些底层能查订阅额度：Claude、Antigravity、CodeBuddy（自定义 ACP 按命令名识别）。 */
@@ -226,11 +232,13 @@ function quotaFor(input: BackendCapabilityInput): QuotaProviderId | undefined {
   if (input.kind === 'claude') return 'claude';
   if (input.kind === 'codebuddy') return 'codebuddy';
   const id = input.id.toLowerCase();
+  if (id === 'claude') return 'claude';
   if (id === 'antigravity') return 'antigravity';
   if (id === 'codebuddy') return 'codebuddy';
   if (input.kind !== 'acp') return undefined;
-  const bin = commandBin(input.command);
+  const bin = commandBin(input.command ?? input.executable);
   if (bin === 'agy' || bin === 'antigravity') return 'antigravity';
+  if (bin === 'claude') return 'claude';
   if (bin === 'codebuddy' || bin === 'cbc') return 'codebuddy';
   return undefined;
 }
@@ -258,6 +266,7 @@ function accountFor(input: BackendCapabilityInput): BackendAccountCapability {
 const ID_OVERRIDES: Readonly<Record<string, Partial<BackendCapabilities>>> = {
   dsh: DSH,
   zcode: ZCODE,
+  claude: CLAUDE,
   pi: PI,
   'oh-my-pi': PI,
   codex: CODEX,
@@ -279,6 +288,14 @@ export function backendCapabilities(input: BackendCapabilityInput): BackendCapab
     ...override,
     protocols: protocolFor(input),
     account: accountFor(input),
+    editableProfile: input.kind === 'acp',
     ...(quota ? { quota } : {}),
   };
+}
+
+/** 判断某个底层的 id（含能力描述符声明的别名）是否命中服务商绑定列表。 */
+export function matchesBackendBinding(input: BackendCapabilityInput, boundIds: readonly string[]): boolean {
+  if (boundIds.includes(input.id)) return true;
+  const aliases = backendCapabilities(input).bindingAliases;
+  return Boolean(aliases?.some((alias) => boundIds.includes(alias)));
 }

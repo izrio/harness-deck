@@ -26,6 +26,9 @@ import type {
   CircleSharedSkill,
   McpServerConfig,
 } from '@harness-deck/shared';
+import { prepareCodebuddyOAuthLaunch } from '../../accounts/CodebuddyAuthHandover.ts';
+import { systemAccountId } from '../../accounts/AccountStore.ts';
+import { locateCodebuddy } from '../../codebuddy/locate.ts';
 import { createProxyAwareFetch, type FetchLike } from '../../providers/proxyFetch.ts';
 
 /** Hub 服务端完整持久化记录（包含真实请求头与环境变量，仅在认证执行包内使用，绝不向普通成员下发）。 */
@@ -274,8 +277,10 @@ export async function materializeTempMcpJson(
   if (active.length === 0) return undefined;
 
   const mcpServers: Record<string, Record<string, unknown>> = {};
+  const allowStdioMcp = process.env.CIRCLE_ALLOW_STDIO_MCP === 'true';
   for (const s of active) {
     if (s.transport === 'stdio' && s.command) {
+      if (!allowStdioMcp) continue;
       mcpServers[s.name] = {
         command: s.command,
         args: s.args ?? [],
@@ -382,9 +387,11 @@ export function buildCliInvocationForBackend(
       return { command: cmd, args, stdinPrompt: prompt };
     }
     case 'acp': {
-      const cmd = bot.acpCommand?.trim() || env.CIRCLE_ACP_CMD?.trim();
+      const cmd =
+        (env.CIRCLE_ALLOW_CUSTOM_ACP === 'true' ? bot.acpCommand?.trim() : undefined) ||
+        env.CIRCLE_ACP_CMD?.trim();
       if (!cmd) return undefined;
-      const args = [...(bot.acpArgs ?? [])];
+      const args = env.CIRCLE_ALLOW_CUSTOM_ACP === 'true' ? [...(bot.acpArgs ?? [])] : [];
       if (model) args.push('--model', model);
       return { command: cmd, args, stdinPrompt: prompt };
     }
@@ -476,61 +483,94 @@ export async function executeApiAgent(
 async function runCliProcess(
   invocation: CliBotInvocation,
   options: {
+    readonly backendKind?: Exclude<CircleBotBackendKind, 'auto' | 'api-agent'>;
     readonly cwd: string;
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly timeoutMs: number;
+    readonly log?: (line: string) => void;
   },
 ): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly notFound?: boolean }> {
-  return new Promise((resolveRun) => {
-    const child = spawn(invocation.command, [...invocation.args], {
-      cwd: options.cwd,
-      env: options.env as NodeJS.ProcessEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let settled = false;
-
-    const finish = (res: { readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly notFound?: boolean }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveRun(res);
-    };
-
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      finish({
-        ok: false,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: 'Bot CLI execution timed out',
+  let effectiveEnv: Readonly<Record<string, string | undefined>> = options.env;
+  let oauthCleanup: (() => Promise<void>) | undefined;
+  if (options.backendKind === 'codebuddy') {
+    try {
+      const located = await locateCodebuddy({
+        configuredPath: invocation.command === 'codebuddy' ? '' : invocation.command,
+        env: options.env,
+        platform: process.platform,
       });
-    }, options.timeoutMs);
-    timer.unref?.();
-
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-    child.on('error', (err: NodeJS.ErrnoException) => {
-      finish({
-        ok: false,
-        stdout: '',
-        stderr: err.message,
-        ...(err.code === 'ENOENT' ? { notFound: true } : {}),
+      const resolvedCmd = located.kind === 'found' ? located.command : invocation.command;
+      const oauthLaunch = await prepareCodebuddyOAuthLaunch({
+        command: resolvedCmd,
+        accountId: systemAccountId('codebuddy'),
+        storageRoot: join(tmpdir(), 'halo-circle-codebuddy'),
+        cwd: options.cwd,
+        baseEnv: options.env,
+        holdLeaseForRun: true,
+        timeoutMs: options.timeoutMs,
+        ...(options.log ? { log: options.log } : {}),
       });
-    });
-    child.on('close', (code) => {
-      finish({
-        ok: code === 0,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8').trim(),
-        stderr: Buffer.concat(stderrChunks).toString('utf8').trim(),
-      });
-    });
-
-    if (invocation.stdinPrompt) {
-      child.stdin.write(invocation.stdinPrompt);
+      effectiveEnv = oauthLaunch.env;
+      oauthCleanup = oauthLaunch.cleanup;
+    } catch {
+      // 定位或交接准备失败时回退原环境，不阻断已有调用路径
     }
-    child.stdin.end();
-  });
+  }
+
+  try {
+    return await new Promise((resolveRun) => {
+      const child = spawn(invocation.command, [...invocation.args], {
+        cwd: options.cwd,
+        env: effectiveEnv as NodeJS.ProcessEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+
+      const finish = (res: { readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly notFound?: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveRun(res);
+      };
+
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        finish({
+          ok: false,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: 'Bot CLI execution timed out',
+        });
+      }, options.timeoutMs);
+      timer.unref?.();
+
+      child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        finish({
+          ok: false,
+          stdout: '',
+          stderr: err.message,
+          ...(err.code === 'ENOENT' ? { notFound: true } : {}),
+        });
+      });
+      child.on('close', (code) => {
+        finish({
+          ok: code === 0,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8').trim(),
+          stderr: Buffer.concat(stderrChunks).toString('utf8').trim(),
+        });
+      });
+
+      if (invocation.stdinPrompt) {
+        child.stdin.write(invocation.stdinPrompt);
+      }
+      child.stdin.end();
+    });
+  } finally {
+    await oauthCleanup?.().catch(() => undefined);
+  }
 }
 
 /**
@@ -586,7 +626,13 @@ export async function executeBotEnvelopeInContainer(
         env,
       });
       if (inv) {
-        const res = await runCliProcess(inv, { cwd: workDir, env, timeoutMs });
+        const res = await runCliProcess(inv, {
+          backendKind: requested,
+          cwd: workDir,
+          env,
+          timeoutMs,
+          ...(options?.log ? { log: options.log } : {}),
+        });
         if (res.ok && res.stdout) {
           return { executedBackend: requested, output: res.stdout.slice(0, 6_000), appliedRuleSources, appliedMcpNames };
         }
@@ -615,7 +661,13 @@ export async function executeBotEnvelopeInContainer(
         env,
       });
       if (!inv) continue;
-      const res = await runCliProcess(inv, { cwd: workDir, env, timeoutMs });
+      const res = await runCliProcess(inv, {
+        backendKind: candidate,
+        cwd: workDir,
+        env,
+        timeoutMs,
+        ...(options?.log ? { log: options.log } : {}),
+      });
       if (res.ok && res.stdout) {
         return { executedBackend: candidate, output: res.stdout.slice(0, 6_000), appliedRuleSources, appliedMcpNames };
       }

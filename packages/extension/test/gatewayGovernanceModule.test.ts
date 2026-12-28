@@ -813,4 +813,52 @@ describe('gatewayGovernanceModule', () => {
     const restoredContent = await readFile(join(oldClaudeStore, 'sess-1.jsonl'), 'utf8');
     expect(restoredContent).toContain(oldProject);
   });
+
+  it('guards auto-push concurrency before async secret lookup and respects dispose', async () => {
+    vi.useFakeTimers();
+    try {
+      let secretGetCalls = 0;
+      let releaseSecret!: (val: string) => void;
+      const h = createHarness(join(tempDir, 'auto-push-guard'));
+      modulesToDispose.push(h.module);
+      let blockSecrets = false;
+      const originalGet = h.secrets.get.bind(h.secrets);
+      h.secrets.get = async (key: string) => {
+        if (key === CONFIG_SYNC_PASSPHRASE_SECRET_KEY && blockSecrets) {
+          secretGetCalls += 1;
+          return new Promise<string>((resolve) => {
+            releaseSecret = resolve;
+          });
+        }
+        return originalGet(key);
+      };
+      await h.secrets.store(CONFIG_SYNC_PASSPHRASE_SECRET_KEY, 'pass');
+      h.module.handleMessage({
+        type: 'setConfigSync',
+        payload: {
+          enabled: true,
+          storageId: 'remote-1',
+          remoteFileName: 'auto.enc.json',
+          includeSecrets: false,
+          autoSyncIntervalMin: 1,
+        },
+      });
+      await h.module.flush();
+      await h.module.hydrateOnBoot();
+      blockSecrets = true;
+      secretGetCalls = 0;
+
+      // Two timer ticks fire while first secrets.get() is still pending -> second must NOT enter
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(secretGetCalls).toBe(1);
+
+      h.module.dispose();
+      releaseSecret?.('pass');
+      await h.module.flush();
+      expect(h.adapter.files.has('auto.enc.json')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

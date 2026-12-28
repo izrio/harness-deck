@@ -13,6 +13,7 @@ import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindowManager
 import io.harnessdeck.jetbrains.ide.EditorStateSync
 import io.harnessdeck.jetbrains.ide.IdeaWorkbenchAdapter
@@ -72,7 +73,7 @@ class HarnessDeckProjectService(private val project: Project) : Disposable {
             onError = { err -> logService.append("webview", err) },
         )
         panels += panel
-        com.intellij.openapi.util.Disposer.register(panel) { panels.remove(panel) }
+        Disposer.register(panel) { panels.remove(panel) }
         return panel
     }
 
@@ -113,6 +114,10 @@ class HarnessDeckProjectService(private val project: Project) : Disposable {
         statusListeners += listener
     }
 
+    fun removeStatusListener(listener: (StatusBarSnapshot) -> Unit) {
+        statusListeners.remove(listener)
+    }
+
     private fun ensureResourceServer(): WebviewResourceServer =
         synchronized(lock) {
             resourceServer ?: run {
@@ -122,6 +127,7 @@ class HarnessDeckProjectService(private val project: Project) : Disposable {
                     storageNamespace = workbench.projectBasePath(),
                     languageTag = workbench.ideLanguage(),
                 )
+                Disposer.register(this, srv)
                 resourceServer = srv
                 srv
             }
@@ -196,11 +202,13 @@ class HarnessDeckProjectService(private val project: Project) : Disposable {
                 },
             )
             sidecar = mgr
+            Disposer.register(this, mgr)
 
             val sync = EditorStateSync(project, workbench) { patch ->
                 sidecar?.notifyEditorStateChanged(patch)
             }
             sync.install()
+            Disposer.register(this, sync)
             editorSync = sync
 
             val initParams = buildInitParams()
@@ -338,9 +346,9 @@ class HarnessDeckProjectService(private val project: Project) : Disposable {
                     k to v.asJsonArray.map { it.asString }
                 }
                 val opts = OpenDialogOptions(
-                    canSelectFiles = params.get("canSelectFiles")?.asBoolean != false,
-                    canSelectFolders = params.get("canSelectFolders")?.asBoolean == true,
-                    canSelectMany = params.get("canSelectMany")?.asBoolean == true,
+                    canSelectFiles = params.get("canSelectFiles")?.takeIf { !it.isJsonNull }?.asBoolean != false,
+                    canSelectFolders = params.get("canSelectFolders")?.takeIf { !it.isJsonNull }?.asBoolean == true,
+                    canSelectMany = params.get("canSelectMany")?.takeIf { !it.isJsonNull }?.asBoolean == true,
                     defaultPath = params.get("defaultPath")?.asStringOrNull(),
                     title = params.get("title")?.asStringOrNull() ?: "Select",
                     filters = filters,
@@ -434,11 +442,11 @@ class HarnessDeckProjectService(private val project: Project) : Disposable {
     override fun dispose() {
         activeProgress.values.forEach { it.countDown() }
         activeProgress.clear()
-        editorSync?.dispose()
+        editorSync?.let { Disposer.dispose(it) }
         editorSync = null
-        sidecar?.dispose()
+        sidecar?.let { Disposer.dispose(it) }
         sidecar = null
-        resourceServer?.dispose()
+        resourceServer?.let { Disposer.dispose(it) }
         resourceServer = null
     }
 }

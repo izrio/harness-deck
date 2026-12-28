@@ -110,6 +110,9 @@ export function FilesView() {
     }
   });
   const railDraggingRef = useRef(false);
+  const railDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => railDragCleanupRef.current?.(), []);
 
   useEffect(() => {
     const el = workspaceRef.current;
@@ -147,6 +150,7 @@ export function FilesView() {
   const startRailResize = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (!wide || event.button !== 0) return;
     event.preventDefault();
+    railDragCleanupRef.current?.();
     const startX = event.clientX;
     const startW = railWidth;
     railDraggingRef.current = true;
@@ -157,10 +161,18 @@ export function FilesView() {
       if (!railDraggingRef.current) return;
       setRailWidth(clampRailWidth(startW + (ev.clientX - startX)));
     };
-    const onEnd = (ev: MouseEvent) => {
-      if (!railDraggingRef.current) return;
+    const cleanup = () => {
       railDraggingRef.current = false;
       document.body.style.userSelect = prevSelect;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onEnd);
+      if (railDragCleanupRef.current === cleanup) {
+        railDragCleanupRef.current = null;
+      }
+    };
+    const onEnd = (ev: MouseEvent) => {
+      if (!railDraggingRef.current) return;
+      cleanup();
       const nextW = clampRailWidth(startW + (ev.clientX - startX));
       setRailWidth(nextW);
       try {
@@ -168,9 +180,8 @@ export function FilesView() {
       } catch {
         // ignore
       }
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onEnd);
     };
+    railDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onEnd);
   };

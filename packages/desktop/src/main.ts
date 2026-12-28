@@ -70,9 +70,37 @@ const secretsFilePath = join(config.configRoot, 'desktop-secrets.json');
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let sidecar: DesktopSidecarBridge | null = null;
-let quitting = false;
+let isQuitting = false;
+let shutdownStarted = false;
 let windowState: DesktopWindowState = sanitizeDesktopWindowState(null);
 const nativeBrowser = new NativeBrowserController(() => mainWindow);
+
+/** 仅允许安全的外部协议，并拒绝可导致 URL 解析歧义的 ASCII 控制字符。 */
+export function isSafeExternalUrl(raw: string): boolean {
+  if (/[\x00-\x1f\x7f]/u.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:';
+  } catch {
+    return false;
+  }
+}
+
+/** 仅接受来自内置 halo-app://local/ 主窗口自身的 IPC 调用。 */
+function isTrustedIpcEvent(event: unknown): boolean {
+  if (!event || typeof event !== 'object') return false;
+  const e = event as { sender?: unknown; senderFrame?: unknown };
+  const frameUrl =
+    e.senderFrame && typeof e.senderFrame === 'object'
+      ? (e.senderFrame as { url?: unknown }).url
+      : undefined;
+  return (
+    Boolean(mainWindow) &&
+    e.sender === mainWindow?.webContents &&
+    typeof frameUrl === 'string' &&
+    frameUrl.startsWith(`${DESKTOP_APP_ORIGIN}/`)
+  );
+}
 
 function directoryExists(dirPath: string): boolean {
   try {
@@ -204,7 +232,7 @@ async function startEmbeddedSidecar(locale: 'zh' | 'en'): Promise<DesktopSidecar
         mainWindow.focus();
       },
       onOpenExternal: async (url) => {
-        if (!url.startsWith('https://') && !url.startsWith('http://')) return false;
+        if (!isSafeExternalUrl(url)) return false;
         await shell.openExternal(url);
         return true;
       },
@@ -357,8 +385,24 @@ async function createMainWindow(): Promise<void> {
     void persistDesktopWindowState({ maximized: false });
   });
 
+  const restrictNavigation = (event: unknown, url: unknown): void => {
+    if (typeof url === 'string' && url.startsWith(`${DESKTOP_APP_ORIGIN}/`)) return;
+    if (event && typeof event === 'object' && 'preventDefault' in event) {
+      const prevent = (event as { preventDefault?: unknown }).preventDefault;
+      if (typeof prevent === 'function') prevent.call(event);
+    }
+    if (typeof url === 'string' && isSafeExternalUrl(url)) {
+      const protocol = new URL(url).protocol;
+      if (protocol === 'http:' || protocol === 'https:') {
+        void shell.openExternal(url);
+      }
+    }
+  };
+  win.webContents.on('will-navigate', (event, url) => restrictNavigation(event, url));
+  win.webContents.on('will-redirect', (event, url) => restrictNavigation(event, url));
+
   win.webContents.setWindowOpenHandler(({ url: target }) => {
-    if (target.startsWith('https://') || target.startsWith('http://')) {
+    if (isSafeExternalUrl(target)) {
       void shell.openExternal(target);
     }
     return { action: 'deny' };
@@ -366,7 +410,7 @@ async function createMainWindow(): Promise<void> {
 
   win.on('close', (event) => {
     void persistDesktopWindowState();
-    if (!quitting && tray) {
+    if (!isQuitting && tray) {
       (event as { preventDefault?: () => void }).preventDefault?.();
       win.hide();
     }
@@ -394,7 +438,7 @@ function setupTray(): void {
         {
           label: 'Quit',
           click: () => {
-            quitting = true;
+            isQuitting = true;
             app.quit();
           },
         },
@@ -418,7 +462,8 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   // ── Webview <-> 内置 Sidecar 双向直连 IPC ──
-  ipcMain.on('hd:webview-message', (_event, message: unknown) => {
+  ipcMain.on('hd:webview-message', (event, message: unknown) => {
+    if (!isTrustedIpcEvent(event)) return;
     if (message && typeof message === 'object') {
       const m = message as { type?: unknown; payload?: { path?: unknown } };
       if (m.type === 'openProject' && typeof m.payload?.path === 'string' && m.payload.path.trim()) {
@@ -428,20 +473,32 @@ if (!app.requestSingleInstanceLock()) {
     sidecar?.sendWebviewMessage(message);
   });
 
-  ipcMain.on('hd:webview-visibility', (_event, visible: unknown) => {
+  ipcMain.on('hd:webview-visibility', (event, visible: unknown) => {
+    if (!isTrustedIpcEvent(event)) return;
     sidecar?.setWebviewVisible(visible === true);
   });
 
   // ── 沉浸式窗口控制与主题色同步 IPC ──
-  ipcMain.handle('hd:window:is-maximized', () => mainWindow?.isMaximized() ?? false);
-  ipcMain.on('hd:window:minimize', () => mainWindow?.minimize());
-  ipcMain.on('hd:window:toggle-maximize', () => {
+  ipcMain.handle('hd:window:is-maximized', (event) => {
+    if (!isTrustedIpcEvent(event)) return false;
+    return mainWindow?.isMaximized() ?? false;
+  });
+  ipcMain.on('hd:window:minimize', (event) => {
+    if (!isTrustedIpcEvent(event)) return;
+    mainWindow?.minimize();
+  });
+  ipcMain.on('hd:window:toggle-maximize', (event) => {
+    if (!isTrustedIpcEvent(event)) return;
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   });
-  ipcMain.on('hd:window:close', () => mainWindow?.close());
-  ipcMain.on('hd:window:theme-overlay', (_event, payload: unknown) => {
+  ipcMain.on('hd:window:close', (event) => {
+    if (!isTrustedIpcEvent(event)) return;
+    mainWindow?.close();
+  });
+  ipcMain.on('hd:window:theme-overlay', (event, payload: unknown) => {
+    if (!isTrustedIpcEvent(event)) return;
     if (!payload || typeof payload !== 'object') return;
     const p = payload as { isDark?: unknown; backgroundColor?: unknown; symbolColor?: unknown };
     const isDark = p.isDark === true;
@@ -466,41 +523,65 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   // ── 系统通知、外链与原生内置浏览器 IPC ──
-  ipcMain.on('hd:notify', (_event, payload: unknown) => {
+  ipcMain.on('hd:notify', (event, payload: unknown) => {
+    if (!isTrustedIpcEvent(event)) return;
     if (!Notification.isSupported() || !payload || typeof payload !== 'object') return;
     const { title, body } = payload as { title?: string; body?: string };
     new Notification({ title: title || 'Halo', body: body || '' }).show();
   });
 
-  ipcMain.handle('hd:open-external', (_event, url: unknown) => {
-    if (typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'))) {
+  ipcMain.handle('hd:open-external', (event, url: unknown) => {
+    if (!isTrustedIpcEvent(event)) return undefined;
+    if (typeof url === 'string' && isSafeExternalUrl(url)) {
       return shell.openExternal(url);
     }
     return undefined;
   });
 
-  ipcMain.handle('hd:browser:state', (_event, tabId: unknown) =>
-    nativeBrowser.getState(typeof tabId === 'string' ? tabId : undefined),
-  );
-  ipcMain.handle('hd:browser:ensure', (_event, rawBounds: unknown, tabId: unknown) =>
-    nativeBrowser.ensure(sanitizeNativeBrowserBounds(rawBounds), typeof tabId === 'string' ? tabId : undefined),
-  );
-  ipcMain.on('hd:browser:bounds', (_event, rawBounds: unknown, tabId: unknown) => {
+  ipcMain.handle('hd:browser:state', (event, tabId: unknown) => {
+    if (!isTrustedIpcEvent(event)) return undefined;
+    return nativeBrowser.getState(typeof tabId === 'string' ? tabId : undefined);
+  });
+  ipcMain.handle('hd:browser:ensure', (event, rawBounds: unknown, tabId: unknown) => {
+    if (!isTrustedIpcEvent(event)) return undefined;
+    return nativeBrowser.ensure(sanitizeNativeBrowserBounds(rawBounds), typeof tabId === 'string' ? tabId : undefined);
+  });
+  ipcMain.on('hd:browser:bounds', (event, rawBounds: unknown, tabId: unknown) => {
+    if (!isTrustedIpcEvent(event)) return;
     const bounds = sanitizeNativeBrowserBounds(rawBounds);
     if (bounds) nativeBrowser.setBounds(bounds, typeof tabId === 'string' ? tabId : undefined);
   });
-  ipcMain.on('hd:browser:visible', (_event, visible: unknown, tabId: unknown) => {
+  ipcMain.on('hd:browser:visible', (event, visible: unknown, tabId: unknown) => {
+    if (!isTrustedIpcEvent(event)) return;
     nativeBrowser.setVisible(visible === true, typeof tabId === 'string' ? tabId : undefined);
   });
-  ipcMain.handle('hd:browser:still', (_event, tabId: unknown) =>
-    nativeBrowser.captureStill(typeof tabId === 'string' ? tabId : undefined),
-  );
-  ipcMain.handle('hd:browser:destroy', (_event, tabId: unknown) =>
-    nativeBrowser.destroy(typeof tabId === 'string' ? tabId : undefined),
-  );
+  ipcMain.handle('hd:browser:still', (event, tabId: unknown) => {
+    if (!isTrustedIpcEvent(event)) return undefined;
+    return nativeBrowser.captureStill(typeof tabId === 'string' ? tabId : undefined);
+  });
+  ipcMain.handle('hd:browser:destroy', (event, tabId: unknown) => {
+    if (!isTrustedIpcEvent(event)) return undefined;
+    return nativeBrowser.destroy(typeof tabId === 'string' ? tabId : undefined);
+  });
+
+  app.on('activate', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      if (sidecar && !isQuitting) {
+        void createMainWindow();
+      }
+      return;
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
 
   void app.whenReady().then(async () => {
-    Menu.setApplicationMenu(null);
+    if (process.platform === 'darwin') {
+      Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }]));
+    } else {
+      Menu.setApplicationMenu(null);
+    }
     windowState = await loadDesktopWindowState();
     const rawLocale = typeof app.getLocale === 'function' ? app.getLocale().toLowerCase() : 'zh';
     const locale: 'zh' | 'en' = rawLocale.startsWith('zh') ? 'zh' : 'en';
@@ -513,11 +594,27 @@ if (!app.requestSingleInstanceLock()) {
     await createMainWindow();
   });
 
-  app.on('before-quit', () => {
-    quitting = true;
+  app.on('before-quit', (event) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    isQuitting = true;
+    if (event && typeof event === 'object' && 'preventDefault' in event) {
+      const prevent = (event as { preventDefault?: unknown }).preventDefault;
+      if (typeof prevent === 'function') prevent.call(event);
+    }
     globalShortcut.unregisterAll();
     tray?.destroy();
-    void nativeBrowser.destroy();
-    void sidecar?.shutdown();
+    void (async () => {
+      const timeout = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 4_000);
+        timer.unref?.();
+      });
+      await Promise.race([Promise.allSettled([nativeBrowser.destroy(), sidecar?.shutdown()]), timeout]);
+      if (typeof app.exit === 'function') {
+        app.exit(0);
+      } else {
+        app.quit();
+      }
+    })();
   });
 }

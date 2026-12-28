@@ -53,7 +53,7 @@ import {
 import { isSafeHttpUrl } from '../../extensions/pluginManifest.ts';
 import type { PluginRegistry } from '../../extensions/pluginRegistry.ts';
 import { t } from '../../i18n.ts';
-import { createProxyAwareFetch } from '../../providers/proxyFetch.ts';
+import { createProxyAwareFetch, describeFetchError } from '../../providers/proxyFetch.ts';
 import { safeProfile } from '../../runtime/launch.ts';
 import type { HostPlatform } from '../HostPlatform.ts';
 
@@ -682,7 +682,7 @@ export function createExtensionsModule(deps: ExtensionsModuleDeps): ExtensionsMo
           deps.reloadActiveIfExtensionsChanged();
           void probeOneMcpServer(server);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = describeFetchError(err);
           if (activeMcpOAuth?.serverId === server.id) activeMcpOAuth = undefined;
           mcpOAuthProgress = msg.includes('cancelled')
             ? undefined

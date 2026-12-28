@@ -91,7 +91,7 @@ import {
 } from '../projects/ProjectService.ts';
 import { loadRepoWorktreeConfig, mergeWorktreeConfigs } from '../projects/worktreeConfigParser.ts';
 import { rewritePathPrefix } from '../projects/SessionRelocationService.ts';
-import { fetchIssueOrPrContext } from '../sourceControl/prWorkflowService.ts';
+import { detectRemoteForge, fetchIssueOrPrContext } from '../sourceControl/prWorkflowService.ts';
 import {
   antigravityAccountIsolationPaths,
   clearCodebuddyDiskAuth,
@@ -3727,7 +3727,7 @@ export function createHarnessHostRuntime(
     getWebhookSecret: (ruleId) => platform.secrets.get(`halo.automation.webhookSecret.${ruleId}`),
     setWebhookSecret: (ruleId, secret) => platform.secrets.store(`halo.automation.webhookSecret.${ruleId}`, secret),
     deleteWebhookSecret: (ruleId) => platform.secrets.delete(`halo.automation.webhookSecret.${ruleId}`),
-    getGitLabToken: () => platform.secrets.get('harnessDeck.circle.gitlabToken'),
+    getGitLabToken: () => resolveScopedGitLabToken(workspacePath),
     confirm: (message, detail, action) => mobileAwareWorkbench.confirm(message, detail, action),
     getDirectProvider: async () => {
       const providers = readProviders();
@@ -3819,6 +3819,45 @@ export function createHarnessHostRuntime(
   checkGitStateNowRef = () => hub?.checkGitStateNow();
   refreshSourceControlRef = () => void hub?.refreshSourceControl();
 
+  const resolveScopedGitLabToken = async (cwd: string, explicitRef?: string): Promise<string | undefined> => {
+    const configuredBase = circleModuleRef?.getState().config.gitlabBaseUrl?.trim();
+    if (!configuredBase) return undefined;
+    let expectedOrigin: string;
+    try {
+      expectedOrigin = new URL(configuredBase).origin;
+    } catch {
+      return undefined;
+    }
+
+    let targetOrigin: string | undefined;
+    const trimmedRef = explicitRef?.trim();
+    if (trimmedRef && /^https?:\/\//iu.test(trimmedRef)) {
+      try {
+        targetOrigin = new URL(trimmedRef).origin;
+      } catch {
+        return undefined;
+      }
+    } else {
+      const httpProxy = platform.settings.getHttpProxy();
+      const forge = await detectRemoteForge(cwd, {
+        ...(httpProxy ? { httpProxy } : {}),
+      });
+      if (forge.remoteUrl && /^https?:\/\//iu.test(forge.remoteUrl)) {
+        try {
+          targetOrigin = new URL(forge.remoteUrl).origin;
+        } catch {
+          return undefined;
+        }
+      } else if (forge.forge === 'gitlab' && forge.host) {
+        targetOrigin = `https://${forge.host.toLowerCase()}`;
+      }
+    }
+
+    if (!targetOrigin || targetOrigin !== expectedOrigin) return undefined;
+    const token = await platform.secrets.get('harnessDeck.circle.gitlabToken');
+    return token?.trim() || undefined;
+  };
+
   const resolveParentContext = (callerBackendId?: string): AgentOrchestrationParentContext => {
     const targetId = callerBackendId?.trim();
     const candidates = targetId ? allManagedForBackend(targetId) : [];
@@ -3841,8 +3880,8 @@ export function createHarnessHostRuntime(
       : undefined;
     const projectPath =
       boundCwd ??
-      activeTab?.worktreePath ??
       target?.workspacePath ??
+      activeTab?.worktreePath ??
       activeTab?.projectPath ??
       workspacePath;
     const parentKey = parentSessionId
@@ -4882,17 +4921,17 @@ export function createHarnessHostRuntime(
         createWorktree: async (input) => {
           const repoPath = normalizeProjectPath(input.path ?? workspacePath) || workspacePath;
           const httpProxy = platform.settings.getHttpProxy();
-          const gitlabToken = await platform.secrets.get('harnessDeck.circle.gitlabToken');
           let branch = input.branch;
           let issueOrPrPrompt: string | undefined;
           let issueOrPrTitle: string | undefined;
           const ref = input.pr?.trim() || input.issue?.trim();
           if (ref) {
+            const gitlabToken = await resolveScopedGitLabToken(repoPath, ref);
             const ctx = await fetchIssueOrPrContext({
               cwd: repoPath,
               reference: ref,
               ...(httpProxy ? { httpProxy } : {}),
-              ...(gitlabToken?.trim() ? { gitlabToken: gitlabToken.trim() } : {}),
+              ...(gitlabToken ? { gitlabToken } : {}),
             });
             branch = branch || ctx.suggestedBranch;
             issueOrPrPrompt = ctx.formattedPrompt;

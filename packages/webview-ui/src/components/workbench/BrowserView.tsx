@@ -87,6 +87,7 @@ import {
 } from './browser/useDesktopNativeBrowser.ts';
 
 const EMPTY_ANNOTATIONS: readonly BrowserElementAnnotation[] = [];
+const MAX_NETWORK_BODIES = 100;
 
 export interface BrowserViewProps {
   readonly panelTabId?: string;
@@ -99,6 +100,10 @@ export default function BrowserView({
 }: BrowserViewProps = {}) {
   const t = useT();
   const browser = useView((s) => s.browsersByTab[panelTabId] ?? s.browser);
+  const activeBrowserTabId = useView((s) =>
+    s.rightPanelTab === 'browser' && s.rightPanelActiveTabId ? s.rightPanelActiveTabId : 'browser',
+  );
+  const rightPanelBrowserVisible = useView((s) => s.rightPanelOpen && s.rightPanelTab === 'browser');
   const currentTabAnnotations = useView(
     (s) => s.browserAnnotationsByTab[s.tabs.active || '__default__'] ?? EMPTY_ANNOTATIONS,
   );
@@ -124,8 +129,15 @@ export default function BrowserView({
   const [findResult, setFindResult] = useState<BrowserFindInPageEvent>({ query: '', activeIndex: 0, total: 0 });
   const browserRef = useRef(browser);
   browserRef.current = browser;
+  const activeBrowserTabIdRef = useRef(activeBrowserTabId);
+  activeBrowserTabIdRef.current = activeBrowserTabId;
+  const rightPanelBrowserVisibleRef = useRef(rightPanelBrowserVisible);
+  rightPanelBrowserVisibleRef.current = rightPanelBrowserVisible;
+  const devtoolsDragCleanupRef = useRef<(() => void) | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
+
+  useEffect(() => () => devtoolsDragCleanupRef.current?.(), []);
   const [networkBodies, setNetworkBodies] = useState<Record<string, BrowserNetworkBodyEvent>>({});
   const [consoleObjects, setConsoleObjects] = useState<Record<string, BrowserConsoleObjectEvent>>({});
   const consoleObjectReqSeqRef = useRef(0);
@@ -186,7 +198,15 @@ export default function BrowserView({
   }, [browser.url]);
 
   useEffect(() => {
+    const handlesTabEvent = () => embedded || panelTabId === activeBrowserTabIdRef.current;
+    const handlesClipboardEvent = () => {
+      if (embedded) {
+        return !(rightPanelBrowserVisibleRef.current && panelTabId === activeBrowserTabIdRef.current);
+      }
+      return panelTabId === activeBrowserTabIdRef.current;
+    };
     const unsubInspect = subscribeBrowserInspect((event) => {
+      if (!handlesTabEvent()) return;
       if (event.mode === 'hover') {
         setHoveredElement(event.element);
         return;
@@ -231,17 +251,29 @@ export default function BrowserView({
       }
     });
     const unsubNetBody = subscribeBrowserNetworkBody((event) => {
-      setNetworkBodies((prev) => ({ ...prev, [event.requestId]: event }));
+      if (!handlesTabEvent()) return;
+      setNetworkBodies((prev) => {
+        const next = { ...prev, [event.requestId]: event };
+        const keys = Object.keys(next);
+        if (keys.length <= MAX_NETWORK_BODIES) return next;
+        const trimmed: Record<string, BrowserNetworkBodyEvent> = {};
+        for (const key of keys.slice(keys.length - MAX_NETWORK_BODIES)) {
+          trimmed[key] = next[key]!;
+        }
+        return trimmed;
+      });
     });
     const unsubConsoleObj = subscribeBrowserConsoleObject((event) => {
+      if (!handlesTabEvent()) return;
       setConsoleObjects((prev) => ({ ...prev, [event.objectId]: event }));
     });
     const unsubClipboard = subscribeBrowserClipboard((text) => {
-      if (text) {
+      if (text && handlesClipboardEvent()) {
         void copyTextToClipboard(text);
       }
     });
     const unsubFind = subscribeBrowserFindInPage((event) => {
+      if (!handlesTabEvent()) return;
       setFindResult(event);
     });
     return () => {
@@ -251,7 +283,7 @@ export default function BrowserView({
       unsubClipboard();
       unsubFind();
     };
-  }, []);
+  }, [embedded, panelTabId]);
 
   const closeFindBar = useCallback((notifyHost = true) => {
     setFindOpen(false);
@@ -291,6 +323,7 @@ export default function BrowserView({
       setFindOpen(false);
       setFindQuery('');
       setFindResult({ query: '', activeIndex: 0, total: 0 });
+      setNetworkBodies({});
       setConsoleObjects({});
       requestedConsoleObjectsRef.current.clear();
     }
@@ -320,6 +353,7 @@ export default function BrowserView({
       setFindOpen(false);
       setFindQuery('');
       setFindResult({ query: '', activeIndex: 0, total: 0 });
+      setNetworkBodies({});
     }
   }, [browser.pageGeneration, browser.url]);
 
@@ -452,6 +486,7 @@ export default function BrowserView({
   const startDevtoolsResize = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    devtoolsDragCleanupRef.current?.();
     const startX = event.clientX;
     const startY = event.clientY;
     const isSide = devtoolsDock === 'left' || devtoolsDock === 'right';
@@ -473,12 +508,16 @@ export default function BrowserView({
         setDevtoolsSideWidth(next);
       }
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (devtoolsDragCleanupRef.current === cleanup) {
+        devtoolsDragCleanupRef.current = null;
+      }
     };
+    devtoolsDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   const launchBrowser = (overrideUrl?: string) => {

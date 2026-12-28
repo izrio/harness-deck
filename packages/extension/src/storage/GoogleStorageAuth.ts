@@ -3,17 +3,16 @@
  * 1. OAuth 2.0 + PKCE 本地 `127.0.0.1` 回环回调服务（自动拉起系统浏览器、接收回调换取 refresh_token 与用户邮箱）
  * 2. 本机 `gcloud` ADC 自动探测与一键触发 `gcloud auth application-default login`（免自建 OAuth 应用）
  */
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
+import { processEnvWithProxy } from '../backend/host.ts';
 import { describeFetchError, isWslEnvironment, type FetchLike } from '../providers/proxyFetch.ts';
+import { spawnSpec } from '../runtime/launch.ts';
 import { t } from '../i18n.ts';
-
-const execFileAsync = promisify(execFile);
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -129,15 +128,48 @@ export async function readValidGcloudAdcJson(adcPath = resolveDefaultGcloudAdcPa
 export async function probeGcloudAuth(options?: {
   readonly adcPath?: string;
   readonly checkGcloud?: () => Promise<boolean>;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly httpProxy?: string;
 }): Promise<GcloudProbeResult> {
   const adcPath = options?.adcPath ?? resolveDefaultGcloudAdcPath();
+  const checkWithSpawn = (): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      const env = processEnvWithProxy(options?.env, options?.httpProxy) as NodeJS.ProcessEnv;
+      const spec = spawnSpec('gcloud', ['--version'], process.platform, env);
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      let proc: ChildProcess;
+      try {
+        proc = spawn(spec.file, spec.args, {
+          env,
+          stdio: 'ignore',
+          windowsHide: true,
+          ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        });
+      } catch {
+        finish(false);
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        finish(false);
+      }, 2_500);
+      timer.unref?.();
+      proc.once('error', () => finish(false));
+      proc.once('exit', (code) => finish(code === 0));
+    });
   const [adcRaw, gcloudAvailable] = await Promise.all([
     readValidGcloudAdcJson(adcPath),
-    options?.checkGcloud
-      ? options.checkGcloud()
-      : execFileAsync('gcloud', ['--version'], { timeout: 2_500, windowsHide: true })
-          .then(() => true)
-          .catch(() => false),
+    options?.checkGcloud ? options.checkGcloud() : checkWithSpawn(),
   ]);
   return {
     gcloudAvailable,
@@ -244,8 +276,8 @@ export async function startGoogleLoopbackOAuth(options: {
 
     if (!code || !stateMatched) {
       res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(renderCallbackHtml(false, '无效的授权回调参数，请回到 Halo 重新发起授权。'));
-      finishErr(new Error('Invalid OAuth callback state or missing code'));
+      res.end(renderCallbackHtml(false, '无效的授权回调参数，请回到 Halo 或完成浏览器中的正常授权。'));
+      // 保持本地回调服务存活，防止伪造或误触请求终止正在进行的正常 OAuth 流程
       return;
     }
 
@@ -358,7 +390,14 @@ export async function startGoogleLoopbackOAuth(options: {
   }, options.timeoutMs ?? OAUTH_TIMEOUT_MS);
   timer.unref?.();
 
-  await options.openExternal(authUrl);
+  try {
+    await options.openExternal(authUrl);
+  } catch (err) {
+    settled = true;
+    cleanup();
+    promise.catch(() => undefined);
+    throw err;
+  }
 
   return {
     promise,
@@ -376,6 +415,7 @@ export function startGcloudAdcAuth(options: {
   readonly kind: GoogleStorageAuthKind;
   readonly adcPath?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly httpProxy?: string;
 }): ActiveGoogleAuthHandle {
   const adcPath = options.adcPath ?? resolveDefaultGcloudAdcPath();
   let child: ChildProcess | undefined;
@@ -394,10 +434,18 @@ export function startGcloudAdcAuth(options: {
         : 'https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/devstorage.read_write';
 
     await new Promise<void>((resolveProc, rejectProc) => {
-      const proc = spawn('gcloud', ['auth', 'application-default', 'login', `--scopes=${scopes}`], {
-        ...(options.env ? { env: options.env } : {}),
+      const env = processEnvWithProxy(options.env, options.httpProxy) as NodeJS.ProcessEnv;
+      const spec = spawnSpec(
+        'gcloud',
+        ['auth', 'application-default', 'login', `--scopes=${scopes}`],
+        process.platform,
+        env,
+      );
+      const proc = spawn(spec.file, spec.args, {
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
       child = proc;
       let errBuf = '';

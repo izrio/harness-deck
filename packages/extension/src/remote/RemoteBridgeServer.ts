@@ -590,6 +590,9 @@ export class RemoteBridgeServer {
         .then((rec) => (rec ? importE2eeRawKey(rec.keyB64) : undefined))
         .catch(() => undefined);
       let sendChain: Promise<void> = Promise.resolve();
+      let receiveChain: Promise<void> = Promise.resolve();
+      let sendSeq = 0;
+      let lastRecvSeq = 0;
 
       const sendPayload = (payload: unknown) => {
         if (ws.readyState !== WebSocket.OPEN) return;
@@ -607,7 +610,8 @@ export class RemoteBridgeServer {
               ws.close(4002, 'E2EE key unavailable');
               return;
             }
-            const envelope = await encryptE2eeEnvelope(key, json, { kid: device.id, aad: 'h2w' });
+            const seq = ++sendSeq;
+            const envelope = await encryptE2eeEnvelope(key, json, { kid: device.id, aad: 'h2w', seq });
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify(envelope));
             }
@@ -634,70 +638,77 @@ export class RemoteBridgeServer {
       this.options.onStateChange();
 
       ws.on('message', (rawData) => {
-        void (async () => {
-          this.options.deviceAuth.touchDevice(device.id);
-          let rawObj: unknown;
-          try {
-            const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
-            rawObj = JSON.parse(text);
-          } catch {
-            return;
-          }
-          if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'pong' }));
-            }
-            return;
-          }
-          if (isE2eeEnvelope(rawObj)) {
-            const key = await e2eeKeyPromise;
-            if (!key) return;
+        receiveChain = receiveChain
+          .then(async () => {
+            this.options.deviceAuth.touchDevice(device.id);
+            let rawObj: unknown;
             try {
-              const plain = await decryptE2eeEnvelope(key, rawObj, { aad: 'w2h' });
-              rawObj = JSON.parse(plain);
+              const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+              rawObj = JSON.parse(text);
             } catch {
               return;
             }
-          } else if (requireE2ee) {
-            // 已协商 E2EE 的设备严格拒绝明文业务帧，防止中继注入明文降级攻击
-            return;
-          }
-          if (rawObj && typeof rawObj === 'object') {
-            const obj = rawObj as { type?: unknown; payload?: { visible?: unknown } };
-            if (obj.type === 'visibility') {
-              this.options.clientHub.setClientVisible(clientId, obj.payload?.visible !== false);
+            if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong' }));
+              }
               return;
             }
-          }
-          const parsed = parseWebviewMessage(rawObj);
-          if (!parsed) return;
+            if (isE2eeEnvelope(rawObj)) {
+              const key = await e2eeKeyPromise;
+              if (!key) return;
+              // 严格要求连接内单调递增 seq 防重放（仅在解密校验通过后才推进 lastRecvSeq）
+              if (rawObj.seq === undefined || rawObj.seq <= lastRecvSeq) {
+                return;
+              }
+              try {
+                const plain = await decryptE2eeEnvelope(key, rawObj, { aad: 'w2h' });
+                lastRecvSeq = rawObj.seq;
+                rawObj = JSON.parse(plain);
+              } catch {
+                return;
+              }
+            } else if (requireE2ee) {
+              // 已协商 E2EE 的设备严格拒绝明文业务帧，防止中继注入明文降级攻击
+              return;
+            }
+            if (rawObj && typeof rawObj === 'object') {
+              const obj = rawObj as { type?: unknown; payload?: { visible?: unknown } };
+              if (obj.type === 'visibility') {
+                this.options.clientHub.setClientVisible(clientId, obj.payload?.visible !== false);
+                return;
+              }
+            }
+            const parsed = parseWebviewMessage(rawObj);
+            if (!parsed) return;
 
-          const liveScope =
-            this.options.clientHub.getClient(clientId)?.scope ??
-            this.options.deviceAuth.getDevice(device.id)?.scope ??
-            device.scope;
-          const auth = authorizeRemoteMessage(liveScope, parsed);
-          if (!auth.ok) {
-            this.options.clientHub.sendTo(clientId, {
-              type: 'toast',
-              payload: { level: 'error', text: auth.reason },
-            });
-            return;
-          }
+            const liveScope =
+              this.options.clientHub.getClient(clientId)?.scope ??
+              this.options.deviceAuth.getDevice(device.id)?.scope ??
+              device.scope;
+            const auth = authorizeRemoteMessage(liveScope, parsed);
+            if (!auth.ok) {
+              this.options.clientHub.sendTo(clientId, {
+                type: 'toast',
+                payload: { level: 'error', text: auth.reason },
+              });
+              return;
+            }
 
-          if (parsed.type === 'registerWebPushSubscription') {
-            await this.options.deviceAuth.setPushSubscription(device.id, parsed.payload);
-            this.options.onStateChange();
-            return;
-          }
-          if (parsed.type === 'unregisterWebPushSubscription') {
-            await this.options.deviceAuth.setPushSubscription(device.id, undefined);
-            this.options.onStateChange();
-            return;
-          }
+            if (parsed.type === 'registerWebPushSubscription') {
+              await this.options.deviceAuth.setPushSubscription(device.id, parsed.payload);
+              this.options.onStateChange();
+              return;
+            }
+            if (parsed.type === 'unregisterWebPushSubscription') {
+              await this.options.deviceAuth.setPushSubscription(device.id, undefined);
+              this.options.onStateChange();
+              return;
+            }
 
-          this.options.onWebviewMessage(parsed, clientId);
-        })();
+            this.options.onWebviewMessage(parsed, clientId);
+          })
+          .catch(() => undefined);
       });
 
       ws.on('close', () => {

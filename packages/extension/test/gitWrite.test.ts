@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { commitAll, createPullRequest, pushCurrentBranch } from '../src/sourceControl/gitWrite.ts';
+import { checkoutBranch, commitAll, createPullRequest, pushCurrentBranch } from '../src/sourceControl/gitWrite.ts';
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -68,5 +68,12 @@ describe('Git 写操作', () => {
     const committed = (await git(repo, ['ls-tree', '--name-only', 'HEAD'])).trim().split('\n');
     expect(committed).toContain('staged.txt');
     expect(committed).not.toContain('untracked.txt');
+  });
+
+  it('checkoutBranch 拒绝以 - 开头的分支名及剥离远程前缀后以 - 开头的本地名', async () => {
+    const { repo } = await makeRepoWithRemote();
+    expect(await checkoutBranch(repo, '-b')).toEqual({ ok: false, message: 'invalid branch name' });
+    await git(repo, ['update-ref', 'refs/remotes/origin/--evil', 'HEAD']);
+    expect(await checkoutBranch(repo, 'origin/--evil')).toEqual({ ok: false, message: 'invalid branch name' });
   });
 });

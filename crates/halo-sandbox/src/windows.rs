@@ -126,12 +126,19 @@ pub fn kill_process_tree(pid: u32, force: bool) -> std::io::Result<()> {
     if force {
         args.insert(0, "/F");
     }
-    let _ = std::process::Command::new("taskkill")
+    let status = std::process::Command::new("taskkill")
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    Ok(())
+        .status()?;
+    // Exit code 128 indicates the target process already exited / was not found.
+    if status.success() || status.code() == Some(128) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "taskkill failed for pid {pid} with status {status}"
+        )))
+    }
 }

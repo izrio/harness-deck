@@ -113,16 +113,31 @@ export class NodeProcessSpawner implements ProcessSpawner {
       }
     };
 
+    let exitEmitted = false;
+    const notifyExit = (ev: SessionExitEvent) => {
+      if (exitEmitted) return;
+      exitEmitted = true;
+      bufferedExit = ev;
+      for (const listener of exitListeners) listener(ev);
+    };
+
     child.stdout?.on('data', (chunk: Buffer) => emitOutput('stdout', chunk));
     child.stderr?.on('data', (chunk: Buffer) => emitOutput('stderr', chunk));
+    child.once('error', () => {
+      notifyExit({
+        sessionId: params.sessionId,
+        status: killed ? 'killed' : 'exited',
+        exitCode: undefined,
+        exitedAtMs: Date.now(),
+      });
+    });
     child.once('close', (code) => {
-      bufferedExit = {
+      notifyExit({
         sessionId: params.sessionId,
         status: killed ? 'killed' : 'exited',
         exitCode: code ?? undefined,
         exitedAtMs: Date.now(),
-      };
-      for (const listener of exitListeners) listener(bufferedExit);
+      });
     });
 
     const isolation: IsolationReport = {

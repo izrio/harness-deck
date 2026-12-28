@@ -310,9 +310,6 @@ export function ComposerFooter({ onNewWorktree }: { readonly onNewWorktree?: () 
                                 : 'text-ink-2 hover:text-ink',
                             )}
                           >
-                            {isCurrent ? (
-                              <span aria-hidden="true" className="absolute top-1/2 left-0.5 h-3.5 w-0.5 -translate-y-1/2 rounded-full bg-ink/80" />
-                            ) : null}
                             <span className="flex min-w-0 flex-1 items-center gap-2">
                               <FolderIcon className={cn('size-3.5 shrink-0', isCurrent ? 'text-ink' : 'text-ink-3')} />
                               <span className="flex min-w-0 flex-1 flex-col gap-0.5">

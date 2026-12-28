@@ -408,4 +408,114 @@ describe('workspaceFiles 本地目录浏览与搜索', () => {
     const savedMsg = await waitForMsg('fileSaved', (m) => m.payload.path === 'note.ts' && m.payload.ok);
     expect(savedMsg.payload.version).toBe(computeContentVersion('updated'));
   });
+
+  it('安全防护：sendInlineFile / saveWorkspaceFile 拒绝仓外绝对路径与符号链接逃逸，超大文本预览直接阻断', async () => {
+    const { MAX_TEXT_PREVIEW_BYTES } = await import('../src/workbench/workspaceFiles.ts');
+    const { createWorkspaceFilesModule } = await import('../src/host/modules/workspaceFilesModule.ts');
+    const workspace = await makeTempDir('halo-ws-sec-');
+    const outside = await makeTempDir('halo-ws-outside-');
+    const secretFile = join(outside, 'secret.env');
+    await writeFile(secretFile, 'SECRET=123\n');
+    await writeFile(join(workspace, 'inside.txt'), 'hello inside\n');
+    await symlink(outside, join(workspace, 'link-out'));
+
+    // 超大文本文件在 readFile 前被 MAX_TEXT_PREVIEW_BYTES 拦截
+    const hugeFile = join(workspace, 'huge.log');
+    await writeFile(hugeFile, Buffer.alloc(MAX_TEXT_PREVIEW_BYTES + 16, 0x61));
+    const hugePreview = await readLocalFileForPreview(hugeFile);
+    expect(hugePreview.kind).toBe('binary');
+    if (hugePreview.kind === 'binary') {
+      expect(hugePreview.fileSize).toBe(MAX_TEXT_PREVIEW_BYTES + 16);
+    }
+
+    const posted: HostToWebview[] = [];
+    let notifySaveErr: ((msg: HostToWebview) => void) | undefined;
+    const saveErrPromise = new Promise<HostToWebview>((resolve) => {
+      notifySaveErr = resolve;
+    });
+    const mod = createWorkspaceFilesModule({
+      platform: {
+        hostKind: 'vscode',
+        extensionVersion: '0.0.0-test',
+        storageRoot: outside,
+        globalState: new MemoryKVStore(),
+        workspaceState: new MemoryKVStore(),
+        settings: {
+          get: <T,>(_k: string, fb: T) => fb,
+          update: async () => undefined,
+          onDidChange: () => () => undefined,
+          getHttpProxy: () => undefined,
+        },
+        secrets: new MemorySecretStore(),
+        workbench: {
+          ...noWorkbench,
+          readFile: async () => 'should not be read',
+          writeFile: async () => {
+            throw new Error('should not write outside workspace');
+          },
+        },
+        envLanguage: () => 'zh-cn',
+        isWorkspaceTrusted: () => true,
+        onDidGrantWorkspaceTrust: () => () => undefined,
+        isWindowFocused: () => true,
+        workspaceFolders: () => [{ name: 'ws', path: workspace }],
+        postToWebview: () => undefined,
+        isWebviewVisible: () => true,
+        focusChatView: async () => undefined,
+        openWorkbenchPanel: () => undefined,
+        log: () => undefined,
+        runtimeLog: () => undefined,
+        showLogs: () => undefined,
+        openHostSettings: () => undefined,
+        onStatusUpdate: () => undefined,
+        openExternal: async () => true,
+        resolveExternalOrigin: async (o) => o,
+        writeClipboard: async () => undefined,
+        showMessage: async () => undefined,
+        pickQuickItem: async () => undefined,
+        withCancellableProgress: async (_t, task) => task(() => undefined),
+        pickOpenDialog: async () => [],
+        openProjectWindow: async () => undefined,
+        runInTerminal: async () => undefined,
+      },
+      clientHub: {
+        isAnyClientVisible: () => true,
+        sendTo: () => undefined,
+      } as never,
+      post: (m) => {
+        posted.push(m);
+        if (m.type === 'fileSaved' && !m.payload.ok) notifySaveErr?.(m);
+      },
+      log: () => undefined,
+      getWorkspacePath: () => workspace,
+      getActiveWorkspacePath: () => workspace,
+      getClientRequest: () => undefined,
+      forwardOpenFileToActive: () => false,
+      refreshSourceControl: () => undefined,
+    });
+    cleanups.push(() => mod.dispose());
+
+    // 仓内绝对路径正常读取
+    await mod.sendInlineFile(join(workspace, 'inside.txt'));
+    const insideMsg = posted.pop();
+    expect(insideMsg?.type === 'diffContent' && insideMsg.payload.after).toBe('hello inside\n');
+
+    // 仓外绝对路径被拒绝
+    await mod.sendInlineFile(secretFile);
+    const outsideMsg = posted.pop();
+    expect(outsideMsg?.type === 'diffContent' && outsideMsg.payload.message).toContain('EACCES');
+
+    // 经由符号链接读取被拒绝
+    await mod.sendInlineFile('link-out/secret.env');
+    const symlinkMsg = posted.pop();
+    expect(symlinkMsg?.type === 'diffContent' && symlinkMsg.payload.message).toContain('EACCES');
+
+    // saveWorkspaceFile 经由不存在子目录 + 逃逸符号链接被拒绝（不能吞掉 ENOENT 放行）
+    mod.handleMessage({
+      type: 'saveWorkspaceFile',
+      payload: { path: 'link-out/nonexistent-dir/pwn.txt', content: 'evil' },
+    });
+    const saveErr = await saveErrPromise;
+    expect(saveErr.type === 'fileSaved' && saveErr.payload.error).toBe('EACCES');
+  });
 });

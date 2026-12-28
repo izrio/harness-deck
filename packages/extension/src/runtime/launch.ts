@@ -276,7 +276,32 @@ export async function stopRuntime(child: ChildProcess, graceMs = 5_000): Promise
     return;
   }
 
-  if (child.pid === undefined) return;
+  if (child.pid === undefined) {
+    const spawned = await new Promise<boolean>((resolve) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.off('spawn', onSpawn);
+        child.off('error', onDone);
+        child.off('exit', onDone);
+      };
+      const onSpawn = () => {
+        cleanup();
+        resolve(true);
+      };
+      const onDone = () => {
+        cleanup();
+        resolve(false);
+      };
+      const timer = setTimeout(onDone, Math.min(graceMs, 2_000));
+      timer.unref?.();
+      child.once('spawn', onSpawn);
+      child.once('error', onDone);
+      child.once('exit', onDone);
+    });
+    if (!spawned || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+  }
   const pid = child.pid;
 
   if (process.platform === 'win32') {

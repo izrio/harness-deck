@@ -5,7 +5,7 @@
  * - 把文件/文件夹选择器、项目原地切换、系统加密凭据（Windows DPAPI / macOS Keychain）、剪贴板与本地文件搜索直接接到原生桌面能力。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 
@@ -22,7 +22,8 @@ interface StoredSecretRecord {
 
 /** 桌面端凭据存储：优先通过 Electron safeStorage（Win DPAPI / macOS Keychain）硬件加密落盘。 */
 export class DesktopSecretStore {
-  private loaded = false;
+  private loadPromise?: Promise<void>;
+  private warnedFallback = false;
   private cache = new Map<string, StoredSecretRecord>();
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -31,9 +32,14 @@ export class DesktopSecretStore {
     private readonly crypto?: DesktopSecretCrypto,
   ) {}
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
-    this.loaded = true;
+  private ensureLoaded(): Promise<void> {
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromDisk();
+    }
+    return this.loadPromise;
+  }
+
+  private async loadFromDisk(): Promise<void> {
     try {
       const raw = await readFile(this.filePath, 'utf8');
       const parsed: unknown = JSON.parse(raw);
@@ -52,16 +58,28 @@ export class DesktopSecretStore {
     }
   }
 
+  private isEncryptionAvailable(): boolean {
+    const available = this.crypto?.isEncryptionAvailable() ?? false;
+    if (!available && !this.warnedFallback) {
+      this.warnedFallback = true;
+      console.warn(
+        '[Halo Desktop] Electron safeStorage encryption is unavailable; desktop secrets fall back to plaintext storage.',
+      );
+    }
+    return available;
+  }
+
   private persist(): Promise<void> {
     const obj: Record<string, StoredSecretRecord> = {};
     for (const [k, v] of this.cache) obj[k] = v;
     const serialized = `${JSON.stringify(obj, null, 2)}\n`;
     const next = this.writeChain.then(async () => {
-      await mkdir(dirname(this.filePath), { recursive: true });
+      await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
       const tmpPath = `${this.filePath}.${process.pid}.tmp`;
       await writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
       try {
         await rename(tmpPath, this.filePath);
+        await chmod(this.filePath, 0o600);
       } catch (error) {
         await rm(tmpPath, { force: true }).catch(() => undefined);
         throw error;
@@ -76,9 +94,10 @@ export class DesktopSecretStore {
     const rec = this.cache.get(key);
     if (!rec) return undefined;
     if (!rec.enc) return rec.value;
-    if (!this.crypto?.isEncryptionAvailable()) return undefined;
+    const crypto = this.crypto;
+    if (!this.isEncryptionAvailable() || !crypto) return undefined;
     try {
-      return this.crypto.decryptString(Buffer.from(rec.value, 'base64'));
+      return crypto.decryptString(Buffer.from(rec.value, 'base64'));
     } catch {
       return undefined;
     }
@@ -86,8 +105,9 @@ export class DesktopSecretStore {
 
   async store(key: string, value: string): Promise<void> {
     await this.ensureLoaded();
-    if (this.crypto?.isEncryptionAvailable()) {
-      const encrypted = this.crypto.encryptString(value).toString('base64');
+    const crypto = this.crypto;
+    if (this.isEncryptionAvailable() && crypto) {
+      const encrypted = crypto.encryptString(value).toString('base64');
       this.cache.set(key, { enc: true, value: encrypted });
     } else {
       this.cache.set(key, { enc: false, value });
@@ -187,11 +207,11 @@ export interface DesktopSidecarCallbacks {
 }
 
 function escapePosixSingleQuote(value: string): string {
-  return `'${value.replace(/'/gu, `'\\''`)}'`;
+  return `'${value.replace(/[\0\r\n]/gu, '').replace(/'/gu, `'\\''`)}'`;
 }
 
 function escapePowerShellSingleQuote(value: string): string {
-  return `'${value.replace(/'/gu, "''")}'`;
+  return `'${value.replace(/[\0\r\n]/gu, '').replace(/['\u2018\u2019\u201A\u201B]/gu, "''")}'`;
 }
 
 function sanitizeTerminalTitle(value: string): string {
@@ -486,17 +506,50 @@ export class DesktopSidecarBridge {
   async shutdown(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.proc && !this.proc.killed) {
+    const proc = this.proc;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
       try {
         await this.request('sidecar/shutdown', {}, 3_000);
       } catch {
         // 超时或管道已断，兜底强制终止
       }
-      if (this.proc && !this.proc.killed) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const onExit = () => {
+            if (timer) clearTimeout(timer);
+            resolve();
+          };
+          timer = setTimeout(() => {
+            proc.off('exit', onExit);
+            resolve();
+          }, 1_500);
+          timer.unref?.();
+          proc.once('exit', onExit);
+        });
         try {
-          this.proc.kill('SIGTERM');
+          proc.kill('SIGTERM');
         } catch {
           // ignore
+        }
+        await exited;
+        if (proc.exitCode === null && proc.signalCode === null) {
+          if (process.platform === 'win32' && typeof proc.pid === 'number') {
+            try {
+              const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+                stdio: 'ignore',
+                windowsHide: true,
+              });
+              killer.unref();
+            } catch {
+              // ignore
+            }
+          }
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
         }
       }
     }

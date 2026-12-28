@@ -12,7 +12,7 @@ import type { ScopedProviderModelRegistry, SessionChannelStore } from '../../acc
 import type { WorkbenchHub } from '../../hub/WorkbenchHub.ts';
 import { t } from '../../i18n.ts';
 import { fetchRemoteProviderModels, type ProviderProxy } from '../../providers/ProviderProxy.ts';
-import { createProviderProxyFetch } from '../../providers/proxyFetch.ts';
+import { createProviderProxyFetch, describeFetchError } from '../../providers/proxyFetch.ts';
 import {
   bindProviderSetting,
   deleteProviderSetting,
@@ -318,21 +318,60 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
           const existingProvider = providerId
             ? deps.readProviders().find((p) => p.id === providerId)
             : undefined;
-          let effectiveKey =
-            apiKey?.trim() ||
-            (providerId
-              ? (deps.apiKeyCache.get(providerId) ?? (await platform.secrets.get(providerSecretKey(providerId)))?.trim())
-              : undefined);
-          if (!effectiveKey && existingProvider?.keyPool?.length) {
-            const poolCache = deps.providerPoolKeyCache.get(existingProvider.id);
-            for (const slot of existingProvider.keyPool) {
-              if (slot.disabled) continue;
-              const slotKey =
-                poolCache?.get(slot.id)?.trim() ??
-                (await platform.secrets.get(providerPoolSecretKey(existingProvider.id, slot.id)))?.trim();
-              if (slotKey) {
-                effectiveKey = slotKey;
-                break;
+          let effectiveKey = apiKey?.trim() || undefined;
+          if (!effectiveKey && existingProvider) {
+            // 仅当请求的全部端点 origin 均属于已保存服务商的端点 origin 时，才允许复用已保存密钥，防止跨源外泄。
+            const allowedOrigins = new Set<string>();
+            for (const savedUrl of [
+              existingProvider.anthropicUrl,
+              existingProvider.openaiChatUrl,
+              existingProvider.openaiResponsesUrl,
+            ]) {
+              const trimmed = savedUrl?.trim();
+              if (!trimmed) continue;
+              try {
+                allowedOrigins.add(new URL(trimmed).origin);
+              } catch {
+                // ignore invalid saved url
+              }
+            }
+            const requestedUrls = [anthropicUrl, openaiChatUrl, openaiResponsesUrl]
+              .map((u) => u?.trim())
+              .filter((u): u is string => Boolean(u));
+            const allMatch =
+              requestedUrls.length > 0 &&
+              requestedUrls.every((raw) => {
+                try {
+                  return allowedOrigins.has(new URL(raw).origin);
+                } catch {
+                  return false;
+                }
+              });
+            if (!allMatch) {
+              post({
+                type: 'providerModelsFetched',
+                payload: {
+                  requestId,
+                  models: [],
+                  error: 'Endpoint origin does not match the saved provider. Please re-enter the API key.',
+                },
+              });
+              return;
+            }
+            effectiveKey =
+              deps.apiKeyCache.get(existingProvider.id) ??
+              (await platform.secrets.get(providerSecretKey(existingProvider.id)))?.trim();
+            if (!effectiveKey && existingProvider.keyPool?.length) {
+              const poolCache = deps.providerPoolKeyCache.get(existingProvider.id);
+              for (const slot of existingProvider.keyPool) {
+                if (slot.disabled) continue;
+                const slotKey =
+                  poolCache?.get(slot.id)?.trim() ??
+                  (await platform.secrets.get(providerPoolSecretKey(existingProvider.id, slot.id)))?.trim();
+                if (slotKey) {
+                  effectiveKey = slotKey;
+                  break;
+                }
               }
             }
           }
@@ -354,7 +393,7 @@ export function createProvidersMessageHandler(deps: ProvidersHandlersDeps): (mes
           });
           post({ type: 'providerModelsFetched', payload: { requestId, models } });
         } catch (error) {
-          const errMsg = error instanceof Error ? error.message : String(error);
+          const errMsg = describeFetchError(error);
           post({ type: 'providerModelsFetched', payload: { requestId, models: [], error: errMsg } });
         }
       })();

@@ -1,6 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -425,5 +425,124 @@ describe('HaloDaemonClient & ProcessSpawner (Rust isolation bridge)', () => {
       if (prev === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
       else process.env.ELECTRON_RUN_AS_NODE = prev;
     }
+  });
+
+  it('rejects in-flight pending RPC promises cleanly when HaloDaemonClient.disconnect() is called', async () => {
+    const dir = makeTempDir('halo-disconnect-');
+    const socketPath = join(dir, 'hanging.sock');
+    const server = createNetServer((socket) => {
+      // Keep the socket open without replying to RPC requests.
+      socket.resume();
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+    try {
+      const client = await HaloDaemonClient.connectOrStart({
+        binaryPath: join(dir, 'unused-bin'),
+        socketPath,
+      });
+      const pending = client.ping();
+      client.disconnect();
+      await expect(pending).rejects.toThrow(/disconnected/iu);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('kills daemon session when attachSession fails and drains pendingWrites before emitting spawn', async () => {
+    const events: string[] = [];
+    const killSession = vi.fn(async () => undefined);
+    const fakeFailAttach = {
+      isConnected: true,
+      spawnSession: vi.fn(async (params: SpawnSessionParams) => ({
+        sessionId: params.sessionId,
+        pid: 1001,
+        status: 'running' as const,
+        startedAtMs: Date.now(),
+        isolation: {
+          level: 'off' as const,
+          mountNsApplied: false,
+          landlockApplied: false,
+          seatbeltApplied: false,
+          jobObjectApplied: false,
+          bindMountCount: 0,
+          maskedPathCount: 0,
+          gatewayRouteCount: 0,
+        },
+        lastSeq: 0,
+      })),
+      attachSession: vi.fn(async () => {
+        throw new Error('attach boom');
+      }),
+      killSession,
+    } as unknown as HaloDaemonClient;
+
+    const failedChild = spawnManagedChild('node', ['-v'], {
+      cwd: process.cwd(),
+      env: {},
+      daemonClient: fakeFailAttach,
+    });
+    const err = await new Promise<Error>((resolve) => failedChild.once('error', resolve));
+    expect(err.message).toContain('attach boom');
+    expect(killSession).toHaveBeenCalledTimes(1);
+
+    const fakeOrder = {
+      isConnected: true,
+      spawnSession: vi.fn(async (params: SpawnSessionParams) => ({
+        sessionId: params.sessionId,
+        pid: 1002,
+        status: 'running' as const,
+        startedAtMs: Date.now(),
+        isolation: {
+          level: 'off' as const,
+          mountNsApplied: false,
+          landlockApplied: false,
+          seatbeltApplied: false,
+          jobObjectApplied: false,
+          bindMountCount: 0,
+          maskedPathCount: 0,
+          gatewayRouteCount: 0,
+        },
+        lastSeq: 0,
+      })),
+      attachSession: vi.fn(async () => ({
+        session: {
+          sessionId: 's',
+          pid: 1002,
+          status: 'running' as const,
+          startedAtMs: Date.now(),
+          isolation: {
+            level: 'off' as const,
+            mountNsApplied: false,
+            landlockApplied: false,
+            seatbeltApplied: false,
+            jobObjectApplied: false,
+            bindMountCount: 0,
+            maskedPathCount: 0,
+            gatewayRouteCount: 0,
+          },
+          lastSeq: 0,
+        },
+        replayed: [],
+      })),
+      writeSession: vi.fn(async (_id: string, buf: Buffer) => {
+        await Promise.resolve();
+        events.push(`write:${buf.toString('utf8')}`);
+      }),
+      killSession: vi.fn(async () => undefined),
+    } as unknown as HaloDaemonClient;
+
+    const orderedChild = spawnManagedChild('node', ['-v'], {
+      cwd: process.cwd(),
+      env: {},
+      daemonClient: fakeOrder,
+    });
+    orderedChild.stdin?.write('first');
+    await new Promise<void>((resolve) => {
+      orderedChild.once('spawn', () => {
+        events.push('spawn');
+        resolve();
+      });
+    });
+    expect(events).toEqual(['write:first', 'spawn']);
   });
 });

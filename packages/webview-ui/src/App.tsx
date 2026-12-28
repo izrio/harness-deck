@@ -114,10 +114,11 @@ export function App() {
     (s) => Boolean(s.circle?.pluginEnabled || s.extensions.plugins?.items.some((p) => p.id === 'halo.circle' && p.enabled)),
   );
   useEffect(() => {
+    if (!ready) return;
     if (!circleEnabled) {
       closeWorkbenchTabsByModule('circle', 'marketplace');
     }
-  }, [circleEnabled]);
+  }, [ready, circleEnabled]);
   const empty = useView((s) => s.items.length === 0 && s.interactions.length === 0 && !s.session.running && !s.session.hasOlder);
   const needsApiKey = useView((s) => s.models.needsApiKey === true && s.connection === 'connected');
   const failure = useView((s) => (s.session.sync === 'failed' ? s.session.failure : undefined));

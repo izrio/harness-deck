@@ -265,6 +265,12 @@ function MarkdownLink({ href, children }: ComponentProps<'a'>) {
   const isIde = isIdeWebviewEnvironment();
   const imageEntry = useView((s) => (href && isLocalImage && !isIde ? s.markdownImages[href.trim()] : undefined));
 
+  useEffect(() => {
+    if (imageEntry?.status === 'error') {
+      setLightboxOpen(false);
+    }
+  }, [imageEntry?.status]);
+
   const handleClick = (event: MouseEvent<HTMLAnchorElement>): void => {
     event.preventDefault();
     const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
@@ -577,6 +583,12 @@ function FileRef({ text, file }: { text: string; file: FileRefTarget }) {
   const isMd = /\.(?:md|markdown|mdx)$/iu.test(file.path);
   const isImage = !isMd && isImageFilePath(file.path);
   const imageEntry = useView((s) => (isImage ? s.markdownImages[file.path] : undefined));
+
+  useEffect(() => {
+    if (imageEntry?.status === 'error') {
+      setImagePreviewOpen(false);
+    }
+  }, [imageEntry?.status]);
 
   const openImagePreview = (): void => {
     if (!imageEntry) requestMarkdownImage(file.path);

@@ -5,12 +5,24 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
 const BROADCAST_CAPACITY: usize = 512;
 const READ_BUF_BYTES: usize = 8192;
+const MAX_EXITED_PTYS: usize = 64;
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
 
 #[derive(Debug, Error)]
 pub enum PtyError {
@@ -83,10 +95,25 @@ impl PtyState {
 struct ManagedPty {
     pty_id: String,
     state: Mutex<PtyState>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     events: broadcast::Sender<PtyEvent>,
+}
+
+impl ManagedPty {
+    /// Drop master/writer/killer OS resources once the child has been reaped.
+    fn release_resources(&self) {
+        if let Ok(mut master) = self.master.lock() {
+            drop(master.take());
+        }
+        if let Ok(mut writer) = self.writer.lock() {
+            drop(writer.take());
+        }
+        if let Ok(mut killer) = self.killer.lock() {
+            drop(killer.take());
+        }
+    }
 }
 
 /// Persistent native PTY manager powered by `portable-pty`.
@@ -178,9 +205,9 @@ impl PtyManager {
                 replay_bytes: 0,
                 replay: VecDeque::new(),
             }),
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
-            killer: Mutex::new(killer),
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Some(writer)),
+            killer: Mutex::new(Some(killer)),
             events: tx,
         });
 
@@ -192,7 +219,10 @@ impl PtyManager {
         {
             let mut guard = self.ptys.write().expect("pty map lock poisoned");
             guard.insert(params.pty_id.clone(), Arc::clone(&managed));
+            evict_exited_ptys_locked(&mut guard, MAX_EXITED_PTYS);
         }
+
+        let (drain_tx, drain_rx) = std::sync::mpsc::channel::<()>();
 
         // Blocking reader thread drains PTY output into ring buffer + live broadcast.
         let read_pty = Arc::clone(&managed);
@@ -207,8 +237,10 @@ impl PtyManager {
                         if read_pty.events.receiver_count() == 0 {
                             if let Some(reply) = dsr_reply_for_chunk(slice) {
                                 if let Ok(mut w) = read_pty.writer.lock() {
-                                    let _ = w.write_all(reply);
-                                    let _ = w.flush();
+                                    if let Some(w) = w.as_mut() {
+                                        let _ = w.write_all(reply);
+                                        let _ = w.flush();
+                                    }
                                 }
                             }
                         }
@@ -221,14 +253,13 @@ impl PtyManager {
                     Err(_) => break,
                 }
             }
+            let _ = drain_tx.send(());
         });
 
-        // Wait thread tracks child exit and emits PtyExitEvent after reader drains.
+        // Wait thread tracks child exit and emits PtyExitEvent after a bounded reader drain.
         let wait_pty = Arc::clone(&managed);
         std::thread::spawn(move || {
             let status_res = child.wait();
-            let _ = reader_handle.join();
-
             let exit_code = status_res.ok().map(|s| s.exit_code() as i32);
             let exited_at_ms = now_ms();
             let final_status = {
@@ -240,6 +271,11 @@ impl PtyManager {
                 st.exited_at_ms = Some(exited_at_ms);
                 st.status
             };
+            // Release master/writer/killer before waiting on the reader: a grandchild
+            // holding the slave FD can keep `reader.read()` blocked indefinitely.
+            wait_pty.release_resources();
+            let _ = drain_rx.recv_timeout(READER_DRAIN_TIMEOUT);
+            drop(reader_handle);
             let _ = wait_pty.events.send(PtyEvent::Exit(PtyExitEvent {
                 pty_id: wait_pty.pty_id.clone(),
                 status: final_status,
@@ -283,7 +319,10 @@ impl PtyManager {
                 .cloned()
                 .ok_or_else(|| PtyError::PtyNotFound(pty_id.to_string()))?
         };
-        let mut w = managed.writer.lock().expect("pty writer lock poisoned");
+        let mut writer = managed.writer.lock().expect("pty writer lock poisoned");
+        let w = writer
+            .as_mut()
+            .ok_or_else(|| PtyError::Io(std::io::Error::other("pty closed")))?;
         w.write_all(data)?;
         w.flush()?;
         Ok(())
@@ -301,6 +340,9 @@ impl PtyManager {
         let r = rows.clamp(5, 200);
         {
             let master = managed.master.lock().expect("pty master lock poisoned");
+            let master = master
+                .as_ref()
+                .ok_or_else(|| PtyError::Io(std::io::Error::other("pty closed")))?;
             master
                 .resize(PtySize {
                     rows: r,
@@ -308,7 +350,7 @@ impl PtyManager {
                     pixel_width: 0,
                     pixel_height: 0,
                 })
-                .map_err(|e| PtyError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+                .map_err(|e| PtyError::Io(std::io::Error::other(e)))?;
         }
         let mut st = managed.state.lock().expect("pty state lock poisoned");
         st.cols = c;
@@ -324,10 +366,7 @@ impl PtyManager {
                 .cloned()
                 .ok_or_else(|| PtyError::PtyNotFound(pty_id.to_string()))?
         };
-        {
-            let mut killer = managed.killer.lock().expect("pty killer lock poisoned");
-            let _ = killer.kill();
-        }
+        terminate_pty_process_group(&managed);
         let mut st = managed.state.lock().expect("pty state lock poisoned");
         if st.status == SessionStatus::Running {
             st.status = SessionStatus::Killed;
@@ -351,10 +390,65 @@ impl PtyManager {
     pub fn kill_all(&self) {
         let guard = self.ptys.read().expect("pty map lock poisoned");
         for p in guard.values() {
-            if let Ok(mut killer) = p.killer.lock() {
-                let _ = killer.kill();
+            terminate_pty_process_group(p);
+            let mut st = p.state.lock().expect("pty state lock poisoned");
+            if st.status == SessionStatus::Running {
+                st.status = SessionStatus::Killed;
             }
         }
+    }
+}
+
+fn terminate_pty_process_group(managed: &ManagedPty) {
+    {
+        let mut killer = managed.killer.lock().expect("pty killer lock poisoned");
+        if let Some(k) = killer.as_mut() {
+            let _ = k.kill();
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pid = {
+            let st = managed.state.lock().expect("pty state lock poisoned");
+            if st.status == SessionStatus::Running {
+                st.pid
+            } else {
+                0
+            }
+        };
+        if pid != 0 {
+            // portable-pty makes the child a session/group leader, so its pid is the pgid.
+            // `killer.kill()` only sends SIGHUP to the leader; signal the whole group so
+            // grandchildren holding the slave FD are terminated too.
+            // SAFETY: `kill` with a negative pid targets the process group; a stale pgid
+            // simply returns -1 (ESRCH) which is ignored.
+            unsafe {
+                let _ = kill(-(pid as i32), SIGTERM);
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
+    }
+}
+
+fn evict_exited_ptys_locked(ptys: &mut HashMap<String, Arc<ManagedPty>>, max_exited: usize) {
+    let mut exited: Vec<(String, u64)> = ptys
+        .iter()
+        .filter_map(|(id, pty)| {
+            let st = pty.state.lock().expect("pty state lock poisoned");
+            if st.status == SessionStatus::Running {
+                None
+            } else {
+                Some((id.clone(), st.exited_at_ms.unwrap_or(st.started_at_ms)))
+            }
+        })
+        .collect();
+    if exited.len() <= max_exited {
+        return;
+    }
+    exited.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let to_remove = exited.len() - max_exited;
+    for (id, _) in exited.into_iter().take(to_remove) {
+        ptys.remove(&id);
     }
 }
 

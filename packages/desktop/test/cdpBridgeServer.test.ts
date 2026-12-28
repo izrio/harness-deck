@@ -82,6 +82,47 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
     });
     expect(forbiddenStatus).toBe(403);
 
+    // 1b. 携带非空 Origin 头的跨站 WS 升级必须返回 403 拒绝
+    const crossOriginStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port: Number(parsedUrl.port),
+        path: parsedUrl.pathname,
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          Origin: 'https://evil.example',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          'Sec-WebSocket-Version': '13',
+        },
+      });
+      req.on('response', (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(crossOriginStatus).toBe(403);
+
+    // 1c. 普通 HTTP 请求返回 426 并附带 Connection: close
+    const upgradeReqRes = await new Promise<{ status: number; connection: string | undefined }>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port: Number(parsedUrl.port),
+        path: parsedUrl.pathname,
+        method: 'GET',
+      });
+      req.on('response', (res) => {
+        res.resume();
+        resolve({ status: res.statusCode ?? 0, connection: res.headers.connection });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(upgradeReqRes.status).toBe(426);
+    expect(upgradeReqRes.connection?.toLowerCase()).toBe('close');
+
     // 2. 使用 Node 原生 WebSocket 通过合法令牌直连，验证双向 CDP JSON-RPC 与大帧收发
     const ws = new WebSocket(wsUrl);
     cleanups.push(() => {

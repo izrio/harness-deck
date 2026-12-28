@@ -71,6 +71,8 @@ interface PendingRequest {
 }
 
 const STDERR_TAIL = 20;
+const MAX_STDOUT_BUFFER = 16 * 1024 * 1024;
+const MAX_STDERR_BUFFER = 1024 * 1024;
 
 export class ZcodeConnection implements ZcodeLink {
   private child: ChildProcess | undefined;
@@ -122,9 +124,13 @@ export class ZcodeConnection implements ZcodeLink {
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
         }
+        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
+          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
+        }
       });
 
-      child.once('exit', (code, signal) => {
+      child.once('close', (code, signal) => {
+        if (this.buffer) this.onData('\n');
         const trailing = stderrBuffer.replace(/\r$/u, '').trim();
         stderrBuffer = '';
         if (trailing) {
@@ -226,6 +232,10 @@ export class ZcodeConnection implements ZcodeLink {
         }
       }
     }
+    if (this.buffer.length > MAX_STDOUT_BUFFER) {
+      this.options.log?.(`ZCode：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      this.buffer = '';
+    }
   }
 
   private settle(message: {
@@ -259,8 +269,10 @@ export class ZcodeConnection implements ZcodeLink {
   private async answer(id: number | string, method: string, params: unknown): Promise<void> {
     try {
       const result = await this.options.onRequest(method, params);
+      if (!this.running) return;
       this.write({ id, result: result ?? {} });
     } catch (error) {
+      if (!this.running) return;
       const code = error instanceof ZcodeError ? error.code : -32603;
       this.write({ id, error: { code, message: describe(error) } });
     }

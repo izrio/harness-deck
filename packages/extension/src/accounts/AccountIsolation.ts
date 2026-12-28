@@ -60,6 +60,11 @@ export interface AccountLaunchPatch {
   readonly stripEnvKeys?: readonly string[];
   /** 当 `codebuddy` 账号在本次启动中实际写入/占用了本机磁盘 OAuth 槽位时为 `true`。 */
   readonly usedCodebuddyDiskSlot?: boolean;
+  /** 当 `codebuddy` 本次启动使用只读内存快照交接（`CODEBUDDY_CREDENTIALS_IN_MEMORY=1`）时记录传入的 accessToken 与账号键，便于 401 时精确触发单飞刷新。 */
+  readonly codebuddyHandoverAccessToken?: string;
+  readonly codebuddyHandoverAccountKey?: string;
+  /** 本次启动创建的临时凭据快照或互斥租约清理回调（进程退出或启动失败时务必调用）。 */
+  readonly cleanup?: () => Promise<void>;
 }
 
 const STRIP_ENV_KEYS_BY_BACKEND: Readonly<Record<string, readonly string[]>> = {
@@ -102,7 +107,7 @@ const STRIP_ENV_KEYS_BY_BACKEND: Readonly<Record<string, readonly string[]>> = {
     'GEMINI_API_KEY',
     'DEEPSEEK_API_KEY',
   ],
-  codebuddy: ['CODEBUDDY_COOKIE', 'CODEBUDDY_API_KEY'],
+  codebuddy: ['CODEBUDDY_COOKIE', 'CODEBUDDY_API_KEY', 'CODEBUDDY_AUTH_TOKEN'],
   antigravity: [
     'GEMINI_API_KEY',
     'GOOGLE_API_KEY',
@@ -491,7 +496,7 @@ export async function ensureSharedSessionDir(src: string, dest: string): Promise
 async function writeFileAtomicPrivate(targetPath: string, content: string): Promise<void> {
   const dir = dirname(targetPath);
   await mkdir(dir, { recursive: true });
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
   await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
   if (process.platform !== 'win32') {
     await chmod(tmpPath, 0o600).catch(() => undefined);
@@ -641,7 +646,187 @@ export async function clearCodebuddyDiskAuth(
   );
 }
 
-/** 将 CodeBuddy OAuth 凭据快照原子写回本机 auth 目录。 */
+const PREFERRED_CODEBUDDY_AUTH_FILE = 'Tencent-Cloud.coding-copilot.info';
+const codebuddyDiskAuthLocks = new Map<string, Promise<void>>();
+
+/** 按 CodeBuddy auth 目录串行化本机磁盘 `.info` 读写与槽位切换，防止并发启动互相删改凭据文件。 */
+export async function withCodebuddyDiskAuthLock<T>(authDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(authDir);
+  const prev = codebuddyDiskAuthLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((res) => {
+    release = res;
+  });
+  const tail = prev.then(() => gate, () => gate);
+  codebuddyDiskAuthLocks.set(key, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (codebuddyDiskAuthLocks.get(key) === tail) {
+      codebuddyDiskAuthLocks.delete(key);
+    }
+  }
+}
+
+export interface CodebuddySnapshotMeta {
+  readonly fileName?: string;
+  readonly session?: Record<string, unknown>;
+  readonly accessToken?: string;
+  readonly refreshToken?: string;
+  readonly tokenEncrypted?: boolean;
+  readonly uid?: string;
+  readonly enterpriseId?: string;
+  readonly domain?: string;
+  readonly identity?: string;
+  readonly lastRefreshTime?: number;
+  readonly expiresAt?: number;
+  readonly refreshExpiresAt?: number;
+}
+
+function nonEmptyTrimmed(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function parseSingleCodebuddySessionJson(rawText: string, fileName?: string): CodebuddySnapshotMeta | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return undefined;
+  }
+  const root = rec(parsed);
+  if (!root) return undefined;
+  const auth = rec(root.auth);
+  const account = rec(root.account);
+  if (!auth && !account) return undefined;
+
+  const rawAccess = auth?.accessToken ?? auth?.access_token;
+  const accessToken = nonEmptyTrimmed(rawAccess);
+  const rawRefresh = auth?.refreshToken ?? auth?.refresh_token;
+  const refreshToken = nonEmptyTrimmed(rawRefresh);
+  const tokenEncrypted =
+    (!accessToken && rawAccess !== undefined && rawAccess !== null && typeof rawAccess === 'object') ||
+    (!refreshToken && rawRefresh !== undefined && rawRefresh !== null && typeof rawRefresh === 'object');
+  const uid = nonEmptyTrimmed(account?.uid) ?? nonEmptyTrimmed(account?.userId) ?? nonEmptyTrimmed(account?.user_id);
+  const enterpriseId = nonEmptyTrimmed(account?.enterpriseId) ?? nonEmptyTrimmed(account?.enterprise_id);
+  const domain = nonEmptyTrimmed(auth?.domain) ?? nonEmptyTrimmed(account?.domain);
+  const identity =
+    nonEmptyTrimmed(account?.email) ??
+    nonEmptyTrimmed(account?.nickname) ??
+    nonEmptyTrimmed(account?.nickName) ??
+    nonEmptyTrimmed(account?.username) ??
+    nonEmptyTrimmed(account?.name) ??
+    nonEmptyTrimmed(account?.phoneNumber);
+  const lastRefreshTime = parseEpochMs(auth?.lastRefreshTime ?? auth?.last_refresh_time);
+  const expiresAt = parseEpochMs(auth?.expiresAt ?? auth?.expires_at);
+  const refreshExpiresAt = parseEpochMs(auth?.refreshExpiresAt ?? auth?.refresh_expires_at);
+
+  return {
+    ...(fileName ? { fileName } : {}),
+    session: root,
+    ...(accessToken ? { accessToken } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(tokenEncrypted ? { tokenEncrypted: true } : {}),
+    ...(uid ? { uid } : {}),
+    ...(enterpriseId ? { enterpriseId } : {}),
+    ...(domain ? { domain } : {}),
+    ...(identity ? { identity } : {}),
+    ...(lastRefreshTime !== undefined ? { lastRefreshTime } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(refreshExpiresAt !== undefined ? { refreshExpiresAt } : {}),
+  };
+}
+
+/** 从 CodeBuddy 槽位快照（`{ files: { '*.info': '...' } }`）或单个 `.info` JSON 提取会话与新鲜度元数据。 */
+export function parseCodebuddySnapshotMeta(raw: string | undefined): CodebuddySnapshotMeta | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  const root = rec(parsed);
+  if (!root) return undefined;
+  const files = rec(root.files);
+  if (files) {
+    const entries = Object.entries(files).filter(([, val]) => typeof val === 'string' && val.trim().length > 0) as [
+      string,
+      string,
+    ][];
+    if (entries.length === 0) return undefined;
+    entries.sort(([a], [b]) =>
+      a === PREFERRED_CODEBUDDY_AUTH_FILE ? -1 : b === PREFERRED_CODEBUDDY_AUTH_FILE ? 1 : a.localeCompare(b),
+    );
+    let best: CodebuddySnapshotMeta | undefined;
+    for (const [name, content] of entries) {
+      const info = parseSingleCodebuddySessionJson(content, name);
+      if (!info) continue;
+      if (name === PREFERRED_CODEBUDDY_AUTH_FILE && info.accessToken) return info;
+      if (!best) {
+        best = info;
+        continue;
+      }
+      if (!best.accessToken && info.accessToken) {
+        best = info;
+        continue;
+      }
+      if (best.accessToken && info.accessToken && (info.expiresAt ?? 0) > (best.expiresAt ?? 0)) {
+        best = info;
+      }
+    }
+    return best;
+  }
+  return parseSingleCodebuddySessionJson(trimmed);
+}
+
+/** 判断两份 CodeBuddy OAuth 快照是否属于同一账号（无法解析或加密态时保守返回 true，避免误覆写）。 */
+export function codebuddySnapshotsSameAccount(a: string, b: string): boolean {
+  if (a.trim() === b.trim()) return true;
+  const ma = parseCodebuddySnapshotMeta(a);
+  const mb = parseCodebuddySnapshotMeta(b);
+  if (!ma || !mb) return true;
+  if (ma.uid && mb.uid) {
+    if (ma.uid !== mb.uid) return false;
+    if ((ma.enterpriseId ?? '') !== (mb.enterpriseId ?? '')) return false;
+    if (ma.domain && mb.domain && ma.domain.toLowerCase() !== mb.domain.toLowerCase()) return false;
+    return true;
+  }
+  if (ma.identity && mb.identity) {
+    return ma.identity.toLowerCase() === mb.identity.toLowerCase();
+  }
+  if (ma.accessToken && mb.accessToken) {
+    return ma.accessToken === mb.accessToken;
+  }
+  return true;
+}
+
+/** 判断 candidate 是否不比 existing 更旧（避免用 SecretStorage 中已轮换失效的旧 refreshToken 快照倒灌覆盖磁盘新 token）。 */
+export function isNotOlderCodebuddySnapshot(candidate: string, existing: string): boolean {
+  if (candidate.trim() === existing.trim()) return true;
+  const mc = parseCodebuddySnapshotMeta(candidate);
+  const me = parseCodebuddySnapshotMeta(existing);
+  if (!mc || !me) return true;
+  if (mc.lastRefreshTime !== undefined && me.lastRefreshTime !== undefined) {
+    if (mc.lastRefreshTime !== me.lastRefreshTime) {
+      return mc.lastRefreshTime > me.lastRefreshTime;
+    }
+  }
+  if (mc.expiresAt !== undefined && me.expiresAt !== undefined) {
+    if (mc.expiresAt !== me.expiresAt) {
+      return mc.expiresAt > me.expiresAt;
+    }
+  }
+  if (mc.refreshExpiresAt !== undefined && me.refreshExpiresAt !== undefined) {
+    return mc.refreshExpiresAt >= me.refreshExpiresAt;
+  }
+  return true;
+}
+
+/** 将 CodeBuddy OAuth 凭据快照原子写回本机 auth 目录（内容一致且无残留标记时跳过写入；先原子替换再清旧文件，避免出现空窗期）。 */
 export async function writeCodebuddyDiskAuthSnapshot(
   raw: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -663,10 +848,67 @@ export async function writeCodebuddyDiskAuthSnapshot(
   if (validEntries.length === 0) return false;
 
   const authDir = codebuddyAuthDir(env, platform);
-  await clearCodebuddyDiskAuth(env, platform);
+  const allDirs = codebuddyAuthDirs(env, platform);
+  const validMap = new Map(validEntries);
+
+  // 快速检测磁盘是否已经与目标快照完全一致且无 .logged-out 或多余 .info，一致则直接跳过，避免触发运行中 CLI 的 fs.watch
+  let alreadySynced = true;
+  try {
+    const primaryEntries = await readdir(authDir);
+    const relevantPrimary = primaryEntries.filter((n) => n.endsWith('.info') || n.endsWith('.info.logged-out'));
+    if (relevantPrimary.length !== validEntries.length) {
+      alreadySynced = false;
+    } else {
+      for (const name of relevantPrimary) {
+        const expected = validMap.get(name);
+        if (expected === undefined) {
+          alreadySynced = false;
+          break;
+        }
+        const current = await readFile(join(authDir, name), 'utf8').catch(() => undefined);
+        if (current !== expected) {
+          alreadySynced = false;
+          break;
+        }
+      }
+    }
+    if (alreadySynced && allDirs.length > 1) {
+      for (const extraDir of allDirs.slice(1)) {
+        const extraEntries = await readdir(extraDir).catch(() => []);
+        if (extraEntries.some((n) => n.endsWith('.info') || n.endsWith('.info.logged-out'))) {
+          alreadySynced = false;
+          break;
+        }
+      }
+    }
+  } catch {
+    alreadySynced = false;
+  }
+  if (alreadySynced) return true;
+
   await mkdir(authDir, { recursive: true });
   for (const [name, content] of validEntries) {
     await writeFileAtomicPrivate(join(authDir, name), content);
+  }
+
+  // 写入完成后再清理过时的 .info 与 .info.logged-out，保证目标 .info 永远不会出现被删空的竞争窗口
+  const primaryAfter = await readdir(authDir).catch(() => []);
+  await Promise.all(
+    primaryAfter
+      .filter((name) => name.endsWith('.info.logged-out') || (name.endsWith('.info') && !validMap.has(name)))
+      .map((name) => unlink(join(authDir, name)).catch(() => undefined)),
+  );
+  if (allDirs.length > 1) {
+    await Promise.all(
+      allDirs.slice(1).map(async (extraDir) => {
+        const entries = await readdir(extraDir).catch(() => []);
+        await Promise.all(
+          entries
+            .filter((name) => name.endsWith('.info') || name.endsWith('.info.logged-out'))
+            .map((name) => unlink(join(extraDir, name)).catch(() => undefined)),
+        );
+      }),
+    );
   }
   return true;
 }
@@ -681,54 +923,83 @@ export async function switchCodebuddyCredentialSlot(params: {
   readonly platform?: NodeJS.Platform;
 }): Promise<{ readonly activated: boolean; readonly hasStoredSlot: boolean; readonly usedApiKey?: boolean }> {
   const { targetAccountId, previousAccountId, validAccountIds, secrets, env, platform = process.platform } = params;
-  const sysId = systemAccountId('codebuddy');
+  const authDir = codebuddyAuthDir(env, platform);
+  return withCodebuddyDiskAuthLock(authDir, async () => {
+    const sysId = systemAccountId('codebuddy');
 
-  // 若目标账号配置了独立官方 API Key，无需改写磁盘 OAuth 槽位；但若前一个账号不同且有效，仍先备份当前磁盘 OAuth 快照
-  if (!isSystemAccountId(targetAccountId)) {
-    const targetApiKey = (await secrets.get(accountApiKeySecretKey(targetAccountId)))?.trim();
-    if (targetApiKey) {
-      if (previousAccountId && previousAccountId !== targetAccountId) {
-        const canPersistOwner =
-          isSystemAccountId(previousAccountId) || !validAccountIds || validAccountIds.has(previousAccountId);
-        if (canPersistOwner) {
-          const currentDisk = await readCodebuddyDiskAuthSnapshot(env, platform);
-          if (currentDisk) {
-            await secrets.store(accountSlotSecretKey(previousAccountId), currentDisk);
+    // 若目标账号配置了独立官方 API Key，无需改写磁盘 OAuth 槽位；但若前一个账号不同且有效，仍先备份当前磁盘 OAuth 快照
+    if (!isSystemAccountId(targetAccountId)) {
+      const targetApiKey = (await secrets.get(accountApiKeySecretKey(targetAccountId)))?.trim();
+      if (targetApiKey) {
+        if (previousAccountId && previousAccountId !== targetAccountId) {
+          const canPersistOwner =
+            isSystemAccountId(previousAccountId) || !validAccountIds || validAccountIds.has(previousAccountId);
+          if (canPersistOwner) {
+            const currentDisk = await readCodebuddyDiskAuthSnapshot(env, platform);
+            if (currentDisk) {
+              const existingPrev = await secrets.get(accountSlotSecretKey(previousAccountId));
+              const canOverwritePrev =
+                !existingPrev?.trim() ||
+                (codebuddySnapshotsSameAccount(existingPrev, currentDisk) &&
+                  isNotOlderCodebuddySnapshot(currentDisk, existingPrev));
+              if (canOverwritePrev && currentDisk.trim() !== existingPrev?.trim()) {
+                await secrets.store(accountSlotSecretKey(previousAccountId), currentDisk);
+              }
+            }
           }
         }
+        return { activated: false, hasStoredSlot: true, usedApiKey: true };
       }
-      return { activated: false, hasStoredSlot: true, usedApiKey: true };
     }
-  }
 
-  const currentDisk = await readCodebuddyDiskAuthSnapshot(env, platform);
-  if (currentDisk) {
+    const currentDisk = await readCodebuddyDiskAuthSnapshot(env, platform);
     const ownerId = previousAccountId || sysId;
     const canPersistOwner = isSystemAccountId(ownerId) || !validAccountIds || validAccountIds.has(ownerId);
-    if (canPersistOwner) {
+
+    if (currentDisk) {
+      const existingOwner = await secrets.get(accountSlotSecretKey(ownerId));
       if (ownerId !== targetAccountId) {
-        await secrets.store(accountSlotSecretKey(ownerId), currentDisk);
-      } else if (ownerId === sysId) {
-        const existingSys = await secrets.get(accountSlotSecretKey(sysId));
-        if (!existingSys) {
-          await secrets.store(accountSlotSecretKey(sysId), currentDisk);
+        if (canPersistOwner) {
+          const canSaveToOwner =
+            !existingOwner?.trim() ||
+            (codebuddySnapshotsSameAccount(existingOwner, currentDisk) &&
+              isNotOlderCodebuddySnapshot(currentDisk, existingOwner));
+          if (canSaveToOwner && currentDisk.trim() !== existingOwner?.trim()) {
+            await secrets.store(accountSlotSecretKey(ownerId), currentDisk);
+          }
+        }
+      } else {
+        // 同一槽位重激活：若磁盘凭据已被 CLI 续期得更新（或本机默认账号被用户重新登录），
+        // 同步回 SecretStorage 并保留磁盘文件，严禁用 SecretStorage 中的旧 refreshToken 快照倒灌覆写磁盘！
+        const diskMatchesTarget =
+          !existingOwner?.trim() ||
+          ((ownerId === sysId || codebuddySnapshotsSameAccount(existingOwner, currentDisk)) &&
+            isNotOlderCodebuddySnapshot(currentDisk, existingOwner));
+        if (diskMatchesTarget) {
+          if (canPersistOwner && currentDisk.trim() !== existingOwner?.trim()) {
+            await secrets.store(accountSlotSecretKey(targetAccountId), currentDisk);
+          }
+          return { activated: true, hasStoredSlot: true };
         }
       }
     }
-  }
 
-  const targetRaw = await secrets.get(accountSlotSecretKey(targetAccountId));
-  if (targetRaw?.trim()) {
-    const ok = await writeCodebuddyDiskAuthSnapshot(targetRaw, env, platform);
-    return { activated: ok, hasStoredSlot: ok };
-  }
+    const targetRaw = await secrets.get(accountSlotSecretKey(targetAccountId));
+    if (targetRaw?.trim()) {
+      const ok =
+        currentDisk?.trim() === targetRaw.trim()
+          ? true
+          : await writeCodebuddyDiskAuthSnapshot(targetRaw, env, platform);
+      return { activated: ok, hasStoredSlot: ok };
+    }
 
-  if (targetAccountId === sysId && currentDisk && (!previousAccountId || previousAccountId === sysId)) {
-    await secrets.store(accountSlotSecretKey(sysId), currentDisk);
-    return { activated: true, hasStoredSlot: true };
-  }
+    if (targetAccountId === sysId && currentDisk && (!previousAccountId || previousAccountId === sysId)) {
+      await secrets.store(accountSlotSecretKey(sysId), currentDisk);
+      return { activated: true, hasStoredSlot: true };
+    }
 
-  return { activated: false, hasStoredSlot: false };
+    return { activated: false, hasStoredSlot: false };
+  });
 }
 
 function decodeJwtEmailUnsafe(jwt: unknown): string | undefined {
@@ -1477,7 +1748,7 @@ export function buildAccountIsolationSpec(
     } else if (!isolateSessions) {
       writablePaths.push(join(userCbDir, 'projects'));
     }
-    if (isSystem || !baseEnv?.CODEBUDDY_API_KEY?.trim()) {
+    if (baseEnv?.CODEBUDDY_CREDENTIALS_IN_MEMORY !== '1' && (isSystem || !baseEnv?.CODEBUDDY_API_KEY?.trim())) {
       writablePaths.push(codebuddyAuthDir(baseEnv, platform));
     }
   } else if (normalizedBackend === 'pi' || normalizedBackend === 'oh-my-pi') {

@@ -13,6 +13,7 @@ import {
   buildAccountIsolationSpec,
   prepareAccountLaunchPatch,
 } from '../../accounts/AccountIsolation.ts';
+import { prepareCodebuddyOAuthLaunch } from '../../accounts/CodebuddyAuthHandover.ts';
 import {
   accountApiKeySecretKey,
   isSystemAccountId,
@@ -121,7 +122,13 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
     prepareLaunchContext: async (
       targetProfile,
       baseEnv,
-      options?: { readonly projectPath?: string },
+      options?: {
+        readonly projectPath?: string;
+        readonly command?: string;
+        readonly signal?: AbortSignal;
+        readonly timeoutMs?: number;
+        readonly forceRefreshRejectedToken?: string;
+      },
     ): Promise<UnattendedLaunchContext | undefined> => {
       const workspaceDir = options?.projectPath?.trim() || deps.getWorkspacePath?.() || process.cwd();
       const lowerBackend = targetProfile.id.toLowerCase();
@@ -340,13 +347,44 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
           activateSlot: false,
           validAccountIds,
         });
+        let launchEnv: Readonly<Record<string, string | undefined>> = patch.env;
+        let launchCleanup: (() => Promise<void>) | undefined = patch.cleanup;
+        let codebuddyHandoverAccessToken: string | undefined;
+        if (lowerBackend === 'codebuddy' && options?.command) {
+          const oauthLaunch = await prepareCodebuddyOAuthLaunch({
+            command: options.command,
+            accountId,
+            storageRoot,
+            cwd: workspaceDir,
+            baseEnv: patch.env,
+            secrets: platform.secrets,
+            ...(deps.currentSlotOwner?.(targetProfile.id)
+              ? { currentSlotOwner: deps.currentSlotOwner(targetProfile.id) }
+              : {}),
+            validAccountIds,
+            isOtherDiskSlotAccountRunning: () => Boolean(deps.isBackendRunningTurn?.(targetProfile.id)),
+            onActivatedDiskSlot: (id) => deps.setLastActiveCodebuddyAccountId?.(id),
+            holdLeaseForRun: true,
+            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            ...(options.forceRefreshRejectedToken
+              ? { forceRefreshRejectedToken: options.forceRefreshRejectedToken }
+              : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            log,
+          });
+          launchEnv = oauthLaunch.env;
+          launchCleanup = oauthLaunch.cleanup;
+          codebuddyHandoverAccessToken = oauthLaunch.handoverAccessToken;
+        }
         const ctx: IsolatedUnattendedLaunchContext = {
-          env: patch.env,
+          env: launchEnv,
           ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}),
+          ...(codebuddyHandoverAccessToken ? { codebuddyHandoverAccessToken } : {}),
+          ...(launchCleanup ? { cleanup: launchCleanup } : {}),
           isolation: buildIsolation(accountId, {
             ...(patch.configDir ? { configDir: patch.configDir } : {}),
             ...(patch.stripEnvKeys ? { stripEnvKeys: patch.stripEnvKeys } : {}),
-            env: patch.env,
+            env: launchEnv,
           }),
         };
         return ctx;
@@ -355,9 +393,10 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
       if (!acc) {
         throw new Error(`Configured account "${accountId}" for ${targetProfile.name} was not found.`);
       }
+      const useCodebuddyHandoverCoordinator = lowerBackend === 'codebuddy' && Boolean(options?.command);
       let activateSlot = false;
       let previousAccountId: string | undefined;
-      if (lowerBackend === 'codebuddy') {
+      if (lowerBackend === 'codebuddy' && !useCodebuddyHandoverCoordinator) {
         const ownApiKey = (await platform.secrets.get(accountApiKeySecretKey(accountId)))?.trim();
         if (!ownApiKey) {
           previousAccountId = deps.currentSlotOwner?.(targetProfile.id);
@@ -380,18 +419,52 @@ export function createHostUnattendedRunner(deps: UnattendedRunnerFactoryDeps): U
         validAccountIds,
         ...(previousAccountId ? { previousAccountId } : {}),
       });
-      if (lowerBackend === 'codebuddy' && patch.usedCodebuddyDiskSlot === true) {
+      let launchEnv: Readonly<Record<string, string | undefined>> = patch.env;
+      let launchCleanup: (() => Promise<void>) | undefined = patch.cleanup;
+      let codebuddyHandoverAccessToken: string | undefined;
+      let usedCodebuddyDiskSlot = patch.usedCodebuddyDiskSlot;
+      if (useCodebuddyHandoverCoordinator && options?.command) {
+        const oauthLaunch = await prepareCodebuddyOAuthLaunch({
+          command: options.command,
+          accountId,
+          account: acc,
+          storageRoot,
+          cwd: workspaceDir,
+          baseEnv: patch.env,
+          secrets: platform.secrets,
+          ...(deps.currentSlotOwner?.(targetProfile.id)
+            ? { currentSlotOwner: deps.currentSlotOwner(targetProfile.id) }
+            : {}),
+          validAccountIds,
+          isOtherDiskSlotAccountRunning: () => Boolean(deps.isBackendRunningTurn?.(targetProfile.id)),
+          onActivatedDiskSlot: (id) => deps.setLastActiveCodebuddyAccountId?.(id),
+          holdLeaseForRun: true,
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.forceRefreshRejectedToken
+            ? { forceRefreshRejectedToken: options.forceRefreshRejectedToken }
+            : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          log,
+        });
+        launchEnv = oauthLaunch.env;
+        launchCleanup = oauthLaunch.cleanup;
+        codebuddyHandoverAccessToken = oauthLaunch.handoverAccessToken;
+        usedCodebuddyDiskSlot = oauthLaunch.usedCodebuddyDiskSlot;
+      }
+      if (lowerBackend === 'codebuddy' && usedCodebuddyDiskSlot === true) {
         deps.setLastActiveCodebuddyAccountId?.(accountId);
       }
       const isolation = buildIsolation(accountId, {
         ...(patch.configDir ? { configDir: patch.configDir } : {}),
         ...(acc.isolateSessions ? { isolateSessions: true } : {}),
         ...(patch.stripEnvKeys ? { stripEnvKeys: patch.stripEnvKeys } : {}),
-        env: patch.env,
+        env: launchEnv,
       });
       const ctx: IsolatedUnattendedLaunchContext = {
-        env: patch.env,
+        env: launchEnv,
         ...(patch.extraArgs ? { extraArgs: patch.extraArgs } : {}),
+        ...(codebuddyHandoverAccessToken ? { codebuddyHandoverAccessToken } : {}),
+        ...(launchCleanup ? { cleanup: launchCleanup } : {}),
         isolation,
       };
       return ctx;

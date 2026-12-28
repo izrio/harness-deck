@@ -6,9 +6,9 @@
  * - 回滚前自动写入安全备份 `refs/harness-deck/backups/<sessionKey>/<ts>`，避免误操作丢代码。
  */
 import { execFile } from 'node:child_process';
-import { copyFile, rm } from 'node:fs/promises';
+import { copyFile, lstat, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -69,7 +69,20 @@ async function snapshotWorkingTreeToRef(
     const tree = (await git(root, ['write-tree'], env)).trim();
     const head = await git(root, ['rev-parse', '--verify', 'HEAD']).then((s) => s.trim()).catch(() => '');
     const commitArgs = head ? ['commit-tree', tree, '-p', head, '-m', message] : ['commit-tree', tree, '-m', message];
-    const commit = (await git(root, commitArgs, env)).trim();
+    const [cfgName, cfgEmail] = await Promise.all([
+      git(root, ['config', '--get', 'user.name']).then((s) => s.trim()).catch(() => ''),
+      git(root, ['config', '--get', 'user.email']).then((s) => s.trim()).catch(() => ''),
+    ]);
+    const fallbackName = cfgName || 'Halo Checkpoint';
+    const fallbackEmail = cfgEmail || 'checkpoint@halo.local';
+    const commitEnv: Record<string, string> = {
+      ...env,
+      ...(!process.env.GIT_AUTHOR_NAME?.trim() ? { GIT_AUTHOR_NAME: fallbackName } : {}),
+      ...(!process.env.GIT_AUTHOR_EMAIL?.trim() ? { GIT_AUTHOR_EMAIL: fallbackEmail } : {}),
+      ...(!process.env.GIT_COMMITTER_NAME?.trim() ? { GIT_COMMITTER_NAME: fallbackName } : {}),
+      ...(!process.env.GIT_COMMITTER_EMAIL?.trim() ? { GIT_COMMITTER_EMAIL: fallbackEmail } : {}),
+    };
+    const commit = (await git(root, commitArgs, commitEnv)).trim();
     await git(root, ['update-ref', ref, commit]);
     return commit;
   } finally {
@@ -156,8 +169,41 @@ export async function restoreTurnCheckpoint(
     const currentFiles = currentListRaw.split('\0').filter(Boolean);
 
     const toRemove = currentFiles.filter((file) => !targetFiles.has(file));
+    const resolvedRoot = resolve(repo.root);
     for (const rel of toRemove) {
-      await rm(join(repo.root, rel), { force: true }).catch(() => undefined);
+      const targetPath = join(repo.root, rel);
+      await rm(targetPath, { force: true }).catch(() => undefined);
+      // 逐级清理删除新增文件后遗留的空父目录
+      let parent = dirname(targetPath);
+      while (resolve(parent) !== resolvedRoot && resolve(parent).startsWith(`${resolvedRoot}${sep}`)) {
+        try {
+          await rmdir(parent);
+        } catch {
+          break;
+        }
+        const nextParent = dirname(parent);
+        if (nextParent === parent) break;
+        parent = nextParent;
+      }
+    }
+
+    // 2.5 清理与目标树冲突的路径（例如目录占用目标文件路径，或文件占用目标目录路径）
+    for (const rel of targetFiles) {
+      const fullPath = join(repo.root, rel);
+      const info = await lstat(fullPath).catch(() => undefined);
+      if (info?.isDirectory()) {
+        await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+      }
+      let parent = dirname(fullPath);
+      while (resolve(parent) !== resolvedRoot && resolve(parent).startsWith(`${resolvedRoot}${sep}`)) {
+        const parentInfo = await lstat(parent).catch(() => undefined);
+        if (parentInfo && !parentInfo.isDirectory()) {
+          await rm(parent, { force: true }).catch(() => undefined);
+        }
+        const nextParent = dirname(parent);
+        if (nextParent === parent) break;
+        parent = nextParent;
+      }
     }
 
     // 3. 用临时索引把目标树检出到工作区（不破坏用户的 .git/index）

@@ -717,17 +717,21 @@ export async function fetchSkillMarketDetail(options: FetchSkillMarketDetailOpti
 
   // 3. GitHub 限流或非标准目录时，回退抓取 skills.sh 详情页提取简介与渲染正文
   if (!resolvedMarkdown) {
-    try {
-      const html = await fetchTextCapped(url, fetchImpl, 'text/html,application/xhtml+xml', FETCH_TIMEOUT_MS);
-      const extracted = extractSkillsShPageContent(html);
-      if (extracted.description && (!resolvedDescription || resolvedDescription === `${repo} · ${options.name}`)) {
-        resolvedDescription = extracted.description;
+    if (!/^https:\/\/skills\.sh\//iu.test(url)) {
+      errors.push(`Blocked untrusted skill market detail URL: ${url}`);
+    } else {
+      try {
+        const html = await fetchTextCapped(url, fetchImpl, 'text/html,application/xhtml+xml', FETCH_TIMEOUT_MS);
+        const extracted = extractSkillsShPageContent(html);
+        if (extracted.description && (!resolvedDescription || resolvedDescription === `${repo} · ${options.name}`)) {
+          resolvedDescription = extracted.description;
+        }
+        if (extracted.markdown) {
+          resolvedMarkdown = extracted.markdown;
+        }
+      } catch (err) {
+        errors.push(describeFetchError(err));
       }
-      if (extracted.markdown) {
-        resolvedMarkdown = extracted.markdown;
-      }
-    } catch (err) {
-      errors.push(describeFetchError(err));
     }
   }
 

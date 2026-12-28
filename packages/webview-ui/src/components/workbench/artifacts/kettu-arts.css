@@ -84,7 +84,7 @@
   margin-left: -8px;
   border-radius: calc(var(--k-radius) * 4 / 3);
   font-size: var(--ui-size);
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__bin:hover {
   background: var(--hover);
@@ -115,7 +115,7 @@
   margin-bottom: 8px;
   font-size: var(--text-small);
   line-height: 16px;
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__make-row {
   display: grid;
@@ -189,7 +189,7 @@
   overflow: hidden;
   font-size: var(--text-small);
   line-height: 16px;
-  color: var(--muted);
+  color: var(--k-muted);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -218,7 +218,7 @@
   color: var(--ink);
 }
 .k-arts__chip-group {
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__chip button {
   display: grid;
@@ -226,7 +226,7 @@
   width: 18px;
   height: 18px;
   border-radius: calc(var(--k-radius) * 2 / 3);
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__chip button:hover {
   background: var(--chip-hover);
@@ -243,7 +243,7 @@
   background: var(--accent-soft);
 }
 .k-arts__link--muted {
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__link--muted:hover {
   background: var(--hover);
@@ -479,7 +479,7 @@
   gap: var(--space-1);
   margin: 10px 0 0;
   font-size: calc(12.5px * var(--type-scale-small));
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__bin-body .k-arts__grid {
   margin-top: 12px;
@@ -587,7 +587,7 @@
   margin: 2px 0 0;
   font-size: var(--ui-size);
   line-height: 20px;
-  color: var(--muted);
+  color: var(--k-muted);
 }
 .k-arts__empty-grid {
   display: grid;
@@ -617,7 +617,7 @@
   gap: var(--space-3);
   margin-top: 24px;
   font-size: var(--ui-size);
-  color: var(--muted);
+  color: var(--k-muted);
 }
 
 /* A card's page on its way into the viewer, or back. */

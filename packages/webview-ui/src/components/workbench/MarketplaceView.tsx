@@ -1017,7 +1017,7 @@ export function MarketplaceView() {
               {attentionCount > 0 ? (
                 <span
                   data-testid="market-attention-count"
-                  className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-orange px-1 text-micro leading-none font-semibold text-white tabular-nums"
+                  className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-orange px-1 text-micro leading-none font-semibold text-brand-foreground tabular-nums"
                 >
                   {attentionCount}
                 </span>

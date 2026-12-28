@@ -956,6 +956,192 @@ describe('AgentOrchestrationMcpServer & MCP config filtering', () => {
     expect(crashed?.currentActivity).toBeUndefined();
     orch3.dispose();
   });
+
+  it('rejects cross-session dependencies in start(), supports AbortSignal in waitFor(), and rolls back startWorkflow() on failure', async () => {
+    let runCalls = 0;
+    const runner: Pick<UnattendedRunner, 'run'> = {
+      run: () =>
+        new Promise((resolve) => {
+          runCalls += 1;
+          void resolve;
+        }),
+    };
+    let avail: Record<string, boolean> = { dsh: true, claude: false };
+    const orch = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => TEST_PROFILES,
+      getBackendAvailability: (id) => avail[id],
+      getAgentProfiles: () => TEST_AGENTS,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      onChange: () => undefined,
+      log: () => undefined,
+    });
+    cleanups.push(() => orch.dispose());
+
+    const subA = await orch.start({
+      parentKey: 'dsh:parent-a',
+      parentBackendId: 'dsh',
+      parentSessionId: 'parent-a',
+      projectPath: '/repo/demo',
+      prompt: 'Parent A task',
+      origin: 'agent-mcp',
+    });
+
+    // Cross-session `after` dependency must be rejected
+    await expect(
+      orch.start({
+        parentKey: 'dsh:parent-b',
+        parentBackendId: 'dsh',
+        parentSessionId: 'parent-b',
+        projectPath: '/repo/demo',
+        after: [subA.id],
+        prompt: 'Cross-parent dependency should fail',
+        origin: 'agent-mcp',
+      }),
+    ).rejects.toThrow(/different parent session/iu);
+
+    // waitFor resolves promptly when AbortSignal fires
+    const ac = new AbortController();
+    const waitPromise = orch.waitFor([subA.id], { mode: 'all', timeoutMs: 30_000, signal: ac.signal });
+    queueMicrotask(() => ac.abort());
+    const waitResult = await waitPromise;
+    expect(waitResult.timedOut).toBe(true);
+
+    // startWorkflow pre-validates all steps before creating any record
+    const beforeCount = orch.getState().items.length;
+    await expect(
+      orch.startWorkflow({
+        parentKey: 'dsh:parent-a',
+        parentBackendId: 'dsh',
+        projectPath: '/repo/demo',
+        goal: 'Should pre-fail cleanly',
+        steps: [
+          { id: 's1', label: 'Step 1', backendId: 'dsh' },
+          { id: 's2', label: 'Step 2', backendId: 'claude', after: ['s1'] },
+        ],
+        origin: 'user-composer',
+      }),
+    ).rejects.toThrow(/not available/iu);
+    expect(orch.getState().items).toHaveLength(beforeCount);
+
+    // startWorkflow rolls back already-created steps if a later step throws during start()
+    avail = { dsh: true, claude: true };
+    const origStart = orch.start.bind(orch);
+    let startAttempt = 0;
+    const spy = vi.spyOn(orch, 'start').mockImplementation(async (input) => {
+      startAttempt += 1;
+      if (startAttempt === 2) {
+        throw new Error('simulated mid-workflow failure');
+      }
+      return origStart(input);
+    });
+    await expect(
+      orch.startWorkflow({
+        parentKey: 'dsh:parent-a',
+        parentBackendId: 'dsh',
+        projectPath: '/repo/demo',
+        goal: 'Should roll back step 1',
+        steps: [
+          { id: 's1', label: 'Step 1', backendId: 'dsh' },
+          { id: 's2', label: 'Step 2', backendId: 'claude', after: ['s1'] },
+        ],
+        origin: 'user-composer',
+      }),
+    ).rejects.toThrow(/simulated mid-workflow failure/iu);
+    spy.mockRestore();
+
+    const rolledBack = orch.getState().items.find((i) => i.title === 'Step 1');
+    expect(rolledBack?.status).toBe('cancelled');
+    expect(runCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it('isolates get_session, wait_session, and stop_session across parent sessions in AgentOrchestrationMcpServer', async () => {
+    const runner: Pick<UnattendedRunner, 'run'> = {
+      run: () => new Promise(() => undefined),
+    };
+    const orch = new SubSessionOrchestrator({
+      runner,
+      getProfiles: () => TEST_PROFILES,
+      getAgentProfiles: () => TEST_AGENTS,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      onChange: () => undefined,
+      log: () => undefined,
+    });
+    cleanups.push(() => orch.dispose());
+
+    let currentParent = 'parent-1';
+    const mcpServer = new AgentOrchestrationMcpServer({
+      orchestrator: orch,
+      getProfiles: () => TEST_PROFILES,
+      getAgentProfiles: () => TEST_AGENTS,
+      getPreferences: () => ({ enabled: true, permissionPolicy: 'inherit-capped', maxConcurrency: 4 }),
+      isWorkspaceTrusted: () => true,
+      resolveParentContext: (callerBackendId) => ({
+        parentKey: `${callerBackendId ?? 'dsh'}:${currentParent}`,
+        parentBackendId: callerBackendId ?? 'dsh',
+        parentSessionId: currentParent,
+        projectPath: '/repo/demo',
+      }),
+      version: '1.0.0',
+    });
+    const url = await mcpServer.ensureStarted();
+    cleanups.push(() => mcpServer.stop());
+    const authHeader = { Authorization: `Bearer ${mcpServer.token}`, 'X-Halo-Backend-Id': 'dsh' };
+
+    const startRes = (await postLoopbackJson(
+      url,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'start_session', arguments: { prompt: 'Private to parent 1' } },
+      },
+      authHeader,
+    )) as { json: { result: { content: Array<{ text: string }> } } };
+    const subId = (JSON.parse(startRes.json.result.content[0]!.text) as { subSessionId: string }).subSessionId;
+
+    // Switch caller to parent-2: must NOT be able to get, wait on, or stop parent-1's sub-session
+    currentParent = 'parent-2';
+
+    const getOther = (await postLoopbackJson(
+      url,
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_session', arguments: { subSessionId: subId } },
+      },
+      authHeader,
+    )) as { json: { result: { isError?: boolean } } };
+    expect(getOther.json.result.isError).toBe(true);
+
+    const waitOther = (await postLoopbackJson(
+      url,
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'wait_session', arguments: { subSessionIds: [subId], timeoutSeconds: 1 } },
+      },
+      authHeader,
+    )) as { json: { result: { isError?: boolean } } };
+    expect(waitOther.json.result.isError).toBe(true);
+
+    const stopOther = (await postLoopbackJson(
+      url,
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'stop_session', arguments: { subSessionId: subId } },
+      },
+      authHeader,
+    )) as { json: { result: { isError?: boolean } } };
+    expect(stopOther.json.result.isError).toBe(true);
+    expect(orch.get(subId)?.status).toBe('running');
+  });
 });
 
 describe('resolveAcpModelValue', () => {

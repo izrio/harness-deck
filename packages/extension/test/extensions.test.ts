@@ -1255,4 +1255,93 @@ describe('统一 MCP 服务器管理、各 Agent 配置导入与启动注入', (
     expect(mcpServersForBackend(servers, 'claude').map((s) => s.id)).toEqual(['context7']);
     expect(mcpServersForBackend(servers, 'custom-acp').map((s) => s.id)).toEqual(['context7']);
   });
+
+  it('安全防护：拒绝 URL/ref 中的 --upload-pack 与非法引用、阻止符号链接目录逃逸与循环、支持并发 stageSkillsForBackend', async () => {
+    // 1. P0-6: GitHub/GitLab URL 提取的 ref 与显式 ref 均拒绝以 - 开头、空白、控制字符、..、非法 URL 编码
+    expect(() => parseGitSkillSource('https://github.com/org/repo/tree/--upload-pack=evil/skills')).toThrow(/Invalid git ref/u);
+    expect(() => parseGitSkillSource('https://github.com/org/repo/tree/%2d%2dupload-pack%3devil/skills')).toThrow(/Invalid git ref/u);
+    expect(() => parseGitSkillSource('https://gitlab.com/org/repo/-/tree/--upload-pack=evil/skills')).toThrow(/Invalid git ref/u);
+    expect(() => parseGitSkillSource('https://github.com/org/repo/tree/main..evil/skills')).toThrow(/Invalid git ref/u);
+    expect(() => parseGitSkillSource('https://github.com/org/repo/tree/%E0%A4%A/skills')).toThrow(/Invalid URL encoding/u);
+    expect(() => parseGitSkillSource('https://github.com/org/repo', 'bad ref')).toThrow(/Invalid git ref/u);
+
+    // 2. P0-7: 技能目录内符号链接指向仓外目录时不得拷贝仓外文件，循环链接不死循环
+    const root = await makeTempDir('hd-skill-sec-');
+    const outsideDir = await makeTempDir('hd-skill-outside-');
+    await writeFile(join(outsideDir, 'secret.txt'), 'TOP_SECRET', 'utf8');
+    const repoDir = join(root, 'repo');
+    const skillDir = join(repoDir, 'skills', 'safe-skill');
+    await mkdir(join(skillDir, 'nested'), { recursive: true });
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: safe-skill\ndescription: Security test skill\n---\n\nHello.\n',
+      'utf8',
+    );
+    await writeFile(join(skillDir, 'nested', 'ok.txt'), 'ok', 'utf8');
+    await symlink(outsideDir, join(skillDir, 'escape-dir'));
+    await symlink(skillDir, join(skillDir, 'nested', 'self-loop'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const storageRoot = join(root, 'storage');
+    await installSkillsFromGit({ storageRoot, repoUrl: repoDir, selectedSubpaths: ['skills/safe-skill'] });
+    const installedDir = join(storageRoot, 'skills', 'installed', 'safe-skill');
+    expect(existsSync(join(installedDir, 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(installedDir, 'escape-dir', 'secret.txt'))).toBe(false);
+
+    // 3. P1-8: 并发 stageSkillsForBackend（共享目标与 per-launch launchDir）不得产生 EISDIR/ENOENT 竞争报错
+    const installed = await loadInstalledSkills(storageRoot);
+    const sharedResults = await Promise.all(
+      Array.from({ length: 8 }, () => stageSkillsForBackend(storageRoot, 'dsh', installed)),
+    );
+    for (const res of sharedResults) {
+      expect(existsSync(join(res.skillsDir, 'safe-skill', 'SKILL.md'))).toBe(true);
+    }
+
+    const launchResults = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        stageSkillsForBackend(storageRoot, 'dsh', installed, {
+          launchDir: join(storageRoot, 'runtime', 'launches', `concurrent-${i}`),
+        }),
+      ),
+    );
+    const bundleDirs = new Set(launchResults.map((r) => r.bundleDir));
+    expect(bundleDirs.size).toBe(6);
+    for (const res of launchResults) {
+      expect(existsSync(join(res.skillsDir, 'safe-skill', 'SKILL.md'))).toBe(true);
+    }
+  });
+
+  it('安全防护：Skill 与 MCP 市场详情接口阻止 SSRF 非官方域名请求', async () => {
+    const requestedUrls: string[] = [];
+    const spyFetch = async (input: string | URL | Request): Promise<Response> => {
+      requestedUrls.push(String(input));
+      return new Response('<html></html>', { status: 404 });
+    };
+
+    await fetchSkillMarketDetail({
+      id: 'evil-skill',
+      name: 'evil-skill',
+      repo: 'not-a-gh-repo',
+      url: 'http://169.254.169.254/latest/meta-data/',
+      force: true,
+      fetchImpl: spyFetch as typeof fetch,
+    });
+    expect(requestedUrls.some((u) => u.includes('169.254.169.254'))).toBe(false);
+
+    requestedUrls.length = 0;
+    await fetchMcpMarketDetail({
+      id: 'evil-mcp',
+      name: 'evil-mcp',
+      slug: 'non-empty-slug',
+      marketUrl: 'http://169.254.169.254/latest/meta-data/',
+      transport: 'http',
+      force: true,
+      fetchImpl: spyFetch as typeof fetch,
+    });
+    expect(requestedUrls.some((u) => u.includes('169.254.169.254'))).toBe(false);
+  });
 });

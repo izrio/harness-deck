@@ -31,6 +31,8 @@ export function MobilePairingGate() {
         return t('mobile.pair.errMissing');
       case 'invalid':
         return t('mobile.pair.errInvalid', remainingAttempts ?? 0);
+      case 'e2ee_mismatch':
+        return t('mobile.pair.errE2eeMismatch');
       default:
         return reason;
     }

@@ -203,9 +203,10 @@ export function openDiff(ref: DiffRef, post: (token: number) => void): void {
 export function reconcileSplitState(
   tabs: TabsState,
   layout: SplitLayoutKind,
-  prevSlots: readonly string[],
+  prevSlots: readonly SplitSlotDescriptor[],
   prevSnapshots: Readonly<Record<string, PaneSessionSnapshot>>,
 ): {
+  readonly splitSlots: readonly SplitSlotDescriptor[];
   readonly splitSlotKeys: readonly string[];
   readonly paneSnapshots: Readonly<Record<string, PaneSessionSnapshot>>;
 } {
@@ -215,24 +216,37 @@ export function reconcileSplitState(
     if (validKeys.has(k)) nextSnapshots[k] = snap;
   }
   if (layout === 'single') {
-    return { splitSlotKeys: prevSlots, paneSnapshots: nextSnapshots };
+    return {
+      splitSlots: prevSlots,
+      splitSlotKeys: extractChatSlotKeys(prevSlots),
+      paneSnapshots: nextSnapshots,
+    };
   }
-  const neededSecondary = layout === 'cols-2' || layout === 'rows-2' ? 1 : layout === 'grid-3' ? 2 : 3;
+  const neededSecondary = secondaryCountForLayout(layout);
   const activeKey = tabs.active;
-  const nextSlots: string[] = [];
-  for (const k of prevSlots) {
-    if (k !== activeKey && validKeys.has(k) && !nextSlots.includes(k)) {
-      nextSlots.push(k);
-    }
+  const nextSlots: SplitSlotDescriptor[] = [];
+  const usedChatKeys = new Set<string>();
+  for (const slot of prevSlots) {
     if (nextSlots.length >= neededSecondary) break;
+    if (slot.kind !== 'chat') {
+      nextSlots.push(slot);
+    } else if (slot.tabKey !== activeKey && validKeys.has(slot.tabKey) && !usedChatKeys.has(slot.tabKey)) {
+      usedChatKeys.add(slot.tabKey);
+      nextSlots.push(slot);
+    }
   }
   for (const tab of tabs.items) {
     if (nextSlots.length >= neededSecondary) break;
-    if (tab.key !== activeKey && !nextSlots.includes(tab.key)) {
-      nextSlots.push(tab.key);
+    if (tab.key !== activeKey && !usedChatKeys.has(tab.key)) {
+      usedChatKeys.add(tab.key);
+      nextSlots.push({ kind: 'chat', tabKey: tab.key });
     }
   }
-  return { splitSlotKeys: nextSlots, paneSnapshots: nextSnapshots };
+  return {
+    splitSlots: nextSlots,
+    splitSlotKeys: extractChatSlotKeys(nextSlots),
+    paneSnapshots: nextSnapshots,
+  };
 }
 
 function secondaryCountForLayout(layout: SplitLayoutKind): number {

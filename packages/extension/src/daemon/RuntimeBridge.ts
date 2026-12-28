@@ -155,6 +155,7 @@ export class DaemonChildAdapter extends EventEmitter {
     isolation: SessionIsolationSpec,
     windowsVerbatimArguments: boolean,
   ): Promise<void> {
+    let spawnedInDaemon = false;
     try {
       const info = await this.client.spawnSession({
         sessionId: this.haloSessionId,
@@ -165,6 +166,7 @@ export class DaemonChildAdapter extends EventEmitter {
         isolation,
         ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
+      spawnedInDaemon = true;
       this.pid = info.pid;
       this.haloIsolation = info.isolation;
 
@@ -188,19 +190,21 @@ export class DaemonChildAdapter extends EventEmitter {
         },
       });
 
+      while (!this.killed && this.pendingWrites.length > 0) {
+        const next = this.pendingWrites.shift()!;
+        await this.client.writeSession(this.haloSessionId, next.chunk, next.close).catch(() => undefined);
+      }
+
       this.ready = true;
       this.emit('spawn');
 
       if (this.killed && !this.exited) {
         await this.client.killSession(this.haloSessionId, true).catch(() => undefined);
-        return;
-      }
-
-      while (this.pendingWrites.length > 0) {
-        const next = this.pendingWrites.shift()!;
-        await this.client.writeSession(this.haloSessionId, next.chunk, next.close).catch(() => undefined);
       }
     } catch (error) {
+      if (spawnedInDaemon && !this.exited) {
+        await this.client.killSession(this.haloSessionId, true).catch(() => undefined);
+      }
       const err = error instanceof Error ? error : new Error(String(error));
       this.stdout.end();
       this.stderr.end();
@@ -276,6 +280,7 @@ export class HaloDaemonRuntimeBridge {
   private client: HaloDaemonClient | undefined;
   private pingInfo: PingResult | undefined;
   private startPromise: Promise<PingResult | undefined> | undefined;
+  private disposed = false;
 
   constructor(private readonly options: RuntimeBridgeOptions = {}) {}
 
@@ -293,7 +298,7 @@ export class HaloDaemonRuntimeBridge {
 
   /** Lazily connect to or start `halo-daemon`. Safe to call repeatedly; never throws. */
   async ensureStarted(): Promise<PingResult | undefined> {
-    if (process.env.HALO_DISABLE_RUST_DAEMON === '1' || process.env.VITEST === 'true') {
+    if (this.disposed || process.env.HALO_DISABLE_RUST_DAEMON === '1' || process.env.VITEST === 'true') {
       return undefined;
     }
     if (this.client?.isConnected && this.pingInfo) {
@@ -319,10 +324,22 @@ export class HaloDaemonRuntimeBridge {
         ...this.options,
         binaryPath: bin,
       });
+      if (this.disposed) {
+        client.disconnect();
+        return undefined;
+      }
       const ping = await client.ping();
+      if (this.disposed) {
+        client.disconnect();
+        return undefined;
+      }
       const proxy = this.options.getHttpProxy?.();
       if (proxy?.trim()) {
         await client.setProxy(proxy.trim()).catch(() => undefined);
+      }
+      if (this.disposed) {
+        client.disconnect();
+        return undefined;
       }
       this.client = client;
       this.pingInfo = ping;
@@ -373,6 +390,7 @@ export class HaloDaemonRuntimeBridge {
    * so active agent sessions and PTY terminals survive Extension Host reloads.
    */
   dispose(): void {
+    this.disposed = true;
     if (this.client && getActiveDaemonClient() === this.client) {
       registerActiveDaemonClient(undefined);
     }

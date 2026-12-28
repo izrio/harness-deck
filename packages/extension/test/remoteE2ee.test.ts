@@ -158,11 +158,11 @@ describe('RemoteBridgeServer E2EE integration', () => {
       // 尝试明文降级攻击：发送未加密 ready 必须被忽略
       ws.send(JSON.stringify({ type: 'ready', payload: {} }));
 
-      // 紧接着发送合法加密 ready，宿主只应收到这一次加密 ready，并回发 E2EE 密文信封
+      // 紧接着发送合法加密 ready（seq: 1），宿主只应收到这一次加密 ready，并回发 E2EE 密文信封（seq: 1）
       const encryptedReady = await encryptE2eeEnvelope(
         clientDerived.key,
         JSON.stringify({ type: 'ready', payload: {} }),
-        { kid: dev.id, aad: 'w2h' },
+        { kid: dev.id, aad: 'w2h', seq: 1 },
       );
 
       const incomingEnvelope = new Promise<string>((resolve, reject) => {
@@ -176,6 +176,7 @@ describe('RemoteBridgeServer E2EE integration', () => {
       const parsedReply = JSON.parse(rawReply) as unknown;
       expect(isE2eeEnvelope(parsedReply)).toBe(true);
       if (!isE2eeEnvelope(parsedReply)) throw new Error('Expected E2EE envelope');
+      expect(parsedReply.seq).toBe(1);
 
       const decrypted = JSON.parse(await decryptE2eeEnvelope(clientDerived.key, parsedReply, { aad: 'h2w' })) as {
         type: string;
@@ -185,9 +186,59 @@ describe('RemoteBridgeServer E2EE integration', () => {
       expect(receivedMessages).toHaveLength(1);
       expect(receivedMessages[0]?.type).toBe('ready');
 
+      // 重放已捕获的加密 ready（seq: 1）与省略 seq / 回退 seq: 0 / 明文注入都必须被拒绝
+      ws.send(JSON.stringify(encryptedReady));
+      ws.send(JSON.stringify({ type: 'ready', payload: {} }));
+      const noSeqFrame = await encryptE2eeEnvelope(
+        clientDerived.key,
+        JSON.stringify({ type: 'ready', payload: {} }),
+        { kid: dev.id, aad: 'w2h' },
+      );
+      ws.send(JSON.stringify(noSeqFrame));
+      const zeroSeqFrame = await encryptE2eeEnvelope(
+        clientDerived.key,
+        JSON.stringify({ type: 'ready', payload: {} }),
+        { kid: dev.id, aad: 'w2h', seq: 0 },
+      );
+      ws.send(JSON.stringify(zeroSeqFrame));
+
+      // 发送递增的 seq: 2 应正常被宿主接收并收到 seq: 2 回复
+      const secondReplyPromise = new Promise<string>((resolve, reject) => {
+        ws.once('message', (data) => resolve(typeof data === 'string' ? data : data.toString('utf8')));
+        ws.once('error', reject);
+      });
+      const encryptedReady2 = await encryptE2eeEnvelope(
+        clientDerived.key,
+        JSON.stringify({ type: 'ready', payload: {} }),
+        { kid: dev.id, aad: 'w2h', seq: 2 },
+      );
+      ws.send(JSON.stringify(encryptedReady2));
+      const rawReply2 = await secondReplyPromise;
+      const parsedReply2 = JSON.parse(rawReply2) as unknown;
+      expect(isE2eeEnvelope(parsedReply2)).toBe(true);
+      if (!isE2eeEnvelope(parsedReply2)) throw new Error('Expected E2EE envelope');
+      expect(parsedReply2.seq).toBe(2);
+      expect(receivedMessages).toHaveLength(2);
+
       ws.close();
     } finally {
       await bridge.stop();
     }
+  });
+
+  it('binds envelope seq into AES-GCM AAD and rejects invalid seq values', async () => {
+    const a = await generateE2eeKeyPair();
+    const b = await generateE2eeKeyPair();
+    const derivedA = await deriveE2eeSessionKey({
+      privateKey: a.privateKey,
+      peerPublicKeyB64: b.publicKeyB64,
+      salt: 'salt-1',
+    });
+    const env = await encryptE2eeEnvelope(derivedA.key, '{"ok":true}', { kid: 'dev-1', aad: 'w2h', seq: 7 });
+    expect(isE2eeEnvelope(env)).toBe(true);
+    expect(isE2eeEnvelope({ ...env, seq: -1 })).toBe(false);
+    expect(isE2eeEnvelope({ ...env, seq: 1.5 })).toBe(false);
+    await expect(decryptE2eeEnvelope(derivedA.key, { ...env, seq: 8 }, { aad: 'w2h' })).rejects.toThrow();
+    await expect(decryptE2eeEnvelope(derivedA.key, { ...env, seq: undefined }, { aad: 'w2h' })).rejects.toThrow();
   });
 });

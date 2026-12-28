@@ -632,10 +632,7 @@ export function ProviderSettings() {
         <>
           {/* 单条紧凑本地协议转换网关与流式续传控制条 */}
           <section
-            className={cn(
-              'flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-surface px-4 py-3 transition-colors dark:bg-surface/85',
-              protocolGatewayEnabled ? 'border-green/35' : 'border-line/75',
-            )}
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-0 bg-field/55 px-4 py-3 shadow-none transition-colors dark:bg-surface/65"
             style={
               protocolGatewayEnabled
                 ? {
@@ -736,7 +733,10 @@ export function ProviderSettings() {
               />
             </div>
 
-            <div className="flex flex-wrap items-center gap-1" data-testid="provider-filter-tabs">
+            <div
+              className="inline-flex min-h-8 flex-wrap items-center gap-0.5 rounded-lg bg-field/55 p-0.5 dark:bg-surface/65"
+              data-testid="provider-filter-tabs"
+            >
               {filterOptions.map((opt) => (
                 <Button
                   key={opt.key}
@@ -746,7 +746,7 @@ export function ProviderSettings() {
                   aria-pressed={filter === opt.key}
                   data-testid={`provider-filter-${opt.key}`}
                   className={cn(
-                    'gap-1.5 rounded-full px-2.5 tabular-nums',
+                    'gap-1.5 rounded-md px-2.5 tabular-nums',
                     filter === opt.key
                       ? 'bg-ink text-canvas hover:bg-ink/90 hover:text-canvas'
                       : 'text-ink-2 hover:text-ink',
@@ -837,7 +837,7 @@ export function ProviderSettings() {
           {/* Magpie 单列统一服务商列表卡片 */}
           <Card
             data-testid="providers-list-card"
-            className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85"
+            className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65"
           >
             {providers.length === 0 ? (
               <div className="px-4 py-10 text-center text-body-sm text-ink-3" data-testid="providers-empty">

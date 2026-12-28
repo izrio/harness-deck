@@ -5,7 +5,7 @@ use base64::Engine;
 use halo_protocol::{
     AttachPtyParams, AttachPtyResult, AttachSessionParams, AttachSessionResult, KillPtyParams,
     KillSessionParams, PingResult, PlatformCapabilities, ResizePtyParams, RpcNotification,
-    RpcRequest, RpcResponse, SetProxyParams, SpawnPtyParams, SpawnSessionParams,
+    RpcRequest, RpcResponse, SessionStatus, SetProxyParams, SpawnPtyParams, SpawnSessionParams,
     VaultDeleteParams, VaultPutParams, WritePtyParams, WriteSessionParams, PROTOCOL_VERSION,
 };
 use halo_pty::{PtyEvent, PtyManager};
@@ -14,9 +14,56 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
+
+const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const OUTBOUND_CHANNEL_CAPACITY: usize = 1024;
+
+enum BoundedLine {
+    Line(String),
+    Eof,
+    Overflow,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                reader.consume(pos + 1);
+                return Ok(BoundedLine::Overflow);
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            return Ok(BoundedLine::Overflow);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(line))
+}
 
 pub struct DaemonContext {
     pub version: String,
@@ -39,15 +86,30 @@ pub async fn serve_unix(
     use tokio::net::UnixListener;
 
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if parent.as_os_str() != "" {
+            if !parent.exists() && std::fs::symlink_metadata(parent).is_err() {
+                std::fs::create_dir_all(parent)?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            } else {
+                let meta = std::fs::symlink_metadata(parent)?;
+                if !meta.file_type().is_dir() || meta.uid() != euid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "insecure unix socket parent directory",
+                    ));
+                }
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
     }
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
 
     let listener = UnixListener::bind(socket_path)?;
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
 
     println!(
         "{}",
@@ -136,7 +198,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
 
     let write_task = tokio::spawn(async move {
         while let Some(line) = out_rx.recv().await {
@@ -154,11 +216,15 @@ where
 
     let mut session_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut pty_subs: HashMap<String, JoinHandle<()>> = HashMap::new();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
     let mut authenticated = required_auth_token.is_none();
 
     let mut shutdown_requested = false;
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES).await {
+            Ok(BoundedLine::Line(l)) => l,
+            Ok(BoundedLine::Eof) | Ok(BoundedLine::Overflow) | Err(_) => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -167,7 +233,10 @@ where
             Ok(r) => r,
             Err(err) => {
                 let resp = RpcResponse::err(Value::Null, -32700, format!("parse error: {err}"));
-                let _ = out_tx.send(serde_json::to_string(&resp).unwrap_or_default());
+                let encoded = serde_json::to_string(&resp).unwrap_or_default();
+                if out_tx.send(encoded).await.is_err() {
+                    break;
+                }
                 continue;
             }
         };
@@ -181,14 +250,14 @@ where
             if !valid {
                 let resp = RpcResponse::err(req.id.clone(), -32000, "unauthorized: invalid or missing IPC token");
                 if let Ok(encoded) = serde_json::to_string(&resp) {
-                    let _ = out_tx.send(encoded);
+                    let _ = out_tx.send(encoded).await;
                 }
                 break;
             }
             authenticated = true;
             let resp = RpcResponse::ok(req.id.clone(), json!({ "ok": true }));
             if let Ok(encoded) = serde_json::to_string(&resp) {
-                if out_tx.send(encoded).is_err() {
+                if out_tx.send(encoded).await.is_err() {
                     break;
                 }
             }
@@ -198,7 +267,9 @@ where
         if req.method == "daemon.auth" {
             let resp = RpcResponse::ok(req.id.clone(), json!({ "ok": true }));
             if let Ok(encoded) = serde_json::to_string(&resp) {
-                let _ = out_tx.send(encoded);
+                if out_tx.send(encoded).await.is_err() {
+                    break;
+                }
             }
             continue;
         }
@@ -207,7 +278,7 @@ where
         let response =
             dispatch_request(&req, &ctx, &out_tx, &mut session_subs, &mut pty_subs).await;
         if let Ok(encoded) = serde_json::to_string(&response) {
-            if out_tx.send(encoded).is_err() {
+            if out_tx.send(encoded).await.is_err() {
                 if is_shutdown {
                     shutdown_requested = true;
                 }
@@ -236,7 +307,7 @@ where
 async fn dispatch_request(
     req: &RpcRequest,
     ctx: &Arc<DaemonContext>,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &mpsc::Sender<String>,
     session_subs: &mut HashMap<String, JoinHandle<()>>,
     pty_subs: &mut HashMap<String, JoinHandle<()>>,
 ) -> RpcResponse {
@@ -317,40 +388,42 @@ async fn dispatch_request(
                     if let Some(prev) = session_subs.remove(&params.session_id) {
                         prev.abort();
                     }
-                    let tx = out_tx.clone();
-                    let sub_handle = tokio::spawn(async move {
-                        loop {
-                            match rx.recv().await {
-                                Ok(SessionEvent::Output(chunk)) => {
-                                    if chunk.seq <= last_replayed_seq {
-                                        continue;
-                                    }
-                                    let notif = RpcNotification {
-                                        method: "session.output".into(),
-                                        params: serde_json::to_value(chunk).unwrap(),
-                                    };
-                                    if let Ok(line) = serde_json::to_string(&notif) {
-                                        if tx.send(line).is_err() {
-                                            break;
+                    if session.status == SessionStatus::Running {
+                        let tx = out_tx.clone();
+                        let sub_handle = tokio::spawn(async move {
+                            loop {
+                                match rx.recv().await {
+                                    Ok(SessionEvent::Output(chunk)) => {
+                                        if chunk.seq <= last_replayed_seq {
+                                            continue;
+                                        }
+                                        let notif = RpcNotification {
+                                            method: "session.output".into(),
+                                            params: serde_json::to_value(chunk).unwrap(),
+                                        };
+                                        if let Ok(line) = serde_json::to_string(&notif) {
+                                            if tx.send(line).await.is_err() {
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                Ok(SessionEvent::Exit(exit_ev)) => {
-                                    let notif = RpcNotification {
-                                        method: "session.exit".into(),
-                                        params: serde_json::to_value(exit_ev).unwrap(),
-                                    };
-                                    if let Ok(line) = serde_json::to_string(&notif) {
-                                        let _ = tx.send(line);
+                                    Ok(SessionEvent::Exit(exit_ev)) => {
+                                        let notif = RpcNotification {
+                                            method: "session.exit".into(),
+                                            params: serde_json::to_value(exit_ev).unwrap(),
+                                        };
+                                        if let Ok(line) = serde_json::to_string(&notif) {
+                                            let _ = tx.send(line).await;
+                                        }
+                                        break;
                                     }
-                                    break;
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
                                 }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
                             }
-                        }
-                    });
-                    session_subs.insert(params.session_id, sub_handle);
+                        });
+                        session_subs.insert(params.session_id, sub_handle);
+                    }
                     let result = AttachSessionResult { session, replayed };
                     RpcResponse::ok(req.id.clone(), serde_json::to_value(result).unwrap())
                 }
@@ -422,40 +495,42 @@ async fn dispatch_request(
                     if let Some(prev) = pty_subs.remove(&params.pty_id) {
                         prev.abort();
                     }
-                    let tx = out_tx.clone();
-                    let sub_handle = tokio::spawn(async move {
-                        loop {
-                            match rx.recv().await {
-                                Ok(PtyEvent::Output(chunk)) => {
-                                    if chunk.seq <= last_replayed_seq {
-                                        continue;
-                                    }
-                                    let notif = RpcNotification {
-                                        method: "pty.output".into(),
-                                        params: serde_json::to_value(chunk).unwrap(),
-                                    };
-                                    if let Ok(line) = serde_json::to_string(&notif) {
-                                        if tx.send(line).is_err() {
-                                            break;
+                    if pty.status == SessionStatus::Running {
+                        let tx = out_tx.clone();
+                        let sub_handle = tokio::spawn(async move {
+                            loop {
+                                match rx.recv().await {
+                                    Ok(PtyEvent::Output(chunk)) => {
+                                        if chunk.seq <= last_replayed_seq {
+                                            continue;
+                                        }
+                                        let notif = RpcNotification {
+                                            method: "pty.output".into(),
+                                            params: serde_json::to_value(chunk).unwrap(),
+                                        };
+                                        if let Ok(line) = serde_json::to_string(&notif) {
+                                            if tx.send(line).await.is_err() {
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                Ok(PtyEvent::Exit(exit_ev)) => {
-                                    let notif = RpcNotification {
-                                        method: "pty.exit".into(),
-                                        params: serde_json::to_value(exit_ev).unwrap(),
-                                    };
-                                    if let Ok(line) = serde_json::to_string(&notif) {
-                                        let _ = tx.send(line);
+                                    Ok(PtyEvent::Exit(exit_ev)) => {
+                                        let notif = RpcNotification {
+                                            method: "pty.exit".into(),
+                                            params: serde_json::to_value(exit_ev).unwrap(),
+                                        };
+                                        if let Ok(line) = serde_json::to_string(&notif) {
+                                            let _ = tx.send(line).await;
+                                        }
+                                        break;
                                     }
-                                    break;
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
                                 }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
                             }
-                        }
-                    });
-                    pty_subs.insert(params.pty_id, sub_handle);
+                        });
+                        pty_subs.insert(params.pty_id, sub_handle);
+                    }
                     let result = AttachPtyResult { pty, replayed };
                     RpcResponse::ok(req.id.clone(), serde_json::to_value(result).unwrap())
                 }
@@ -578,5 +653,87 @@ mod tests {
         drop(cr_lines);
         drop(cw);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_overflow_and_strips_crlf() {
+        let mut r = BufReader::new(std::io::Cursor::new(b"hello\r\nworld\n123456789\n".as_slice()));
+        assert!(matches!(read_bounded_line(&mut r, 8).await.unwrap(), BoundedLine::Line(s) if s == "hello"));
+        assert!(matches!(read_bounded_line(&mut r, 8).await.unwrap(), BoundedLine::Line(s) if s == "world"));
+        assert!(matches!(read_bounded_line(&mut r, 8).await.unwrap(), BoundedLine::Overflow));
+        assert!(matches!(read_bounded_line(&mut r, 8).await.unwrap(), BoundedLine::Eof));
+    }
+
+    #[tokio::test]
+    async fn attach_to_exited_session_and_pty_does_not_spawn_subscriber() {
+        let ctx = test_ctx();
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let mut session_subs = HashMap::new();
+        let mut pty_subs = HashMap::new();
+
+        // Spawn and wait for a quick session to exit.
+        ctx.supervisor
+            .spawn(SpawnSessionParams {
+                session_id: "sess-done".into(),
+                command: if cfg!(windows) { "cmd".into() } else { "/bin/sh".into() },
+                args: if cfg!(windows) {
+                    vec!["/C".into(), "echo done".into()]
+                } else {
+                    vec!["-c".into(), "echo done".into()]
+                },
+                cwd: std::env::temp_dir().display().to_string(),
+                env: Default::default(),
+                isolation: Default::default(),
+                replay_capacity_bytes: 16 * 1024,
+                windows_verbatim_arguments: false,
+            })
+            .await
+            .unwrap();
+        let (_, _, mut srx) = ctx.supervisor.attach("sess-done", 0).unwrap();
+        while let Ok(ev) = srx.recv().await {
+            if matches!(ev, SessionEvent::Exit(_)) {
+                break;
+            }
+        }
+        let req = RpcRequest {
+            id: json!(1),
+            method: "session.attach".into(),
+            params: json!({ "sessionId": "sess-done", "afterSeq": 0 }),
+        };
+        let resp = dispatch_request(&req, &ctx, &tx, &mut session_subs, &mut pty_subs).await;
+        assert!(resp.error.is_none());
+        assert!(session_subs.is_empty());
+
+        // Spawn and wait for a quick PTY to exit.
+        ctx.ptys
+            .spawn(SpawnPtyParams {
+                pty_id: "pty-done".into(),
+                command: if cfg!(windows) { "cmd".into() } else { "/bin/sh".into() },
+                args: if cfg!(windows) {
+                    vec!["/C".into(), "echo pty-done".into()]
+                } else {
+                    vec!["-c".into(), "echo pty-done".into()]
+                },
+                cwd: std::env::temp_dir().display().to_string(),
+                env: Default::default(),
+                cols: 80,
+                rows: 24,
+                replay_capacity_bytes: 16 * 1024,
+            })
+            .unwrap();
+        let (_, _, mut prx) = ctx.ptys.attach("pty-done", 0).unwrap();
+        while let Ok(ev) = prx.recv().await {
+            if matches!(ev, PtyEvent::Exit(_)) {
+                break;
+            }
+        }
+        let preq = RpcRequest {
+            id: json!(2),
+            method: "pty.attach".into(),
+            params: json!({ "ptyId": "pty-done", "afterSeq": 0 }),
+        };
+        let presp = dispatch_request(&preq, &ctx, &tx, &mut session_subs, &mut pty_subs).await;
+        assert!(presp.error.is_none());
+        assert!(pty_subs.is_empty());
     }
 }

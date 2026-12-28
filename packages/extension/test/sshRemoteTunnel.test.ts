@@ -54,4 +54,11 @@ describe('SshRemoteTunnelManager helpers', () => {
     const err = parseRemoteBootstrapOutput('HALO_SSH_ERR:SIDECAR_MISSING:/home/u/.halo-ssh/sidecar.cjs', 37890);
     expect(err.error).toBe('SIDECAR_MISSING:/home/u/.halo-ssh/sidecar.cjs');
   });
+
+  it('rejects SSH host or user starting with "-" or containing whitespace/control chars', () => {
+    expect(() => buildSshTarget({ host: '-oProxyCommand=id', remotePath: '~/repo' })).toThrow();
+    expect(() => buildSshTarget({ host: 'dev.example.com', user: '-oProxyCommand=id', remotePath: '~/repo' })).toThrow();
+    expect(() => buildSshTarget({ host: 'dev.example.com extra', remotePath: '~/repo' })).toThrow();
+    expect(() => buildSshTarget({ host: 'dev\n.example.com', remotePath: '~/repo' })).toThrow();
+  });
 });

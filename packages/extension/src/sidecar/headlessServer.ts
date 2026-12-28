@@ -135,9 +135,39 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     return undefined;
   }
 
-  const globalState = await FileKeyValueStore.open(join(configRoot, 'global-state.json'), { watchExternal: true });
-  const workspaceState = await FileKeyValueStore.open(workspaceStateFilePath(configRoot, projectPath));
-  const settings = await FileSettingsStore.open(join(configRoot, 'settings.json'));
+  const pairingScope: RemoteScope = options.scope ?? 'operate';
+  const effectiveToken = options.token?.trim() || process.env.HALO_SERVER_TOKEN?.trim() || undefined;
+  let activeRouteKind: RemoteRouteKind = 'lan';
+  let activePublicUrl: string | undefined;
+
+  let globalState: FileKeyValueStore | undefined;
+  let workspaceState: FileKeyValueStore | undefined;
+  let settings: FileSettingsStore | undefined;
+  let runtime: ReturnType<typeof createHarnessHostRuntime> | undefined;
+
+  const writeServerInfo = async (): Promise<void> => {
+    const curState = runtime?.getRemoteState?.();
+    await writeFile(
+      serverInfoPath(configRoot),
+      JSON.stringify(
+        {
+          pid: process.pid,
+          projectPath,
+          startedAt: Date.now(),
+          ...(curState?.port !== undefined ? { port: curState.port } : {}),
+          ...(curState?.pairing?.url ? { pairingUrl: curState.pairing.url } : {}),
+        },
+        null,
+        2,
+      ),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+  };
+
+  try {
+  globalState = await FileKeyValueStore.open(join(configRoot, 'global-state.json'), { watchExternal: true });
+  workspaceState = await FileKeyValueStore.open(workspaceStateFilePath(configRoot, projectPath));
+  settings = await FileSettingsStore.open(join(configRoot, 'settings.json'));
   const secrets = new Map<string, string>();
 
   // 独立守护进程复用 FileKeyValueStore，但提供显式环境变量兜底密钥读取（HD-28）
@@ -214,10 +244,7 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     runInTerminal: async () => undefined,
   };
 
-  const pairingScope: RemoteScope = options.scope ?? 'operate';
-  const effectiveToken = options.token?.trim() || process.env.HALO_SERVER_TOKEN?.trim() || undefined;
-
-  const runtime = createHarnessHostRuntime(platform, {
+  runtime = createHarnessHostRuntime(platform, {
     ...(options.port !== undefined ? { remotePort: options.port } : {}),
     ...(options.bindHost ? { remoteBindHost: options.bindHost } : {}),
     ...(effectiveToken
@@ -228,9 +255,6 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
         }
       : {}),
   });
-
-  let activeRouteKind: RemoteRouteKind = 'lan';
-  let activePublicUrl: string | undefined;
 
   if (options.publicUrl?.trim()) {
     activePublicUrl = options.publicUrl.trim();
@@ -284,27 +308,21 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     runtime.handleWebviewMessage({ type: 'setRemoteEnabled', payload: { enabled: true } });
   }
 
-  const writeServerInfo = async (): Promise<void> => {
-    const state = runtime.getRemoteState?.();
-    await writeFile(
-      serverInfoPath(configRoot),
-      JSON.stringify(
-        {
-          pid: process.pid,
-          projectPath,
-          startedAt: Date.now(),
-          ...(state?.port !== undefined ? { port: state.port } : {}),
-          ...(state?.pairing?.url ? { pairingUrl: state.pairing.url } : {}),
-        },
-        null,
-        2,
-      ),
-      { encoding: 'utf8', mode: 0o600 },
-    );
-  };
-
   await writeServerInfo();
-  const state = runtime.getRemoteState?.();
+  } catch (err) {
+    if (runtime) await runtime.dispose().catch(() => undefined);
+    settings?.dispose();
+    globalState?.dispose();
+    workspaceState?.dispose();
+    await rm(serverInfoPath(configRoot), { force: true }).catch(() => undefined);
+    await lock.release().catch(() => undefined);
+    throw err;
+  }
+  const activeRuntime = runtime!;
+  const activeSettings = settings!;
+  const activeGlobalState = globalState!;
+  const activeWorkspaceState = workspaceState!;
+  const state = activeRuntime.getRemoteState?.();
   const bindHost = options.bindHost?.trim() || state?.bindHost || '127.0.0.1';
   const displayHost = bindHost === '0.0.0.0' || bindHost === '::' ? '127.0.0.1' : bindHost;
   const formattedHost = displayHost.includes(':') ? `[${displayHost}]` : displayHost;
@@ -356,7 +374,7 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
   }
 
   const onRefreshPairing = (): void => {
-    void runtime.generateRemotePairing?.({ scope: pairingScope, routeKind: activeRouteKind }).then(async (next) => {
+    void activeRuntime.generateRemotePairing?.({ scope: pairingScope, routeKind: activeRouteKind }).then(async (next) => {
       await writeServerInfo();
       if (next.pairing?.url && !options.json) {
         log(`refreshed pairing URL: ${next.pairing.url}`);
@@ -372,9 +390,9 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
   keepAlive.unref?.();
 
   return {
-    runtime,
+    runtime: activeRuntime,
     summary,
-    getState: () => runtime.getRemoteState?.(),
+    getState: () => activeRuntime.getRemoteState?.(),
     stop: async () => {
       if (stopped) return;
       stopped = true;
@@ -382,10 +400,10 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
       if (process.platform !== 'win32') {
         process.off('SIGUSR1', onRefreshPairing);
       }
-      await runtime.dispose();
-      settings.dispose();
-      globalState.dispose();
-      workspaceState.dispose();
+      await activeRuntime.dispose();
+      activeSettings.dispose();
+      activeGlobalState.dispose();
+      activeWorkspaceState.dispose();
       await rm(serverInfoPath(configRoot), { force: true }).catch(() => undefined);
       await lock.release();
       log('headless server stopped');

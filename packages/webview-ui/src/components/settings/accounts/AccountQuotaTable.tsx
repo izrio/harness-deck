@@ -89,7 +89,7 @@ export function AccountQuotaTable({
 
   if (groups.length === 0) {
     return (
-      <Card className="rounded-2xl border border-line/75 bg-surface px-4 py-10 text-center text-body-sm text-ink-3 shadow-none dark:bg-surface/85">
+      <Card className="rounded-2xl border-0 bg-field/55 px-4 py-10 text-center text-body-sm text-ink-3 shadow-none dark:bg-surface/65">
         {t('settings.accounts.table.empty')}
       </Card>
     );
@@ -98,7 +98,7 @@ export function AccountQuotaTable({
   return (
     <Card
       data-testid="accounts-quota-table"
-      className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface py-0 shadow-none dark:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
+      className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 py-0 shadow-none dark:bg-surface/65"
     >
       <Table className="text-body-sm">
         <TableHeader>

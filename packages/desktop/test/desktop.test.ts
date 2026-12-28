@@ -179,6 +179,58 @@ describe('Desktop Electron Shell Config & Standalone Runtime (P3-11)', () => {
     }
   });
 
+  it('prevents concurrent DesktopSecretStore operations from wiping existing secrets during initial load', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'halo-desktop-secrets-race-'));
+    try {
+      const file = join(dir, 'secrets.json');
+      await writeFile(
+        file,
+        JSON.stringify({
+          existing: { enc: false, value: 'keep-me' },
+        }),
+        'utf8',
+      );
+      const store = new DesktopSecretStore(file, {
+        isEncryptionAvailable: () => false,
+        encryptString: (plain: string) => Buffer.from(plain, 'utf8'),
+        decryptString: (buf: Buffer) => buf.toString('utf8'),
+      });
+      await Promise.all([
+        store.store('k1', 'v1'),
+        store.store('k2', 'v2'),
+        store.get('existing'),
+      ]);
+      expect(await store.get('existing')).toBe('keep-me');
+      expect(await store.get('k1')).toBe('v1');
+      expect(await store.get('k2')).toBe('v2');
+
+      // 重新读取确认三个键都持久化落盘，没有相互覆盖
+      const reloaded = new DesktopSecretStore(file);
+      expect(await reloaded.get('existing')).toBe('keep-me');
+      expect(await reloaded.get('k1')).toBe('v1');
+      expect(await reloaded.get('k2')).toBe('v2');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('escapes PowerShell ASCII and Unicode smart single quotes and strips control characters', () => {
+    const ps = buildTerminalScript({
+      platform: 'win32',
+      scriptDir: 'C:\\tmp\\halo-smart',
+      name: 'Halo',
+      cwd: 'C:\\work',
+      env: {
+        SMART_VAL: "a'b\u2018c\u2019d\u201Ae\u201Bf\0\r\ng",
+        'BAD;KEY': 'drop-me',
+      },
+      commands: ['echo ok'],
+    });
+    expect(ps.content).toContain("$env:SMART_VAL = 'a''b''c''d''e''fg'");
+    expect(ps.content).not.toContain('BAD;KEY');
+    expect(ps.content).not.toContain('\0');
+  });
+
   it('searches local project files while skipping node_modules and dotfiles', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'halo-desktop-files-'));
     try {

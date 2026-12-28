@@ -32,6 +32,7 @@ import {
   ToolIcon,
 } from './icons.tsx';
 import { useT } from '../i18n.ts';
+import { useIsMobile } from '../hooks/use-mobile.ts';
 
 type Of<K extends PendingInteraction['kind']> = Extract<PendingInteraction, { kind: K }>;
 
@@ -211,6 +212,7 @@ function ApprovalCard({
   const dirtyKey = item.dirtyFiles.join('\0');
   const [sent, setSent] = usePendingReply<'allow' | 'allowAlways' | 'reject'>(`${item.id}\0${dirtyKey}`);
   const t = useT();
+  const isMobile = useIsMobile();
   const clientSurface = useView((s) => s.clientSurface);
   const clientScope = useView((s) => s.clientScope);
   const overlayOpen = useView((s) => Boolean(s.settingsOpen || s.markdownPreview || s.diffContent));
@@ -328,19 +330,19 @@ function ApprovalCard({
         ) : (
           <span className="mr-auto" />
         )}
-        <Button type="button" variant="ghost" size="xs" className="rounded-lg text-ink-3 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => respond('reject')}>
+        <Button type="button" variant="ghost" size={isMobile ? 'default' : 'xs'} className="rounded-lg text-ink-3 hover:text-ink" disabled={sent !== undefined || remoteReadOnly} onClick={() => respond('reject')}>
           {sent === 'reject' ? <SpinnerIcon className="size-3" /> : <CloseIcon className="size-3" />}
           <span>{t('approval.reject')}</span>
           {showKbd ? <kbd className="hidden font-mono text-micro text-ink-4 sm:inline">Esc</kbd> : null}
         </Button>
         {item.allowAlways ? (
-          <Button type="button" variant="secondary" size="xs" className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || blocked} title={t('approval.allowAlwaysTitle')} onClick={() => respond('allowAlways')}>
+          <Button type="button" variant="secondary" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink" disabled={sent !== undefined || blocked} title={t('approval.allowAlwaysTitle')} onClick={() => respond('allowAlways')}>
             {sent === 'allowAlways' ? <SpinnerIcon className="size-3" /> : null}
             <span>{item.allowAlways}</span>
             {showKbd && !blocked ? <kbd className="hidden font-mono text-micro text-ink-4 sm:inline">A</kbd> : null}
           </Button>
         ) : null}
-        <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={sent !== undefined || blocked} onClick={() => respond('allow')}>
+        <Button type="button" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand" disabled={sent !== undefined || blocked} onClick={() => respond('allow')}>
           {sent === 'allow' ? <SpinnerIcon className="size-3" /> : <CheckIcon className="size-3" />}
           <span>{t('approval.allow')}</span>
           {showKbd && !blocked ? <kbd className="hidden font-mono text-micro text-brand-foreground/70 sm:inline">↵</kbd> : null}
@@ -362,6 +364,7 @@ function PlanReviewCard({
   onAnswered?: (summary: string) => void;
 }) {
   const t = useT();
+  const isMobile = useIsMobile();
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   const [feedback, setFeedback] = useState<string | undefined>();
   const [sent, setSent] = usePendingReply<'approve' | 'keep' | 'reply'>(id);
@@ -442,22 +445,22 @@ function PlanReviewCard({
         </Button>
         {feedback === undefined ? (
           <>
-            <Button type="button" variant="secondary" size="xs" className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback('')}>
+            <Button type="button" variant="secondary" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback('')}>
               <PencilIcon className="size-3" />
               {t('plan.keep')}
             </Button>
-            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(intent.approve)}>
+            <Button type="button" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(intent.approve)}>
               {sent === 'approve' ? <SpinnerIcon className="size-3" /> : <CheckIcon className="size-3" />}
               {t('plan.approve')}
             </Button>
           </>
         ) : (
           <>
-            <Button type="button" variant="ghost" size="xs" className="rounded-lg text-ink-3 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback(undefined)}>
+            <Button type="button" variant="ghost" size={isMobile ? 'default' : 'xs'} className="rounded-lg text-ink-3 hover:text-ink" disabled={sent !== undefined || remoteReadOnly} onClick={() => setFeedback(undefined)}>
               <ReplyIcon className="size-3" />
               {t('plan.back')}
             </Button>
-            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(keep, feedback.trim() || undefined)}>
+            <Button type="button" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand" disabled={sent !== undefined || remoteReadOnly} onClick={() => answer(keep, feedback.trim() || undefined)}>
               {sent === 'keep' ? <SpinnerIcon className="size-3" /> : <SendIcon className="size-3" />}
               {t('plan.sendFeedback')}
             </Button>
@@ -486,6 +489,7 @@ function QuestionCard({
   onAnswered?: (summary: string) => void;
 }) {
   const t = useT();
+  const isMobile = useIsMobile();
   const remoteReadOnly = useView((s) => s.clientSurface === 'mobile-web' && s.clientScope === 'read-only');
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [step, setStep] = useState(0);
@@ -670,24 +674,24 @@ function QuestionCard({
         </fieldset>
       </div>
       <div className="interaction__actions question-card__actions flex items-center justify-between gap-2 border-t border-line/55 bg-inset/40 px-3 py-2">
-        <Button type="button" variant="ghost" size="xs" className="question-card__skip rounded-lg text-ink-3 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={skip}>
+        <Button type="button" variant="ghost" size={isMobile ? 'default' : 'xs'} className="question-card__skip rounded-lg text-ink-3 hover:text-ink" disabled={sent !== undefined || remoteReadOnly} onClick={skip}>
           {sent === 'skip' ? <SpinnerIcon className="size-3" /> : <FastForwardIcon className="size-3" />}
           {total > 1 ? t('question.skipAll') : t('question.skip')}
         </Button>
         <div className="flex items-center gap-1.5">
           {total > 1 && index > 0 ? (
-            <Button type="button" variant="secondary" size="xs" className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink max-md:min-h-9" disabled={sent !== undefined || remoteReadOnly} onClick={() => goTo(index - 1)}>
+            <Button type="button" variant="secondary" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-field/85 text-ink-2 hover:bg-hover-2 hover:text-ink" disabled={sent !== undefined || remoteReadOnly} onClick={() => goTo(index - 1)}>
               <ArrowLeftIcon className="size-3" />
               {t('question.prev')}
             </Button>
           ) : null}
           {last ? (
-            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={!complete || sent !== undefined || remoteReadOnly} onClick={submit}>
+            <Button type="button" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand" disabled={!complete || sent !== undefined || remoteReadOnly} onClick={submit}>
               {sent === 'submit' ? <SpinnerIcon className="size-3" /> : <SendIcon className="size-3" />}
               {t('question.submit')}
             </Button>
           ) : (
-            <Button type="button" size="xs" className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand max-md:min-h-9" disabled={!answered(q) || sent !== undefined || remoteReadOnly} onClick={next}>
+            <Button type="button" size={isMobile ? 'default' : 'xs'} className="rounded-lg bg-brand/90 text-brand-foreground shadow-2xs hover:bg-brand" disabled={!answered(q) || sent !== undefined || remoteReadOnly} onClick={next}>
               {t('question.next')}
               <ArrowRightIcon className="size-3" />
             </Button>

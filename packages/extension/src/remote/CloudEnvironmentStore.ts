@@ -11,6 +11,7 @@ import type {
   CloudSshConfig,
 } from '@harness-deck/shared';
 import type { KeyValueStore, SecretStore } from '../host/HostPlatform.ts';
+import { isValidSshPart } from './SshRemoteTunnelManager.ts';
 
 const CLOUD_ENVIRONMENTS_KEY = 'harnessDeck.cloudEnvironments';
 const CLOUD_COOKIE_SECRET_PREFIX = 'harnessDeck.cloudEnv.cookie.';
@@ -120,6 +121,22 @@ function normalizeName(raw: string | undefined, fallback: string): string {
   return clean || fallback;
 }
 
+function normalizeSshConfig(ssh: CloudSshConfig | undefined): CloudSshConfig | undefined {
+  if (!ssh) return undefined;
+  const host = ssh.host.trim();
+  const user = ssh.user?.trim();
+  const remotePath = ssh.remotePath.trim();
+  if (!isValidSshPart(host)) return undefined;
+  if (ssh.user !== undefined && ssh.user !== '' && !isValidSshPart(ssh.user)) return undefined;
+  if (!remotePath || /[\u0000\r\n]/u.test(remotePath)) return undefined;
+  return {
+    ...ssh,
+    host,
+    remotePath,
+    ...(user ? { user } : {}),
+  };
+}
+
 export function parseStoredCloudEnvironments(raw: unknown): StoredCloudEnvironment[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -133,7 +150,7 @@ export function parseStoredCloudEnvironments(raw: unknown): StoredCloudEnvironme
     if (rec.ssh && typeof rec.ssh === 'object') {
       const s = rec.ssh as Record<string, unknown>;
       if (typeof s.host === 'string' && s.host.trim() && typeof s.remotePath === 'string' && s.remotePath.trim()) {
-        ssh = {
+        ssh = normalizeSshConfig({
           host: s.host.trim(),
           remotePath: s.remotePath.trim(),
           ...(typeof s.user === 'string' && s.user.trim() ? { user: s.user.trim() } : {}),
@@ -141,7 +158,7 @@ export function parseStoredCloudEnvironments(raw: unknown): StoredCloudEnvironme
           ...(typeof s.identityFile === 'string' && s.identityFile.trim() ? { identityFile: s.identityFile.trim() } : {}),
           ...(typeof s.remotePort === 'number' && Number.isInteger(s.remotePort) && s.remotePort > 0 ? { remotePort: s.remotePort } : {}),
           ...(typeof s.sidecarPath === 'string' && s.sidecarPath.trim() ? { sidecarPath: s.sidecarPath.trim() } : {}),
-        };
+        });
       }
     }
     const parsed = typeof rec.endpointUrl === 'string' ? parseCloudPairingInput(rec.endpointUrl) : undefined;
@@ -226,14 +243,18 @@ export class CloudEnvironmentStore {
     },
     cookieValue?: string,
   ): Promise<StoredCloudEnvironment> {
+    const normalizedSsh = input.ssh ? normalizeSshConfig(input.ssh) : undefined;
+    if (input.ssh && !normalizedSsh) {
+      throw new Error('Invalid SSH configuration: host and user must not start with "-" or contain whitespace/control characters');
+    }
     const parsed = parseCloudPairingInput(input.endpointUrl);
     const endpointUrl = parsed?.endpointUrl ?? input.endpointUrl;
     const entry: StoredCloudEnvironment = {
       id: randomUUID(),
-      name: normalizeName(input.name, input.ssh?.host ?? parsed?.suggestedName ?? endpointUrl),
+      name: normalizeName(input.name, normalizedSsh?.host ?? parsed?.suggestedName ?? endpointUrl),
       endpointUrl,
       provider: normalizeProvider(input.provider),
-      ...(input.ssh ? { ssh: input.ssh } : {}),
+      ...(normalizedSsh ? { ssh: normalizedSsh } : {}),
       ...(input.remoteProjectName ? { remoteProjectName: input.remoteProjectName } : {}),
       ...(input.remoteProjectPath ? { remoteProjectPath: input.remoteProjectPath } : {}),
       createdAt: this.now(),
@@ -267,12 +288,16 @@ export class CloudEnvironmentStore {
     const nextEndpoint = patch.endpointUrl
       ? (parseCloudPairingInput(patch.endpointUrl)?.endpointUrl ?? patch.endpointUrl)
       : prev.endpointUrl;
+    const normalizedPatchSsh = patch.ssh !== undefined ? normalizeSshConfig(patch.ssh) : undefined;
+    if (patch.ssh !== undefined && !normalizedPatchSsh) {
+      throw new Error('Invalid SSH configuration: host and user must not start with "-" or contain whitespace/control characters');
+    }
     const next: StoredCloudEnvironment = {
       ...prev,
       name: patch.name !== undefined ? normalizeName(patch.name, prev.name) : prev.name,
       endpointUrl: nextEndpoint,
       provider: patch.provider ? normalizeProvider(patch.provider) : prev.provider,
-      ...(patch.ssh !== undefined ? { ssh: patch.ssh } : prev.ssh ? { ssh: prev.ssh } : {}),
+      ...(normalizedPatchSsh ? { ssh: normalizedPatchSsh } : prev.ssh ? { ssh: prev.ssh } : {}),
       ...(patch.remoteProjectName !== undefined
         ? patch.remoteProjectName
           ? { remoteProjectName: patch.remoteProjectName }

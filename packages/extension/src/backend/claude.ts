@@ -4,6 +4,7 @@
  * 按会话以 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`
  * 启动双向流式进程并挂载 `ClaudeController`。
  */
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RuntimeStatus } from '@harness-deck/shared';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
@@ -105,6 +106,7 @@ export function createClaudeBackend(
       let launchEnv: Record<string, string | undefined> = host.processEnv();
       let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
       const providerExtraArgs: string[] = [];
+      let settingsFilePath: string | undefined;
       const sessionId = spawnParams.sessionId;
       const boundProvider = host.boundProvider?.(profile.id, sessionId);
       if (boundProvider && host.ensureProviderProxy) {
@@ -129,6 +131,7 @@ export function createClaudeBackend(
                 adapted.settingsJson,
                 proxyScope,
               );
+              settingsFilePath = settingsPath;
               providerExtraArgs.push('--settings', settingsPath);
             } catch (error) {
               host.log(
@@ -177,7 +180,12 @@ export function createClaudeBackend(
         browserSessionId,
       });
       const extraArgs = [...(launchPrepared?.extraArgs ?? []), ...providerExtraArgs];
-      const cleanupLaunch = createOnceCleanup(launchPrepared?.cleanup);
+      const cleanupLaunch = createOnceCleanup(async () => {
+        if (settingsFilePath) {
+          await rm(settingsFilePath, { force: true }).catch(() => undefined);
+        }
+        await launchPrepared?.cleanup?.();
+      });
 
       const conn = new ClaudeConnection({
         command: resolvedCmd,

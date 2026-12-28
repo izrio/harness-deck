@@ -4,7 +4,7 @@
  * - 统一持久化：圈子元数据、频道、成员 AI 名片、跨仓路由表、云端 Bot 与 BYO-Docker Token 哈希、
  *   消息/Thread/任务交付证明包、结构化错题本 LESSONS、成对 Eval 样本、离线待办队列与告警忽略台账。
  */
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
@@ -146,6 +146,12 @@ const MAX_RECENT_BOT_RUNS = 10;
 
 function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
 }
 
 function loadNodeSqlite(): { DatabaseSync?: new (location: string) => SqliteDbLike } | undefined {
@@ -596,12 +602,17 @@ export class CircleHubStore {
   }
 
   validateInviteCode(code: string): boolean {
-    return code.trim() === this.data.inviteCode;
+    return timingSafeStringEqual(code.trim(), this.data.inviteCode);
   }
 
   verifyBotToken(rawToken: string): { readonly botId: string; readonly handle: string } | undefined {
     const hashed = sha256Hex(rawToken.trim());
-    const hit = this.data.botTokens.find((t) => t.tokenHash === hashed);
+    let hit: BotTokenRecord | undefined;
+    for (const record of this.data.botTokens) {
+      if (timingSafeStringEqual(record.tokenHash, hashed)) {
+        hit = record;
+      }
+    }
     return hit ? { botId: hit.botId, handle: hit.handle } : undefined;
   }
 

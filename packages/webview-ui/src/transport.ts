@@ -138,6 +138,8 @@ export interface ConnectionSupervisorDeps {
   /** 可选的应用层 E2EE 编解码钩子（仅用于业务消息；ping/pong 保持明文心跳）。 */
   readonly encodeOutgoing?: (plaintextJson: string) => Promise<string> | string;
   readonly decodeIncoming?: (rawParsed: unknown) => Promise<unknown>;
+  /** 每次建立新 WebSocket 连接或主动停止时调用，用于重置 E2EE 序号等连接级状态。 */
+  readonly onConnectionReset?: () => void;
   readonly random?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -154,6 +156,7 @@ export class ConnectionSupervisor {
   private disposed = false;
   private started = false;
   private sendChain: Promise<void> = Promise.resolve();
+  private receiveChain: Promise<void> = Promise.resolve();
 
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -192,6 +195,9 @@ export class ConnectionSupervisor {
   stop(nextStatus: TransportStatus = 'offline'): void {
     this.started = false;
     this.clearTimers();
+    this.sendChain = Promise.resolve();
+    this.receiveChain = Promise.resolve();
+    this.deps.onConnectionReset?.();
     const sock = this.socket;
     this.socket = undefined;
     if (sock) {
@@ -313,6 +319,9 @@ export class ConnectionSupervisor {
       }
     }
 
+    this.sendChain = Promise.resolve();
+    this.receiveChain = Promise.resolve();
+    this.deps.onConnectionReset?.();
     this.setStatus(this.attempt > 0 ? 'reconnecting' : 'connecting');
     let sock: SocketLike;
     try {
@@ -346,8 +355,11 @@ export class ConnectionSupervisor {
       if (!parsed || typeof parsed !== 'object') return;
       if ((parsed as { type?: unknown }).type === 'pong') return;
       if (this.deps.decodeIncoming) {
-        void Promise.resolve(this.deps.decodeIncoming(parsed))
-          .then((decoded) => {
+        const decoder = this.deps.decodeIncoming;
+        this.receiveChain = this.receiveChain
+          .then(async () => {
+            if (this.socket !== sock || this.disposed) return;
+            const decoded = await decoder(parsed);
             if (this.socket !== sock || this.disposed) return;
             if (decoded && typeof decoded === 'object') {
               this.deps.onHostMessage(decoded as HostToWebview);
@@ -374,6 +386,9 @@ export class ConnectionSupervisor {
       if (event?.code === WS_REVOKED_CODE) {
         this.started = false;
         this.attempt = 0;
+        this.sendChain = Promise.resolve();
+        this.receiveChain = Promise.resolve();
+        this.deps.onConnectionReset?.();
         this.clearOutbox();
         this.setStatus('unauthenticated');
         this.deps.onRevoked?.();

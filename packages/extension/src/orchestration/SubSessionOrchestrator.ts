@@ -253,6 +253,7 @@ export interface StartSubSessionInput {
   readonly origin: SubSessionOrigin;
   readonly autoReport?: boolean;
   readonly wait?: boolean;
+  readonly waitSignal?: AbortSignal;
   readonly timeoutMs?: number;
 }
 
@@ -402,8 +403,12 @@ export class SubSessionOrchestrator {
 
     const afterIds = input.after?.map((id) => id.trim()).filter(Boolean) ?? [];
     for (const depId of afterIds) {
-      if (!this.records.has(depId)) {
+      const dep = this.records.get(depId);
+      if (!dep) {
         throw new Error(`Unknown upstream sub-session dependency: ${depId}`);
+      }
+      if (dep.view.parentKey !== input.parentKey) {
+        throw new Error(`Upstream sub-session dependency "${depId}" belongs to a different parent session`);
       }
     }
 
@@ -469,6 +474,7 @@ export class SubSessionOrchestrator {
       await this.waitFor([id], {
         mode: 'all',
         timeoutMs: input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+        ...(input.waitSignal ? { signal: input.waitSignal } : {}),
       });
     }
 
@@ -488,6 +494,23 @@ export class SubSessionOrchestrator {
     }
 
     const sortedSteps = topologicalSortWorkflowSteps(input.steps);
+    const profiles = this.deps.getProfiles();
+    const agents = this.deps.getAgentProfiles();
+    for (const step of sortedSteps) {
+      const agentProfile = step.agentId ? agents.find((a) => a.id === step.agentId) : undefined;
+      if (step.agentId && !agentProfile) {
+        throw new Error(`Unknown agent profile: ${step.agentId}`);
+      }
+      const resolvedBackendId = step.backendId?.trim() || agentProfile?.backendId || input.parentBackendId;
+      const profile = profiles.find((p) => p.id === resolvedBackendId);
+      if (!profile) {
+        throw new Error(`Unknown runtime backend: ${resolvedBackendId}`);
+      }
+      if (this.deps.getBackendAvailability?.(profile.id) === false) {
+        throw new Error(`Runtime backend "${profile.name}" (${profile.id}) is not available`);
+      }
+    }
+
     const referencedIds = new Set<string>();
     for (const step of sortedSteps) {
       for (const rawDep of step.after ?? []) {
@@ -498,38 +521,45 @@ export class SubSessionOrchestrator {
 
     const localToRealId = new Map<string, string>();
     const created: SubSessionView[] = [];
-    for (const step of sortedSteps) {
-      const localId = step.id.trim();
-      const mappedAfter: string[] = [];
-      const seenMapped = new Set<string>();
-      for (const rawDep of step.after ?? []) {
-        const realId = localToRealId.get(rawDep.trim());
-        if (realId && !seenMapped.has(realId)) {
-          seenMapped.add(realId);
-          mappedAfter.push(realId);
+    try {
+      for (const step of sortedSteps) {
+        const localId = step.id.trim();
+        const mappedAfter: string[] = [];
+        const seenMapped = new Set<string>();
+        for (const rawDep of step.after ?? []) {
+          const realId = localToRealId.get(rawDep.trim());
+          if (realId && !seenMapped.has(realId)) {
+            seenMapped.add(realId);
+            mappedAfter.push(realId);
+          }
         }
+        const isLeaf = !referencedIds.has(localId);
+        const view = await this.start({
+          parentKey: input.parentKey,
+          parentBackendId: input.parentBackendId,
+          ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+          ...(input.parentTabKey ? { parentTabKey: input.parentTabKey } : {}),
+          ...(input.parentPermission ? { parentPermission: input.parentPermission } : {}),
+          projectPath: input.projectPath,
+          backendId: step.backendId,
+          ...(step.agentId ? { agentId: step.agentId } : {}),
+          ...(step.model ? { model: step.model } : {}),
+          ...(step.reasoningEffort ? { reasoningEffort: step.reasoningEffort } : {}),
+          title: step.label,
+          prompt: buildWorkflowStepPrompt(step, cleanGoal),
+          ...(step.permission ? { permission: step.permission } : {}),
+          ...(mappedAfter.length > 0 ? { after: mappedAfter } : {}),
+          origin: input.origin,
+          autoReport: isLeaf,
+        });
+        localToRealId.set(localId, view.id);
+        created.push(view);
       }
-      const isLeaf = !referencedIds.has(localId);
-      const view = await this.start({
-        parentKey: input.parentKey,
-        parentBackendId: input.parentBackendId,
-        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-        ...(input.parentTabKey ? { parentTabKey: input.parentTabKey } : {}),
-        ...(input.parentPermission ? { parentPermission: input.parentPermission } : {}),
-        projectPath: input.projectPath,
-        backendId: step.backendId,
-        ...(step.agentId ? { agentId: step.agentId } : {}),
-        ...(step.model ? { model: step.model } : {}),
-        ...(step.reasoningEffort ? { reasoningEffort: step.reasoningEffort } : {}),
-        title: step.label,
-        prompt: buildWorkflowStepPrompt(step, cleanGoal),
-        ...(step.permission ? { permission: step.permission } : {}),
-        ...(mappedAfter.length > 0 ? { after: mappedAfter } : {}),
-        origin: input.origin,
-        autoReport: isLeaf,
-      });
-      localToRealId.set(localId, view.id);
-      created.push(view);
+    } catch (error) {
+      for (const view of created) {
+        this.stop(view.id, true);
+      }
+      throw error;
     }
 
     return created;
@@ -631,11 +661,12 @@ export class SubSessionOrchestrator {
 
   waitFor(
     ids: readonly string[],
-    opts?: { readonly mode?: 'all' | 'any'; readonly timeoutMs?: number },
+    opts?: { readonly mode?: 'all' | 'any'; readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<WaitSubSessionsResult> {
     const targetIds = ids.map((id) => id.trim()).filter(Boolean);
     const mode = opts?.mode ?? 'all';
     const timeoutMs = Math.max(100, Math.min(opts?.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS, 30 * 60_000));
+    const signal = opts?.signal;
 
     const snapshotSessions = () =>
       targetIds
@@ -654,9 +685,16 @@ export class SubSessionOrchestrator {
     if (isSatisfied()) {
       return Promise.resolve({ timedOut: false, sessions: snapshotSessions() });
     }
+    if (signal?.aborted) {
+      return Promise.resolve({ timedOut: true, sessions: snapshotSessions() });
+    }
 
     return new Promise<WaitSubSessionsResult>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        cleanup();
+        resolve({ timedOut: true, sessions: snapshotSessions() });
+      };
       const waiter: Waiter = {
         ids: new Set(targetIds),
         mode,
@@ -672,8 +710,10 @@ export class SubSessionOrchestrator {
           clearTimeout(timer);
           timer = undefined;
         }
+        signal?.removeEventListener('abort', onAbort);
         this.waiters.delete(waiter);
       };
+      signal?.addEventListener('abort', onAbort, { once: true });
       timer = setTimeout(() => {
         cleanup();
         resolve({ timedOut: true, sessions: snapshotSessions() });

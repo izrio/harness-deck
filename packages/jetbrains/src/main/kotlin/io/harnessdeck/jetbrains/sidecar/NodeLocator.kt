@@ -7,6 +7,7 @@ import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.EnvironmentUtil
 import java.io.File
 import java.net.JarURLConnection
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -19,6 +20,18 @@ data class ExtractedBundleAssets(
 
 object NodeLocator {
     private val PLUGIN_ID = PluginId.getId("io.github.izrio.harnessdeck")
+    private val WSL_WINDOWS_PATH_REGEX = Regex("^/mnt/[a-zA-Z](/|$)")
+
+    private fun isWslEnvironment(): Boolean {
+        if (SystemInfo.isWindows) return false
+        return runCatching {
+            val procVersion = File("/proc/version")
+            procVersion.isFile && procVersion.readText().contains("microsoft", ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
+    private fun isWslWindowsPath(path: String): Boolean =
+        WSL_WINDOWS_PATH_REGEX.containsMatchIn(path)
 
     fun pluginVersion(): String =
         PluginManagerCore.getPlugin(PLUGIN_ID)?.version ?: "0.4.0"
@@ -70,7 +83,9 @@ object NodeLocator {
             }
         }
 
+        val isWsl = isWslEnvironment()
         return candidates.firstOrNull { pathStr ->
+            if (isWsl && isWslWindowsPath(pathStr)) return@firstOrNull false
             val file = File(pathStr)
             file.isFile && (SystemInfo.isWindows || file.canExecute())
         }
@@ -80,6 +95,7 @@ object NodeLocator {
      * 将插件内打包的 `harness-deck/sidecar.cjs` 与 `harness-deck/webview/` 目录下的文件解压到稳定版本目录，
      * 返回磁盘路径供 `node sidecar.cjs` 与嵌入式静态资源服务使用。
      */
+    @Synchronized
     fun ensureBundledAssets(): ExtractedBundleAssets {
         val overrideDir = EnvironmentUtil.getValue("HARNESS_DECK_DIST_DIR")?.takeIf { it.isNotBlank() }
         if (overrideDir != null) {
@@ -103,8 +119,24 @@ object NodeLocator {
 
         Files.createDirectories(targetRoot)
         extractResourcePrefix("harness-deck", targetRoot)
-        Files.writeString(marker, version)
+        atomicCopy(marker) { tmp -> Files.writeString(tmp, version) }
         return ExtractedBundleAssets(sidecarTarget, webviewTarget)
+    }
+
+    private fun atomicCopy(outPath: Path, writer: (Path) -> Unit) {
+        Files.createDirectories(outPath.parent)
+        val tmpPath = Files.createTempFile(outPath.parent, ".tmp-", "-${outPath.fileName}")
+        try {
+            writer(tmpPath)
+            try {
+                Files.move(tmpPath, outPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmpPath, outPath, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tmpPath) }
+            throw t
+        }
     }
 
     private fun extractResourcePrefix(resourcePrefix: String, destination: Path) {
@@ -131,7 +163,9 @@ object NodeLocator {
                         if (!outPath.startsWith(destination)) continue
                         Files.createDirectories(outPath.parent)
                         jarFile.getInputStream(entry).use { input ->
-                            Files.copy(input, outPath, StandardCopyOption.REPLACE_EXISTING)
+                            atomicCopy(outPath) { tmp ->
+                                Files.copy(input, tmp, StandardCopyOption.REPLACE_EXISTING)
+                            }
                         }
                     }
                 }
@@ -147,8 +181,9 @@ object NodeLocator {
                 if (Files.isDirectory(path)) {
                     Files.createDirectories(target)
                 } else {
-                    Files.createDirectories(target.parent)
-                    Files.copy(path, target, StandardCopyOption.REPLACE_EXISTING)
+                    atomicCopy(target) { tmp ->
+                        Files.copy(path, tmp, StandardCopyOption.REPLACE_EXISTING)
+                    }
                 }
             }
         }

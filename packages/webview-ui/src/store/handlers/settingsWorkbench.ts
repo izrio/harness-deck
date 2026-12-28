@@ -83,6 +83,9 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       set({ extensions: message.payload });
       return;
     case 'providerModelsFetched':
+      if (state.providerFetchResult && message.payload.requestId < state.providerFetchResult.requestId) {
+        return;
+      }
       set({ providerFetchResult: message.payload });
       return;
     case 'routingGroupTested':
@@ -104,6 +107,9 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       set({ privacyPreviewResult: message.payload });
       return;
     case 'usageSummaryFetched':
+      if (state.usageSummaryResult && message.payload.requestId < state.usageSummaryResult.requestId) {
+        return;
+      }
       set({
         usageSummaryResult: message.payload,
         providers: {
@@ -178,6 +184,9 @@ export function handleSettingsWorkbenchMessage(message: SettingsWorkbenchHostMes
       }
       return;
     case 'artifactPreview':
+      if (state.artifactPreview && message.payload.requestId < state.artifactPreview.requestId) {
+        return;
+      }
       set({ artifactPreview: message.payload });
       return;
     case 'skillMarketDetail':

@@ -578,32 +578,52 @@ export function Composer({
     saveState({ inputHeight: height });
   };
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => resizeCleanupRef.current?.(), []);
+
   const startResize = (event: PointerEvent<HTMLDivElement>) => {
     const el = ref.current;
     if (!el || event.button !== 0) return;
     event.preventDefault();
+    resizeCleanupRef.current?.();
     const handle = event.currentTarget;
+    const pointerId = event.pointerId;
     const startY = event.clientY;
     const startHeight = el.getBoundingClientRect().height;
     let latest = startHeight;
     let moved = false;
-    handle.setPointerCapture(event.pointerId);
+    handle.setPointerCapture(pointerId);
     document.body.classList.add('resizing');
     const move = (e: globalThis.PointerEvent) => {
       latest = clampHeight(startHeight + (startY - e.clientY));
       moved = true;
       setInputHeight(latest);
     };
-    const end = () => {
+    const cleanup = (persist: boolean) => {
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('pointerup', end);
       handle.removeEventListener('pointercancel', end);
+      handle.removeEventListener('lostpointercapture', end);
       document.body.classList.remove('resizing');
-      if (moved) saveState({ inputHeight: latest });
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) {
+          handle.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore detached handle
+      }
+      if (resizeCleanupRef.current === unmountCleanup) {
+        resizeCleanupRef.current = null;
+      }
+      if (persist && moved) saveState({ inputHeight: latest });
     };
+    const end = () => cleanup(true);
+    const unmountCleanup = () => cleanup(false);
+    resizeCleanupRef.current = unmountCleanup;
     handle.addEventListener('pointermove', move);
     handle.addEventListener('pointerup', end);
     handle.addEventListener('pointercancel', end);
+    handle.addEventListener('lostpointercapture', end);
   };
 
   const resizeByKey = (event: KeyboardEvent<HTMLDivElement>) => {

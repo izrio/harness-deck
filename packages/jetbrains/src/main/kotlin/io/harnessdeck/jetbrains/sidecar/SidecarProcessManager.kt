@@ -80,7 +80,15 @@ class SidecarProcessManager(
                     }
                 }
                 if (isCurrent && !disposed.get()) {
-                    val code = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    val code = runCatching {
+                        if (proc.waitFor(2, TimeUnit.SECONDS)) {
+                            proc.exitValue()
+                        } else {
+                            runCatching { proc.descendants().forEach { runCatching { it.destroyForcibly() } } }
+                            proc.destroyForcibly()
+                            -1
+                        }
+                    }.getOrDefault(-1)
                     onUnexpectedExit(code)
                 }
             },
@@ -178,6 +186,7 @@ class SidecarProcessManager(
         if (proc != null && proc.isAlive) {
             proc.destroy()
             if (!proc.waitFor(1_500, TimeUnit.MILLISECONDS)) {
+                runCatching { proc.descendants().forEach { runCatching { it.destroyForcibly() } } }
                 proc.destroyForcibly()
             }
         }

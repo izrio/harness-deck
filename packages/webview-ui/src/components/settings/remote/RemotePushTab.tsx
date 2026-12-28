@@ -148,7 +148,7 @@ export function RemotePushTab({
       {/* 第三方 Webhook 渠道（3×3 品牌图标可视化选择器 + 专属表单） */}
       <Card
         data-testid="remote-webhook-section"
-        className="gap-0 overflow-hidden rounded-2xl border border-line/75 bg-surface p-4 shadow-none dark:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]"
+        className="gap-0 overflow-hidden rounded-2xl border-0 bg-field/55 p-4 shadow-none dark:bg-surface/65"
       >
         <div className="flex flex-col gap-4">
           <div className="flex items-center justify-between gap-4">

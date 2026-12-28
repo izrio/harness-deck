@@ -69,7 +69,11 @@ export const remoteMessages = [
   z.object({
     type: z.literal('registerWebPushSubscription'),
     payload: z.object({
-      endpoint: z.string().url().max(2_000),
+      endpoint: z
+        .string()
+        .url()
+        .max(2_000)
+        .refine((u) => /^https:\/\//iu.test(u)),
       keys: z.object({
         p256dh: z.string().min(1).max(512),
         auth: z.string().min(1).max(256),

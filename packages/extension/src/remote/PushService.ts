@@ -22,6 +22,7 @@ import type {
   RemoteWebhookPreset,
 } from '@harness-deck/shared';
 import type { KeyValueStore } from '../host/HostPlatform.ts';
+import { describeFetchError, type FetchLike } from '../providers/proxyFetch.ts';
 import type { DeviceAuthStore, WebPushSubscriptionRecord } from './DeviceAuthStore.ts';
 
 const VAPID_KEYS_STORAGE_KEY = 'harnessDeck.remote.vapid';
@@ -461,7 +462,7 @@ export class PushService {
     private readonly devices: DeviceAuthStore,
     private readonly options: {
       readonly isWindowFocused: () => boolean;
-      readonly fetchImpl?: typeof fetch;
+      readonly fetchImpl?: FetchLike;
       readonly log?: (line: string) => void;
     },
   ) {
@@ -616,7 +617,7 @@ export class PushService {
               this.options.log?.(`Web Push 返回 HTTP ${res.status}`);
             }
           } catch (error) {
-            this.options.log?.(`Web Push 发送失败：${error instanceof Error ? error.message : String(error)}`);
+            this.options.log?.(`Web Push 发送失败：${describeFetchError(error)}`);
           }
         }
       }
@@ -637,7 +638,7 @@ export class PushService {
             this.options.log?.(`Webhook 推送返回 HTTP ${res.status}`);
           }
         } catch (error) {
-          this.options.log?.(`Webhook 推送失败：${error instanceof Error ? error.message : String(error)}`);
+          this.options.log?.(`Webhook 推送失败：${describeFetchError(error)}`);
         }
       }
     }

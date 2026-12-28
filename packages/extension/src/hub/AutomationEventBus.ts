@@ -90,6 +90,7 @@ export interface AutomationEventBusOptions {
   readonly onTrigger: (event: AutomationTriggerEvent) => Promise<void> | void;
   readonly getHttpProxy?: () => string | undefined;
   readonly getGitLabToken?: () => Promise<string | undefined> | string | undefined;
+  readonly getGitLabBaseUrl?: () => Promise<string | undefined> | string | undefined;
   readonly fetchImpl?: FetchLike;
   readonly execCommand?: ExecCommandFn;
   readonly cooldownMs?: number;
@@ -278,6 +279,7 @@ export class AutomationEventBus {
   private readonly onTrigger: (event: AutomationTriggerEvent) => Promise<void> | void;
   private readonly getHttpProxy?: () => string | undefined;
   private readonly getGitLabToken?: () => Promise<string | undefined> | string | undefined;
+  private readonly getGitLabBaseUrl?: () => Promise<string | undefined> | string | undefined;
   private readonly fetchImpl: FetchLike;
   private readonly execCommand: ExecCommandFn;
   private readonly cooldownMs: number;
@@ -297,6 +299,7 @@ export class AutomationEventBus {
     this.onTrigger = options.onTrigger;
     this.getHttpProxy = options.getHttpProxy;
     this.getGitLabToken = options.getGitLabToken;
+    this.getGitLabBaseUrl = options.getGitLabBaseUrl;
     this.fetchImpl = options.fetchImpl ?? createProxyAwareFetch(() => this.getHttpProxy?.());
     this.execCommand = options.execCommand ?? defaultExecCommand;
     this.cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
@@ -666,6 +669,25 @@ export class AutomationEventBus {
   ): Promise<readonly { readonly id: string; readonly summary: string; readonly payload?: unknown }[]> {
     const token = (await this.getGitLabToken?.())?.trim() || process.env.GITLAB_TOKEN?.trim();
     if (!token) return [];
+    const configuredBaseUrl = (await this.getGitLabBaseUrl?.())?.trim() || process.env.GITLAB_BASE_URL?.trim();
+    let allowedOrigin = 'https://gitlab.com';
+    if (configuredBaseUrl) {
+      try {
+        const parsed = new URL(configuredBaseUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          allowedOrigin = parsed.origin;
+        }
+      } catch {
+        return [];
+      }
+    }
+    let targetOrigin: string;
+    try {
+      targetOrigin = new URL(`https://${remote.host}`).origin;
+    } catch {
+      return [];
+    }
+    if (targetOrigin !== allowedOrigin) return [];
     const projectId = encodeURIComponent(remote.projectPath);
     const headers: Record<string, string> = { 'PRIVATE-TOKEN': token };
 

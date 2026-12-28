@@ -371,6 +371,7 @@ describe('fetchFailingCiLogs', () => {
       cwd: '/repo',
       branch: 'feat/gl',
       gitlabToken: 'glpat-secret',
+      gitlabBaseUrl: 'https://gitlab.corp.io',
       execFileFn,
       fetchFn,
     });
@@ -588,5 +589,39 @@ describe('fetchIssueOrPrContext', () => {
 
   it('非法引用抛出明确错误', async () => {
     await expect(fetchIssueOrPrContext({ cwd: '/repo', reference: 'invalid' })).rejects.toThrow(/Invalid issue or PR/iu);
+  });
+
+  it('readGitBinaryAtRef 拒绝以 - 开头的 ref 参数', async () => {
+    expect(await readGitBinaryAtRef('/repo', 'logo.png', '--output=/tmp/evil')).toBeUndefined();
+    expect(await readGitBinaryAtRef('/repo', 'logo.png', 'HEAD\n--stat')).toBeUndefined();
+  });
+
+  it('fetchIssueOrPrContext 仅在目标 origin 与 gitlabBaseUrl 一致时附带 PRIVATE-TOKEN', async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    const fetchFn = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      seenHeaders.push({ ...(init?.headers as Record<string, string>) });
+      return new Response(
+        JSON.stringify({ iid: 5, title: 'T', description: 'D', web_url: 'https://gitlab.corp.io/a/b/-/issues/5' }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    await fetchIssueOrPrContext({
+      cwd: '/repo',
+      reference: 'https://gitlab.corp.io/a/b/-/issues/5',
+      gitlabToken: 'tok-secret',
+      gitlabBaseUrl: 'https://gitlab.example.com',
+      fetchFn,
+    });
+    expect(seenHeaders[0]?.['PRIVATE-TOKEN']).toBeUndefined();
+
+    await fetchIssueOrPrContext({
+      cwd: '/repo',
+      reference: 'https://gitlab.corp.io/a/b/-/issues/5',
+      gitlabToken: 'tok-secret',
+      gitlabBaseUrl: 'https://gitlab.corp.io',
+      fetchFn,
+    });
+    expect(seenHeaders[1]?.['PRIVATE-TOKEN']).toBe('tok-secret');
   });
 });

@@ -81,24 +81,17 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
     rawPath: string,
     options?: { readonly startLine?: number; readonly asText?: boolean },
   ): Promise<void> => {
-    const workspacePath = deps.getWorkspacePath();
-    const fullPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(workspacePath, rawPath);
-    if (!isAbsolute(rawPath)) {
-      const relCheck = relative(workspacePath, fullPath);
-      if (relCheck.startsWith('..') || isAbsolute(relCheck)) {
-        post({
-          type: 'diffContent',
-          payload: buildMobileFileContent(rawPath, undefined, t('open.failed', basename(rawPath), 'EACCES')),
-        });
-        return;
-      }
+    const safeFullPath = await resolveRealPathInsideWorkspace(rawPath, false);
+    if (!safeFullPath) {
+      post({
+        type: 'diffContent',
+        payload: buildMobileFileContent(rawPath, undefined, t('open.failed', basename(rawPath), 'EACCES')),
+      });
+      return;
     }
-    const insideWorkspace = (() => {
-      const rel = relative(workspacePath, fullPath);
-      return !rel.startsWith('..') && !isAbsolute(rel);
-    })();
+    const fullPath = safeFullPath;
     const displayPath = displayInlinePath(rawPath);
-    const editable = insideWorkspace && platform.isWorkspaceTrusted();
+    const editable = platform.isWorkspaceTrusted();
 
     const diskPreview = await readLocalFileForPreview(fullPath, { ...(options?.asText ? { asText: true } : {}) });
     if (diskPreview.kind === 'media') {
@@ -237,8 +230,20 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
     openFile: async (path, range) => {
       const ctx = deps.getClientRequest();
       if (ctx?.surface === 'mobile-web') {
-        const content = await platform.workbench.readFile(path);
-        const fileData = buildMobileFileContent(path, content, t('open.failed', basename(path), 'ENOENT'));
+        const safePath = await resolveRealPathInsideWorkspace(path, false);
+        if (!safePath) {
+          clientHub.sendTo(ctx.clientId, {
+            type: 'diffContent',
+            payload: buildMobileFileContent(path, undefined, t('open.failed', basename(path), 'EACCES')),
+          });
+          return;
+        }
+        const content = await platform.workbench.readFile(safePath);
+        const fileData = buildMobileFileContent(
+          displayInlinePath(path),
+          content,
+          t('open.failed', basename(safePath), 'ENOENT'),
+        );
         clientHub.sendTo(ctx.clientId, { type: 'diffContent', payload: fileData });
         return;
       }
@@ -633,27 +638,11 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
           post({ type: 'toast', payload: { level: 'error', text: t('workspace.untrusted') } });
           return;
         }
-        const fullPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(workspacePath, rawPath);
-        const relCheck = relative(workspacePath, fullPath);
-        if (relCheck.startsWith('..') || isAbsolute(relCheck)) {
+        const fullPath = await resolveRealPathInsideWorkspace(rawPath, false);
+        if (!fullPath) {
           post({ type: 'fileSaved', payload: { path: rawPath, ok: false, error: 'EACCES' } });
           post({ type: 'toast', payload: { level: 'error', text: t('file.saveFailed', basename(rawPath), 'EACCES') } });
           return;
-        }
-        try {
-          const realRoot = await realpath(workspacePath).catch(() => resolve(workspacePath));
-          const realTarget = await realpath(fullPath).catch(async () => {
-            const realParent = await realpath(dirname(fullPath));
-            return resolve(realParent, basename(fullPath));
-          });
-          const realRel = relative(realRoot, realTarget);
-          if (realRel.startsWith('..') || isAbsolute(realRel)) {
-            post({ type: 'fileSaved', payload: { path: rawPath, ok: false, error: 'EACCES' } });
-            post({ type: 'toast', payload: { level: 'error', text: t('file.saveFailed', basename(rawPath), 'EACCES') } });
-            return;
-          }
-        } catch {
-          // 目标目录尚不存在时依赖后续 writeFile 报错
         }
         try {
           if (message.payload.expectedVersion && !message.payload.force) {
@@ -726,14 +715,22 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
         },
       };
       if (!deps.forwardOpenFileToActive(normalizedMessage)) {
-        const targetPath =
-          isAbsolute(normalizedMessage.payload.path) || /^[A-Za-z]:[\\/]/u.test(normalizedMessage.payload.path)
-            ? normalizedMessage.payload.path
-            : resolve(workspacePath, normalizedMessage.payload.path);
-        void mobileAwareWorkbench.openFile(
-          targetPath,
-          startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined,
-        );
+        const rawTarget = normalizedMessage.payload.path;
+        void (async () => {
+          const targetPath =
+            isAbsolute(rawTarget) || /^[A-Za-z]:[\\/]/u.test(rawTarget)
+              ? rawTarget
+              : resolve(workspacePath, rawTarget);
+          const safeTarget = await resolveRealPathInsideWorkspace(targetPath, false);
+          if (!safeTarget) {
+            post({ type: 'toast', payload: { level: 'error', text: t('open.failed', basename(rawTarget), 'EACCES') } });
+            return;
+          }
+          await mobileAwareWorkbench.openFile(
+            safeTarget,
+            startLine ? { startLine, ...(endLine ? { endLine } : {}) } : undefined,
+          );
+        })();
       }
       return true;
     }
@@ -742,7 +739,15 @@ export function createWorkspaceFilesModule(deps: WorkspaceFilesModuleDeps): Work
       void (async () => {
         const rawPath = message.payload.path;
         const normalized = normalizeLocalPathInput(rawPath) || rawPath;
-        const fullPath = isAbsolute(normalized) ? resolve(normalized) : resolve(workspacePath, normalized);
+        const candidate = isAbsolute(normalized) ? resolve(normalized) : resolve(workspacePath, normalized);
+        const fullPath = await resolveRealPathInsideWorkspace(candidate, false);
+        if (!fullPath) {
+          post({
+            type: 'markdownPreview',
+            payload: { path: rawPath, title: basename(rawPath), error: t('open.failed', basename(rawPath), 'EACCES') },
+          });
+          return;
+        }
         const content = await platform.workbench.readFile(fullPath);
         if (content === undefined) {
           post({

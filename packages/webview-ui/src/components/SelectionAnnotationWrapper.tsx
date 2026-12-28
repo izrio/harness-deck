@@ -99,7 +99,7 @@ export function SelectionAnnotationWrapper({
         >
           <div className="flex items-start gap-2">
             <PencilIcon className="mt-0.5 size-3.5 shrink-0 text-accent-ink" />
-            <p className="min-w-0 flex-1 line-clamp-2 border-l-2 border-accent/60 pl-2 text-caption text-ink-2">
+            <p className="min-w-0 flex-1 line-clamp-2 rounded-md bg-field/60 px-2 py-1 text-caption text-ink-2">
               {selectedQuote}
             </p>
             <Button

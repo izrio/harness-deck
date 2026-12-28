@@ -3,7 +3,7 @@
  * - 基于标准 WebCrypto API（`globalThis.crypto.subtle`），Node 20+ 与现代浏览器零依赖同构；
  * - 配对时使用 ECDH P-256 + HKDF-SHA256（盐绑定一次性配对码）派生每设备独立 AES-256-GCM 会话密钥，
  *   Relay 服务器无法解密也无法中间人篡改业务帧；
- * - WebSocket 载荷采用 `{ type: 'e2ee', v: 1, kid, iv, ct }` 认证加密信封并绑定传输方向 AAD。
+ * - WebSocket 载荷采用 `{ type: 'e2ee', v: 1, kid, iv, ct, seq? }` 认证加密信封并绑定传输方向与序号 AAD。
  */
 
 export interface E2eeEnvelope {
@@ -12,6 +12,8 @@ export interface E2eeEnvelope {
   readonly kid: string;
   readonly iv: string;
   readonly ct: string;
+  /** 可选的单调递增连接内消息序号（绑定进 AES-GCM AAD 防重放）。 */
+  readonly seq?: number;
 }
 
 /** 兼容 DOM `CryptoKey` 与 Node `webcrypto.CryptoKey` 的跨端类型。 */
@@ -195,6 +197,9 @@ export async function importE2eeRawKey(rawKeyB64: string): Promise<E2eeCryptoKey
 export function isE2eeEnvelope(value: unknown): value is E2eeEnvelope {
   if (!value || typeof value !== 'object') return false;
   const v = value as Partial<E2eeEnvelope>;
+  if (v.seq !== undefined && (typeof v.seq !== 'number' || !Number.isSafeInteger(v.seq) || v.seq < 0)) {
+    return false;
+  }
   return (
     v.type === 'e2ee' &&
     v.v === 1 &&
@@ -207,19 +212,26 @@ export function isE2eeEnvelope(value: unknown): value is E2eeEnvelope {
   );
 }
 
-/** 使用 AES-256-GCM + 随机 96-bit IV + 方向 AAD 加密明文字符串。 */
+function buildEnvelopeAad(aad: 'h2w' | 'w2h', kid: string, seq: number | undefined): Uint8Array<ArrayBuffer> {
+  return utf8Bytes(seq !== undefined ? `${E2EE_INFO}:${aad}:${kid}:${seq}` : `${E2EE_INFO}:${aad}:${kid}`);
+}
+
+/** 使用 AES-256-GCM + 随机 96-bit IV + 方向（及可选序号）AAD 加密明文字符串。 */
 export async function encryptE2eeEnvelope(
   key: E2eeCryptoKey,
   plaintext: string,
-  opts: { readonly kid: string; readonly aad: 'h2w' | 'w2h' },
+  opts: { readonly kid: string; readonly aad: 'h2w' | 'w2h'; readonly seq?: number },
 ): Promise<E2eeEnvelope> {
+  if (opts.seq !== undefined && (!Number.isSafeInteger(opts.seq) || opts.seq < 0)) {
+    throw new Error('E2EE envelope seq must be a non-negative safe integer');
+  }
   const iv = new Uint8Array(new ArrayBuffer(12));
   getGlobalCrypto().getRandomValues(iv);
   const ctBuf = await getSubtle().encrypt(
     {
       name: 'AES-GCM',
       iv,
-      additionalData: utf8Bytes(`${E2EE_INFO}:${opts.aad}:${opts.kid}`),
+      additionalData: buildEnvelopeAad(opts.aad, opts.kid, opts.seq),
     },
     key,
     utf8Bytes(plaintext),
@@ -230,10 +242,11 @@ export async function encryptE2eeEnvelope(
     kid: opts.kid,
     iv: bytesToBase64Url(iv),
     ct: bytesToBase64Url(new Uint8Array(ctBuf)),
+    ...(opts.seq !== undefined ? { seq: opts.seq } : {}),
   };
 }
 
-/** 解密 AES-256-GCM E2EE 密文信封并校验完整性标签与方向 AAD。 */
+/** 解密 AES-256-GCM E2EE 密文信封并校验完整性标签与方向（及可选序号）AAD。 */
 export async function decryptE2eeEnvelope(
   key: E2eeCryptoKey,
   envelope: E2eeEnvelope,
@@ -245,7 +258,7 @@ export async function decryptE2eeEnvelope(
     {
       name: 'AES-GCM',
       iv,
-      additionalData: utf8Bytes(`${E2EE_INFO}:${opts.aad}:${envelope.kid}`),
+      additionalData: buildEnvelopeAad(opts.aad, envelope.kid, envelope.seq),
     },
     key,
     ct,

@@ -134,4 +134,40 @@ describe('ProjectService', () => {
     expect(names.get('/work/client-b/app')).toBe('client-b/app');
     expect(names.get('/work/solo')).toBe('solo');
   });
+
+  it('createProjectWorktree 拒绝通过中间符号链接目录逃逸仓外拷贝文件', async () => {
+    const { mkdtemp, symlink, writeFile, readFile } = await import('node:fs/promises');
+    const { existsSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { execFileSync } = await import('node:child_process');
+    const root = await mkdtemp(join(tmpdir(), 'hd-wt-symlink-'));
+    const repo = join(root, 'repo');
+    const outside = join(root, 'outside');
+    const { mkdir, rm } = await import('node:fs/promises');
+    await mkdir(repo, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, 'secret.txt'), 'OUTSIDE_SECRET', 'utf8');
+    await writeFile(join(repo, 'README.md'), 'hello\n', 'utf8');
+    await symlink(outside, join(repo, 'escape-link'));
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    const wt = await createProjectWorktree({
+      repoPath: repo,
+      branch: 'feat/symlink-guard',
+      config: { copyFiles: ['escape-link/secret.txt'], setupCommands: [], verifyCommands: [] },
+    });
+    try {
+      expect(wt.copiedFiles).not.toContain('escape-link/secret.txt');
+      expect(wt.skippedFiles).toContain('escape-link/secret.txt');
+      expect(existsSync(join(wt.worktreePath, 'escape-link', 'secret.txt'))).toBe(false);
+      expect(await readFile(join(outside, 'secret.txt'), 'utf8')).toBe('OUTSIDE_SECRET');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

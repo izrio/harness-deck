@@ -68,6 +68,8 @@ interface PendingControl {
 }
 
 const STDERR_TAIL = 20;
+const MAX_STDOUT_BUFFER = 16 * 1024 * 1024;
+const MAX_STDERR_BUFFER = 1024 * 1024;
 
 export function buildClaudeArgs(options: {
   readonly resumeSessionId?: string;
@@ -152,10 +154,14 @@ export class ClaudeConnection implements ClaudeLink {
           this.stderrTail = [...this.stderrTail, line].slice(-STDERR_TAIL);
           this.options.onStderr?.(line);
         }
+        if (stderrBuffer.length > MAX_STDERR_BUFFER) {
+          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_BUFFER);
+        }
       });
 
-      child.once('exit', (code, signal) => {
-        const leftover = stderrBuffer.trim();
+      child.once('close', (code, signal) => {
+        if (this.buffer) this.onData('\n');
+        const leftover = stderrBuffer.replace(/\r$/u, '').trim();
         if (leftover) {
           stderrBuffer = '';
           this.stderrTail = [...this.stderrTail, leftover].slice(-STDERR_TAIL);
@@ -257,6 +263,10 @@ export class ClaudeConnection implements ClaudeLink {
       } catch (error) {
         this.options.log?.(`Claude Code：处理事件 ${String(frame.type)} 失败：${describe(error)}`);
       }
+    }
+    if (this.buffer.length > MAX_STDOUT_BUFFER) {
+      this.options.log?.(`Claude Code：stdout 单行缓冲超过 ${MAX_STDOUT_BUFFER} 字节上限，已丢弃`);
+      this.buffer = '';
     }
   }
 

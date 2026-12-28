@@ -10,6 +10,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { SourceControlInProgressOp } from '@harness-deck/shared';
+import { processEnvWithProxy } from '../backend/host.ts';
 import { detectInProgressOp, parsePorcelainZ, runGit } from './gitStatus.ts';
 
 const execFileAsync = promisify(execFile);
@@ -124,13 +125,13 @@ export async function commitAll(
 }
 
 /** 推送当前分支；没有 upstream 时设置 origin。绝不 force push。 */
-export async function pushCurrentBranch(cwd: string): Promise<GitActionResult> {
+export async function pushCurrentBranch(cwd: string, httpProxy?: string): Promise<GitActionResult> {
   try {
     const branch = (await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], cwd)).trim();
     if (!branch || branch === 'HEAD') return { ok: false, message: 'detached HEAD' };
     const upstream = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd).catch(() => '');
     const args = upstream.trim() ? ['push'] : ['push', '-u', 'origin', branch];
-    await runGit(args, cwd, 120_000);
+    await runGit(args, cwd, 120_000, httpProxy);
     return { ok: true };
   } catch (error) {
     return { ok: false, message: firstLine(error) };
@@ -138,12 +139,18 @@ export async function pushCurrentBranch(cwd: string): Promise<GitActionResult> {
 }
 
 /** 用 GitHub CLI 创建 PR。标题必填，正文可为空。 */
-export async function createPullRequest(cwd: string, title: string, body: string): Promise<GitActionResult> {
+export async function createPullRequest(
+  cwd: string,
+  title: string,
+  body: string,
+  httpProxy?: string,
+): Promise<GitActionResult> {
   const trimmedTitle = title.trim();
   if (!trimmedTitle) return { ok: false, message: 'PR title is empty' };
   try {
     await execFileAsync('gh', ['pr', 'create', '--title', trimmedTitle, '--body', body.trim()], {
       cwd,
+      env: processEnvWithProxy({}, httpProxy) as NodeJS.ProcessEnv,
       timeout: 120_000,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
@@ -260,7 +267,10 @@ export async function checkoutBranch(cwd: string, branch: string): Promise<GitAc
       .catch(() => false);
     if (isRemoteRef) {
       const slash = name.indexOf('/');
-      const localName = slash >= 0 ? name.slice(slash + 1) : name;
+      const localName = (slash >= 0 ? name.slice(slash + 1) : name).trim();
+      if (!localName || localName.startsWith('-') || /[\0\r\n]/u.test(localName)) {
+        return { ok: false, message: 'invalid branch name' };
+      }
       const localExists = await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${localName}`], cwd)
         .then(() => true)
         .catch(() => false);
@@ -444,9 +454,9 @@ export async function resolveConflictFile(
 }
 
 /** 拉取远程更新（使用 `--ff-only`，不自动产生意外合并提交）。 */
-export async function pullCurrentBranch(cwd: string): Promise<GitActionResult> {
+export async function pullCurrentBranch(cwd: string, httpProxy?: string): Promise<GitActionResult> {
   try {
-    await runGit(['pull', '--ff-only'], cwd, 120_000);
+    await runGit(['pull', '--ff-only'], cwd, 120_000, httpProxy);
     return { ok: true };
   } catch (error) {
     return { ok: false, message: firstLine(error) };
@@ -454,9 +464,9 @@ export async function pullCurrentBranch(cwd: string): Promise<GitActionResult> {
 }
 
 /** 从远程抓取最新引用并清理失效分支引用。 */
-export async function fetchRemote(cwd: string): Promise<GitActionResult> {
+export async function fetchRemote(cwd: string, httpProxy?: string): Promise<GitActionResult> {
   try {
-    await runGit(['fetch', '--prune'], cwd, 120_000);
+    await runGit(['fetch', '--prune'], cwd, 120_000, httpProxy);
     return { ok: true };
   } catch (error) {
     return { ok: false, message: firstLine(error) };

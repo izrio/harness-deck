@@ -6,6 +6,7 @@
  * - 在 Agent 启动前按后端类型生成运行时挂载目录（兼容 dsh / Pi / CodeBuddy / Claude Code 及通用 ACP 代理）。
  */
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -73,6 +74,30 @@ export function normalizeSubpath(raw: string | undefined): string | undefined {
   return segments.join('/');
 }
 
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new Error(`Invalid URL encoding in skill source: ${raw}`);
+  }
+}
+
+function validateGitRef(ref: string | undefined): string | undefined {
+  if (!ref) return undefined;
+  const trimmed = ref.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.startsWith('-') ||
+    // eslint-disable-next-line no-control-regex
+    /[\s\u0000-\u001f\u007f]/u.test(trimmed) ||
+    trimmed.includes('..') ||
+    trimmed.includes('@{')
+  ) {
+    throw new Error(`Invalid git ref: ${trimmed}`);
+  }
+  return trimmed;
+}
+
 /**
  * 解析用户输入的 Git 仓库来源：
  * - `owner/repo` -> `https://github.com/owner/repo.git`
@@ -90,10 +115,7 @@ export function parseGitSkillSource(
   if (input.startsWith('-')) throw new Error(`Invalid repository URL: ${input}`);
   if (/^ext::/iu.test(input)) throw new Error('Unsupported git remote protocol');
 
-  const cleanExplicitRef = explicitRef?.trim() || undefined;
-  if (cleanExplicitRef?.startsWith('-')) {
-    throw new Error(`Invalid git ref: ${cleanExplicitRef}`);
-  }
+  const cleanExplicitRef = validateGitRef(explicitRef);
   const cleanExplicitSubpath = normalizeSubpath(explicitSubpath);
 
   // GitHub tree/blob URL: https://github.com/<owner>/<repo>/(tree|blob)/<ref>[/<subpath>]
@@ -103,11 +125,12 @@ export function parseGitSkillSource(
   if (ghMatch) {
     const [, owner, repo, urlRef, urlSubpath] = ghMatch;
     const repoUrl = `https://github.com/${owner}/${repo}.git`;
-    const mergedSubpath = cleanExplicitSubpath ?? normalizeSubpath(decodeURIComponent(urlSubpath ?? ''));
+    const mergedSubpath = cleanExplicitSubpath ?? normalizeSubpath(safeDecodeURIComponent(urlSubpath ?? ''));
+    const resolvedRef = validateGitRef(cleanExplicitRef ?? safeDecodeURIComponent(urlRef!));
     return {
       repoUrl,
       displayRepo: `${owner}/${repo}`,
-      ref: cleanExplicitRef ?? decodeURIComponent(urlRef!),
+      ...(resolvedRef ? { ref: resolvedRef } : {}),
       ...(mergedSubpath ? { subpath: mergedSubpath } : {}),
     };
   }
@@ -116,11 +139,12 @@ export function parseGitSkillSource(
   const glMatch = /^(https?:\/\/[^/\s]+\/[^#?]+?)(?:\.git)?\/-\/(?:tree|blob)\/([^/\s#?]+)(?:\/([^#?]*))?/iu.exec(input);
   if (glMatch) {
     const [, baseRepo, urlRef, urlSubpath] = glMatch;
-    const mergedSubpath = cleanExplicitSubpath ?? normalizeSubpath(decodeURIComponent(urlSubpath ?? ''));
+    const mergedSubpath = cleanExplicitSubpath ?? normalizeSubpath(safeDecodeURIComponent(urlSubpath ?? ''));
+    const resolvedRef = validateGitRef(cleanExplicitRef ?? safeDecodeURIComponent(urlRef!));
     return {
       repoUrl: `${baseRepo}.git`,
       displayRepo: baseRepo!.replace(/^https?:\/\/[^/]+\//iu, ''),
-      ref: cleanExplicitRef ?? decodeURIComponent(urlRef!),
+      ...(resolvedRef ? { ref: resolvedRef } : {}),
       ...(mergedSubpath ? { subpath: mergedSubpath } : {}),
     };
   }
@@ -366,12 +390,13 @@ async function cloneGitRepoToTemp(
   } as NodeJS.ProcessEnv;
 
   const baseArgs = ['-c', 'protocol.ext.allow=never'];
+  const safeRef = validateGitRef(source.ref);
   try {
-    if (source.ref) {
+    if (safeRef) {
       try {
         await execFileAsync(
           'git',
-          [...baseArgs, 'clone', '--depth', '1', '--branch', source.ref, '--', source.repoUrl, repoDir],
+          [...baseArgs, 'clone', '--depth', '1', '--branch', safeRef, '--', source.repoUrl, repoDir],
           { env: gitEnv, timeout: GIT_TIMEOUT_MS, windowsHide: true },
         );
       } catch {
@@ -382,7 +407,7 @@ async function cloneGitRepoToTemp(
           timeout: GIT_TIMEOUT_MS,
           windowsHide: true,
         });
-        await execFileAsync('git', [...baseArgs, 'fetch', '--depth', '1', 'origin', source.ref], {
+        await execFileAsync('git', [...baseArgs, 'fetch', '--depth', '1', 'origin', safeRef], {
           cwd: repoDir,
           env: gitEnv,
           timeout: GIT_TIMEOUT_MS,
@@ -878,28 +903,26 @@ export interface StagedBackendSkills {
   readonly skills: readonly InstalledSkillView[];
 }
 
-/**
- * 为目标 Agent 构建干净的运行时技能挂载目录：
- * - `<bundleDir>/skills/<id>` -> dsh (`customSkillDirs`) 与 Pi (`--skill`) 使用
- * - `<bundleDir>/.claude/skills/<id>` -> Claude Code (`additionalDirectories`) 使用
- * - `<bundleDir>/.codebuddy/skills/<id>` -> CodeBuddy (`--add-dir`) 使用
- * - `<bundleDir>/.agents/skills/<id>` -> 通用 Agent Skills 约定目录
- */
-export async function stageSkillsForBackend(
-  storageRoot: string,
-  backendId: string,
-  allSkills: readonly InstalledSkillView[],
-): Promise<StagedBackendSkills> {
-  const active = skillsForBackend(allSkills, backendId);
-  const safeId = normalizeSkillId(backendId);
-  const bundleDir = join(storageRoot, 'runtime', 'bundles', safeId);
-  const skillsDir = join(bundleDir, 'skills');
-  await rm(bundleDir, { recursive: true, force: true }).catch(() => undefined);
+const bundleLocks = new Map<string, Promise<unknown>>();
 
-  if (active.length === 0) {
-    return { bundleDir, skillsDir, skillDirs: [], skills: [] };
+async function withBundleLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = bundleLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  bundleLocks.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (bundleLocks.get(key) === next) {
+      bundleLocks.delete(key);
+    }
   }
+}
 
+async function populateSkillBundle(
+  bundleDir: string,
+  active: readonly InstalledSkillView[],
+): Promise<readonly string[]> {
+  const skillsDir = join(bundleDir, 'skills');
   const claudeSkillsDir = join(bundleDir, '.claude', 'skills');
   const codebuddySkillsDir = join(bundleDir, '.codebuddy', 'skills');
   const agentsSkillsDir = join(bundleDir, '.agents', 'skills');
@@ -923,8 +946,75 @@ export async function stageSkillsForBackend(
     ]);
     skillDirs.push(primaryTarget);
   }
+  return skillDirs;
+}
 
-  return { bundleDir, skillsDir, skillDirs, skills: active };
+/**
+ * 为目标 Agent 构建干净的运行时技能挂载目录：
+ * - `<bundleDir>/skills/<id>` -> dsh (`customSkillDirs`) 与 Pi (`--skill`) 使用
+ * - `<bundleDir>/.claude/skills/<id>` -> Claude Code (`additionalDirectories`) 使用
+ * - `<bundleDir>/.codebuddy/skills/<id>` -> CodeBuddy (`--add-dir`) 使用
+ * - `<bundleDir>/.agents/skills/<id>` -> 通用 Agent Skills 约定目录
+ *
+ * 当传入 `options.launchDir` 时写入独立 per-launch 目录，避免并发启动互相删除目录导致 EISDIR/ENOENT；
+ * 未传入时通过 per-target 互斥锁 + 临时目录原子替换保证并发安全。
+ */
+export async function stageSkillsForBackend(
+  storageRoot: string,
+  backendId: string,
+  allSkills: readonly InstalledSkillView[],
+  options?: { readonly launchDir?: string },
+): Promise<StagedBackendSkills> {
+  const active = skillsForBackend(allSkills, backendId);
+  const safeId = normalizeSkillId(backendId);
+
+  if (options?.launchDir) {
+    const bundleDir = join(options.launchDir, 'bundle');
+    const skillsDir = join(bundleDir, 'skills');
+    if (active.length === 0) {
+      return { bundleDir, skillsDir, skillDirs: [], skills: [] };
+    }
+    const skillDirs = await populateSkillBundle(bundleDir, active);
+    return { bundleDir, skillsDir, skillDirs, skills: active };
+  }
+
+  const bundlesParent = join(storageRoot, 'runtime', 'bundles');
+  const bundleDir = join(bundlesParent, safeId);
+  const skillsDir = join(bundleDir, 'skills');
+
+  return withBundleLock(bundleDir, async () => {
+    if (active.length === 0) {
+      await rm(bundleDir, { recursive: true, force: true }).catch(() => undefined);
+      return { bundleDir, skillsDir, skillDirs: [], skills: [] };
+    }
+
+    await mkdir(bundlesParent, { recursive: true });
+    const tmpBundleDir = join(bundlesParent, `${safeId}.${randomUUID().slice(0, 8)}.tmp`);
+    const staleBundleDir = join(bundlesParent, `${safeId}.${randomUUID().slice(0, 8)}.old`);
+    let swapped = false;
+    try {
+      const tmpSkillDirs = await populateSkillBundle(tmpBundleDir, active);
+      const hadExisting = existsSync(bundleDir);
+      if (hadExisting) {
+        await rename(bundleDir, staleBundleDir);
+      }
+      await rename(tmpBundleDir, bundleDir);
+      swapped = true;
+      if (hadExisting) {
+        await rm(staleBundleDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      const skillDirs = tmpSkillDirs.map((p) => join(bundleDir, relative(tmpBundleDir, p)));
+      return { bundleDir, skillsDir, skillDirs, skills: active };
+    } catch (error) {
+      if (!swapped) {
+        await rm(tmpBundleDir, { recursive: true, force: true }).catch(() => undefined);
+        if (existsSync(staleBundleDir) && !existsSync(bundleDir)) {
+          await rename(staleBundleDir, bundleDir).catch(() => undefined);
+        }
+      }
+      throw error;
+    }
+  });
 }
 
 /** 为不具备原生目录挂载入口的自定义 ACP 代理生成标准 `<available_skills>` 摘要索引。 */
@@ -958,7 +1048,8 @@ async function copySkillDirectorySafely(
   skillFileName: string,
 ): Promise<void> {
   await mkdir(dstDir, { recursive: true });
-  const copyWalk = async (currentSrc: string, currentDst: string): Promise<void> => {
+  const rootRealSrc = await realpath(srcDir).catch(() => srcDir);
+  const copyWalk = async (currentSrc: string, currentDst: string, visitedRealDirs: Set<string>): Promise<void> => {
     const entries = await readdir(currentSrc, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.name === '.git') continue;
@@ -973,21 +1064,30 @@ async function copySkillDirectorySafely(
         }
         const targetInfo = await stat(resolved);
         if (targetInfo.isDirectory()) {
-          await cp(resolved, dstPath, { recursive: true });
+          if (visitedRealDirs.has(resolved)) continue;
+          const nextVisited = new Set(visitedRealDirs);
+          nextVisited.add(resolved);
+          await mkdir(dstPath, { recursive: true });
+          await copyWalk(resolved, dstPath, nextVisited);
         } else if (targetInfo.isFile()) {
           await cp(resolved, dstPath);
         }
         continue;
       }
       if (linkStat.isDirectory()) {
+        const resolvedDir = await realpath(srcPath).catch(() => undefined);
+        if (!resolvedDir || !isSameOrInsideDir(realRepoRoot, resolvedDir)) continue;
+        if (visitedRealDirs.has(resolvedDir)) continue;
+        const nextVisited = new Set(visitedRealDirs);
+        nextVisited.add(resolvedDir);
         await mkdir(dstPath, { recursive: true });
-        await copyWalk(srcPath, dstPath);
+        await copyWalk(srcPath, dstPath, nextVisited);
       } else if (linkStat.isFile()) {
         await cp(srcPath, dstPath);
       }
     }
   };
-  await copyWalk(srcDir, dstDir);
+  await copyWalk(srcDir, dstDir, new Set([rootRealSrc]));
 }
 
 function isSameOrInsideDir(root: string, target: string): boolean {

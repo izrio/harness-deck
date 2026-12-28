@@ -123,10 +123,20 @@ export const defaultShellProbeRunner: ShellProbeRunner = async ({ command, cwd, 
 };
 
 const SAFE_SHELL_TOKEN_RE = /^[a-zA-Z0-9._/@:-]+$/u;
+const UNSAFE_WIN32_CMD_CHARS_RE = /[&|<>%^!";`\r\n\0]/u;
 
-/** 仅对含 shell 特殊字符的测试目标做单引号转义；干净路径（如 `test/discount.test.ts`）保持原样。 */
+/** 仅对含 shell 特殊字符的测试目标做平台安全转义；Windows 下禁止 POSIX 单引号并拒绝 cmd.exe 元字符。 */
 function quoteShellArg(value: string): string {
+  if (value.includes('\0')) {
+    throw new Error(`Unsafe test target containing null byte: ${value}`);
+  }
   if (SAFE_SHELL_TOKEN_RE.test(value)) return value;
+  if (process.platform === 'win32') {
+    if (UNSAFE_WIN32_CMD_CHARS_RE.test(value)) {
+      throw new Error(`Unsafe test target for Windows shell: ${value}`);
+    }
+    return `"${value}"`;
+  }
   return `'${value.replace(/'/gu, "'\\''")}'`;
 }
 

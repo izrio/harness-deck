@@ -230,6 +230,54 @@ describe('HD-22 ConnectionSupervisor 与传输抽象', () => {
     expect(route).toEqual({ kind: 'tailscale', url: 'https://devbox.tail.ts.net' });
     expect(visited).toEqual(['https://devbox.tail.ts.net/api/health']);
   });
+
+  it('ConnectionSupervisor 串行化异步 decodeIncoming，防止慢首帧被后续快帧反超', async () => {
+    const received: string[] = [];
+    let sock!: SocketLike;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const supervisor = new ConnectionSupervisor({
+      wsUrl: () => 'ws://127.0.0.1:9999/ws',
+      createSocket: () => {
+        sock = {
+          readyState: 1,
+          send: () => undefined,
+          close: () => undefined,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        return sock;
+      },
+      decodeIncoming: async (raw) => {
+        const msg = raw as { seq: number; label: string };
+        if (msg.seq === 1) {
+          await firstGate;
+        }
+        return { type: 'toast', payload: { level: 'info', text: msg.label } };
+      },
+      onHostMessage: (msg) => {
+        if (msg.type === 'toast') received.push(msg.payload.text);
+      },
+    });
+
+    supervisor.start();
+    sock.onmessage?.({ data: JSON.stringify({ seq: 1, label: 'first' }) });
+    sock.onmessage?.({ data: JSON.stringify({ seq: 2, label: 'second' }) });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(received).toEqual([]);
+
+    releaseFirst();
+    await waitFor(() => {
+      expect(received).toEqual(['first', 'second']);
+    });
+    supervisor.dispose();
+  });
 });
 
 describe('HD-23 本地 QR 编码与远程互通设置页', () => {

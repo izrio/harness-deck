@@ -1,8 +1,8 @@
-use crate::privacy::{PrivacyMasker, PrivacyMaskingConfig, StreamingRestorer};
+use crate::privacy::{hmac_sha256, PrivacyMasker, PrivacyMaskingConfig, StreamingRestorer};
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
 use halo_vault::SecretVault;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -10,20 +10,24 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type GatewayBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 
 pub const PRIVACY_MASK_HEADER: &str = "x-halo-privacy-mask";
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESTORE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct RunningGateway {
     pub origin: String,
     pub client_holder: Arc<RwLock<reqwest::Client>>,
     pub privacy_masker: Arc<RwLock<Option<Arc<PrivacyMasker>>>>,
     pub task: JoinHandle<()>,
+    pub privacy_revoker: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl RunningGateway {
@@ -145,16 +149,32 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + (doe as i64) - 719_468)
 }
 
+/// OS CSPRNG-seeded 256-bit secret, generated once per gateway daemon lifetime.
+fn random_gateway_secret() -> Zeroizing<[u8; 32]> {
+    halo_vault::generate_random_key()
+}
+
+fn derive_session_hmac_key(gateway_secret: &[u8; 32], session_id: &str) -> String {
+    let mac = hmac_sha256(gateway_secret, session_id.as_bytes());
+    let mut out = String::with_capacity(mac.len() * 2);
+    for b in mac {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 pub fn build_http_client(http_proxy: Option<&str>) -> std::io::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().no_gzip();
+    let mut builder = reqwest::Client::builder()
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15));
     if let Some(proxy_url) = http_proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         builder = builder.proxy(proxy);
     }
-    builder
-        .build()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    builder.build().map_err(std::io::Error::other)
 }
 
 pub async fn start_gateway(vault: Arc<SecretVault>) -> std::io::Result<RunningGateway> {
@@ -171,8 +191,35 @@ pub async fn start_gateway_with_privacy(
 
     let client_holder = Arc::new(RwLock::new(build_http_client(None)?));
     let privacy_masker = Arc::new(RwLock::new(initial_privacy_masker));
+    let session_maskers: Arc<RwLock<HashMap<String, Arc<PrivacyMasker>>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let gateway_secret = Arc::new(random_gateway_secret());
+
     let holder_loop = Arc::clone(&client_holder);
     let privacy_loop = Arc::clone(&privacy_masker);
+    let session_maskers_loop = Arc::clone(&session_maskers);
+    let secret_loop = Arc::clone(&gateway_secret);
+
+    let privacy_revoker: Arc<dyn Fn(&str) + Send + Sync> = {
+        let global = Arc::clone(&privacy_loop);
+        let session_map = Arc::clone(&session_maskers_loop);
+        Arc::new(move |session_id: &str| {
+            if let Some(masker) = global
+                .read()
+                .expect("gateway privacy masker lock poisoned")
+                .as_ref()
+            {
+                masker.revoke_session(session_id);
+            }
+            if let Some(masker) = session_map
+                .write()
+                .expect("gateway session maskers lock poisoned")
+                .remove(session_id)
+            {
+                masker.revoke_session(session_id);
+            }
+        })
+    };
 
     let task = tokio::spawn(async move {
         loop {
@@ -182,6 +229,8 @@ pub async fn start_gateway_with_privacy(
             let vault = Arc::clone(&vault);
             let holder = Arc::clone(&holder_loop);
             let privacy = Arc::clone(&privacy_loop);
+            let session_maskers = Arc::clone(&session_maskers_loop);
+            let gateway_secret = Arc::clone(&secret_loop);
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req| {
@@ -190,7 +239,20 @@ pub async fn start_gateway_with_privacy(
                         .read()
                         .expect("gateway privacy masker lock poisoned")
                         .clone();
-                    handle_request(req, Arc::clone(&vault), client, masker)
+                    let vault = Arc::clone(&vault);
+                    let session_maskers = Arc::clone(&session_maskers);
+                    let gateway_secret = Arc::clone(&gateway_secret);
+                    async move {
+                        handle_request(
+                            req,
+                            vault,
+                            client,
+                            masker,
+                            &gateway_secret,
+                            &session_maskers,
+                        )
+                        .await
+                    }
                 });
                 let _ = http1::Builder::new().serve_connection(io, svc).await;
             });
@@ -202,6 +264,7 @@ pub async fn start_gateway_with_privacy(
         client_holder,
         privacy_masker,
         task,
+        privacy_revoker,
     })
 }
 
@@ -239,28 +302,48 @@ fn parse_session_route_path(path: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Reject `..` segments (raw or percent-encoded), backslashes, NUL/control bytes, and
+/// authority confusion before appending `sub_path` to a validated upstream base URL.
+fn is_valid_sub_path(sub_path: &str) -> bool {
+    if sub_path.is_empty() {
+        return true;
+    }
+    if !sub_path.starts_with('/') || sub_path.starts_with("//") {
+        return false;
+    }
+    if sub_path.contains('\\') || sub_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let lower = sub_path.to_ascii_lowercase();
+    !lower.contains("..")
+        && !lower.contains("%2e%2e")
+        && !lower.contains(".%2e")
+        && !lower.contains("%2e.")
+        && !lower.contains("%252e")
+}
+
 /// Resolves the effective privacy masker for this request.
 ///
 /// Security invariant: when host/gateway privacy masking is enabled, child requests are
 /// NOT allowed to disable or weaken it via `x-halo-privacy-mask: off` or `{"enabled": false}`.
-/// The header may only opt in to masking when the gateway has no active masker.
+/// The header may only opt in to masking when the gateway has no active masker; in that case
+/// the HMAC key is derived from an OS-seeded per-gateway secret mixed with `session_id`.
 fn resolve_request_masker(
     headers: &HeaderMap,
     gateway_masker: Option<Arc<PrivacyMasker>>,
     session_id: &str,
+    gateway_secret: &[u8; 32],
+    session_maskers: &RwLock<HashMap<String, Arc<PrivacyMasker>>>,
 ) -> Option<Arc<PrivacyMasker>> {
     if let Some(enforced) = gateway_masker.filter(|m| m.is_enabled()) {
         return Some(enforced);
     }
 
-    let Some(header_val) = headers
+    let header_val = headers
         .get(PRIVACY_MASK_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return None;
-    };
+        .filter(|s| !s.is_empty())?;
 
     if matches!(
         header_val.to_ascii_lowercase().as_str(),
@@ -274,8 +357,16 @@ fn resolve_request_masker(
             if !cfg.enabled {
                 return None;
             }
-            let key = format!("halo-session:{session_id}");
-            return Some(Arc::new(PrivacyMasker::new(cfg, key)));
+            let mut guard = session_maskers
+                .write()
+                .expect("gateway session maskers lock poisoned");
+            let masker = guard.entry(session_id.to_string()).or_insert_with(|| {
+                Arc::new(PrivacyMasker::new(
+                    cfg,
+                    derive_session_hmac_key(gateway_secret, session_id),
+                ))
+            });
+            return Some(Arc::clone(masker));
         }
     }
 
@@ -298,6 +389,8 @@ async fn handle_request(
     vault: Arc<SecretVault>,
     client: reqwest::Client,
     gateway_masker: Option<Arc<PrivacyMasker>>,
+    gateway_secret: &Zeroizing<[u8; 32]>,
+    session_maskers: &RwLock<HashMap<String, Arc<PrivacyMasker>>>,
 ) -> Result<Response<GatewayBody>, hyper::Error> {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -305,6 +398,9 @@ async fn handle_request(
     let Some((token, sub_path)) = parse_session_route_path(&path) else {
         return Ok(json_error(StatusCode::NOT_FOUND, "invalid gateway route"));
     };
+    if !is_valid_sub_path(sub_path) {
+        return Ok(json_error(StatusCode::BAD_REQUEST, "invalid sub_path"));
+    }
 
     let Some(route) = vault.resolve_route(token) else {
         return Ok(json_error(
@@ -313,7 +409,13 @@ async fn handle_request(
         ));
     };
 
-    let active_masker = resolve_request_masker(req.headers(), gateway_masker, &route.session_id);
+    let active_masker = resolve_request_masker(
+        req.headers(),
+        gateway_masker,
+        &route.session_id,
+        gateway_secret,
+        session_maskers,
+    );
     let req_content_type = req
         .headers()
         .get("content-type")
@@ -355,9 +457,18 @@ async fn handle_request(
     // Inject the real secret exclusively on the outbound hop.
     upstream_req = upstream_req.header(route.auth_header.as_str(), route.header_value.as_str());
 
-    let mut body_bytes = match req.into_body().collect().await {
+    let mut body_bytes = match Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
+            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                ));
+            }
             return Ok(json_error(
                 StatusCode::BAD_REQUEST,
                 &format!("failed to read request body: {err}"),
@@ -368,7 +479,7 @@ async fn handle_request(
     let mut restore_mappings: Option<HashMap<String, String>> = None;
     if let Some(ref masker) = active_masker {
         if !body_bytes.is_empty() && looks_like_json(req_content_type.as_deref(), &body_bytes) {
-            let masked = masker.mask_json_bytes(&body_bytes);
+            let masked = masker.mask_json_bytes_for_session(&route.session_id, &body_bytes);
             if masked.masked_count > 0 {
                 body_bytes = Bytes::from(masked.body);
             }
@@ -460,29 +571,40 @@ async fn handle_request(
         }
 
         if resp_content_type.contains("json") || resp_content_type.starts_with("text/") {
-            match upstream_resp.bytes().await {
-                Ok(raw_resp) => {
-                    let restored = if resp_content_type.contains("json") {
-                        masker.restore_json_bytes(&raw_resp, Some(&mappings))
-                    } else {
-                        match std::str::from_utf8(&raw_resp) {
-                            Ok(txt) => masker.restore_text(txt, Some(&mappings)).into_bytes(),
-                            Err(_) => raw_resp.to_vec(),
+            let mut raw_resp = Vec::new();
+            let mut byte_stream = upstream_resp.bytes_stream();
+            while let Some(chunk_res) = byte_stream.next().await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        if raw_resp.len().saturating_add(chunk.len()) > MAX_RESTORE_RESPONSE_BYTES {
+                            return Ok(json_error(
+                                StatusCode::BAD_GATEWAY,
+                                "upstream response too large to restore",
+                            ));
                         }
-                    };
-                    let body = Full::new(Bytes::from(restored))
-                        .map_err(|never| -> BoxError { match never {} })
-                        .boxed();
-                    return Ok(builder.body(body).expect("valid restored response"));
-                }
-                Err(err) => {
-                    let safe_msg = vault.redact(&err.to_string());
-                    return Ok(json_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("failed to read upstream response: {safe_msg}"),
-                    ));
+                        raw_resp.extend_from_slice(&chunk);
+                    }
+                    Err(err) => {
+                        let safe_msg = vault.redact(&err.to_string());
+                        return Ok(json_error(
+                            StatusCode::BAD_GATEWAY,
+                            &format!("failed to read upstream response: {safe_msg}"),
+                        ));
+                    }
                 }
             }
+            let restored = if resp_content_type.contains("json") {
+                masker.restore_json_bytes_only(&raw_resp, &mappings)
+            } else {
+                match std::str::from_utf8(&raw_resp) {
+                    Ok(txt) => masker.restore_text_only(txt, &mappings).into_bytes(),
+                    Err(_) => raw_resp,
+                }
+            };
+            let body = Full::new(Bytes::from(restored))
+                .map_err(|never| -> BoxError { match never {} })
+                .boxed();
+            return Ok(builder.body(body).expect("valid restored response"));
         }
     }
 
@@ -499,6 +621,74 @@ async fn handle_request(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn validates_sub_path_and_derives_session_key() {
+        for good in ["/", "/v1/messages", "/v1/messages?x=1", "/a%2Fb"] {
+            assert!(is_valid_sub_path(good), "expected valid: {good}");
+        }
+        for bad in [
+            "/..",
+            "/v1/../admin",
+            "/%2e%2e/admin",
+            "/%2E%2E/admin",
+            "/.%2e/admin",
+            "/%2e./admin",
+            "/%252e%252e/admin",
+            "/a\\b",
+            "/a\0b",
+            "/a\nb",
+            "//evil.example",
+        ] {
+            assert!(!is_valid_sub_path(bad), "expected invalid: {bad}");
+        }
+        let secret = random_gateway_secret();
+        let k1 = derive_session_hmac_key(&secret, "sess-1");
+        let k2 = derive_session_hmac_key(&secret, "sess-1");
+        let k3 = derive_session_hmac_key(&secret, "sess-2");
+        assert_eq!(k1.len(), 64);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, "halo-session:sess-1");
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_traversal_sub_path_and_oversized_request_body() {
+        let vault = Arc::new(SecretVault::new());
+        vault.put_secret("acct", "sk-real-key".into()).unwrap();
+        let token = vault
+            .mint_session_route("sess-cap", "acct", "http://127.0.0.1:9", "x-api-key", "")
+            .unwrap();
+        let gw = start_gateway(vault).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // Raw percent-encoded traversal on the wire must return 400 before touching upstream.
+        // Use TcpStream so reqwest/url does not client-side normalize `/%2e%2e/` before sending.
+        let addr = gw.origin.strip_prefix("http://").unwrap();
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "GET /s/{token}/%2e%2e/admin HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        sock.read_to_string(&mut raw_resp).await.unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 400 "),
+            "expected 400 Bad Request, got: {raw_resp}"
+        );
+
+        // Request body exceeding 32 MiB must return 413 Payload Too Large.
+        let oversized = vec![b'a'; MAX_REQUEST_BODY_BYTES + 1];
+        let big_resp = client
+            .post(format!("{}/s/{}/v1/messages", gw.origin, token))
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        gw.task.abort();
+    }
 
     #[test]
     fn retryable_status_classification() {

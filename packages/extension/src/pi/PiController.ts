@@ -784,6 +784,7 @@ export class PiController implements ChatBackendController {
       } else if (this.spawner) {
         if (sessionPath) {
           const diskMsgs = await readPiSessionMessagesFromDisk(sessionPath);
+          if (this.sessionLinks.has(sessionId) || projection.running) return;
           projection.applyMessagesSnapshot(diskMsgs);
           this.loadedSessions.add(sessionId);
         }
@@ -803,6 +804,7 @@ export class PiController implements ChatBackendController {
         } else if (sessionPath) {
           // RPC 子进程正在另一个会话流式回复中：直接从磁盘 `.jsonl` 读取预览，不打断运行中的会话
           const diskMsgs = await readPiSessionMessagesFromDisk(sessionPath);
+          if (this.sessionLinks.has(sessionId) || projection.running) return;
           projection.applyMessagesSnapshot(diskMsgs);
           this.loadedSessions.add(sessionId);
         }
@@ -841,8 +843,9 @@ export class PiController implements ChatBackendController {
       this.workspacePath;
     let boundId = requestedSessionId ?? '';
 
+    let spawned: Awaited<ReturnType<typeof spawner>> | undefined;
     try {
-      const spawned = await spawner({
+      spawned = await spawner({
         ...(requestedSessionId ? { sessionId: requestedSessionId } : {}),
         cwd: pinnedCwd,
         onEvent: (event) => {
@@ -853,7 +856,7 @@ export class PiController implements ChatBackendController {
         onExit: (code, signal, stderr) => {
           if (!boundId) return;
           const current = this.sessionLinks.get(boundId);
-          if (current?.link === spawned.link) {
+          if (current?.link === spawned?.link) {
             this.sessionLinks.delete(boundId);
           }
           this.interactions.clear(boundId);
@@ -870,7 +873,6 @@ export class PiController implements ChatBackendController {
         const state = spawned.initialState ?? (await spawned.link.request<PiRpcState>('get_state'));
         const sid = state?.sessionId;
         if (!sid) {
-          await spawned.dispose().catch(() => undefined);
           throw new Error('missing sessionId in get_state');
         }
         boundId = sid;
@@ -917,6 +919,12 @@ export class PiController implements ChatBackendController {
       await this.applySelectedModelToLink(spawned.link, boundId);
       return { sessionId: boundId, link: spawned.link };
     } catch (error) {
+      if (boundId && spawned && this.sessionLinks.get(boundId)?.link === spawned.link) {
+        this.sessionLinks.delete(boundId);
+      }
+      if (spawned) {
+        await spawned.dispose().catch(() => undefined);
+      }
       this.options.log(`启动 Pi 独立会话进程失败：${describe(error)}`);
       this.toast('error', t('acp.newFailed', this.describeAuthOrError(error)));
       return undefined;

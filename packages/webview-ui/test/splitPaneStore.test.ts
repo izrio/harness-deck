@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach } from 'vitest';
 import {
   applyHostMessage,
   closeSplitPane,
+  dockToSplitPane,
   getState,
   resetStoreForTests,
   setSplitLayout,
@@ -100,5 +101,33 @@ describe('split pane store state', () => {
     });
     expect(getState().paneSnapshots.t2).toBeUndefined();
     expect(getState().splitSlotKeys).toEqual(['t3']);
+  });
+
+  it('preserves non-chat splitSlots while reconciling sibling chat slots on tabs update', () => {
+    dockToSplitPane({ kind: 'diff', path: 'src/app.ts' });
+    setSplitLayout('grid-3');
+    expect(getState().splitSlots).toEqual([
+      { kind: 'diff', path: 'src/app.ts' },
+      { kind: 'chat', tabKey: 't2' },
+    ]);
+    expect(getState().splitSlotKeys).toEqual(['', 't2']);
+
+    applyHostMessage({
+      type: 'tabs',
+      payload: {
+        active: 't2',
+        items: [
+          { key: 't1', backendId: 'claude', title: 'Main', running: false, needsAttention: false },
+          { key: 't2', backendId: 'dsh', title: 'Worktree A', running: true, needsAttention: false },
+          { key: 't3', backendId: 'codex', title: 'Worktree B', running: false, needsAttention: false },
+        ],
+      },
+    });
+
+    expect(getState().splitSlots).toEqual([
+      { kind: 'diff', path: 'src/app.ts' },
+      { kind: 'chat', tabKey: 't1' },
+    ]);
+    expect(getState().splitSlotKeys).toEqual(['', 't1']);
   });
 });

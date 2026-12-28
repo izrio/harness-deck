@@ -11,10 +11,33 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 fn default_socket_path() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("halo").join("halo-daemon.sock")
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("halo").join("halo-daemon.sock");
+    }
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/halo-uid-{euid}")).join("halo-daemon.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("halo").join("halo-daemon.sock")
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main]
@@ -62,7 +85,14 @@ async fn main() {
         Arc::clone(&vault),
         running_gateway.origin.clone(),
     ));
+    supervisor.set_privacy_revoker(Arc::clone(&running_gateway.privacy_revoker));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let signal_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
 
     let ctx = Arc::new(ipc::DaemonContext {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -83,7 +113,14 @@ async fn main() {
         ipc::serve_tcp_loopback(0, Arc::clone(&ctx), shutdown_rx).await
     };
 
+    signal_task.abort();
+    ctx.supervisor.kill_all();
+    ctx.ptys.kill_all();
     running_gateway.task.abort();
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&socket_path);
+    }
     if let Err(err) = serve_res {
         eprintln!("halo-daemon failed: {err}");
         std::process::exit(1);

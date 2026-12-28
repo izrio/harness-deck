@@ -77,6 +77,7 @@ const WATCHED_SETTING_KEYS = [
   'protocolGateway',
   'accounts',
   'backendChannels',
+  'orchestration',
   'browser.executablePath',
 ] as const;
 

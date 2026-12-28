@@ -29,6 +29,7 @@ private class HarnessDeckStatusBarWidget(private val project: Project) :
     StatusBarWidget.TextPresentation {
 
     private var statusBar: StatusBar? = null
+    private var statusListener: ((StatusBarSnapshot) -> Unit)? = null
     @Volatile
     private var snapshot: StatusBarSnapshot = StatusBarSnapshot("Halo", "idle", null)
 
@@ -39,16 +40,25 @@ private class HarnessDeckStatusBarWidget(private val project: Project) :
     override fun install(statusBar: StatusBar) {
         this.statusBar = statusBar
         val service = project.getService(HarnessDeckProjectService::class.java)
+        statusListener?.let { service.removeStatusListener(it) }
         snapshot = service.currentStatusBarSnapshot()
-        service.addStatusListener { next ->
+        val listener: (StatusBarSnapshot) -> Unit = { next ->
             snapshot = next
             ApplicationManager.getApplication().invokeLater {
                 this.statusBar?.updateWidget(ID())
             }
         }
+        statusListener = listener
+        service.addStatusListener(listener)
     }
 
     override fun dispose() {
+        statusListener?.let { listener ->
+            if (!project.isDisposed) {
+                project.getService(HarnessDeckProjectService::class.java).removeStatusListener(listener)
+            }
+        }
+        statusListener = null
         statusBar = null
     }
 

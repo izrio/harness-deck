@@ -48,6 +48,7 @@ export function workspaceStateFilePath(configRoot: string, projectPath: string):
 export class FileKeyValueStore implements KeyValueStore {
   private data: Record<string, unknown>;
   private lastWrittenRaw: string;
+  private writeSeq = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly externalListeners = new Set<() => void>();
   private watcher: FSWatcher | undefined;
@@ -77,6 +78,7 @@ export class FileKeyValueStore implements KeyValueStore {
   }
 
   update(key: string, value: unknown): Promise<void> {
+    this.writeSeq += 1;
     if (value === undefined) {
       delete this.data[key];
     } else {
@@ -101,6 +103,9 @@ export class FileKeyValueStore implements KeyValueStore {
           void this.reloadFromDisk();
         }, 80);
       });
+      this.watcher.on('error', () => {
+        // 忽略目录被删除或文件系统不支持导致的 FSWatcher 异步错误
+      });
     } catch {
       // 某些文件系统不支持 watch 时忽略
     }
@@ -113,8 +118,11 @@ export class FileKeyValueStore implements KeyValueStore {
 
   /** 供跨进程监听或测试显式触发磁盘重载。 */
   async reloadFromDisk(): Promise<void> {
+    const seqBefore = this.writeSeq;
     await this.writeChain;
+    if (this.writeSeq !== seqBefore) return;
     const { raw, obj } = await readJsonObject(this.filePath);
+    if (this.writeSeq !== seqBefore) return;
     if (!raw || raw === this.lastWrittenRaw) return;
     this.lastWrittenRaw = raw;
     this.data = obj;
@@ -129,25 +137,42 @@ export class FileKeyValueStore implements KeyValueStore {
   }
 }
 
+const UNSAFE_OBJECT_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertSafeDotPathParts(parts: readonly string[], rawKey: string): void {
+  for (const part of parts) {
+    if (UNSAFE_OBJECT_KEYS.has(part)) {
+      throw new Error(`Unsafe setting key segment "${part}" in "${rawKey}"`);
+    }
+  }
+}
+
 function getByDotPath(root: Record<string, unknown>, key: string): unknown {
+  if (UNSAFE_OBJECT_KEYS.has(key)) return undefined;
   if (Object.prototype.hasOwnProperty.call(root, key)) {
     return root[key];
   }
   const parts = key.split('.');
   let cur: unknown = root;
   for (const part of parts) {
+    if (UNSAFE_OBJECT_KEYS.has(part)) return undefined;
     if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
     cur = (cur as Record<string, unknown>)[part];
   }
   return cur;
 }
 
 function setByDotPath(root: Record<string, unknown>, key: string, value: unknown): void {
+  const parts = key.split('.');
+  assertSafeDotPathParts(parts, key);
+  if (UNSAFE_OBJECT_KEYS.has(key)) {
+    throw new Error(`Unsafe setting key "${key}"`);
+  }
   // 清理可能存在的旧扁平键
   if (key.includes('.') && Object.prototype.hasOwnProperty.call(root, key)) {
     delete root[key];
   }
-  const parts = key.split('.');
   if (parts.length === 1) {
     if (value === undefined) delete root[key];
     else root[key] = value;
@@ -157,7 +182,8 @@ function setByDotPath(root: Record<string, unknown>, key: string, value: unknown
   let cur = root;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i]!;
-    const next = cur[part];
+    const hasOwn = Object.prototype.hasOwnProperty.call(cur, part);
+    const next = hasOwn ? cur[part] : undefined;
     if (!next || typeof next !== 'object' || Array.isArray(next)) {
       if (value === undefined) return;
       const created: Record<string, unknown> = {};
@@ -217,6 +243,7 @@ export class FileSettingsStore implements SettingsStore {
   private data: Record<string, unknown>;
   private lastWrittenRaw: string;
   private httpProxy: string | undefined;
+  private writeSeq = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<(changedKeys: ReadonlySet<string>) => void>();
   private watcher: FSWatcher | undefined;
@@ -247,6 +274,7 @@ export class FileSettingsStore implements SettingsStore {
 
   async update(key: string, value: unknown): Promise<void> {
     setByDotPath(this.data, key, value);
+    this.writeSeq += 1;
     const snapshot = structuredClone(this.data);
     const writeTask = this.writeChain.then(async () => {
       this.lastWrittenRaw = await atomicWriteJson(this.filePath, snapshot);
@@ -289,6 +317,9 @@ export class FileSettingsStore implements SettingsStore {
           void this.reloadFromDisk();
         }, 80);
       });
+      this.watcher.on('error', () => {
+        // ignore async FSWatcher errors
+      });
     } catch {
       // ignore if fs.watch unsupported
     }
@@ -296,8 +327,11 @@ export class FileSettingsStore implements SettingsStore {
 
   /** 供跨进程监听或测试显式触发磁盘重载。 */
   async reloadFromDisk(): Promise<void> {
+    const seqBefore = this.writeSeq;
     await this.writeChain;
+    if (this.writeSeq !== seqBefore) return;
     const { raw, obj } = await readJsonObject(this.filePath);
+    if (this.writeSeq !== seqBefore) return;
     if (!raw || raw === this.lastWrittenRaw) return;
     const prev = this.data;
     this.lastWrittenRaw = raw;

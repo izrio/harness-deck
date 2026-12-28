@@ -713,10 +713,18 @@ describe('私有化 GitLab 多仓联动 + 循环熔断 + 离线队列 + SQLite W
       command: 'codebuddy',
       args: expect.arrayContaining(['-p', '--permission-mode', 'plan']),
     });
+    // 默认拒绝任意远端 bot.acpCommand（防 RCE），显式设置 CIRCLE_ALLOW_CUSTOM_ACP=true 时才放行
     expect(
       buildCliInvocationForBackend('acp', {
         bot: { ...bot, backendKind: 'acp', acpCommand: 'omp', acpArgs: ['acp'] },
         prompt: 'scan',
+      }),
+    ).toBeUndefined();
+    expect(
+      buildCliInvocationForBackend('acp', {
+        bot: { ...bot, backendKind: 'acp', acpCommand: 'omp', acpArgs: ['acp'] },
+        prompt: 'scan',
+        env: { CIRCLE_ALLOW_CUSTOM_ACP: 'true' },
       }),
     ).toMatchObject({
       command: 'omp',
@@ -838,5 +846,101 @@ describe('私有化 GitLab 多仓联动 + 循环熔断 + 离线队列 + SQLite W
 
     ws.close();
     store.close();
+  });
+
+  it('安全边界：bot 禁止执行管理动作、GitLab Webhook 未配秘钥 fail-closed 401、拒绝跨源 WS 与非法帧不崩溃', async () => {
+    const dbPath = createTempDbPath();
+    const hub = await startCircleHubServer({
+      dbPath,
+      circleName: '安全测试圈',
+      inviteCode: 'sec-invite',
+    });
+    handles.push(hub);
+
+    // 1. 未配置 gitlabWebhookSecret 时 fail-closed 返回 401
+    const noSecretHook = await fetch(`${hub.url}/api/webhooks/gitlab/${hub.store!.circleId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(noSecretHook.status).toBe(401);
+
+    // 2. 跨源浏览器 WS upgrade 返回 403
+    const crossOriginStatus = await new Promise<number>((resolve) => {
+      const evilWs = new WebSocket(hub.wsUrl, { headers: { Origin: 'https://evil.example' } });
+      evilWs.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode ?? 0);
+      });
+      evilWs.on('open', () => {
+        evilWs.close();
+        resolve(200);
+      });
+      evilWs.on('error', () => {
+        // handled by unexpected-response
+      });
+    });
+    expect(crossOriginStatus).toBe(403);
+
+    // 3. 签发 bot token 并以 bot 身份连接，验证管理帧被拒绝且非法帧只返回 error 不崩溃
+    const { generatedToken } = hub.store!.upsertBot({
+      handle: 'sec-bot',
+      name: 'Sec Bot',
+      description: 'test',
+      loopKind: 'fast',
+      templateId: 'custom',
+      runtimeMode: 'byo-docker',
+      enabled: true,
+      triggers: ['mention'],
+      targetRepos: [],
+      prompt: 'check',
+    });
+    expect(generatedToken).toBeTruthy();
+
+    const botWs = new WebSocket(hub.wsUrl);
+    await new Promise<void>((resolve) => botWs.once('open', () => resolve()));
+    const waitFrame = (pred: (f: HubServerFrame) => boolean) =>
+      new Promise<HubServerFrame>((resolve) => {
+        const handler = (raw: WebSocket.RawData) => {
+          const parsed = JSON.parse(String(raw)) as HubServerFrame;
+          if (pred(parsed)) {
+            botWs.off('message', handler);
+            resolve(parsed);
+          }
+        };
+        botWs.on('message', handler);
+      });
+
+    const botAuthed = waitFrame((f) => f.type === 'snapshot');
+    botWs.send(JSON.stringify({ type: 'hello', botToken: generatedToken }));
+    await botAuthed;
+
+    for (const adminFrame of [
+      { type: 'circle.updateSettings', circleName: 'hacked' },
+      { type: 'bot.delete', botId: 'any' },
+      { type: 'route.delete', repoKey: 'any' },
+      { type: 'channel.delete', channelId: 'ch-custom' },
+      { type: 'task.approve', taskId: 't1', action: 'accept' },
+    ]) {
+      const errWait = waitFrame((f) => f.type === 'error' && f.message.includes('Forbidden'));
+      botWs.send(JSON.stringify(adminFrame));
+      const errFrame = await errWait;
+      expect(errFrame.type).toBe('error');
+    }
+
+    // 缺必填字段与非对象帧返回 error 不崩进程
+    const badFormat = waitFrame((f) => f.type === 'error');
+    botWs.send('null');
+    expect(await badFormat).toMatchObject({ type: 'error' });
+
+    const badMsg = waitFrame((f) => f.type === 'error' && f.message.includes('channelId'));
+    botWs.send(JSON.stringify({ type: 'message.send', channelId: '', content: 123 }));
+    expect(await badMsg).toMatchObject({ type: 'error' });
+
+    // 服务仍正常响应 ping
+    const pongWait = waitFrame((f) => f.type === 'pong');
+    botWs.send(JSON.stringify({ type: 'ping' }));
+    expect((await pongWait).type).toBe('pong');
+
+    botWs.close();
   });
 });

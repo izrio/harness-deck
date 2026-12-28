@@ -224,6 +224,18 @@ export class StreamJsonController implements ChatBackendController {
     // 默认无需额外握手
   }
 
+  protected onTurnResultError(_sessionKey: string, _errorText: string): void {
+    // 默认无需额外处理
+  }
+
+  protected disposeLink(sessionKey: string): void {
+    const link = this.links.get(sessionKey);
+    if (!link) return;
+    this.links.delete(sessionKey);
+    this.linkProviderSigs.delete(sessionKey);
+    void link.dispose().catch(() => undefined);
+  }
+
   // ---------------------------------------------------------------- 生命周期
 
   setSpawner(spawner: StreamJsonSessionSpawner | undefined): void {
@@ -597,6 +609,7 @@ export class StreamJsonController implements ChatBackendController {
         (await this.adapter.findSessionFile(sessionId, this.workspacePath, this.adapter.configDir(sessionId)));
       if (filePath) {
         const records = await this.adapter.readSessionEvents(filePath);
+        if (this.links.has(sessionId) || this.projections.get(sessionId)?.running) return;
         const projection = this.projectionFor(sessionId);
         projection.applyHistoryRecords(records);
         this.applyKnownContextWindow(sessionId, projection);
@@ -625,7 +638,13 @@ export class StreamJsonController implements ChatBackendController {
     }
   }
 
+  private readonly inFlightSpawns = new Set<string>();
+  private readonly abortedSpawns = new Set<string>();
+
   private async closeSessionLink(sessionKey: string): Promise<void> {
+    if (this.inFlightSpawns.has(sessionKey)) {
+      this.abortedSpawns.add(sessionKey);
+    }
     const link = this.links.get(sessionKey);
     this.linkProviderSigs.delete(sessionKey);
     if (!link) return;
@@ -706,13 +725,18 @@ export class StreamJsonController implements ChatBackendController {
   ): Promise<{ readonly key: string; readonly link: StreamJsonLink }> {
     let currentKey = sessionKey;
     const existing = this.links.get(currentKey);
-    if (existing?.running) return { key: currentKey, link: existing };
+    const projection = this.projectionFor(currentKey);
+    if (existing?.running) {
+      if (projection.running || this.linkProviderSigs.get(currentKey) === this.boundProviderSig(currentKey)) {
+        return { key: currentKey, link: existing };
+      }
+      await this.closeSessionLink(currentKey);
+    }
     if (!this.spawner) throw new Error(t('notConnected'));
 
     const modelState = this.buildModelState(currentKey);
     const chosenModel = modelState.current?.model;
     const chosenEffort = modelState.current?.reasoningEffort;
-    const projection = this.projectionFor(currentKey);
     const mode = projection.mode ?? this.sessionModes.get(currentKey) ?? this.draftMode;
     // 启动前先锁定当前会话期望权限，避免恢复旧会话或 bypassPermissions(--permission-mode default) 收到 system.init 时被回退成 default
     projection.mode = mode;
@@ -724,83 +748,95 @@ export class StreamJsonController implements ChatBackendController {
     const cliMode = mode === 'bypassPermissions' ? 'default' : mode;
     const pinnedCwd = this.sessionCwds.get(currentKey) ?? this.workspacePath;
 
-    const link = await this.spawner({
-      sessionId: currentKey,
-      ...(isResume && !currentKey.startsWith('pending:') ? { resumeSessionId: currentKey } : {}),
-      ...(chosenModel ? { model: chosenModel } : {}),
-      ...(chosenEffort ? { effort: chosenEffort } : {}),
-      ...(cliMode ? { permissionMode: cliMode } : {}),
-      cwd: pinnedCwd,
-      onEvent: (event) => {
-        const emittedId =
-          typeof event.session_id === 'string' && event.session_id
-            ? event.session_id
-            : typeof event.sessionId === 'string' && event.sessionId
-              ? event.sessionId
-              : undefined;
-        if (emittedId && currentKey.startsWith('pending:')) {
-          const prevKey = currentKey;
-          currentKey = emittedId;
-          this.rekeyPendingSession(prevKey, emittedId, initialPromptTitle);
-        }
-
-        const proj = this.projectionFor(currentKey);
-        const wasRunning = proj.running;
-        const desiredModeBeforeInit = proj.mode;
-        proj.applyEvent(event);
-        if (proj.hasAuthoritativeContextWindow && proj.contextWindowSize && proj.model) {
-          this.rememberModelContextWindow(proj.model, proj.contextWindowSize);
-        } else if (!proj.hasAuthoritativeContextWindow) {
-          this.applyKnownContextWindow(currentKey, proj);
-        }
-        if (
-          event.type === 'system' &&
-          event.subtype === 'init' &&
-          desiredModeBeforeInit &&
-          desiredModeBeforeInit !== 'bypassPermissions' &&
-          typeof event.permissionMode === 'string' &&
-          event.permissionMode &&
-          event.permissionMode !== desiredModeBeforeInit
-        ) {
-          const activeLink = this.links.get(currentKey);
-          if (activeLink?.running) {
-            void activeLink
-              .sendControlRequest({ subtype: 'set_permission_mode', mode: desiredModeBeforeInit }, 8_000)
-              .catch(() => undefined);
+    this.inFlightSpawns.add(sessionKey);
+    let link: StreamJsonLink;
+    try {
+      link = await this.spawner({
+        sessionId: currentKey,
+        ...(isResume && !currentKey.startsWith('pending:') ? { resumeSessionId: currentKey } : {}),
+        ...(chosenModel ? { model: chosenModel } : {}),
+        ...(chosenEffort ? { effort: chosenEffort } : {}),
+        ...(cliMode ? { permissionMode: cliMode } : {}),
+        cwd: pinnedCwd,
+        onEvent: (event) => {
+          const emittedId =
+            typeof event.session_id === 'string' && event.session_id
+              ? event.session_id
+              : typeof event.sessionId === 'string' && event.sessionId
+                ? event.sessionId
+                : undefined;
+          if (emittedId && currentKey.startsWith('pending:')) {
+            const prevKey = currentKey;
+            currentKey = emittedId;
+            this.rekeyPendingSession(prevKey, emittedId, initialPromptTitle);
           }
-        }
-        this.onProjectionEvent(proj);
-        if (proj.title) this.remember(currentKey, proj.title);
 
-        if (wasRunning && !proj.running && event.type === 'result') {
-          void this.refreshDiskSessions();
-          void this.drainQueue(currentKey);
-        }
-        this.scheduleRender();
-      },
-      onControlRequest: async (_reqId, request) => {
-        const proj = this.projectionFor(currentKey);
-        const effectiveMode = proj.mode ?? this.draftMode;
-        if (effectiveMode === 'bypassPermissions' && request.subtype === 'can_use_tool') {
-          const bypassed = this.adapter.tryBypassControlRequest(request);
-          if (bypassed) return bypassed;
-        }
-        return this.interactions.handleControlRequest(currentKey, request);
-      },
-      onExit: (code, signal, stderr) => {
-        this.links.delete(currentKey);
-        this.linkProviderSigs.delete(currentKey);
-        this.interactions.clear(currentKey);
-        const proj = this.projections.get(currentKey);
-        if (proj?.running) {
-          const errDetail = stderr.split('\n').slice(-5).join('\n').trim() || `Exited (${signal ?? code})`;
-          proj.endTurn(Date.now(), 'failed', this.describeError(errDetail));
-        }
-        this.scheduleRender();
-      },
-    });
+          const proj = this.projectionFor(currentKey);
+          const wasRunning = proj.running;
+          const desiredModeBeforeInit = proj.mode;
+          proj.applyEvent(event);
+          if (proj.hasAuthoritativeContextWindow && proj.contextWindowSize && proj.model) {
+            this.rememberModelContextWindow(proj.model, proj.contextWindowSize);
+          } else if (!proj.hasAuthoritativeContextWindow) {
+            this.applyKnownContextWindow(currentKey, proj);
+          }
+          if (
+            event.type === 'system' &&
+            event.subtype === 'init' &&
+            desiredModeBeforeInit &&
+            desiredModeBeforeInit !== 'bypassPermissions' &&
+            typeof event.permissionMode === 'string' &&
+            event.permissionMode &&
+            event.permissionMode !== desiredModeBeforeInit
+          ) {
+            const activeLink = this.links.get(currentKey);
+            if (activeLink?.running) {
+              void activeLink
+                .sendControlRequest({ subtype: 'set_permission_mode', mode: desiredModeBeforeInit }, 8_000)
+                .catch(() => undefined);
+            }
+          }
+          this.onProjectionEvent(proj);
+          if (proj.title) this.remember(currentKey, proj.title);
 
-    if (!this.spawner) {
+          if (wasRunning && !proj.running && event.type === 'result') {
+            if (event.is_error === true || (typeof event.subtype === 'string' && event.subtype.startsWith('error'))) {
+              const errText = typeof event.result === 'string' ? event.result : '';
+              this.onTurnResultError(currentKey, errText);
+            }
+            void this.refreshDiskSessions();
+            void this.drainQueue(currentKey);
+          }
+          this.scheduleRender();
+        },
+        onControlRequest: async (_reqId, request) => {
+          const proj = this.projectionFor(currentKey);
+          const effectiveMode = proj.mode ?? this.draftMode;
+          if (effectiveMode === 'bypassPermissions' && request.subtype === 'can_use_tool') {
+            const bypassed = this.adapter.tryBypassControlRequest(request);
+            if (bypassed) return bypassed;
+          }
+          return this.interactions.handleControlRequest(currentKey, request);
+        },
+        onExit: (code, signal, stderr) => {
+          this.links.delete(currentKey);
+          this.linkProviderSigs.delete(currentKey);
+          this.interactions.clear(currentKey);
+          const proj = this.projections.get(currentKey);
+          if (proj?.running) {
+            const errDetail = stderr.split('\n').slice(-5).join('\n').trim() || `Exited (${signal ?? code})`;
+            proj.endTurn(Date.now(), 'failed', this.describeError(errDetail));
+          }
+          this.scheduleRender();
+        },
+      });
+    } finally {
+      this.inFlightSpawns.delete(sessionKey);
+    }
+
+    const wasClosedDuringSpawn =
+      this.abortedSpawns.delete(sessionKey) || this.abortedSpawns.delete(currentKey);
+    if (!this.spawner || wasClosedDuringSpawn) {
       await link.dispose().catch(() => undefined);
       throw new Error(t('notConnected'));
     }

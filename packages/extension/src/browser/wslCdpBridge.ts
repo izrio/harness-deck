@@ -211,6 +211,7 @@ export class WslCdpBridgeSocket extends EventEmitter implements CdpSocketLike {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    this.proc.stdin?.on('error', () => undefined);
 
     this.proc.stdout?.on('data', (chunk: Buffer) => {
       const lines = this.lineDecoder.push(chunk);

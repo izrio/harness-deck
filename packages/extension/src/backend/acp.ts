@@ -325,14 +325,16 @@ export function createAcpBackend(profile: Extract<BackendProfile, { kind: 'acp' 
       setStatus({ kind: 'connected', version: agent?.version ?? '', newerThanTested: false });
       controller.setLink(conn, init);
     } catch (error) {
+      const message = error instanceof AcpTimeoutError ? t('acp.initTimeout', profile.command, INITIALIZE_TIMEOUT_MS / 1000) : error instanceof Error ? error.message : String(error);
+      const wasRetrying = retryingWithoutProcessPerSession;
+      const triggered = maybeRetryWithoutProcessPerSession(message);
       handshaking = false;
       await cleanups.release(launchCleanup);
       if (current !== generation) return;
-      const message = error instanceof AcpTimeoutError ? t('acp.initTimeout', profile.command, INITIALIZE_TIMEOUT_MS / 1000) : error instanceof Error ? error.message : String(error);
-      if (retryingWithoutProcessPerSession || maybeRetryWithoutProcessPerSession(message)) {
+      if (triggered || wasRetrying) {
         connection = undefined;
         await conn.dispose();
-        if (!retryingWithoutProcessPerSession) {
+        if (triggered && !wasRetrying) {
           void start();
         }
         return;

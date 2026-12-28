@@ -314,6 +314,14 @@ export class ControlPlaneServer {
       });
     });
 
+    if (this.disposed) {
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      throw new Error('ControlPlaneServer has already been disposed');
+    }
+
     const address = server.address();
     if (!address || typeof address === 'string') {
       await new Promise<void>((resolve) => server.close(() => resolve()));

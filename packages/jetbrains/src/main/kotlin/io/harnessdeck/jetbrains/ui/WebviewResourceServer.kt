@@ -31,9 +31,10 @@ class WebviewResourceServer(
         SecureRandom().nextBytes(bytes)
         Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
-    private val executor = Executors.newCachedThreadPool { r ->
+    private val executor = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "harness-deck-webview-http").apply { isDaemon = true }
     }
+    private val normalizedRoot: Path = webviewRoot.toAbsolutePath().normalize()
     private val server: HttpServer = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
         createContext("/$token") { exchange -> handleExchange(exchange) }
         executor = this@WebviewResourceServer.executor
@@ -42,52 +43,59 @@ class WebviewResourceServer(
 
     val port: Int get() = server.address.port
 
+    fun originPrefix(): String =
+        "http://127.0.0.1:$port/$token/"
+
     fun indexUrl(postCallJs: String): String =
         "http://127.0.0.1:$port/$token/index.html?ns=${urlEncode(storageNamespace)}&cb=${urlEncode(postCallJs)}"
 
     fun entryUrl(): String =
         "http://127.0.0.1:$port/$token/index.html"
 
+    private data class RenderedHtml(val html: String, val csp: String)
+
     private fun handleExchange(exchange: HttpExchange) {
-        if (exchange.requestMethod != "GET" && exchange.requestMethod != "HEAD") {
-            exchange.sendResponseHeaders(405, -1)
-            exchange.close()
-            return
-        }
-
-        val rawPath = exchange.requestURI.path.removePrefix("/$token").removePrefix("/")
-        val relPath = if (rawPath.isEmpty() || rawPath == "index.html") "index.html" else rawPath
-
-        if (relPath == "index.html") {
-            val htmlBytes = renderHtml().toByteArray(StandardCharsets.UTF_8)
-            exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
-            exchange.responseHeaders.set("Cache-Control", "no-store")
-            exchange.sendResponseHeaders(200, if (exchange.requestMethod == "HEAD") -1 else htmlBytes.size.toLong())
-            if (exchange.requestMethod != "HEAD") {
-                exchange.responseBody.use { it.write(htmlBytes) }
+        try {
+            if (exchange.requestMethod != "GET" && exchange.requestMethod != "HEAD") {
+                exchange.sendResponseHeaders(405, -1)
+                return
             }
-            exchange.close()
-            return
-        }
 
-        val resolved = webviewRoot.resolve(relPath).normalize()
-        if (!resolved.startsWith(webviewRoot) || !Files.isRegularFile(resolved)) {
-            exchange.sendResponseHeaders(404, -1)
-            exchange.close()
-            return
-        }
+            val rawPath = exchange.requestURI.path.removePrefix("/$token").removePrefix("/")
+            val relPath = if (rawPath.isEmpty() || rawPath == "index.html") "index.html" else rawPath
 
-        val bytes = Files.readAllBytes(resolved)
-        exchange.responseHeaders.set("Content-Type", contentTypeFor(resolved.fileName.toString()))
-        exchange.responseHeaders.set("Cache-Control", "no-cache")
-        exchange.sendResponseHeaders(200, if (exchange.requestMethod == "HEAD") -1 else bytes.size.toLong())
-        if (exchange.requestMethod != "HEAD") {
-            exchange.responseBody.use { it.write(bytes) }
+            if (relPath == "index.html") {
+                val rendered = renderHtml()
+                val htmlBytes = rendered.html.toByteArray(StandardCharsets.UTF_8)
+                exchange.responseHeaders.set("Content-Type", "text/html; charset=utf-8")
+                exchange.responseHeaders.set("Cache-Control", "no-store")
+                exchange.responseHeaders.set("Content-Security-Policy", rendered.csp)
+                exchange.sendResponseHeaders(200, if (exchange.requestMethod == "HEAD") -1 else htmlBytes.size.toLong())
+                if (exchange.requestMethod != "HEAD") {
+                    exchange.responseBody.use { it.write(htmlBytes) }
+                }
+                return
+            }
+
+            val resolved = normalizedRoot.resolve(relPath).normalize()
+            if (!resolved.startsWith(normalizedRoot) || !Files.isRegularFile(resolved)) {
+                exchange.sendResponseHeaders(404, -1)
+                return
+            }
+
+            val bytes = Files.readAllBytes(resolved)
+            exchange.responseHeaders.set("Content-Type", contentTypeFor(resolved.fileName.toString()))
+            exchange.responseHeaders.set("Cache-Control", "no-cache")
+            exchange.sendResponseHeaders(200, if (exchange.requestMethod == "HEAD") -1 else bytes.size.toLong())
+            if (exchange.requestMethod != "HEAD") {
+                exchange.responseBody.use { it.write(bytes) }
+            }
+        } finally {
+            runCatching { exchange.close() }
         }
-        exchange.close()
     }
 
-    private fun renderHtml(): String {
+    private fun renderHtml(): RenderedHtml {
         val isDark = !JBColor.isBright()
         val bodyClass = if (isDark) "ide-dark" else "ide-light"
         val uiFont = UIManager.getFont("Label.font")
@@ -99,22 +107,40 @@ class WebviewResourceServer(
         val safeEditorFont = escapeCssString(editorFont)
         val safeLang = if (languageTag.lowercase().startsWith("zh")) "zh" else "en"
         val escapedNamespace = escapeJsString("harnessDeck:state:$storageNamespace")
+        val nonce = run {
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            Base64.getEncoder().encodeToString(bytes)
+        }
+        val origin = originPrefix()
+        val csp = listOf(
+            "default-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "script-src 'nonce-$nonce' $origin",
+            "style-src 'unsafe-inline' $origin",
+            "img-src $origin data: blob:",
+            "font-src $origin data:",
+            "connect-src $origin",
+            "frame-src $origin blob: data:",
+        ).joinToString("; ")
 
-        return """
+        val html = """
             <!doctype html>
             <html lang="$safeLang">
             <head>
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
               <title>Halo</title>
-              <style>
+              <style nonce="$nonce">
                 :root {
                   --vscode-font-family: "$uiFontFamily", -apple-system, BlinkMacSystemFont, sans-serif;
                   --vscode-font-size: ${uiFontSize}px;
                   --vscode-editor-font-family: "$safeEditorFont", monospace;
                 }
               </style>
-              <script>
+              <script nonce="$nonce">
                 (function () {
                   window.__HARNESS_DECK_HOST__ = 'jetbrains';
                   var STORAGE_KEY = '$escapedNamespace';
@@ -156,10 +182,11 @@ class WebviewResourceServer(
             </head>
             <body class="$bodyClass">
               <div id="root"></div>
-              <script type="module" src="./index.js"></script>
+              <script type="module" nonce="$nonce" src="./index.js"></script>
             </body>
             </html>
         """.trimIndent()
+        return RenderedHtml(html, csp)
     }
 
     override fun dispose() {
@@ -180,10 +207,27 @@ class WebviewResourceServer(
         }
 
     private fun escapeCssString(raw: String): String =
-        raw.replace("\\", "\\\\").replace("\"", "\\\"")
+        raw
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("'", "\\'")
+            .replace("<", "\\3c ")
+            .replace(">", "\\3e ")
+            .replace("\n", "")
+            .replace("\r", "")
 
     private fun escapeJsString(raw: String): String =
-        raw.replace("\\", "\\\\").replace("'", "\\'")
+        raw
+            .replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\"", "\\\"")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
 
     private fun urlEncode(raw: String): String =
         java.net.URLEncoder.encode(raw, StandardCharsets.UTF_8)

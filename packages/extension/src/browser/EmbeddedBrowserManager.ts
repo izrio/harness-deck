@@ -987,6 +987,8 @@ export class EmbeddedBrowserManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        child.stderr?.off('data', handleChunk);
+        child.stdout?.off('data', handleChunk);
         resolve({ ok: true, cdpOrigin: origin });
       };
 
@@ -994,6 +996,8 @@ export class EmbeddedBrowserManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        child.stderr?.off('data', handleChunk);
+        child.stdout?.off('data', handleChunk);
         resolve({
           ok: false,
           error,
@@ -1006,6 +1010,7 @@ export class EmbeddedBrowserManager {
       const timer = setTimeout(() => {
         finishErr(new Error(`Timed out waiting for Chromium CDP endpoint (${stderrBuf.slice(-240)})`), false, null);
       }, 15_000);
+      timer.unref?.();
 
       const handleChunk = (chunk: Buffer) => {
         stderrBuf += chunk.toString('utf8');
@@ -1072,8 +1077,8 @@ export class EmbeddedBrowserManager {
   private async resolvePageTargetWsUrl(cdpHttpOrigin: string, timeoutMs?: number): Promise<string> {
     if (/^wss?:\/\//iu.test(cdpHttpOrigin)) return cdpHttpOrigin;
     const listUrl = `${cdpHttpOrigin}/json/list`;
-    const signal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
-    const res = await fetch(listUrl, signal ? { signal } : undefined);
+    const effectiveTimeout = timeoutMs ?? 5_000;
+    const res = await fetch(listUrl, { signal: AbortSignal.timeout(effectiveTimeout) });
     if (!res.ok) {
       throw new Error(`CDP /json/list failed (${res.status})`);
     }
@@ -1084,7 +1089,7 @@ export class EmbeddedBrowserManager {
     }
     const createRes = await fetch(`${cdpHttpOrigin}/json/new?about:blank`, {
       method: 'PUT',
-      ...(signal ? { signal } : {}),
+      signal: AbortSignal.timeout(effectiveTimeout),
     });
     if (createRes.ok) {
       const created = (await createRes.json()) as { webSocketDebuggerUrl?: string };

@@ -165,13 +165,16 @@ export async function readGitLog(
   const branch = options?.branch?.trim() ?? '';
 
   const format = `%H${FIELD_SEP}%h${FIELD_SEP}%P${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%at${FIELD_SEP}%s${FIELD_SEP}%D${RECORD_SEP}`;
+  if (branch && branch !== '__all__' && (branch.startsWith('-') || /[\0\r\n]/u.test(branch))) {
+    return { commits: [], hasMore: false };
+  }
   const refArgs = branch && branch !== '__all__' ? [branch] : ['--all'];
 
   try {
     if (query) {
       // 通用关键字过滤（同时匹配提交说明、作者、邮箱、哈希与分支/标签名），最多扫描最近 500 条提交保持毫秒级响应
       const raw = await runGit(
-        ['log', ...refArgs, '--topo-order', '--decorate=full', '-n', '500', `--format=${format}`],
+        ['log', ...refArgs, '--topo-order', '--decorate=full', '-n', '500', `--format=${format}`, '--'],
         cwd,
       );
       const all = parseGitLogOutput(raw).filter((c) => {
@@ -195,6 +198,7 @@ export async function readGitLog(
         `-n`,
         String(limit + 1),
         `--format=${format}`,
+        '--',
       ],
       cwd,
     );

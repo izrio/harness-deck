@@ -55,6 +55,7 @@ export function parseCreditsMultiplier(credits: unknown): number | undefined {
 
 export interface CodebuddyControllerOptions extends StreamJsonControllerBaseOptions {
   readonly codebuddyConfigDir?: (sessionId?: string) => string | undefined;
+  readonly onAuthError?: (sessionKey: string, errorText: string) => void;
 }
 
 const CODEBUDDY_EFFORTS = [
@@ -120,6 +121,7 @@ export class CodebuddyController extends StreamJsonController {
   private discoveredDefaultModelId: string | undefined;
   private readonly modelMultipliers = new Map<string, number>();
   private discoveredCommands: { readonly name: string; readonly description: string }[] = [];
+  private readonly onAuthErrorCallback: ((sessionKey: string, errorText: string) => void) | undefined;
 
   constructor(options: CodebuddyControllerOptions) {
     super(options, {
@@ -134,7 +136,7 @@ export class CodebuddyController extends StreamJsonController {
       modes: CODEBUDDY_MODES,
       defaultMode: 'default',
       defaultApiKeyHint: () => t('codebuddy.apiKey'),
-      authErrorPattern: /auth|credential|api[-_ ]?key|unauthoriz|not logged|login/iu,
+      authErrorPattern: /auth|credential|api[-_ ]?key|unauthoriz|not logged|login|\b401\b/iu,
       respawnOnModelChangeWhenIdle: false,
       configDir: (sessionId) => options.codebuddyConfigDir?.(sessionId),
       findSessionFile: findCodebuddySessionFile,
@@ -163,6 +165,7 @@ export class CodebuddyController extends StreamJsonController {
         return { allowed: true, updatedInput: input };
       },
     });
+    this.onAuthErrorCallback = options.onAuthError;
   }
 
   override setSpawner(spawner: CodebuddySessionSpawner | undefined): void {
@@ -243,6 +246,15 @@ export class CodebuddyController extends StreamJsonController {
 
   protected override onWorkspaceReset(): void {
     this.discoveredCommands = [];
+  }
+
+  protected override onTurnResultError(sessionKey: string, errorText: string): void {
+    if (!/auth|credential|api[-_ ]?key|unauthoriz|not logged|login|\b401\b/iu.test(errorText)) {
+      return;
+    }
+    this.onAuthErrorCallback?.(sessionKey, errorText);
+    // 释放可能持有过期内存快照的常驻进程，确保下次发送时重新拉取最新/单飞续期后的凭据
+    this.disposeLink(sessionKey);
   }
 
   protected override async onAfterSpawn(link: StreamJsonLink): Promise<void> {

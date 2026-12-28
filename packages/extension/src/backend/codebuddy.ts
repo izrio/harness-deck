@@ -5,6 +5,7 @@
  * 启动独立双向流式进程并挂载 `CodebuddyController`，实现多会话并发运行。
  */
 import type { RuntimeStatus } from '@harness-deck/shared';
+import { markCodebuddyAccessTokenRejected } from '../accounts/CodebuddyAuthHandover.ts';
 import { buildProviderProxyScope } from '../accounts/SessionIsolationStore.ts';
 import { buildBrowserSessionScope } from '../browser/BrowserMcpServer.ts';
 import { CodebuddyConnection } from '../codebuddy/connection.ts';
@@ -36,6 +37,8 @@ export function createCodebuddyBackend(
   let status: RuntimeStatus = { kind: 'idle' };
   let generation = 0;
   let currentCodebuddyConfigDir: string | undefined;
+  const sessionHandoverInfo = new Map<string, { readonly accountKey: string; readonly token: string }>();
+  let latestHandoverInfo: { readonly accountKey: string; readonly token: string } | undefined;
 
   const controller = new CodebuddyController({
     ...host.controllerOptions(),
@@ -61,6 +64,12 @@ export function createCodebuddyBackend(
       host.resolveAccountConfigDir?.(profile.id, sessionId) ??
       currentCodebuddyConfigDir ??
       resolveCodebuddyConfigDir(host.processEnv()),
+    onAuthError: (sessionKey) => {
+      const info = sessionHandoverInfo.get(sessionKey) ?? latestHandoverInfo;
+      if (info) {
+        markCodebuddyAccessTokenRejected(info.accountKey, info.token);
+      }
+    },
   });
 
   const setStatus = (next: RuntimeStatus): void => {
@@ -76,6 +85,7 @@ export function createCodebuddyBackend(
     cwd: string,
     env: Readonly<Record<string, string | undefined>>,
     currentGen: number,
+    cleanup?: () => Promise<void>,
   ): Promise<void> => {
     const probe = new CodebuddyConnection({
       command,
@@ -97,6 +107,7 @@ export function createCodebuddyBackend(
       // 探测失败不影响使用，降级为内置默认模型列表并在首次发消息时再获取
     } finally {
       await probe.dispose().catch(() => undefined);
+      await cleanup?.().catch(() => undefined);
     }
   };
 
@@ -127,13 +138,21 @@ export function createCodebuddyBackend(
     const { command: resolvedCmd, version } = resolved;
     setStatus({ kind: 'starting', ...(version ? { version } : {}) });
     let probeEnv: Record<string, string | undefined> = baseEnv;
+    let probeCleanup: (() => Promise<void>) | undefined;
     currentCodebuddyConfigDir = undefined;
     if (!host.boundProvider?.(profile.id) && host.prepareAccountLaunch) {
       try {
-        const prePatch = await host.prepareAccountLaunch(profile.id, baseEnv);
-        if (current !== generation) return;
+        const prePatch = await host.prepareAccountLaunch(profile.id, baseEnv, undefined, {
+          command: resolvedCmd,
+          purpose: 'probe',
+        });
+        if (current !== generation) {
+          await prePatch?.cleanup?.().catch(() => undefined);
+          return;
+        }
         if (prePatch) {
           probeEnv = prePatch.env;
+          probeCleanup = prePatch.cleanup;
           currentCodebuddyConfigDir = prePatch.configDir;
         }
       } catch (error) {
@@ -149,6 +168,8 @@ export function createCodebuddyBackend(
     controller.setSpawner(async (spawnParams) => {
       let launchEnv: Record<string, string | undefined> = host.processEnv();
       let launchIsolation: import('../daemon/types.ts').SessionIsolationSpec | undefined;
+      let accountPatchCleanup: (() => Promise<void>) | undefined;
+      let handoverInfo: { readonly accountKey: string; readonly token: string } | undefined;
       const sessionId = spawnParams.sessionId;
       const boundProvider = host.boundProvider?.(profile.id, sessionId);
       if (boundProvider && host.ensureProviderProxy) {
@@ -182,10 +203,22 @@ export function createCodebuddyBackend(
         }
       } else if (host.prepareAccountLaunch) {
         try {
-          const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv, sessionId);
+          const accountPatch = await host.prepareAccountLaunch(profile.id, launchEnv, sessionId, {
+            command: resolvedCmd,
+            purpose: 'interactive',
+          });
           if (accountPatch) {
             launchEnv = accountPatch.env;
             launchIsolation = accountPatch.isolation;
+            accountPatchCleanup = accountPatch.cleanup;
+            if (accountPatch.codebuddyHandoverAccessToken && accountPatch.codebuddyHandoverAccountKey) {
+              handoverInfo = {
+                accountKey: accountPatch.codebuddyHandoverAccountKey,
+                token: accountPatch.codebuddyHandoverAccessToken,
+              };
+              latestHandoverInfo = handoverInfo;
+              if (sessionId) sessionHandoverInfo.set(sessionId, handoverInfo);
+            }
             if (!sessionId) currentCodebuddyConfigDir = accountPatch.configDir;
           }
         } catch (error) {
@@ -197,11 +230,25 @@ export function createCodebuddyBackend(
       }
 
       const browserSessionId = buildBrowserSessionScope(profile.id, sessionId);
-      const { prepared: launchPrepared } = await prepareBackendExtensions(host, profile, 'CodeBuddy 的 Skills/MCP 挂载', {
-        browserSessionId,
-      });
+      let launchPrepared: Awaited<ReturnType<typeof prepareBackendExtensions>>['prepared'];
+      try {
+        ({ prepared: launchPrepared } = await prepareBackendExtensions(host, profile, 'CodeBuddy 的 Skills/MCP 挂载', {
+          browserSessionId,
+        }));
+      } catch (error) {
+        await accountPatchCleanup?.().catch(() => undefined);
+        throw error;
+      }
       const extraArgs = [...(launchPrepared?.extraArgs ?? [])];
-      const cleanupLaunch = createOnceCleanup(launchPrepared?.cleanup);
+      const cleanupLaunch = createOnceCleanup(async () => {
+        if (sessionId && handoverInfo && sessionHandoverInfo.get(sessionId) === handoverInfo) {
+          sessionHandoverInfo.delete(sessionId);
+        }
+        await Promise.all([
+          launchPrepared?.cleanup?.().catch(() => undefined),
+          accountPatchCleanup?.().catch(() => undefined),
+        ]);
+      });
 
       const conn = new CodebuddyConnection({
         command: resolvedCmd,
@@ -217,7 +264,18 @@ export function createCodebuddyBackend(
         onStderr: (line) => host.runtimeLog(line, 'stderr'),
         trace,
         onControlRequest: spawnParams.onControlRequest,
-        onEvent: spawnParams.onEvent,
+        onEvent: (event) => {
+          if (handoverInfo) {
+            const emittedId =
+              typeof event.session_id === 'string' && event.session_id
+                ? event.session_id
+                : typeof event.sessionId === 'string' && event.sessionId
+                  ? event.sessionId
+                  : undefined;
+            if (emittedId) sessionHandoverInfo.set(emittedId, handoverInfo);
+          }
+          spawnParams.onEvent(event);
+        },
         onExit: (code, signal, stderr) => {
           void cleanupLaunch();
           spawnParams.onExit(code, signal, stderr);
@@ -245,7 +303,7 @@ export function createCodebuddyBackend(
     });
 
     setStatus({ kind: 'connected', version, newerThanTested: false });
-    void probeInitMetadata(resolvedCmd, host.workspacePath(), probeEnv, current);
+    void probeInitMetadata(resolvedCmd, host.workspacePath(), probeEnv, current, probeCleanup);
   };
 
   const stopAll = async (): Promise<void> => {

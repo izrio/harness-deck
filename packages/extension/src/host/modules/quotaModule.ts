@@ -12,9 +12,11 @@ import type { AccountInspectionResult } from '../../accounts/AccountInspector.ts
 import {
   antigravityQuotaEnvForAccount,
   antigravityTokensSameAccount,
+  codebuddySnapshotsSameAccount,
   ensureAntigravityIsolatedTokenHydrated,
   isAntigravityTokenUsable,
   isNotOlderAntigravityToken,
+  isNotOlderCodebuddySnapshot,
   prepareAccountLaunchPatch,
   readAntigravityDiskTokenRaw,
   readAntigravityPrimaryTokenRaw,
@@ -238,13 +240,19 @@ export function createQuotaHandler(deps: QuotaModuleDeps): (message: Extract<Web
             if (canReadDisk) {
               const diskRaw = (await readCodebuddyDiskAuthSnapshot(deps.processEnv()))?.trim();
               if (diskRaw) {
-                resolvedSlot = diskRaw;
-                if (
-                  diskRaw !== storedSlot &&
-                  deps.getAccountRevision?.(backendId, activeAccId) === revisionBefore &&
-                  deps.isAccountActiveOrKnown?.(backendId, activeAccId) !== false
-                ) {
-                  await platform.secrets.store(slotKey, diskRaw).catch(() => undefined);
+                const diskFresherOrSame =
+                  !storedSlot ||
+                  ((isSystemAccountId(activeAccId) || codebuddySnapshotsSameAccount(storedSlot, diskRaw)) &&
+                    isNotOlderCodebuddySnapshot(diskRaw, storedSlot));
+                if (diskFresherOrSame) {
+                  resolvedSlot = diskRaw;
+                  if (
+                    diskRaw !== storedSlot &&
+                    deps.getAccountRevision?.(backendId, activeAccId) === revisionBefore &&
+                    deps.isAccountActiveOrKnown?.(backendId, activeAccId) !== false
+                  ) {
+                    await platform.secrets.store(slotKey, diskRaw).catch(() => undefined);
+                  }
                 }
               }
             }

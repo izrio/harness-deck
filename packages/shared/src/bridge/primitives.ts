@@ -29,11 +29,11 @@ export const diffRefSchema = z.discriminatedUnion('kind', [
 ]);
 
 export const scheduleFrequencySchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('daily'), time: z.string().regex(/^\d{2}:\d{2}$/u) }),
+  z.object({ kind: z.literal('daily'), time: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u) }),
   z.object({
     kind: z.literal('weekly'),
     days: z.array(z.number().int().min(1).max(7)).min(1).max(7),
-    time: z.string().regex(/^\d{2}:\d{2}$/u),
+    time: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u),
   }),
   z.object({ kind: z.literal('interval'), minutes: z.number().int().min(5).max(10_080) }),
   z.object({ kind: z.literal('once'), runAt: z.number().int().positive() }),

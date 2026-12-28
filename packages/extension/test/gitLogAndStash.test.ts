@@ -227,4 +227,11 @@ describe('Git 重构后端能力：日志图谱、分支/标签元数据、贮�
     expect(await abortGitOperation(repo)).toEqual({ ok: false, message: 'no operation in progress' });
     expect(parseGitLogOutput('')).toEqual([]);
   });
+
+  it('readGitLog 拒绝以 - 开头或包含换行/空字符的 branch 参数', async () => {
+    const { repo } = await makeRepo();
+    expect(await readGitLog(repo, { branch: '--output=/tmp/evil' })).toEqual({ commits: [], hasMore: false });
+    expect(await readGitLog(repo, { branch: 'main\n--all' })).toEqual({ commits: [], hasMore: false });
+    expect(await readGitLog(repo, { branch: 'main\0--all' })).toEqual({ commits: [], hasMore: false });
+  });
 });

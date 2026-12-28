@@ -48,6 +48,7 @@ import io.harnessdeck.jetbrains.protocol.ResolvedDiffSpec
 import io.harnessdeck.jetbrains.protocol.WorkspaceFolderItem
 import java.awt.datatransfer.StringSelection
 import java.io.File
+import java.net.URI
 import java.nio.file.Paths
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
@@ -84,7 +85,7 @@ class IdeaWorkbenchAdapter(private val project: Project) {
         if (!cfg.USE_HTTP_PROXY || cfg.PROXY_HOST.isNullOrBlank()) return null
         val host = cfg.PROXY_HOST.trim()
         val port = cfg.PROXY_PORT
-        val scheme = if (cfg.PROXY_TYPE_IS_SOCKS) "socks" else "http"
+        val scheme = if (cfg.PROXY_TYPE_IS_SOCKS) "socks5h" else "http"
         return "$scheme://$host:$port"
     }
 
@@ -434,8 +435,20 @@ class IdeaWorkbenchAdapter(private val project: Project) {
         return future
     }
 
+    private fun isSafeExternalUrl(raw: String): Boolean {
+        if (raw.isBlank() || CONTROL_CHAR_REGEX.containsMatchIn(raw)) return false
+        return runCatching {
+            val scheme = URI(raw).scheme?.lowercase()
+            scheme == "http" || scheme == "https" || scheme == "mailto"
+        }.getOrDefault(false)
+    }
+
     fun openExternal(url: String): CompletableFuture<Boolean> {
         val future = CompletableFuture<Boolean>()
+        if (!isSafeExternalUrl(url)) {
+            future.complete(false)
+            return future
+        }
         ApplicationManager.getApplication().invokeLater({
             try {
                 BrowserUtil.browse(url)
@@ -445,6 +458,10 @@ class IdeaWorkbenchAdapter(private val project: Project) {
             }
         }, ModalityState.defaultModalityState())
         return future
+    }
+
+    companion object {
+        private val CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u001F\\u007F]")
     }
 
     fun writeClipboard(text: String): CompletableFuture<Void> {

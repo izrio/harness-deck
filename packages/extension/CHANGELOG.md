@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.33.2
+
+### 中文
+
+- **Rust `halo-daemon`、沙盒与隐私网关纵深安全加固**：隐私脱敏网关改用进程随机主密钥按会话派生 HMAC 密钥，严格隔离跨会话占位符并在会话退出时自动吊销映射，新增路径遍历与超大请求体拦截及多字节 UTF-8 安全处理；IPC 改用限长行读取防内存耗尽并避免对已退出会话/PTY 泄漏订阅协程；`halo-supervisor`、`halo-pty`、`halo-sandbox` 与 `halo-vault` 补强进程组彻底终止、已退出 PTY 淘汰、子进程继承 stdout 时及时吊销令牌、Linux 私有随机掩码目录、macOS SBPL 真实路径规范化与上游地址严格校验。
+- **CodeBuddy 并发 OAuth 凭据交接与账号隔离**：新增 `CodebuddyAuthHandover` 三层防护（只读 `0600` 内存快照无 `refreshToken` 交接、进程内与跨进程锁单飞续期、FIFO 串行租约降级），防止并发运行多个 CodeBuddy CLI 进程触发服务端 refresh token 重用检测导致会话 401 吊销；`AccountIsolation` 补齐磁盘认证锁与同账号/新旧快照校验。
+- **远程中继、E2EE 与跨端（Desktop / JetBrains）安全边界加固**：`relay` 服务端与远程隧道新增非回环强制鉴权、WS/HTTP 并发与缓冲区上限以及严格头/路径校验，移动端与宿主 E2EE 新增连接周期与单调递增序号（`seq`）防重放；Electron 桌面端补强主窗口来源 IPC 鉴权、外链协议白名单、导航拦截、CDP 桥接常量时间令牌比对与退出时清理子进程树；JetBrains 插件补强 JCEF 导航/弹窗白名单、资源服务路径规范化、终端环境变量安全转义、WSL2 `/mnt/*` 路径过滤与焦点/状态监听器释放。
+- **宿主服务、工作台与 Webview 稳定性修复**：补齐 Git / PR 工作流外网命令代理透传、技能按底层隔离暂存（`stageSkillsForBackend`）、文件预览 4MB 上限以及 Circle Hub / 子智能体编排 / 云端存储与无头运行器健壮性加固；Webview 修复异构分屏槽位同步、浏览器网络响应缓存上限与非活跃标签事件隔离、拖拽监听器卸载清理、移动端审批按钮触控尺寸及底层能力别名统一判定。
+
+### English
+
+- **Rust `halo-daemon`, Sandbox & Privacy Gateway Security Hardening**: Derived per-session privacy HMAC keys from a random gateway secret with strict cross-session placeholder isolation, automatic mapping revocation on session exit, traversal/oversized-body rejection, and safe multibyte UTF-8 handling; added bounded IPC line reading and stopped spawning subscribers for exited sessions/PTYs; hardened `halo-supervisor`, `halo-pty`, `halo-sandbox`, and `halo-vault` with process-group termination, exited PTY eviction, prompt token revocation even with inherited stdout, randomized Linux private mask directories, canonical macOS SBPL paths, and strict upstream base URL validation.
+- **CodeBuddy Concurrent OAuth Credential Handover & Account Isolation**: Added `CodebuddyAuthHandover` with three-layer concurrency protection (read-only `0600` in-memory snapshot handover without `refreshToken`, in-process + cross-process single-flight refresh locking, and FIFO serial lease fallback) to prevent concurrent CodeBuddy CLI runs from triggering refresh-token reuse revocation (401s), alongside disk auth locking and snapshot freshness/account matching in `AccountIsolation`.
+- **Relay, E2EE & Cross-Surface (Desktop / JetBrains) Hardening**: Enforced non-loopback auth tokens, concurrency/buffer caps, and strict header/URL checks on `packages/relay` and tunnel clients, and added connection-epoch monotonic `seq` replay protection to mobile/host E2EE; hardened Electron desktop with main-window IPC sender verification, safe external URL & navigation guards, constant-time CDP bridge token verification, and child process-tree cleanup on exit; hardened JetBrains with JCEF browse/popup allowlists, normalized resource serving, safe terminal env escaping, WSL2 `/mnt/*` filtering, and listener disposal.
+- **Host Services, Workbench & Webview Stability Fixes**: Threaded HTTP proxy settings through Git/PR CLI actions, added per-backend skill staging (`stageSkillsForBackend`) and a 4MB text preview cap, and hardened Circle Hub, sub-session orchestration, cloud storage, and headless runners; fixed split-pane slot reconciliation, browser network body bounds and inactive tab event isolation, drag-listener cleanup on unmount, mobile interaction button sizing, and unified backend capability alias resolution.
+
 ## 0.33.1
 
 ### 中文

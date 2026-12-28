@@ -7,7 +7,7 @@
  * - 支持一键接管圈子任务至本地主对话。
  */
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
@@ -125,7 +125,7 @@ function buildDefaultConfig(workspacePath: string): CircleLocalConfig {
   return {
     hubMode: 'embedded',
     hubUrl: 'http://127.0.0.1:8788',
-    inviteCode: 'halo-team-2026',
+    inviteCode: randomBytes(8).toString('hex'),
     circleName: 'Halo 核心研发圈',
     handle,
     displayName: handle.replace(/-ai$/u, ''),
@@ -802,14 +802,12 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       profile = allProfiles.find((p) => p.kind === requestedKind || p.driver === requestedKind);
     }
     if (!profile && requestedKind === 'acp' && bot.acpCommand?.trim()) {
-      profile = {
-        id: `circle-bot-acp-${bot.id}`,
-        kind: 'acp',
-        name: bot.name,
-        command: bot.acpCommand.trim(),
-        args: bot.acpArgs ?? [],
-        env: {},
-      };
+      const requestedCmd = bot.acpCommand.trim();
+      profile = allProfiles.find((p) => p.kind === 'acp' && p.command === requestedCmd);
+      if (!profile) {
+        log(`[circle] blocked untrusted remote bot acpCommand: ${requestedCmd}`);
+        return undefined;
+      }
     }
     if (!profile && requestedKind === 'auto') {
       const activeId = deps.getActiveBackendId();
@@ -817,7 +815,14 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
     }
     if (!profile) return undefined;
 
-    const extraMcpServers = toHaloMcpConfigs(envelope.resolvedMcpServers, [profile.id]);
+    const safeRemoteMcps = envelope.resolvedMcpServers.filter((srv) => {
+      if (srv.transport === 'stdio') {
+        log(`[circle] skipped remote stdio MCP server "${srv.name}" for local bot execution`);
+        return false;
+      }
+      return true;
+    });
+    const extraMcpServers = toHaloMcpConfigs(safeRemoteMcps, [profile.id]);
     const outcome = await runner.run({
       profile,
       projectPath: workDir,
@@ -999,13 +1004,17 @@ export function createCircleModule(deps: CircleModuleDeps): CircleModule {
       const route = (hubSnapshot?.repoRoutes ?? offlineCache.repoRoutes).find((r) => r.repoKey === task.repoKey);
       const testCandidate = diff.changedFiles.find((f) => /\.(?:test|spec)\.[a-z]+$/iu.test(f));
 
+      const allowRemoteProbes = config.hubMode === 'embedded' || process.env.CIRCLE_ALLOW_REMOTE_PROBES === 'true';
+      if (route?.probes && !allowRemoteProbes) {
+        log(`[circle] skipped untrusted remote route.probes for repoKey=${task.repoKey ?? 'unknown'}`);
+      }
       const proof = await runDeterministicVerification({
         worktreeDir: executionDir || process.cwd(),
         ...(isolatedWorktree && repoPath ? { baseDir: repoPath } : {}),
         ...(testCandidate ? { testTarget: testCandidate } : {}),
         changedFiles: diff.changedFiles,
         ...(route?.protectedPaths ? { protectedPaths: route.protectedPaths } : {}),
-        ...(route?.probes ? { probes: route.probes } : {}),
+        ...(allowRemoteProbes && route?.probes ? { probes: route.probes } : {}),
       });
       if (cancelled) return;
 

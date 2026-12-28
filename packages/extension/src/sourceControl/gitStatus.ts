@@ -20,6 +20,7 @@ import type {
   SourceControlStashView,
   SourceControlState,
 } from '@harness-deck/shared';
+import { processEnvWithProxy } from '../backend/host.ts';
 import { readBranchCombinedDiff } from './gitBranchDiff.ts';
 import { parseStashList } from './gitStash.ts';
 
@@ -30,11 +31,17 @@ const MAX_FILES = 500;
 const MAX_TAGS = 100;
 const REF_SEP = '\x1f';
 
-async function git(args: readonly string[], cwd: string, timeoutMs = TIMEOUT_MS): Promise<string> {
+async function git(
+  args: readonly string[],
+  cwd: string,
+  timeoutMs = TIMEOUT_MS,
+  httpProxy?: string,
+): Promise<string> {
   const { stdout } = await execFileAsync('git', ['-C', cwd, '-c', 'core.quotepath=false', ...args], {
     timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
+    ...(httpProxy !== undefined ? { env: processEnvWithProxy({}, httpProxy) as NodeJS.ProcessEnv } : {}),
   });
   return stdout;
 }
@@ -135,10 +142,11 @@ export function parseNumstatZ(stdout: string): Map<string, { additions: number; 
 }
 
 /** 只读探测 GitHub CLI（gh）是否已安装并登录；不弹浏览器、不保存 token。 */
-export async function detectGhStatus(cwd: string): Promise<SourceControlGhStatus> {
+export async function detectGhStatus(cwd: string, httpProxy?: string): Promise<SourceControlGhStatus> {
   try {
     await execFileAsync('gh', ['auth', 'status'], {
       cwd,
+      env: processEnvWithProxy({}, httpProxy) as NodeJS.ProcessEnv,
       timeout: GH_TIMEOUT_MS,
       maxBuffer: 512 * 1024,
       windowsHide: true,
@@ -325,13 +333,14 @@ export function parseGhPrViewJson(raw: string): SourceControlPrStatus | undefine
 }
 
 /** 读取当前分支关联的 PR 状态；未登录 gh 或无 PR 时静默返回 undefined（P1-7）。 */
-export async function readCurrentPrStatus(cwd: string): Promise<SourceControlPrStatus | undefined> {
+export async function readCurrentPrStatus(cwd: string, httpProxy?: string): Promise<SourceControlPrStatus | undefined> {
   try {
     const { stdout } = await execFileAsync(
       'gh',
       ['pr', 'view', '--json', 'number,title,url,state,mergeStateStatus,reviewDecision,statusCheckRollup'],
       {
         cwd,
+        env: processEnvWithProxy({}, httpProxy) as NodeJS.ProcessEnv,
         timeout: GH_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
         windowsHide: true,
@@ -345,6 +354,7 @@ export async function readCurrentPrStatus(cwd: string): Promise<SourceControlPrS
 
 /** 读取某个文件在指定引用（`HEAD` / index `''` / 提交哈希 / `stash@{n}`）中的文本内容；不存在时返回 undefined。 */
 export async function readGitFileAtRef(root: string, relPath: string, ref = 'HEAD'): Promise<string | undefined> {
+  if (ref.startsWith('-') || /[\0\r\n]/u.test(ref)) return undefined;
   const normalized = relPath.replace(/\\/gu, '/');
   try {
     return await git(['show', `${ref}:${normalized}`], root);
@@ -370,6 +380,7 @@ export async function readGitStatus(
     readonly checkGh?: boolean;
     readonly diffMode?: SourceControlDiffMode;
     readonly baseRef?: string;
+    readonly httpProxy?: string;
   },
 ): Promise<SourceControlState> {
   const updatedAt = Date.now();
@@ -418,12 +429,12 @@ export async function readGitStatus(
       detectInProgressOp(root),
       git(['log', '-1', '--pretty=%B'], root).catch(() => ''),
       git(['remote', 'get-url', 'origin'], root).catch(() => ''),
-      options?.checkGh === false ? Promise.resolve(undefined) : detectGhStatus(root),
+      options?.checkGh === false ? Promise.resolve(undefined) : detectGhStatus(root, options?.httpProxy),
       options?.diffMode === 'branch'
         ? readBranchCombinedDiff(root, options.baseRef).catch(() => undefined)
         : Promise.resolve(undefined),
     ]);
-    const pr = gh?.authenticated ? await readCurrentPrStatus(root) : undefined;
+    const pr = gh?.authenticated ? await readCurrentPrStatus(root, options?.httpProxy) : undefined;
 
     const stats = new Map<string, { additions: number; deletions: number }>();
     for (const source of [stagedStats, unstagedStats]) {

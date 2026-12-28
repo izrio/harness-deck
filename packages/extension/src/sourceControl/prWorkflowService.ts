@@ -283,8 +283,47 @@ export function parseIssueOrPrReference(reference: string): ParsedIssueOrPrRefer
   return undefined;
 }
 
-function resolveGitLabToken(explicit?: string): string | undefined {
-  return explicit?.trim() || process.env.GITLAB_TOKEN?.trim() || undefined;
+function resolveAllowedGitLabOrigin(params?: {
+  readonly gitlabAllowedOrigin?: string;
+  readonly gitlabBaseUrl?: string;
+}): string {
+  const candidates = [
+    params?.gitlabAllowedOrigin?.trim(),
+    params?.gitlabBaseUrl?.trim(),
+    process.env.GITLAB_BASE_URL?.trim(),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return 'https://gitlab.com';
+}
+
+function resolveGitLabTokenForHost(
+  host: string,
+  params: {
+    readonly gitlabToken?: string;
+    readonly gitlabAllowedOrigin?: string;
+    readonly gitlabBaseUrl?: string;
+  },
+): string | undefined {
+  const token = params.gitlabToken?.trim() || process.env.GITLAB_TOKEN?.trim() || undefined;
+  if (!token) return undefined;
+  const allowedOrigin = resolveAllowedGitLabOrigin(params);
+  let targetOrigin: string;
+  try {
+    targetOrigin = new URL(`https://${host}`).origin;
+  } catch {
+    return undefined;
+  }
+  return targetOrigin === allowedOrigin ? token : undefined;
 }
 
 function createFetch(httpProxy?: string, fetchFn?: typeof fetch): FetchLike {
@@ -400,6 +439,8 @@ export async function fetchFailingCiLogs(params: {
   readonly branch?: string;
   readonly httpProxy?: string;
   readonly gitlabToken?: string;
+  readonly gitlabAllowedOrigin?: string;
+  readonly gitlabBaseUrl?: string;
   readonly fetchFn?: typeof fetch;
   readonly execFileFn?: ExecFileFn;
 }): Promise<Omit<SourceControlCiLogsResult, 'requestId'>> {
@@ -474,7 +515,7 @@ export async function fetchFailingCiLogs(params: {
 
   if (forge.forge === 'gitlab' && forge.host && forge.ownerRepo) {
     const fetchLike = createFetch(params.httpProxy, params.fetchFn);
-    const headers = gitlabHeaders(resolveGitLabToken(params.gitlabToken));
+    const headers = gitlabHeaders(resolveGitLabTokenForHost(forge.host, params));
     const apiBase = gitlabProjectApiBase(forge.host, forge.ownerRepo);
     try {
       const refQuery = branch ? `&ref=${encodeURIComponent(branch)}` : '';
@@ -555,6 +596,8 @@ export async function fetchPrReviewComments(params: {
   readonly prNumber?: number;
   readonly httpProxy?: string;
   readonly gitlabToken?: string;
+  readonly gitlabAllowedOrigin?: string;
+  readonly gitlabBaseUrl?: string;
   readonly fetchFn?: typeof fetch;
   readonly execFileFn?: ExecFileFn;
 }): Promise<Omit<SourceControlPrReviewsResult, 'requestId'>> {
@@ -700,7 +743,7 @@ export async function fetchPrReviewComments(params: {
 
   if (forge.forge === 'gitlab' && forge.host && forge.ownerRepo) {
     const fetchLike = createFetch(params.httpProxy, params.fetchFn);
-    const headers = gitlabHeaders(resolveGitLabToken(params.gitlabToken));
+    const headers = gitlabHeaders(resolveGitLabTokenForHost(forge.host, params));
     const apiBase = gitlabProjectApiBase(forge.host, forge.ownerRepo);
     try {
       let mrIid = params.prNumber;
@@ -820,6 +863,8 @@ export async function fetchIssueOrPrContext(params: {
   readonly reference: string;
   readonly httpProxy?: string;
   readonly gitlabToken?: string;
+  readonly gitlabAllowedOrigin?: string;
+  readonly gitlabBaseUrl?: string;
   readonly fetchFn?: typeof fetch;
   readonly execFileFn?: ExecFileFn;
 }): Promise<IssueOrPrContext> {
@@ -919,7 +964,7 @@ export async function fetchIssueOrPrContext(params: {
 
   if (forge === 'gitlab' && host && ownerRepo) {
     const fetchLike = createFetch(params.httpProxy, params.fetchFn);
-    const headers = gitlabHeaders(resolveGitLabToken(params.gitlabToken));
+    const headers = gitlabHeaders(resolveGitLabTokenForHost(host, params));
     const apiBase = gitlabProjectApiBase(host, ownerRepo);
 
     const loadGlMr = async (): Promise<IssueOrPrContext> => {

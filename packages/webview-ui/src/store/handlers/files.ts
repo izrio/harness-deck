@@ -162,6 +162,7 @@ export function handleFilesMessage(message: FilesHostMessage): void {
     }
     case 'workspaceContentSearched': {
       const { requestId, query, matches, truncated, error } = message.payload;
+      if (requestId <= getMinValidPanelRequestId()) return;
       if (requestId >= state.panelFiles.contentSearch.requestId) {
         set({
           panelFiles: {
@@ -325,12 +326,21 @@ export function handleFilesMessage(message: FilesHostMessage): void {
       return;
     }
     case 'sourceControlDraftGenerated':
+      if (state.draftGeneratedResult && message.payload.requestId < state.draftGeneratedResult.requestId) {
+        return;
+      }
       set({ draftGeneratedResult: message.payload });
       return;
     case 'sourceControlLogResult':
+      if (state.gitLogResult && message.payload.requestId < state.gitLogResult.requestId) {
+        return;
+      }
       set({ gitLogResult: message.payload });
       return;
     case 'sourceControlCommitDetail':
+      if (state.gitCommitDetailResult && message.payload.requestId < state.gitCommitDetailResult.requestId) {
+        return;
+      }
       set({ gitCommitDetailResult: message.payload });
       return;
     case 'sourceControlStashDetail':

@@ -3,8 +3,9 @@ use halo_protocol::{IsolationLevel, IsolationReport, PlatformCapabilities};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,6 +167,14 @@ fn prepare_landlock_ruleset(req: &SandboxSpawnRequest) -> Option<i32> {
     if ruleset_fd < 0 {
         return None;
     }
+    // SAFETY: `ruleset_fd` is a freshly created FD owned by this process; FD_CLOEXEC
+    // prevents concurrent spawns on other threads from inheriting the ruleset FD.
+    unsafe {
+        if libc::fcntl(ruleset_fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+            libc::close(ruleset_fd);
+            return None;
+        }
+    }
 
     // Allow read & execute globally (deny_read_paths are enforced via mount-ns masking).
     add_landlock_path_rule(ruleset_fd, Path::new("/"), LL_READ_EXEC_DIR & handled_fs);
@@ -300,14 +309,83 @@ fn read_vfs_mount_flags(path: &CString) -> libc::c_ulong {
     flags
 }
 
-fn create_empty_mask_dir() -> Result<PathBuf, SandboxError> {
+fn prepare_private_mask_root() -> Result<PathBuf, SandboxError> {
+    let euid = unsafe { libc::geteuid() };
+    let root = PathBuf::from(format!("/tmp/halo-sandbox-uid-{euid}"));
+    match fs::create_dir(&root) {
+        Ok(()) => {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                SandboxError::PreparePath {
+                    path: root.display().to_string(),
+                    source,
+                }
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&root).map_err(|source| SandboxError::PreparePath {
+                path: root.display().to_string(),
+                source,
+            })?;
+            if !meta.file_type().is_dir()
+                || meta.uid() != euid
+                || meta.permissions().mode() & 0o777 != 0o700
+            {
+                return Err(SandboxError::PreparePath {
+                    path: root.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "insecure per-uid sandbox temp dir",
+                    ),
+                });
+            }
+        }
+        Err(source) => {
+            return Err(SandboxError::PreparePath {
+                path: root.display().to_string(),
+                source,
+            })
+        }
+    }
+    Ok(root)
+}
+
+fn random_mask_name() -> Result<String, SandboxError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 12];
+    let mut urandom =
+        fs::File::open("/dev/urandom").map_err(|source| SandboxError::PreparePath {
+            path: "/dev/urandom".into(),
+            source,
+        })?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|source| SandboxError::PreparePath {
+            path: "/dev/urandom".into(),
+            source,
+        })?;
+    let mut suffix = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        suffix.push(HEX[(b >> 4) as usize] as char);
+        suffix.push(HEX[(b & 0x0f) as usize] as char);
+    }
     let seq = MASK_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("halo-mask-{}-{}", std::process::id(), seq));
-    fs::create_dir_all(&dir).map_err(|source| SandboxError::PreparePath {
+    Ok(format!("halo-mask-{}-{seq}-{suffix}", std::process::id()))
+}
+
+fn create_empty_mask_dir() -> Result<PathBuf, SandboxError> {
+    let root = prepare_private_mask_root()?;
+    let dir = root.join(random_mask_name()?);
+    // `create_dir` fails if the path already exists: never reuse an attacker-precreated dir.
+    fs::create_dir(&dir).map_err(|source| SandboxError::PreparePath {
         path: dir.display().to_string(),
         source,
     })?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o500));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).map_err(|source| {
+        SandboxError::PreparePath {
+            path: dir.display().to_string(),
+            source,
+        }
+    })?;
     Ok(dir)
 }
 
@@ -333,7 +411,7 @@ fn ensure_mount_target(source: &Path, target: &Path) -> Result<(), SandboxError>
             })?;
         }
         let file = fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(target)
@@ -510,17 +588,16 @@ pub fn spawn_isolated(req: SandboxSpawnRequest) -> Result<SpawnedProcess, Sandbo
                     {
                         return Err(std::io::Error::last_os_error());
                     }
-                    if m.read_only {
-                        if libc::mount(
+                    if m.read_only
+                        && libc::mount(
                             std::ptr::null(),
                             m.target.as_ptr(),
                             std::ptr::null(),
                             libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | m.remount_flags,
                             std::ptr::null(),
                         ) != 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
+                    {
+                        return Err(std::io::Error::last_os_error());
                     }
                 }
             }

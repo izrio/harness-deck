@@ -196,17 +196,8 @@ async function probeLinuxListeners(sessions: readonly TerminalPortContext[]): Pr
   return hits;
 }
 
-async function probeDarwinListeners(sessions: readonly TerminalPortContext[]): Promise<readonly ListenerProbeHit[]> {
-  const pidToSession = new Map<number, string>();
-  for (const s of sessions) {
-    if (s.pid !== undefined && Number.isInteger(s.pid) && s.pid > 0) {
-      pidToSession.set(s.pid, s.id);
-    }
-  }
-  if (pidToSession.size === 0) return [];
-  const pidArg = [...pidToSession.keys()].join(',');
-
-  const raw = await new Promise<string>((resolve) => {
+function runQuietCommand(cmd: string, args: readonly string[], timeoutMs: number): Promise<string> {
+  return new Promise<string>((resolve) => {
     let settled = false;
     let output = '';
     const finish = (value: string) => {
@@ -218,7 +209,7 @@ async function probeDarwinListeners(sessions: readonly TerminalPortContext[]): P
 
     let child;
     try {
-      child = spawn('lsof', ['-nP', '-a', '-p', pidArg, '-iTCP', '-sTCP:LISTEN', '-F', 'pcn'], {
+      child = spawn(cmd, [...args], {
         stdio: ['ignore', 'pipe', 'ignore'],
       });
     } catch {
@@ -233,7 +224,7 @@ async function probeDarwinListeners(sessions: readonly TerminalPortContext[]): P
         // ignore
       }
       finish('');
-    }, LSOF_TIMEOUT_MS);
+    }, timeoutMs);
     timer.unref?.();
 
     child.stdout?.setEncoding('utf8');
@@ -243,6 +234,58 @@ async function probeDarwinListeners(sessions: readonly TerminalPortContext[]): P
     child.on('error', () => finish(''));
     child.on('close', () => finish(output));
   });
+}
+
+async function probeDarwinListeners(sessions: readonly TerminalPortContext[]): Promise<readonly ListenerProbeHit[]> {
+  const rootPidToSession = new Map<number, string>();
+  for (const s of sessions) {
+    if (s.pid !== undefined && Number.isInteger(s.pid) && s.pid > 0) {
+      rootPidToSession.set(s.pid, s.id);
+    }
+  }
+  if (rootPidToSession.size === 0) return [];
+
+  // 枚举托管终端 shell 的全部子孙进程（dev server 通常作为子进程监听端口）
+  const pidToSession = new Map<number, string>(rootPidToSession);
+  const psRaw = await runQuietCommand('ps', ['-Ao', 'pid=,ppid='], LSOF_TIMEOUT_MS);
+  if (psRaw) {
+    const childrenByParent = new Map<number, number[]>();
+    for (const line of psRaw.split(/\r?\n/u)) {
+      const match = /^\s*(\d+)\s+(\d+)\s*$/u.exec(line);
+      if (!match) continue;
+      const pid = Number.parseInt(match[1]!, 10);
+      const ppid = Number.parseInt(match[2]!, 10);
+      if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0) continue;
+      let list = childrenByParent.get(ppid);
+      if (!list) {
+        list = [];
+        childrenByParent.set(ppid, list);
+      }
+      list.push(pid);
+    }
+    for (const [rootPid, sessionId] of rootPidToSession) {
+      const queue: { pid: number; depth: number }[] = [{ pid: rootPid, depth: 0 }];
+      let visitedCount = 0;
+      while (queue.length > 0 && visitedCount < MAX_PROC_PIDS) {
+        const cur = queue.shift()!;
+        visitedCount += 1;
+        if (cur.depth >= MAX_PROC_DEPTH) continue;
+        for (const childPid of childrenByParent.get(cur.pid) ?? []) {
+          if (!pidToSession.has(childPid)) {
+            pidToSession.set(childPid, sessionId);
+            queue.push({ pid: childPid, depth: cur.depth + 1 });
+          }
+        }
+      }
+    }
+  }
+
+  const pidArg = [...pidToSession.keys()].join(',');
+  const raw = await runQuietCommand(
+    'lsof',
+    ['-nP', '-a', '-p', pidArg, '-iTCP', '-sTCP:LISTEN', '-F', 'pcn'],
+    LSOF_TIMEOUT_MS,
+  );
 
   if (!raw) return [];
   return parseLsofListenOutput(raw).map((hit) => ({

@@ -533,7 +533,7 @@ export function GitLogPane({
                         className={cn(
                           'relative mx-1.5 flex h-7 cursor-pointer items-center gap-1 rounded-control pr-2 text-left text-body-sm transition-colors duration-100 select-none',
                           selected
-                            ? 'bg-surface text-ink shadow-hairline before:absolute before:inset-y-0 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-brand dark:bg-white/[0.08]'
+                            ? 'bg-surface text-ink shadow-hairline dark:bg-white/[0.08]'
                             : 'hover:bg-hover/75',
                           isMerge && !selected && 'text-ink-3',
                         )}

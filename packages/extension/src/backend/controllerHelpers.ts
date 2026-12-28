@@ -21,7 +21,7 @@ import type {
 import { discoverWorkspaceSkillsForBackend, formatSkillsPromptCatalog } from '../extensions/skillService.ts';
 import { t } from '../i18n.ts';
 import { parseSlash, templatePrompt, type ContextAttachment, type TemplateName } from '../vm/context.ts';
-import { reverseToolDiffs, type ToolDiff } from '../vm/diffs.ts';
+import { proposedContent, reverseToolDiffs, type ToolDiff } from '../vm/diffs.ts';
 import type { EditorContext } from '../vm/EditorContext.ts';
 import { displayPath } from '../vm/paths.ts';
 import { attachPickedPaths } from '../vm/pickedFiles.ts';
@@ -85,12 +85,15 @@ export async function previewApprovalDiff(
 ): Promise<void> {
   const path = resolveWorkspacePath(workspacePath, diff.path);
   const current = await workbench.readFile(path);
-  const whole = wholeFileDiff(diff, current);
+  const after =
+    diff.oldText === null
+      ? diff.newText
+      : proposedContent('edit', { old_string: diff.oldText, new_string: diff.newText }, current);
   await workbench.openDiff({
     kind: 'contents',
     path,
-    before: whole ?? diff.oldText ?? '',
-    after: whole !== undefined && current !== undefined ? current.replace(diff.oldText ?? '', diff.newText) : diff.newText,
+    before: after !== undefined && current !== undefined ? current : diff.oldText ?? '',
+    after: after ?? diff.newText,
     created: diff.oldText === null,
     scope: 'turn',
   });

@@ -11,7 +11,7 @@
  *   7. `circle_list_routes`：查询跨仓模块路由表与验证探针
  *   8. `circle_record_lesson`：向团队错题本记录一条复发或新错题
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -423,7 +423,11 @@ export class CircleMcpServer {
       writeJson(res, 404, { error: 'Not found' });
       return;
     }
-    if (req.headers.authorization !== `Bearer ${this.token}`) {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const expectedHeader = `Bearer ${this.token}`;
+    const authDigest = createHash('sha256').update(authHeader, 'utf8').digest();
+    const expectedDigest = createHash('sha256').update(expectedHeader, 'utf8').digest();
+    if (!timingSafeEqual(authDigest, expectedDigest)) {
       writeJson(res, 401, { error: 'Unauthorized' });
       return;
     }

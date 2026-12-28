@@ -99,4 +99,20 @@ describe('backendCapabilities', () => {
       backendCapabilities({ id: 'office', kind: 'acp', command: '/usr/local/bin/cbc acp' }).quota,
     ).toBe('codebuddy');
   });
+
+  it('省略 kind 时 claude id 仍保留原生能力与额度，且剥离 Windows .exe/.cmd 后缀', () => {
+    const claudeById = backendCapabilities({ id: 'claude' });
+    expect(claudeById.compact).toBe('native');
+    expect(claudeById.quota).toBe('claude');
+    expect(claudeById.protocols).toEqual({ kind: 'supported', protocols: ['anthropic'] });
+
+    expect(
+      backendCapabilities({ id: 'win-agy', kind: 'acp', executable: 'C:\\Tools\\agy.exe' }).quota,
+    ).toBe('antigravity');
+    expect(
+      backendCapabilities({ id: 'win-claude', kind: 'acp', command: 'C:\\bin\\claude.cmd --acp' }).quota,
+    ).toBe('claude');
+    expect(backendCapabilities({ id: 'win-acp', kind: 'acp' }).editableProfile).toBe(true);
+    expect(backendCapabilities({ id: 'claude', kind: 'claude' }).editableProfile).toBe(false);
+  });
 });

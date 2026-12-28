@@ -22,6 +22,7 @@ import {
   buildAccountIsolationSpec,
   prepareAccountLaunchPatch,
 } from '../../accounts/AccountIsolation.ts';
+import { codebuddyAccountKey, prepareCodebuddyOAuthLaunch } from '../../accounts/CodebuddyAuthHandover.ts';
 import { isSystemAccountId, systemAccountId } from '../../accounts/AccountStore.ts';
 import type { CachedExecutableRecord } from '../../backend/envCache.ts';
 import type { BackendHost } from '../../backend/host.ts';
@@ -393,7 +394,7 @@ export function createBackendHostForProfile(
       }
       return undefined;
     },
-    prepareAccountLaunch: async (backendId, baseEnv, sessionId) => {
+    prepareAccountLaunch: async (backendId, baseEnv, sessionId, options) => {
       const binding = resolveEntry()?.pinnedChannel ?? accountsProviders.effectiveChannelFor(backendId, sessionId);
       if (binding.mode !== 'official') return undefined;
       const accountId = binding.accountId ?? systemAccountId(backendId);
@@ -404,6 +405,7 @@ export function createBackendHostForProfile(
       const prevSlotOwner = accountsProviders.currentSlotOwner(backendId);
       const allAccounts = accountsProviders.readAccounts();
       const validAccountIds = new Set(allAccounts.map((a) => a.id));
+      const useCodebuddyHandoverCoordinator = lowerBackend === 'codebuddy' && Boolean(options?.command);
       const patch = await prepareAccountLaunchPatch({
         backendId,
         accountId,
@@ -411,13 +413,13 @@ export function createBackendHostForProfile(
         storageRoot,
         baseEnv,
         secrets: platform.secrets,
-        activateSlot: lowerBackend === 'codebuddy',
+        activateSlot: lowerBackend === 'codebuddy' && !useCodebuddyHandoverCoordinator,
         validAccountIds,
         ...(prevSlotOwner ? { previousAccountId: prevSlotOwner } : {}),
       });
       // WSL2 下若子进程尚未配置 HTTP(S) 代理，自动探测并补注可连通的 Windows 宿主机系统代理，
       // 避免切换闲置账号后 CLI 静默刷新过期 OAuth token 时直连外网 DNS 失败导致 Authentication required。
-      const launchEnv = { ...patch.env };
+      let launchEnv = { ...patch.env };
       if (!launchEnv.HTTPS_PROXY && !launchEnv.https_proxy && !launchEnv.HTTP_PROXY && !launchEnv.http_proxy) {
         const proxyStr = await resolveReachableWslHttpProxy(new URL('https://oauth2.googleapis.com/token')).catch(
           () => undefined,
@@ -427,9 +429,39 @@ export function createBackendHostForProfile(
           launchEnv.HTTP_PROXY = proxyStr;
         }
       }
+      let usedCodebuddyDiskSlot = patch.usedCodebuddyDiskSlot;
+      let codebuddyHandoverAccessToken: string | undefined;
+      let codebuddyHandoverAccountKey: string | undefined;
+      let launchCleanup: (() => Promise<void>) | undefined = patch.cleanup;
+      const workspaceDir = resolveEntry()?.workspacePath ?? deps.getWorkspacePath();
+      if (useCodebuddyHandoverCoordinator && options?.command) {
+        const oauthLaunch = await prepareCodebuddyOAuthLaunch({
+          command: options.command,
+          accountId,
+          ...(acc ? { account: acc } : {}),
+          storageRoot,
+          cwd: workspaceDir,
+          baseEnv: launchEnv,
+          secrets: platform.secrets,
+          ...(prevSlotOwner ? { currentSlotOwner: prevSlotOwner } : {}),
+          validAccountIds,
+          isOtherDiskSlotAccountRunning: () =>
+            deps.getAllManagedForBackend(backendId).some((entry) => deps.isBackendRunningTurn(entry)),
+          onActivatedDiskSlot: (id) => accountsProviders.setLastActiveCodebuddyAccountId(id),
+          holdLeaseForRun: options.purpose === 'probe',
+          log,
+        });
+        launchEnv = oauthLaunch.env;
+        usedCodebuddyDiskSlot = oauthLaunch.usedCodebuddyDiskSlot;
+        codebuddyHandoverAccessToken = oauthLaunch.handoverAccessToken;
+        if (codebuddyHandoverAccessToken) {
+          codebuddyHandoverAccountKey = codebuddyAccountKey(accountId, launchEnv);
+        }
+        launchCleanup = oauthLaunch.cleanup;
+      }
       if (lowerBackend === 'antigravity') {
         accountsProviders.setLastActiveAntigravityAccountId(accountId);
-      } else if (lowerBackend === 'codebuddy' && patch.usedCodebuddyDiskSlot === true) {
+      } else if (lowerBackend === 'codebuddy' && usedCodebuddyDiskSlot === true) {
         accountsProviders.setLastActiveCodebuddyAccountId(accountId);
       }
       const siblingAccountIds = allAccounts
@@ -444,7 +476,7 @@ export function createBackendHostForProfile(
         siblingAccountIds,
         otherAccountDirs,
         storageRoot,
-        workspaceDir: resolveEntry()?.workspacePath ?? deps.getWorkspacePath(),
+        workspaceDir,
         ...(patch.configDir ? { configDir: patch.configDir } : {}),
         ...(acc?.isolateSessions ? { isolateSessions: true } : {}),
         ...(patch.stripEnvKeys ? { stripEnvKeys: patch.stripEnvKeys } : {}),
@@ -454,6 +486,10 @@ export function createBackendHostForProfile(
         ...patch,
         env: launchEnv,
         isolation,
+        ...(usedCodebuddyDiskSlot !== undefined ? { usedCodebuddyDiskSlot } : {}),
+        ...(codebuddyHandoverAccessToken ? { codebuddyHandoverAccessToken } : {}),
+        ...(codebuddyHandoverAccountKey ? { codebuddyHandoverAccountKey } : {}),
+        ...(launchCleanup ? { cleanup: launchCleanup } : {}),
       };
     },
     ensureProviderProxy: async (scope) => {

@@ -855,17 +855,18 @@ export async function prepareBackendLaunch(params: {
   readonly excludeMcpIds?: readonly string[];
   readonly browserSessionId?: string;
 }): Promise<PreparedBackendLaunch> {
-  const staged = await stageSkillsForBackend(params.storageRoot, params.profile.id, params.skills);
+  const launchId = `${params.profile.kind}-${randomUUID().slice(0, 12)}`;
+  const launchDir = join(params.storageRoot, 'runtime', 'launches', launchId);
+  const staged = await stageSkillsForBackend(params.storageRoot, params.profile.id, params.skills, { launchDir });
   const excludeSet = params.excludeMcpIds?.length ? new Set(params.excludeMcpIds) : undefined;
   const activeMcp = mcpServersForBackend(params.mcpServers, params.profile.id)
     .filter((s) => !excludeSet?.has(s.id))
     .map((s) => withAgentsCallerBackend(s, params.profile.id))
     .map((s) => withBrowserSessionScope(s, params.browserSessionId));
-  const launchId = `${params.profile.kind}-${randomUUID().slice(0, 12)}`;
-  const launchDir = join(params.storageRoot, 'runtime', 'launches', launchId);
   const makeCleanup = (dir: string) => async (): Promise<void> => {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   };
+  const cleanupLaunch = makeCleanup(launchDir);
 
   if (params.profile.kind === 'dsh') {
     const yaml = buildDshRuntimePatchYaml({
@@ -884,7 +885,7 @@ export async function prepareBackendLaunch(params: {
         skillMode: 'cli',
         skills: staged.skills,
         mcpServers: activeMcp,
-        cleanup: makeCleanup(launchDir),
+        cleanup: cleanupLaunch,
       };
     }
     return {
@@ -904,13 +905,13 @@ export async function prepareBackendLaunch(params: {
     if (staged.skillDirs.length > 0) {
       extraArgs.push('--add-dir', staged.bundleDir);
     }
-    let cleanup: (() => Promise<void>) | undefined;
+    let cleanup: (() => Promise<void>) | undefined = staged.skillDirs.length > 0 ? cleanupLaunch : undefined;
     if (mcpJson) {
       const mcpPath = join(launchDir, `${params.profile.kind}.mcp.json`);
       await mkdir(launchDir, { recursive: true, mode: 0o700 });
       await writeFile(mcpPath, mcpJson, { encoding: 'utf8', mode: 0o600 });
       extraArgs.push('--mcp-config', mcpPath);
-      cleanup = makeCleanup(launchDir);
+      cleanup = cleanupLaunch;
     }
     return {
       launcherArgs: [],
@@ -926,13 +927,13 @@ export async function prepareBackendLaunch(params: {
   if (params.profile.kind === 'pi') {
     const extraArgs: string[] = staged.skillDirs.flatMap((dir) => ['--skill', dir]);
     const mcpExtensionJs = buildPiMcpExtensionJs(activeMcp);
-    let cleanup: (() => Promise<void>) | undefined;
+    let cleanup: (() => Promise<void>) | undefined = staged.skillDirs.length > 0 ? cleanupLaunch : undefined;
     if (mcpExtensionJs) {
       const mcpExtPath = join(launchDir, 'pi.mcp.extension.mjs');
       await mkdir(launchDir, { recursive: true, mode: 0o700 });
       await writeFile(mcpExtPath, mcpExtensionJs, { encoding: 'utf8', mode: 0o600 });
       extraArgs.push('--extension', mcpExtPath);
-      cleanup = makeCleanup(launchDir);
+      cleanup = cleanupLaunch;
     }
     return {
       launcherArgs: [],
@@ -956,7 +957,8 @@ export async function prepareBackendLaunch(params: {
       launcherArgs: [],
       extraArgs: [],
       ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
-      ...(zcodeSettingsPath ? { zcodeSettingsPath, cleanup: makeCleanup(launchDir) } : {}),
+      ...(zcodeSettingsPath ? { zcodeSettingsPath } : {}),
+      ...(zcodeSettingsPath || staged.skillDirs.length > 0 ? { cleanup: cleanupLaunch } : {}),
       skillMode: 'prompt',
       skills: staged.skills,
       mcpServers: activeMcp,
@@ -968,7 +970,7 @@ export async function prepareBackendLaunch(params: {
     return {
       launcherArgs: [],
       extraArgs,
-      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
+      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir, cleanup: cleanupLaunch } : {}),
       skillMode: 'prompt',
       skills: staged.skills,
       mcpServers: activeMcp,
@@ -980,7 +982,7 @@ export async function prepareBackendLaunch(params: {
     return {
       launcherArgs: [],
       extraArgs: staged.skillDirs.flatMap((dir) => ['--skill', dir]),
-      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
+      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir, cleanup: cleanupLaunch } : {}),
       skillMode: 'cli',
       skills: staged.skills,
       mcpServers: activeMcp,
@@ -990,7 +992,7 @@ export async function prepareBackendLaunch(params: {
     return {
       launcherArgs: [],
       extraArgs: staged.skillDirs.length > 0 ? ['--add-dir', staged.bundleDir] : [],
-      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
+      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir, cleanup: cleanupLaunch } : {}),
       skillMode: 'cli',
       skills: staged.skills,
       mcpServers: activeMcp,
@@ -1000,7 +1002,7 @@ export async function prepareBackendLaunch(params: {
     return {
       launcherArgs: [],
       extraArgs: [],
-      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
+      ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir, cleanup: cleanupLaunch } : {}),
       skillMode: 'claude-meta',
       skills: staged.skills,
       mcpServers: activeMcp,
@@ -1009,7 +1011,7 @@ export async function prepareBackendLaunch(params: {
   return {
     launcherArgs: [],
     extraArgs: [],
-    ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir } : {}),
+    ...(staged.skillDirs.length > 0 ? { skillBundleDir: staged.bundleDir, cleanup: cleanupLaunch } : {}),
     skillMode: 'prompt',
     skills: staged.skills,
     mcpServers: activeMcp,

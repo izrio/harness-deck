@@ -177,6 +177,11 @@ function spawnDetachedDaemon(
     };
 
     const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // Ignore if child already exited.
+      }
       finish(new Error(`halo-daemon startup timed out after ${timeoutMs}ms${stderrTail ? `: ${stderrTail}` : ''}`));
     }, timeoutMs);
     timer.unref?.();
@@ -192,22 +197,24 @@ function spawnDetachedDaemon(
 
     child.stdout?.on('data', (chunk: Buffer) => {
       stdoutBuf += chunk.toString('utf8');
-      const nl = stdoutBuf.indexOf('\n');
-      if (nl < 0) return;
-      const firstLine = stdoutBuf.slice(0, nl).trim();
-      try {
-        const parsed = JSON.parse(firstLine) as { ready?: boolean; tcp?: string; authToken?: string };
-        if (parsed.ready === true) {
-          finish(undefined, {
-            ...(typeof parsed.tcp === 'string' ? { tcp: parsed.tcp } : {}),
-            ...(typeof parsed.authToken === 'string' ? { authToken: parsed.authToken } : {}),
-          });
-          return;
+      let nl: number;
+      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as { ready?: boolean; tcp?: string; authToken?: string };
+          if (parsed.ready === true) {
+            finish(undefined, {
+              ...(typeof parsed.tcp === 'string' ? { tcp: parsed.tcp } : {}),
+              ...(typeof parsed.authToken === 'string' ? { authToken: parsed.authToken } : {}),
+            });
+            return;
+          }
+        } catch {
+          // Ignore non-JSON lines if any precede readiness.
         }
-      } catch {
-        // Ignore non-JSON lines if any precede readiness.
       }
-      stdoutBuf = stdoutBuf.slice(nl + 1);
     });
   });
 }
@@ -309,6 +316,7 @@ export class HaloDaemonClient {
     } else if (msg.method === 'session.exit' && msg.params) {
       const event = msg.params as SessionExitEvent;
       const handler = this.subscribers.get(event.sessionId);
+      this.subscribers.delete(event.sessionId);
       handler?.onExit?.(event);
     } else if (msg.method === 'pty.output' && msg.params) {
       const chunk = msg.params as PtyOutputChunk;
@@ -319,6 +327,7 @@ export class HaloDaemonClient {
     } else if (msg.method === 'pty.exit' && msg.params) {
       const event = msg.params as PtyExitEvent;
       const handler = this.ptySubscribers.get(event.ptyId);
+      this.ptySubscribers.delete(event.ptyId);
       handler?.onExit?.(event);
     }
   }
@@ -398,8 +407,9 @@ export class HaloDaemonClient {
         handlers.onOutput(chunk, Buffer.from(chunk.dataBase64, 'base64'));
       }
     }
-    if (handlers?.onExit && res.session.status !== 'running') {
-      handlers.onExit({
+    if (res.session.status !== 'running') {
+      this.subscribers.delete(sessionId);
+      handlers?.onExit?.({
         sessionId: res.session.sessionId,
         status: res.session.status,
         exitCode: res.session.exitCode,
@@ -451,8 +461,9 @@ export class HaloDaemonClient {
         handlers.onOutput(chunk, Buffer.from(chunk.dataBase64, 'base64'));
       }
     }
-    if (handlers?.onExit && res.pty.status !== 'running') {
-      handlers.onExit({
+    if (res.pty.status !== 'running') {
+      this.ptySubscribers.delete(ptyId);
+      handlers?.onExit?.({
         ptyId: res.pty.ptyId,
         status: res.pty.status,
         exitCode: res.pty.exitCode,
@@ -493,7 +504,7 @@ export class HaloDaemonClient {
 
   /** Close this IDE client connection without killing the daemon or its running sessions. */
   disconnect(): void {
-    this.closed = true;
+    this.handleClose(new Error('halo-daemon client disconnected'));
     this.subscribers.clear();
     this.ptySubscribers.clear();
     this.socket.destroy();

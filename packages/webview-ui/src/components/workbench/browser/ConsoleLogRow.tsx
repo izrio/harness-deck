@@ -154,9 +154,9 @@ export function ConsoleLogRow({
                   className={cn(
                     'inline-flex min-w-4 items-center justify-center rounded-full px-1 text-micro font-semibold leading-3.5 tabular-nums',
                     entry.level === 'error'
-                      ? 'bg-red text-white'
+                      ? 'bg-red text-destructive-foreground'
                       : entry.level === 'warn'
-                        ? 'bg-orange text-white'
+                        ? 'bg-orange text-brand-foreground'
                         : 'bg-accent-tint text-accent-ink',
                   )}
                 >

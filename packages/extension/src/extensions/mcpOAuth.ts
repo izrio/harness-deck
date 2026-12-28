@@ -370,8 +370,6 @@ export function startMcpLoopbackOAuth(opts: {
         if (!code || !constantTimeEquals(returnedState, state)) {
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(renderCallbackHtml(false, 'Invalid OAuth Callback', 'Missing authorization code or state mismatch.'));
-          cleanup();
-          reject(new Error('OAuth callback state mismatch or missing authorization code'));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });

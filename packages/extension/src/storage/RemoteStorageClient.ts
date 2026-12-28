@@ -33,6 +33,13 @@ export interface RemoteStorageAdapter {
 const GCS_SCOPE = 'https://www.googleapis.com/auth/devstorage.read_write';
 const GDRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const GOOGLE_TOKEN_URI = 'https://oauth2.googleapis.com/token';
+const OAUTH_FETCH_TIMEOUT_MS = 15_000;
+const STORAGE_FETCH_TIMEOUT_MS = 30_000;
+
+function withTimeoutSignal(timeoutMs: number, signal?: AbortSignal | null): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
 
 interface CachedGoogleToken {
   readonly token: string;
@@ -132,6 +139,7 @@ export async function resolveGoogleAccessToken(
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      signal: withTimeoutSignal(OAUTH_FETCH_TIMEOUT_MS),
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || typeof json.access_token !== 'string') {
@@ -160,6 +168,7 @@ export async function resolveGoogleAccessToken(
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      signal: withTimeoutSignal(OAUTH_FETCH_TIMEOUT_MS),
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || typeof json.access_token !== 'string') {
@@ -262,7 +271,7 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
   async test(): Promise<void> {
     const headers = await this.authHeaders();
     const url = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o?maxResults=1`;
-    const res = await this.fetchImpl(url, { method: 'GET', headers });
+    const res = await this.fetchImpl(url, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
     if (!res.ok) {
       throw new Error(`GCS connection failed (${res.status}): ${await readErrorSnippet(res)}`);
     }
@@ -287,7 +296,7 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
       if (pageToken) params.set('pageToken', pageToken);
 
       const url = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o?${params.toString()}`;
-      const res = await this.fetchImpl(url, { method: 'GET', headers });
+      const res = await this.fetchImpl(url, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
       if (!res.ok) {
         throw new Error(`GCS list failed (${res.status}): ${await readErrorSnippet(res)}`);
       }
@@ -354,7 +363,7 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
   async read(entryId: string): Promise<RemoteReadOutput> {
     const headers = await this.authHeaders();
     const url = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o/${encodeURIComponent(entryId)}?alt=media`;
-    const res = await this.fetchImpl(url, { method: 'GET', headers });
+    const res = await this.fetchImpl(url, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
     if (!res.ok) {
       throw new Error(`GCS download failed (${res.status}): ${await readErrorSnippet(res)}`);
     }
@@ -375,6 +384,7 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
         'Content-Type': mimeType || 'application/octet-stream',
       },
       body: new Uint8Array(bytes),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`GCS upload failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -385,7 +395,7 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
     const headers = await this.authHeaders();
     if (kind === 'file') {
       const url = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o/${encodeURIComponent(entryId)}`;
-      const res = await this.fetchImpl(url, { method: 'DELETE', headers });
+      const res = await this.fetchImpl(url, { method: 'DELETE', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
       if (!res.ok && res.status !== 404) {
         throw new Error(`GCS delete failed (${res.status}): ${await readErrorSnippet(res)}`);
       }
@@ -398,14 +408,14 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
       const params = new URLSearchParams({ prefix, maxResults: '500' });
       if (pageToken) params.set('pageToken', pageToken);
       const listUrl = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o?${params.toString()}`;
-      const listRes = await this.fetchImpl(listUrl, { method: 'GET', headers });
+      const listRes = await this.fetchImpl(listUrl, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
       if (!listRes.ok) {
         throw new Error(`GCS directory list failed (${listRes.status}): ${await readErrorSnippet(listRes)}`);
       }
       const json = (await listRes.json()) as { items?: { name: string }[]; nextPageToken?: string };
       for (const item of json.items ?? []) {
         const delUrl = `${this.apiBase}/storage/v1/b/${encodeURIComponent(this.bucket)}/o/${encodeURIComponent(item.name)}`;
-        const delRes = await this.fetchImpl(delUrl, { method: 'DELETE', headers });
+        const delRes = await this.fetchImpl(delUrl, { method: 'DELETE', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
         if (!delRes.ok && delRes.status !== 404) {
           throw new Error(`GCS delete failed (${delRes.status}): ${await readErrorSnippet(delRes)}`);
         }
@@ -427,6 +437,7 @@ export class GoogleCloudStorageAdapter implements RemoteStorageAdapter {
         'Content-Type': 'application/x-directory',
       },
       body: new Uint8Array(0),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`GCS create folder failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -482,7 +493,7 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
   async test(): Promise<void> {
     const headers = await this.authHeaders();
     const url = `${this.apiBase}/drive/v3/files?pageSize=1&fields=files(id)`;
-    const res = await this.fetchImpl(url, { method: 'GET', headers });
+    const res = await this.fetchImpl(url, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
     if (!res.ok) {
       throw new Error(`Google Drive connection failed (${res.status}): ${await readErrorSnippet(res)}`);
     }
@@ -516,7 +527,7 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
       if (pageToken) params.set('pageToken', pageToken);
 
       const url = `${this.apiBase}/drive/v3/files?${params.toString()}`;
-      const res = await this.fetchImpl(url, { method: 'GET', headers });
+      const res = await this.fetchImpl(url, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
       if (!res.ok) {
         throw new Error(`Google Drive list failed (${res.status}): ${await readErrorSnippet(res)}`);
       }
@@ -559,11 +570,11 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
   async read(entryId: string): Promise<RemoteReadOutput> {
     const headers = await this.authHeaders();
     const url = `${this.apiBase}/drive/v3/files/${encodeURIComponent(entryId)}?alt=media&supportsAllDrives=true`;
-    let res = await this.fetchImpl(url, { method: 'GET', headers });
+    let res = await this.fetchImpl(url, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
     if (!res.ok && (res.status === 403 || res.status === 400)) {
       // Google Docs/Sheets 等原生在线文档尝试导出为纯文本
       const exportUrl = `${this.apiBase}/drive/v3/files/${encodeURIComponent(entryId)}/export?mimeType=text%2Fplain`;
-      const exported = await this.fetchImpl(exportUrl, { method: 'GET', headers });
+      const exported = await this.fetchImpl(exportUrl, { method: 'GET', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
       if (exported.ok) {
         res = exported;
       }
@@ -598,6 +609,7 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
         'Content-Type': `multipart/related; boundary=${boundary}`,
       },
       body: new Uint8Array(body),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`Google Drive upload failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -607,7 +619,7 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
   async delete(entryId: string): Promise<void> {
     const headers = await this.authHeaders();
     const url = `${this.apiBase}/drive/v3/files/${encodeURIComponent(entryId)}?supportsAllDrives=true`;
-    const res = await this.fetchImpl(url, { method: 'DELETE', headers });
+    const res = await this.fetchImpl(url, { method: 'DELETE', headers, signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS) });
     if (!res.ok && res.status !== 404) {
       throw new Error(`Google Drive delete failed (${res.status}): ${await readErrorSnippet(res)}`);
     }
@@ -629,6 +641,7 @@ export class GoogleDriveAdapter implements RemoteStorageAdapter {
         mimeType: GDRIVE_FOLDER_MIME,
         parents: [parentId],
       }),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`Google Drive create folder failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -793,6 +806,7 @@ export class WebDavAdapter implements RemoteStorageAdapter {
         'Content-Type': 'application/xml; charset=utf-8',
       },
       body: PROPFIND_BODY,
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok && res.status !== 207) {
       throw new Error(`WebDAV connection failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -809,6 +823,7 @@ export class WebDavAdapter implements RemoteStorageAdapter {
         'Content-Type': 'application/xml; charset=utf-8',
       },
       body: PROPFIND_BODY,
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok && res.status !== 207) {
       throw new Error(`WebDAV list failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -831,6 +846,7 @@ export class WebDavAdapter implements RemoteStorageAdapter {
     const res = await this.fetchImpl(this.targetUrl(entryId, false), {
       method: 'GET',
       headers: this.authHeaders(),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`WebDAV download failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -851,6 +867,7 @@ export class WebDavAdapter implements RemoteStorageAdapter {
         'Content-Type': mimeType || 'application/octet-stream',
       },
       body: new Uint8Array(bytes),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok && res.status !== 201 && res.status !== 204) {
       throw new Error(`WebDAV upload failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -861,6 +878,7 @@ export class WebDavAdapter implements RemoteStorageAdapter {
     const res = await this.fetchImpl(this.targetUrl(entryId, kind === 'directory'), {
       method: 'DELETE',
       headers: this.authHeaders(),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok && res.status !== 204 && res.status !== 404) {
       throw new Error(`WebDAV delete failed (${res.status}): ${await readErrorSnippet(res)}`);
@@ -874,6 +892,7 @@ export class WebDavAdapter implements RemoteStorageAdapter {
     const res = await this.fetchImpl(this.targetUrl(rel, true), {
       method: 'MKCOL',
       headers: this.authHeaders(),
+      signal: withTimeoutSignal(STORAGE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok && res.status !== 201 && res.status !== 405) {
       throw new Error(`WebDAV create folder failed (${res.status}): ${await readErrorSnippet(res)}`);

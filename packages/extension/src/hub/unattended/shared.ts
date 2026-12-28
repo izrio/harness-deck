@@ -47,6 +47,8 @@ export interface UnattendedLaunchContext {
   readonly extraArgs?: readonly string[];
   readonly launcherArgs?: readonly string[];
   readonly isolation?: SessionIsolationSpec;
+  /** CodeBuddy 只读内存快照交接所使用的 accessToken（401 时可用于触发一次单飞续期并安全重试）。 */
+  readonly codebuddyHandoverAccessToken?: string;
   readonly cleanup?: () => Promise<void>;
 }
 
@@ -86,7 +88,13 @@ export interface UnattendedRunnerHost {
   readonly prepareLaunchContext?: (
     profile: BackendProfile,
     baseEnv: Readonly<Record<string, string | undefined>>,
-    options?: { readonly projectPath?: string },
+    options?: {
+      readonly projectPath?: string;
+      readonly command?: string;
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly forceRefreshRejectedToken?: string;
+    },
   ) => Promise<UnattendedLaunchContext | undefined>;
   readonly extensionVersion: string;
   readonly log: (line: string) => void;

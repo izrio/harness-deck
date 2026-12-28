@@ -373,21 +373,24 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
   const runAutoPush = async (): Promise<void> => {
     if (disposed || syncInFlight) return;
     if (!configSync.enabled || !configSync.storageId || !hasPassphrase) return;
-    const passphrase = (await platform.secrets.get(CONFIG_SYNC_PASSPHRASE_SECRET_KEY))?.trim();
-    if (!passphrase) {
-      hasPassphrase = false;
-      syncAutoSyncTimer();
-      return;
-    }
-    const adapter = await deps.resolveRemoteStorageAdapter(configSync.storageId);
-    if (!adapter) return;
-
     syncInFlight = true;
     try {
+      const passphrase = (await platform.secrets.get(CONFIG_SYNC_PASSPHRASE_SECRET_KEY))?.trim();
+      if (disposed) return;
+      if (!passphrase) {
+        hasPassphrase = false;
+        syncAutoSyncTimer();
+        return;
+      }
+      const adapter = await deps.resolveRemoteStorageAdapter(configSync.storageId);
+      if (disposed || !adapter) return;
+
       const payload = await buildLocalSyncPayload(configSync.includeSecrets);
+      if (disposed) return;
       const pushed = await pushEncryptedConfigSync(adapter, payload, passphrase, {
         ...(configSync.remoteFileName ? { remoteFileName: configSync.remoteFileName } : {}),
       });
+      if (disposed) return;
       const okMsg = t('sync.pushOk', pushed.fileName);
       configSync = parseConfigSyncConfig({
         ...configSync,
@@ -399,6 +402,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
       await persistConfigSync();
       if (!disposed) deps.pushProviders();
     } catch (error) {
+      if (disposed) return;
       const detail = describeFetchError(error);
       log(`定时加密配置同步推送失败：${detail}`);
       configSync = parseConfigSyncConfig({

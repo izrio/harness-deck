@@ -5,7 +5,7 @@
  * - 创建 git worktree、复制文件并执行准备命令
  */
 import { execFile, spawn } from 'node:child_process';
-import { cp, lstat, mkdir, realpath, stat } from 'node:fs/promises';
+import { cp, lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -577,20 +577,58 @@ export async function createProjectWorktree(params: {
       continue;
     }
     try {
-      const linkInfo = await lstat(src);
       const realSrc = await realpath(src);
-      if (linkInfo.isSymbolicLink() && !isInsideDir(realRepo, realSrc)) {
+      if (realSrc === realRepo || !isInsideDir(realRepo, realSrc)) {
         skippedFiles.push(rel);
         continue;
       }
-      await stat(src);
+      const srcInfo = await stat(realSrc);
       await mkdir(dirname(dst), { recursive: true });
       const realDstParent = await realpath(dirname(dst));
       if (realDstParent !== realWorktree && !isInsideDir(realWorktree, realDstParent)) {
         skippedFiles.push(rel);
         continue;
       }
-      await cp(src, dst, { recursive: true, dereference: false });
+      if (srcInfo.isDirectory()) {
+        const copyDirSafe = async (curSrc: string, curDst: string, visited: Set<string>): Promise<void> => {
+          await mkdir(curDst, { recursive: true });
+          const entries = await readdir(curSrc, { withFileTypes: true });
+          for (const entry of entries) {
+            if (entry.name === '.git') continue;
+            const entrySrc = join(curSrc, entry.name);
+            const entryDst = join(curDst, entry.name);
+            const entryLstat = await lstat(entrySrc);
+            if (entryLstat.isSymbolicLink()) {
+              const resolvedTarget = await realpath(entrySrc).catch(() => undefined);
+              if (!resolvedTarget || !isInsideDir(realRepo, resolvedTarget)) continue;
+              const targetStat = await stat(resolvedTarget).catch(() => undefined);
+              if (!targetStat) continue;
+              if (targetStat.isDirectory()) {
+                if (visited.has(resolvedTarget)) continue;
+                const nextVisited = new Set(visited);
+                nextVisited.add(resolvedTarget);
+                await copyDirSafe(resolvedTarget, entryDst, nextVisited);
+              } else if (targetStat.isFile()) {
+                await cp(resolvedTarget, entryDst);
+              }
+              continue;
+            }
+            if (entryLstat.isDirectory()) {
+              const resolvedDir = await realpath(entrySrc).catch(() => undefined);
+              if (!resolvedDir || !isInsideDir(realRepo, resolvedDir)) continue;
+              if (visited.has(resolvedDir)) continue;
+              const nextVisited = new Set(visited);
+              nextVisited.add(resolvedDir);
+              await copyDirSafe(resolvedDir, entryDst, nextVisited);
+            } else if (entryLstat.isFile()) {
+              await cp(entrySrc, entryDst);
+            }
+          }
+        };
+        await copyDirSafe(realSrc, dst, new Set([realSrc]));
+      } else {
+        await cp(realSrc, dst);
+      }
       copiedFiles.push(rel);
     } catch {
       skippedFiles.push(rel);

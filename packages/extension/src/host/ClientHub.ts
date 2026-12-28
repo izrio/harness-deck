@@ -1,7 +1,15 @@
 /**
  * 多客户端会话总线（HD-22）：统一管理本地 IDE Webview 与远程移动端客户端，分离单播与广播通道。
  */
-import type { ClientSurface, HostIdeKind, HostToWebview, RemoteScope } from '@harness-deck/shared';
+import type {
+  ClientSurface,
+  HostIdeKind,
+  HostToWebview,
+  RemotePushConfig,
+  RemoteScope,
+  RemoteWebhookChannelConfig,
+  RemoteWebhookPreset,
+} from '@harness-deck/shared';
 
 export interface ConnectedClient {
   readonly id: string;
@@ -204,22 +212,23 @@ export class ClientHub {
 
   private stampForClient(client: ConnectedClient, message: HostToWebview): HostToWebview {
     if (message.type !== 'snapshot') return message;
-    const remote =
-      message.payload.remote && client.surface === 'mobile-web' && client.scope === 'read-only'
+    const sourceRemote = message.payload.remote;
+    let remote = sourceRemote;
+    if (sourceRemote && client.surface === 'mobile-web') {
+      const readOnly = client.scope === 'read-only';
+      const { pairing: _omitPairing, bots, push, ...rest } = sourceRemote;
+      const sanitizedBots = bots
         ? (() => {
-            const { pairing: _omit, bots, ...rest } = message.payload.remote;
-            const sanitizedBots = bots
-              ? (() => {
-                  const { pairing: _omitBotPairing, ...botsRest } = bots;
-                  return botsRest;
-                })()
-              : undefined;
-            return {
-              ...rest,
-              ...(sanitizedBots ? { bots: sanitizedBots } : {}),
-            };
+            const { pairing: _omitBotPairing, ...botsRest } = bots;
+            return botsRest;
           })()
-        : message.payload.remote;
+        : undefined;
+      remote = {
+        ...(readOnly ? rest : sourceRemote),
+        ...(readOnly && sanitizedBots ? { bots: sanitizedBots } : {}),
+        ...(push ? { push: this.stripPushSecrets(push) } : {}),
+      };
+    }
     return {
       type: 'snapshot',
       payload: {
@@ -228,6 +237,25 @@ export class ClientHub {
         hostKind: message.payload.hostKind ?? this.options.hostKind,
         clientSurface: client.surface,
         clientScope: client.scope,
+      },
+    };
+  }
+
+  private stripPushSecrets(push: RemotePushConfig): RemotePushConfig {
+    const { secret: _omitSecret, channels: sourceChannels, ...webhook } = push.webhook;
+    const channels: Partial<Record<RemoteWebhookPreset, RemoteWebhookChannelConfig>> = {};
+    if (sourceChannels) {
+      for (const [key, channel] of Object.entries(sourceChannels)) {
+        if (!channel) continue;
+        const { secret: _omitChannelSecret, ...rest } = channel;
+        channels[key as RemoteWebhookPreset] = rest;
+      }
+    }
+    return {
+      ...push,
+      webhook: {
+        ...webhook,
+        ...(sourceChannels ? { channels } : {}),
       },
     };
   }

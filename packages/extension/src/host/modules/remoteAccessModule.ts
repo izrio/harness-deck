@@ -1,6 +1,6 @@
 import type { HostSnapshot, HostToWebview, RemoteScope, RemoteState, WebviewToHost } from '@harness-deck/shared';
 import { getLocale, t } from '../../i18n.ts';
-import { createProxyAwareFetch, createProxyAwareWebSocket } from '../../providers/proxyFetch.ts';
+import { createProxyAwareFetch, createProxyAwareWebSocket, type FetchLike } from '../../providers/proxyFetch.ts';
 import { DeviceAuthStore } from '../../remote/DeviceAuthStore.ts';
 import { PushService } from '../../remote/PushService.ts';
 import { RemoteBridgeServer } from '../../remote/RemoteBridgeServer.ts';
@@ -23,7 +23,7 @@ export interface RemoteAccessModuleDeps {
   readonly remoteStaticToken?: string;
   readonly remoteStaticScope?: RemoteScope;
   readonly tailscaleExec?: TailscaleExec;
-  readonly fetchImpl?: typeof fetch;
+  readonly fetchImpl?: FetchLike;
 }
 
 export interface RemoteAccessModule {
@@ -45,7 +45,7 @@ export function createRemoteAccessModule(deps: RemoteAccessModuleDeps): RemoteAc
   const deviceAuthStore = new DeviceAuthStore(platform.globalState, undefined, platform.secrets);
   const pushService = new PushService(platform.globalState, deviceAuthStore, {
     isWindowFocused: () => platform.isWindowFocused(),
-    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+    fetchImpl: deps.fetchImpl ?? createProxyAwareFetch(() => platform.settings.getHttpProxy()),
     log,
   });
 

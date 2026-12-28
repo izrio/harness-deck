@@ -80,6 +80,10 @@ export interface BackendHost {
     backendId: string,
     baseEnv: Readonly<Record<string, string | undefined>>,
     sessionId?: string,
+    options?: {
+      readonly command?: string;
+      readonly purpose?: 'interactive' | 'probe';
+    },
   ) => Promise<AccountLaunchPatch | undefined>;
   /** 同步解析指定会话对应官方账号的隔离配置目录（未隔离时返回 undefined）。 */
   readonly resolveAccountConfigDir?: (backendId: string, sessionId?: string) => string | undefined;

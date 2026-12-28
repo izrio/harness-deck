@@ -4,7 +4,7 @@
  * - 将中转服务发来的 HTTP 请求与 `/ws` WebSocket 会话转发回本机 `RemoteBridgeServer`（127.0.0.1）
  * - 支持心跳保活、往返延迟测量、指数退避自动重连，以及 401/400/被顶替 致命错误快速停止
  */
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, type ClientRequest } from 'node:http';
 import { WebSocket, type RawData } from 'ws';
 import {
   buildRelayConnectWsUrl,
@@ -62,6 +62,15 @@ function rawDataToBuffer(data: RawData): Buffer {
   if (Buffer.isBuffer(data)) return data;
   if (Array.isArray(data)) return Buffer.concat(data);
   return Buffer.from(data);
+}
+
+function isSafeLocalPath(url: unknown): url is string {
+  return (
+    typeof url === 'string' &&
+    url.startsWith('/') &&
+    !url.startsWith('//') &&
+    !/[\r\n\0\s]/u.test(url)
+  );
 }
 
 function toNodeHeaders(headers: RelayHeaders, strip: ReadonlySet<string>): Record<string, string | string[]> {
@@ -462,6 +471,14 @@ export class RelayTunnelClient {
     tunnelSocket: WebSocket,
     frame: Extract<RelayServerFrame, { readonly type: 'http.request' }>,
   ): void {
+    if (!isSafeLocalPath(frame.url)) {
+      this.sendFrame(tunnelSocket, {
+        type: 'http.response.end',
+        id: frame.id,
+        error: 'Rejected invalid local request path',
+      });
+      return;
+    }
     const local = this.options.getLocalTarget();
     if (!local) {
       this.sendFrame(tunnelSocket, { type: 'http.response.end', id: frame.id, error: 'Local RemoteBridgeServer is not running' });
@@ -474,54 +491,64 @@ export class RelayTunnelClient {
       headers['content-length'] = String(body.length);
     }
 
-    const req = httpRequest(
-      {
-        hostname: local.host,
-        port: local.port,
-        method: frame.method,
-        path: frame.url,
-        headers,
-      },
-      (res) => {
-        this.sendFrame(tunnelSocket, {
-          type: 'http.response.head',
-          id: frame.id,
-          status: res.statusCode ?? 502,
-          headers: toRelayHeaders(res.headers),
-        });
-
-        res.on('data', (chunk: Buffer) => {
-          if (chunk.length <= MAX_HTTP_CHUNK_BYTES) {
-            this.sendFrame(tunnelSocket, {
-              type: 'http.response.chunk',
-              id: frame.id,
-              dataBase64: chunk.toString('base64'),
-            });
-            return;
-          }
-          for (let offset = 0; offset < chunk.length; offset += MAX_HTTP_CHUNK_BYTES) {
-            const slice = chunk.subarray(offset, offset + MAX_HTTP_CHUNK_BYTES);
-            this.sendFrame(tunnelSocket, {
-              type: 'http.response.chunk',
-              id: frame.id,
-              dataBase64: slice.toString('base64'),
-            });
-          }
-        });
-
-        res.on('end', () => {
-          this.sendFrame(tunnelSocket, { type: 'http.response.end', id: frame.id });
-        });
-
-        res.on('error', (err) => {
+    let req: ClientRequest;
+    try {
+      req = httpRequest(
+        {
+          hostname: local.host,
+          port: local.port,
+          method: frame.method,
+          path: frame.url,
+          headers,
+        },
+        (res) => {
           this.sendFrame(tunnelSocket, {
-            type: 'http.response.end',
+            type: 'http.response.head',
             id: frame.id,
-            error: describeFetchError(err),
+            status: res.statusCode ?? 502,
+            headers: toRelayHeaders(res.headers),
           });
-        });
-      },
-    );
+
+          res.on('data', (chunk: Buffer) => {
+            if (chunk.length <= MAX_HTTP_CHUNK_BYTES) {
+              this.sendFrame(tunnelSocket, {
+                type: 'http.response.chunk',
+                id: frame.id,
+                dataBase64: chunk.toString('base64'),
+              });
+              return;
+            }
+            for (let offset = 0; offset < chunk.length; offset += MAX_HTTP_CHUNK_BYTES) {
+              const slice = chunk.subarray(offset, offset + MAX_HTTP_CHUNK_BYTES);
+              this.sendFrame(tunnelSocket, {
+                type: 'http.response.chunk',
+                id: frame.id,
+                dataBase64: slice.toString('base64'),
+              });
+            }
+          });
+
+          res.on('end', () => {
+            this.sendFrame(tunnelSocket, { type: 'http.response.end', id: frame.id });
+          });
+
+          res.on('error', (err) => {
+            this.sendFrame(tunnelSocket, {
+              type: 'http.response.end',
+              id: frame.id,
+              error: describeFetchError(err),
+            });
+          });
+        },
+      );
+    } catch (err) {
+      this.sendFrame(tunnelSocket, {
+        type: 'http.response.end',
+        id: frame.id,
+        error: describeFetchError(err),
+      });
+      return;
+    }
 
     req.on('error', (err) => {
       this.sendFrame(tunnelSocket, {
@@ -541,6 +568,36 @@ export class RelayTunnelClient {
     tunnelSocket: WebSocket,
     frame: Extract<RelayServerFrame, { readonly type: 'ws.open' }>,
   ): void {
+    if (!isSafeLocalPath(frame.url)) {
+      this.sendFrame(tunnelSocket, {
+        type: 'ws.error',
+        streamId: frame.streamId,
+        status: 400,
+        reason: 'Rejected invalid local WebSocket path',
+      });
+      return;
+    }
+    let parsedPath: URL;
+    try {
+      parsedPath = new URL(frame.url, 'http://localhost');
+    } catch {
+      this.sendFrame(tunnelSocket, {
+        type: 'ws.error',
+        streamId: frame.streamId,
+        status: 400,
+        reason: 'Rejected invalid local WebSocket path',
+      });
+      return;
+    }
+    if (parsedPath.pathname !== '/ws') {
+      this.sendFrame(tunnelSocket, {
+        type: 'ws.error',
+        streamId: frame.streamId,
+        status: 400,
+        reason: 'Rejected non-/ws WebSocket path',
+      });
+      return;
+    }
     const local = this.options.getLocalTarget();
     if (!local) {
       this.sendFrame(tunnelSocket, {
@@ -554,7 +611,18 @@ export class RelayTunnelClient {
 
     const headers = toNodeHeaders(frame.headers, WS_STRIP_REQUEST_HEADERS);
     const localUrl = `ws://${local.host}:${local.port}${frame.url}`;
-    const localWs = new WebSocket(localUrl, { headers });
+    let localWs: WebSocket;
+    try {
+      localWs = new WebSocket(localUrl, { headers });
+    } catch (err) {
+      this.sendFrame(tunnelSocket, {
+        type: 'ws.error',
+        streamId: frame.streamId,
+        status: 502,
+        reason: describeFetchError(err),
+      });
+      return;
+    }
     let opened = false;
     let errored = false;
 

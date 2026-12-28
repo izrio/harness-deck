@@ -12,6 +12,7 @@ import type { CloudSshConfig } from '@harness-deck/shared';
 const DEFAULT_REMOTE_PORT = 37_890;
 const BOOTSTRAP_TIMEOUT_MS = 25_000;
 const TUNNEL_READY_TIMEOUT_MS = 12_000;
+const UNSAFE_SSH_PART_RE = /[\s\u0000-\u001f\u007f]/u;
 
 export interface ActiveSshTunnel {
   readonly envId: string;
@@ -22,10 +23,25 @@ export interface ActiveSshTunnel {
   readonly close: () => void;
 }
 
+/** 校验 SSH 目标主机/用户名：禁止以 `-` 开头以及包含空白或控制字符，防止参数注入。 */
+export function isValidSshPart(raw: string | undefined): boolean {
+  const trimmed = raw?.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('-')) return false;
+  if (UNSAFE_SSH_PART_RE.test(trimmed)) return false;
+  return true;
+}
+
 /** 构造 SSH 连接目标（`user@host` 或纯 `host`）。 */
 export function buildSshTarget(ssh: CloudSshConfig): string {
   const host = ssh.host.trim();
   const user = ssh.user?.trim();
+  if (!isValidSshPart(ssh.host)) {
+    throw new Error('Invalid SSH host: must not start with "-" or contain whitespace or control characters');
+  }
+  if (ssh.user !== undefined && ssh.user !== '' && !isValidSshPart(ssh.user)) {
+    throw new Error('Invalid SSH user: must not start with "-" or contain whitespace or control characters');
+  }
   if (!user || host.includes('@')) return host;
   return `${user}@${host}`;
 }
@@ -250,7 +266,7 @@ export class SshRemoteTunnelManager {
 
     // 1. 远端自举（若远端未部署 sidecar 则提示，若已在监听则直接读取端口与配对码）
     const bootRes = await runSshCommand(
-      [...baseArgs, target, buildRemoteBootstrapCommand(ssh)],
+      [...baseArgs, '--', target, buildRemoteBootstrapCommand(ssh)],
       BOOTSTRAP_TIMEOUT_MS,
     );
     const parsed = parseRemoteBootstrapOutput(bootRes.stdout, fallbackPort);
@@ -276,6 +292,7 @@ export class SshRemoteTunnelManager {
       'ExitOnForwardFailure=yes',
       '-L',
       `127.0.0.1:${localPort}:127.0.0.1:${parsed.port}`,
+      '--',
       target,
     ];
     let alive = true;
@@ -283,6 +300,13 @@ export class SshRemoteTunnelManager {
     let stderrTail = '';
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString('utf8')).slice(-500);
+    });
+    child.once('error', () => {
+      alive = false;
+      if (this.tunnels.get(envId)?.localPort === localPort) {
+        this.tunnels.delete(envId);
+        onClosed?.();
+      }
     });
     child.once('exit', () => {
       alive = false;

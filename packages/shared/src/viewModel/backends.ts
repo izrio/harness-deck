@@ -73,6 +73,10 @@ export interface BackendCapabilities {
   readonly worktree: boolean;
   /** 支持在单会话中作为协同节点/被调度启动子会话（Halo 编排器 + `halo-agents` MCP）。 */
   readonly orchestration: boolean;
+  /** 支持在设置中编辑启动参数与 Profile（ACP 代理）。 */
+  readonly editableProfile?: boolean;
+  /** 匹配服务商绑定列表时兼容的别名底层 id（例如 pi 兼容 oh-my-pi）。 */
+  readonly bindingAliases?: readonly string[];
 }
 
 /**

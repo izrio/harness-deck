@@ -1016,8 +1016,8 @@ export async function fetchMcpMarketDetail(options: FetchMcpMarketDetailOptions)
   let features: readonly string[] | undefined;
   let faqMarkdown: string | undefined;
 
-  // 1. 仅当指向具体的 mcpmarket.com 服务器详情页时才抓取页面（避免对官方 Registry 条目误抓 mcpmarket 首页）
-  const isMcpMarketServerPage = Boolean(slug) || /^https:\/\/mcpmarket\.com\/(?:[^/]+\/)?server\//iu.test(marketUrl);
+  // 1. 仅当指向具体的 mcpmarket.com 服务器详情页时才抓取页面（无论 slug 是否非空均严格校验域名与路径）
+  const isMcpMarketServerPage = /^https:\/\/mcpmarket\.com\/(?:[^/]+\/)?server\//iu.test(marketUrl);
   if (isMcpMarketServerPage) {
     try {
       const html = await fetchTextCapped(marketUrl, fetchImpl, 'text/html,application/xhtml+xml', FETCH_TIMEOUT_MS);

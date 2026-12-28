@@ -270,4 +270,58 @@ describe('mcpOAuth', () => {
       Authorization: 'Bearer oauth-fresh',
     });
   });
+
+  it('keeps loopback OAuth server alive after invalid state callback (HTTP 400)', async () => {
+    let authUrl = '';
+    const fetchMock: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('/.well-known/oauth-authorization-server')) {
+        return new Response(
+          JSON.stringify({
+            authorization_endpoint: 'https://auth.example.com/authorize',
+            token_endpoint: 'https://auth.example.com/token',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://auth.example.com/token') {
+        return new Response(
+          JSON.stringify({ access_token: 'tok-ok', token_type: 'Bearer' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    let notifyUrl: ((u: string) => void) | undefined;
+    const urlReady = new Promise<string>((resolve) => {
+      notifyUrl = resolve;
+    });
+    const handle = startMcpLoopbackOAuth({
+      serverName: 'Test MCP',
+      serverUrl: 'https://mcp.example.com/mcp',
+      clientId: 'cid-test',
+      fetchImpl: fetchMock,
+      onPhase: (phase, u) => {
+        if (phase === 'waiting_browser' && u) {
+          authUrl = u;
+          notifyUrl?.(u);
+        }
+      },
+    });
+    await urlReady;
+    const parsed = new URL(authUrl);
+    const redirectUri = parsed.searchParams.get('redirect_uri')!;
+    const realState = parsed.searchParams.get('state')!;
+
+    // 1. 伪造/错误 state 的回调返回 400，但不能终止正在进行的授权流程
+    const badRes = await fetch(`${redirectUri}?code=bad&state=wrong-state`);
+    expect(badRes.status).toBe(400);
+
+    // 2. 随后正确 state 的回调仍能正常完成授权
+    const okRes = await fetch(`${redirectUri}?code=good-code&state=${encodeURIComponent(realState)}`);
+    expect(okRes.status).toBe(200);
+    const token = await handle.promise;
+    expect(token.accessToken).toBe('tok-ok');
+  });
 });

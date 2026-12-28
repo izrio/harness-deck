@@ -5,6 +5,7 @@ import { AsyncQueue } from '../src/dsh/remote/asyncQueue.ts';
 import type { WaterfallHandler, WaterfallOutcome } from '../src/dsh/remote/events.ts';
 import type { FollowFrame } from '../src/dsh/remote/follow.ts';
 import { ChangesUnavailableError } from '../src/dsh/DshClient.ts';
+import { previewApprovalDiff } from '../src/backend/controllerHelpers.ts';
 import { ChatController } from '../src/dsh/view/ChatController.ts';
 import { noWorkbench, type DiffRequest, type Workbench } from '../src/vm/workbench.ts';
 
@@ -1051,6 +1052,28 @@ describe('ChatController', () => {
       controller.workspaceChanged();
       await flush();
       expect(patches().length).toBe(before);
+    });
+  });
+
+  describe('previewApprovalDiff', () => {
+    it('uses proposedContent against pre-edit file without corrupting $& replacement tokens', async () => {
+      const openedDiffs: DiffRequest[] = [];
+      const workbench: Workbench = {
+        ...noWorkbench,
+        readFile: async () => 'const a = OLD;\nconst b = 2;\n',
+        openDiff: async (req) => {
+          openedDiffs.push(req);
+        },
+      };
+      await previewApprovalDiff({ path: 'src/a.ts', oldText: 'OLD', newText: '"$&" + $1 + $$' }, '/w', workbench);
+      expect(openedDiffs).toHaveLength(1);
+      expect(openedDiffs[0]).toMatchObject({
+        kind: 'contents',
+        path: '/w/src/a.ts',
+        before: 'const a = OLD;\nconst b = 2;\n',
+        after: 'const a = "$&" + $1 + $$;\nconst b = 2;\n',
+        created: false,
+      });
     });
   });
 });

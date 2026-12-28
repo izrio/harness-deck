@@ -900,10 +900,16 @@ export class AccountAuthFlowManager {
       }
     }
 
-    // 对非系统隔离账号显式剥离宿主冲突环境变量以及 patch.env 中已删除的键
+    // 对非系统隔离账号显式剥离宿主冲突环境变量以及 patch.env 中已删除的键；
+    // CodeBuddy 终端交互登录还需剥离任何残留的内存交接变量，确保新登录正常落盘到磁盘 .info 槽位。
     const unsetEnvKeys: string[] = [];
+    const unsetSet = new Set<string>();
+    if (isCodebuddy) {
+      for (const key of ['CODEBUDDY_CREDENTIALS_IN_MEMORY', 'CODEBUDDY_AUTH_SNAPSHOT_PATH']) {
+        if (baseEnv[key]) unsetSet.add(key);
+      }
+    }
     if (!isSystem) {
-      const unsetSet = new Set<string>();
       for (const [key, baseVal] of Object.entries(baseEnv)) {
         if (!baseVal || !SAFE_ENV_KEY_RE.test(key)) continue;
         if (key in isolatedEnv) continue;
@@ -921,8 +927,8 @@ export class AccountAuthFlowManager {
         if (isManagedCodebuddySecret) continue;
         unsetSet.add(key);
       }
-      unsetEnvKeys.push(...unsetSet);
     }
+    unsetEnvKeys.push(...unsetSet);
 
     const bin = resolved?.command ? shellQuote(resolved.command) : (acpCommand?.trim() || normalized);
     const binWithArgs =

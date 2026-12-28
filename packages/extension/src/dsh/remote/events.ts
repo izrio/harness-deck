@@ -84,15 +84,42 @@ export class RemoteEvents {
    * 打开 `$events` 流并等到 ready。之后在后台持续读取，直到流结束或 signal 中止。
    * @returns ready 帧里的信息。
    */
-  start(signal?: AbortSignal): Promise<ReadyInfo> {
-    const iterator = this.mux.open('$events', {}, signal)[Symbol.asyncIterator]();
+  start(signal?: AbortSignal, timeoutMs = 15_000): Promise<ReadyInfo> {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const iterator = this.mux.open('$events', {}, controller.signal)[Symbol.asyncIterator]();
     return (async () => {
-      const first = await iterator.next();
-      const ready = readyFrame.safeParse(first.value);
-      if (first.done || !ready.success) throw new TransportError('$events 首帧不是 ready');
-      this.clientId = ready.data.clientId;
-      void this.pump(iterator);
-      return { clientId: ready.data.clientId, home: ready.data.host.home };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const first = await new Promise<IteratorResult<unknown>>((resolve, reject) => {
+          timer = setTimeout(() => {
+            const err = new TransportError(`$events 等待 ready 超时（${Math.round(timeoutMs / 1000)}s）`);
+            controller.abort(err);
+            void iterator.return?.(undefined).catch(() => undefined);
+            reject(err);
+          }, timeoutMs);
+          timer.unref?.();
+          iterator.next().then(resolve, reject);
+        });
+        const ready = readyFrame.safeParse(first.value);
+        if (first.done || !ready.success) throw new TransportError('$events 首帧不是 ready');
+        this.clientId = ready.data.clientId;
+        void this.pump(iterator).finally(() => {
+          signal?.removeEventListener('abort', onParentAbort);
+        });
+        return { clientId: ready.data.clientId, home: ready.data.host.home };
+      } catch (error) {
+        signal?.removeEventListener('abort', onParentAbort);
+        controller.abort();
+        throw error;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     })();
   }
 

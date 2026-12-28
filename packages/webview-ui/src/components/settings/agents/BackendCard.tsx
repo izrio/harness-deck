@@ -109,7 +109,7 @@ export function BackendCard({
   const showNativeInstall = Boolean(!backend.npmPackage && backend.nativeInstaller && !backend.available);
   const showApiKey = Boolean(active && capabilities.apiKeySetup);
   const showWebUi = Boolean(active && capabilities.webUi && backend.webUrl);
-  const showEdit = backend.kind === 'acp';
+  const showEdit = Boolean(capabilities.editableProfile ?? backendCapabilities(backend).editableProfile);
   const showReset = !backend.custom && Boolean(backend.overridden);
   const showUninstall = Boolean(backend.npmPackage && backend.available && backend.npmOwned !== false && !backend.managedVersion);
   const showDelete = Boolean(backend.custom);
@@ -144,10 +144,10 @@ export function BackendCard({
         className={cn(
           'flex flex-col justify-between gap-0 overflow-hidden rounded-2xl py-0 shadow-none transition-colors duration-150',
           isDefault
-            ? 'bento-card-default border'
+            ? 'bento-card-default border-0'
             : isMissing
               ? 'border border-dashed border-line-strong/80 bg-field/35 hover:border-line-strong dark:bg-surface/35'
-              : 'border border-line/75 bg-field/55 hover:border-line-strong hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85 dark:inset-shadow-[0_1px_rgb(255_255_255/4%)]',
+              : 'border-0 bg-field/55 hover:bg-field/80 dark:bg-surface/65 dark:hover:bg-surface/85',
         )}
         data-testid={`settings-backend-${backend.id}`}
       >

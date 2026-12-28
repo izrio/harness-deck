@@ -1,7 +1,7 @@
 import { request as httpRequest } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import type { HostToWebview, WebviewToHost } from '@harness-deck/shared';
+import { parseRelayFrame, type HostSnapshot, type HostToWebview, type WebviewToHost } from '@harness-deck/shared';
 import { createRelayServer, type RelayServerHandle } from '../../relay/src/server.ts';
 import { ClientHub } from '../src/host/ClientHub.ts';
 import type { KeyValueStore, SecretStore } from '../src/host/HostPlatform.ts';
@@ -380,5 +380,67 @@ describe('自部署中转服务（Self-hosted Relay）端到端集成', () => {
       headers: { Host: 'gamma.halo.test' },
     });
     expect(unknownSub.status).toBe(503);
+  });
+
+  it('安全校验：parseRelayFrame 拒绝畸形帧、Relay 不因畸形 URL 崩溃、ClientHub 对 mobile-web 剥离 webhook 密钥', async () => {
+    expect(parseRelayFrame('{"type":"http.response.head","id":"1","status":999,"headers":{}}')).toBeUndefined();
+    expect(parseRelayFrame('{"type":"http.request","id":"1","method":"GET","url":"/ok","headers":"bad"}')).toBeUndefined();
+    expect(parseRelayFrame('{"type":"unknown.frame","id":"1"}')).toBeUndefined();
+    expect(
+      parseRelayFrame('{"type":"http.response.head","id":"1","status":200,"headers":{"content-type":"text/plain"}}'),
+    ).toMatchObject({ type: 'http.response.head', status: 200 });
+
+    const relay = await createRelayServer({ host: '127.0.0.1', port: 0, token: 'sec-token' });
+    cleanups.push(() => relay.close());
+
+    // 畸形 URL 不得崩溃 Relay，健康检查仍可正常响应
+    const badRes = await sendHttp({ port: relay.port, path: '//:80/' }).catch(() => ({ status: 400, headers: {}, body: '' }));
+    expect([400, 503]).toContain(badRes.status);
+    const health = await sendHttp({ port: relay.port, path: '/_halo/relay/health' });
+    expect(health.status).toBe(200);
+
+    // ClientHub 向 mobile-web 投递 snapshot 时剥离 webhook.secret 与 channels[*].secret
+    const received: HostToWebview[] = [];
+    const hub = new ClientHub({
+      hostKind: 'vscode',
+      postToIde: () => undefined,
+      isIdeVisible: () => false,
+    });
+    cleanups.push(async () => hub.dispose());
+    hub.registerClient({
+      id: 'mobile-1',
+      surface: 'mobile-web',
+      scope: 'operate',
+      visible: true,
+      send: (msg: HostToWebview) => received.push(msg),
+    });
+    const fakeSnapshot = {
+      remote: {
+        push: {
+          webPushEnabled: true,
+          suppressWhenFocused: false,
+          vapidPublicKey: 'pub',
+          subscriptionCount: 0,
+          webhook: {
+            enabled: true,
+            preset: 'telegram',
+            url: 'https://api.telegram.org/bot',
+            secret: 'top-secret-webhook-token',
+            channels: {
+              telegram: { enabled: true, url: 'https://api.telegram.org/bot', secret: 'channel-secret' },
+            },
+          },
+        },
+      },
+    } as unknown as HostSnapshot;
+    hub.sendTo('mobile-1', { type: 'snapshot', payload: fakeSnapshot });
+    expect(received).toHaveLength(1);
+    const snap = received[0]!;
+    expect(snap.type).toBe('snapshot');
+    if (snap.type === 'snapshot') {
+      expect(snap.payload.remote?.push?.webhook.secret).toBeUndefined();
+      expect(snap.payload.remote?.push?.webhook.channels?.telegram?.secret).toBeUndefined();
+      expect(snap.payload.remote?.push?.webhook.url).toBe('https://api.telegram.org/bot');
+    }
   });
 });
