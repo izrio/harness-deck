@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     # Windows：测试里有不少写死的 POSIX 路径（/w/src/a.ts），还没有逐个改成可移植的写法。先跑起来看结果，不拦合并；
     # 改完后去掉这一行。

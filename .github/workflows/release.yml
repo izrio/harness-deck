@@ -35,43 +35,51 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
             platformTag: linux-x64
             bin: halo-daemon
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            platformTag: darwin-arm64
+            runTests: true
+          - os: macos-15-intel
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            platformTag: darwin
             bin: halo-daemon
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            platformTag: darwin-x64
-            bin: halo-daemon
+            runTests: true
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             platformTag: win32-x64
             bin: halo-daemon.exe
+            runTests: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - name: Install musl tools (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Run Rust workspace tests (native host)
-        if: matrix.platformTag == 'linux-x64' || matrix.platformTag == 'darwin-arm64'
+        if: matrix.runTests
         run: cargo test --workspace
-      - name: Build release halo-daemon
+      - name: Build and stage release halo-daemon
+        shell: bash
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p halo-daemon
-      - name: Stage daemon binary
-        shell: bash
         run: |
-          mkdir -p daemon-bin/${{ matrix.platformTag }}
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} daemon-bin/${{ matrix.platformTag }}/${{ matrix.bin }}
+          if [ "${{ matrix.platformTag }}" = "darwin" ]; then
+            for pair in "aarch64-apple-darwin:darwin-arm64" "x86_64-apple-darwin:darwin-x64"; do
+              target="${pair%%:*}"
+              tag="${pair##*:}"
+              cargo build --release --target "$target" -p halo-daemon
+              mkdir -p "daemon-bin/$tag"
+              cp "target/$target/release/${{ matrix.bin }}" "daemon-bin/$tag/${{ matrix.bin }}"
+            done
+          else
+            cargo build --release --target "${{ matrix.targets }}" -p halo-daemon
+            mkdir -p "daemon-bin/${{ matrix.platformTag }}"
+            cp "target/${{ matrix.targets }}/release/${{ matrix.bin }}" "daemon-bin/${{ matrix.platformTag }}/${{ matrix.bin }}"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: halo-daemon-${{ matrix.platformTag }}
@@ -201,9 +209,9 @@ jobs:
             daemonPattern: halo-daemon-linux-*
             paths: |
               packages/desktop/release/*.AppImage
-          - os: macos-latest
+          - os: macos-15-intel
             artifact: release-desktop-macos
-            daemonPattern: halo-daemon-darwin-*
+            daemonPattern: halo-daemon-darwin*
             paths: |
               packages/desktop/release/*.dmg
               packages/desktop/release/Halo-*.zip

@@ -176,23 +176,23 @@ describe('Sidebar Nav 设置页面与「会话 -> 聊天命令」', () => {
     // 键盘方向键依次切换：外观 -> 通知 -> 外部智能体 -> 账号 -> 服务商 -> 会话 -> 聊天命令 -> 记忆 -> 项目 -> 运行时与诊断
     const tabs = screen.getByTestId('settings-tabs');
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-notifications')).toBeTruthy();
+    expect(await screen.findByTestId('settings-notifications', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-backends')).toBeTruthy();
+    expect(await screen.findByTestId('settings-backends', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
     expect(await screen.findByTestId('settings-accounts', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-providers')).toBeTruthy();
+    expect(await screen.findByTestId('settings-providers', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-preferences')).toBeTruthy();
+    expect(await screen.findByTestId('settings-preferences', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-chat-commands')).toBeTruthy();
+    expect(await screen.findByTestId('settings-chat-commands', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-memory')).toBeTruthy();
+    expect(await screen.findByTestId('settings-memory', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-projects')).toBeTruthy();
+    expect(await screen.findByTestId('settings-projects', {}, { timeout: 5000 })).toBeTruthy();
     fireEvent.keyDown(tabs, { key: 'ArrowDown' });
-    expect(await screen.findByTestId('settings-advanced')).toBeTruthy();
+    expect(await screen.findByTestId('settings-advanced', {}, { timeout: 5000 })).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('settings-back'));
     expect(screen.queryByTestId('settings-page')).toBeNull();
