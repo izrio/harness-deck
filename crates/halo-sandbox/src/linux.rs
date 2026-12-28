@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -312,15 +312,9 @@ fn read_vfs_mount_flags(path: &CString) -> libc::c_ulong {
 fn prepare_private_mask_root() -> Result<PathBuf, SandboxError> {
     let euid = unsafe { libc::geteuid() };
     let root = PathBuf::from(format!("/tmp/halo-sandbox-uid-{euid}"));
-    match fs::create_dir(&root) {
-        Ok(()) => {
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                SandboxError::PreparePath {
-                    path: root.display().to_string(),
-                    source,
-                }
-            })?;
-        }
+    // Create atomically with mode 0700 so concurrent spawns never observe a transient 0755 dir.
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(&root).map_err(|source| SandboxError::PreparePath {
                 path: root.display().to_string(),

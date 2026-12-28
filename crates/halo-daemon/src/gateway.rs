@@ -454,6 +454,21 @@ async fn handle_request(
         }
     }
 
+    // Reject declared oversized payloads upfront before reading from the socket.
+    if let Some(content_length) = req
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if content_length > MAX_REQUEST_BODY_BYTES {
+            return Ok(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        }
+    }
+
     // Inject the real secret exclusively on the outbound hop.
     upstream_req = upstream_req.header(route.auth_header.as_str(), route.header_value.as_str());
 
@@ -660,7 +675,6 @@ mod tests {
             .mint_session_route("sess-cap", "acct", "http://127.0.0.1:9", "x-api-key", "")
             .unwrap();
         let gw = start_gateway(vault).await.unwrap();
-        let client = reqwest::Client::new();
 
         // Raw percent-encoded traversal on the wire must return 400 before touching upstream.
         // Use TcpStream so reqwest/url does not client-side normalize `/%2e%2e/` before sending.
@@ -678,14 +692,20 @@ mod tests {
         );
 
         // Request body exceeding 32 MiB must return 413 Payload Too Large.
-        let oversized = vec![b'a'; MAX_REQUEST_BODY_BYTES + 1];
-        let big_resp = client
-            .post(format!("{}/s/{}/v1/messages", gw.origin, token))
-            .body(oversized)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // Send only headers with oversized Content-Length over TcpStream so the server's immediate
+        // 413 + close never races with a 32 MiB client write causing TCP RST on Linux loopback.
+        let mut big_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let oversized_len = MAX_REQUEST_BODY_BYTES + 1;
+        let big_req = format!(
+            "POST /s/{token}/v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+        );
+        big_sock.write_all(big_req.as_bytes()).await.unwrap();
+        let mut big_resp = String::new();
+        big_sock.read_to_string(&mut big_resp).await.unwrap();
+        assert!(
+            big_resp.starts_with("HTTP/1.1 413 "),
+            "expected 413 Payload Too Large, got: {big_resp}"
+        );
 
         gw.task.abort();
     }

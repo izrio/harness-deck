@@ -261,6 +261,11 @@ impl PtyManager {
         std::thread::spawn(move || {
             let status_res = child.wait();
             let exit_code = status_res.ok().map(|s| s.exit_code() as i32);
+            // Release master/writer/killer before waiting on the reader: a grandchild
+            // holding the slave FD can keep `reader.read()` blocked indefinitely.
+            wait_pty.release_resources();
+            let _ = drain_rx.recv_timeout(READER_DRAIN_TIMEOUT);
+            drop(reader_handle);
             let exited_at_ms = now_ms();
             let final_status = {
                 let mut st = wait_pty.state.lock().expect("pty state lock poisoned");
@@ -271,11 +276,6 @@ impl PtyManager {
                 st.exited_at_ms = Some(exited_at_ms);
                 st.status
             };
-            // Release master/writer/killer before waiting on the reader: a grandchild
-            // holding the slave FD can keep `reader.read()` blocked indefinitely.
-            wait_pty.release_resources();
-            let _ = drain_rx.recv_timeout(READER_DRAIN_TIMEOUT);
-            drop(reader_handle);
             let _ = wait_pty.events.send(PtyEvent::Exit(PtyExitEvent {
                 pty_id: wait_pty.pty_id.clone(),
                 status: final_status,
