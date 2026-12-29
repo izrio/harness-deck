@@ -24,6 +24,7 @@ import { postToHost } from '../../vscode.ts';
 import { SettingsSection } from './SettingsSection.tsx';
 
 const DEFAULT_REMOTE_FILENAME = 'halo-sync-bundle.enc.json';
+const LOCAL_SHARED_SYNC_STORAGE_ID = '__local_shared__';
 const AUTO_SYNC_INTERVAL_OPTIONS = [0, 15, 30, 60, 240] as const;
 
 let configSyncReqSeq = 1;
@@ -85,6 +86,7 @@ export function ConfigSyncSection() {
   ]);
 
   const effectiveStorageId = storageId || configSync?.storageId || '';
+  const isLocalSharedTarget = effectiveStorageId === LOCAL_SHARED_SYNC_STORAGE_ID;
 
   const lastSync = useMemo(() => {
     if (configSyncResult) {
@@ -148,19 +150,26 @@ export function ConfigSyncSection() {
         <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
           <div className="min-w-0 flex-1">
             <div className="text-body leading-5 text-ink">{t('settings.sync.storage')}</div>
-            {storages.length === 0 ? (
+            {storages.length === 0 && !isLocalSharedTarget ? (
               <div
                 className="mt-1 text-caption leading-relaxed text-ink-3"
                 data-testid="config-sync-no-storage"
               >
                 {t('settings.sync.noStorage')}
               </div>
+            ) : isLocalSharedTarget ? (
+              <div
+                className="mt-1 text-caption leading-relaxed text-ink-3"
+                data-testid="config-sync-local-hint"
+              >
+                {t('settings.sync.localSharedHint')}
+              </div>
             ) : null}
           </div>
           <div className="w-60 max-w-full shrink-0">
             <Select
               value={storageId}
-              disabled={remoteReadOnly || storages.length === 0}
+              disabled={remoteReadOnly}
               onValueChange={setStorageId}
             >
               <SelectTrigger
@@ -172,6 +181,9 @@ export function ConfigSyncSection() {
                 <SelectValue placeholder={t('settings.sync.storagePlaceholder')} />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value={LOCAL_SHARED_SYNC_STORAGE_ID}>
+                  {t('settings.sync.localSharedOption')}
+                </SelectItem>
                 {storages.map((item) => (
                   <SelectItem key={item.id} value={item.id}>
                     {`${item.name} (${formatStorageKind(item.kind)})`}

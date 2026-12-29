@@ -13,6 +13,11 @@ import type { HostPlatform } from '../host/HostPlatform.ts';
 import { noWorkbench, type Workbench } from '../vm/workbench.ts';
 import { searchWorkspaceFiles } from '../workbench/workspaceFiles.ts';
 import { FileKeyValueStore, FileSettingsStore, workspaceStateFilePath } from './fileStores.ts';
+import {
+  resolveLocalSharedDir,
+  SyncedKeyValueStore,
+  SyncedSettingsStore,
+} from '../storage/localSharedSync.ts';
 import { acquireSchedulerLock } from './schedulerLock.ts';
 
 export type HeadlessTunnelMode = 'none' | 'quick' | 'tailscale' | 'relay';
@@ -143,6 +148,8 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
   let globalState: FileKeyValueStore | undefined;
   let workspaceState: FileKeyValueStore | undefined;
   let settings: FileSettingsStore | undefined;
+  let syncedGlobalState: SyncedKeyValueStore | undefined;
+  let syncedSettings: SyncedSettingsStore | undefined;
   let runtime: ReturnType<typeof createHarnessHostRuntime> | undefined;
 
   const writeServerInfo = async (): Promise<void> => {
@@ -168,6 +175,20 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
   globalState = await FileKeyValueStore.open(join(configRoot, 'global-state.json'), { watchExternal: true });
   workspaceState = await FileKeyValueStore.open(workspaceStateFilePath(configRoot, projectPath));
   settings = await FileSettingsStore.open(join(configRoot, 'settings.json'));
+  const sharedSyncRoot = resolveLocalSharedDir();
+  if (sharedSyncRoot) {
+    syncedGlobalState = new SyncedKeyValueStore({ localStore: globalState, sharedDir: sharedSyncRoot, log });
+    syncedSettings = new SyncedSettingsStore({
+      sharedDir: sharedSyncRoot,
+      log,
+      adapter: {
+        store: settings,
+        localState: globalState,
+        getExplicit: (key) => settings!.getExplicit(key),
+        applyExternal: (key, value) => settings!.applyExternalUpdate(key, value),
+      },
+    });
+  }
   const secrets = new Map<string, string>();
 
   // 独立守护进程复用 FileKeyValueStore，但提供显式环境变量兜底密钥读取（HD-28）
@@ -207,11 +228,12 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
     hostKind: 'jetbrains',
     extensionVersion: 'headless-server',
     storageRoot: join(configRoot, 'storage'),
+    ...(sharedSyncRoot ? { sharedSyncRoot } : {}),
     ...(webviewDistRoot ? { webviewDistRoot } : {}),
-    schedulerLockDir: configRoot,
-    globalState,
+    schedulerLockDir: sharedSyncRoot ?? configRoot,
+    globalState: syncedGlobalState ?? globalState,
     workspaceState,
-    settings,
+    settings: syncedSettings ?? settings,
     secrets: {
       get: async (key) => secretKeyFallback(key),
       store: async (key, value) => void secrets.set(key, value),
@@ -311,6 +333,8 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
   await writeServerInfo();
   } catch (err) {
     if (runtime) await runtime.dispose().catch(() => undefined);
+    syncedSettings?.dispose();
+    syncedGlobalState?.dispose();
     settings?.dispose();
     globalState?.dispose();
     workspaceState?.dispose();
@@ -401,6 +425,9 @@ export async function runHeadlessServer(options: HeadlessServerOptions): Promise
         process.off('SIGUSR1', onRefreshPairing);
       }
       await activeRuntime.dispose();
+      await Promise.allSettled([syncedSettings?.flush(), syncedGlobalState?.flush()]);
+      syncedSettings?.dispose();
+      syncedGlobalState?.dispose();
       activeSettings.dispose();
       activeGlobalState.dispose();
       activeWorkspaceState.dispose();

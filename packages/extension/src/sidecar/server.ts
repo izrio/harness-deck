@@ -11,6 +11,11 @@ import { createHarnessHostRuntime, type HarnessHostRuntime } from '../host/Harne
 import type { HostPlatform, QuickPickOption, WorkspaceFolderItem } from '../host/HostPlatform.ts';
 import { FileKeyValueStore, FileSettingsStore, workspaceStateFilePath } from './fileStores.ts';
 import {
+  resolveLocalSharedDir,
+  SyncedKeyValueStore,
+  SyncedSettingsStore,
+} from '../storage/localSharedSync.ts';
+import {
   createIdeRpcClient,
   editorStateChangedParamsSchema,
   executeCommandParamsSchema,
@@ -59,6 +64,8 @@ export function startSidecarSession(
   let globalStateStore: FileKeyValueStore | undefined;
   let workspaceStateStore: FileKeyValueStore | undefined;
   let settingsStore: FileSettingsStore | undefined;
+  let syncedGlobalState: SyncedKeyValueStore | undefined;
+  let syncedSettings: SyncedSettingsStore | undefined;
   let workbench: RemoteWorkbench | undefined;
   let webviewVisible = false;
   let windowFocused = true;
@@ -82,10 +89,14 @@ export function startSidecarSession(
       ideClient?.setKeepAwake(false);
       ideClient = undefined;
       await Promise.allSettled([
+        syncedSettings?.flush(),
+        syncedGlobalState?.flush(),
         settingsStore?.flush(),
         globalStateStore?.flush(),
         workspaceStateStore?.flush(),
       ]);
+      syncedSettings?.dispose();
+      syncedGlobalState?.dispose();
       settingsStore?.dispose();
       globalStateStore?.dispose();
       workspaceStateStore?.dispose();
@@ -124,6 +135,27 @@ export function startSidecarSession(
         workspaceStateStore = openedWorkspace;
         settingsStore = openedSettings;
 
+        const sharedSyncRoot = resolveLocalSharedDir();
+        const effectiveGlobal = sharedSyncRoot
+          ? new SyncedKeyValueStore({
+              localStore: openedGlobal,
+              sharedDir: sharedSyncRoot,
+            })
+          : openedGlobal;
+        const effectiveSettings = sharedSyncRoot
+          ? new SyncedSettingsStore({
+              sharedDir: sharedSyncRoot,
+              adapter: {
+                store: openedSettings,
+                localState: openedGlobal,
+                getExplicit: (key) => openedSettings.getExplicit(key),
+                applyExternal: (key, value) => openedSettings.applyExternalUpdate(key, value),
+              },
+            })
+          : openedSettings;
+        if (effectiveGlobal instanceof SyncedKeyValueStore) syncedGlobalState = effectiveGlobal;
+        if (effectiveSettings instanceof SyncedSettingsStore) syncedSettings = effectiveSettings;
+
         const ide = createIdeRpcClient(peer);
         ideClient = ide;
         workbench = new RemoteWorkbench(ide, init.activeEditor, init.dirtyFiles);
@@ -133,14 +165,15 @@ export function startSidecarSession(
           hostKind: 'jetbrains',
           extensionVersion: init.extensionVersion,
           storageRoot,
+          ...(sharedSyncRoot ? { sharedSyncRoot } : {}),
           ...(webviewDistRoot ? { webviewDistRoot } : {}),
-          schedulerLockDir: configRoot,
+          schedulerLockDir: sharedSyncRoot ?? configRoot,
           onSchedulesChanged: (hasEnabled) => {
             if (hasEnabled) spawnHeadlessScheduler(configRoot, init.projectPath);
           },
-          globalState: openedGlobal,
+          globalState: effectiveGlobal,
           workspaceState: openedWorkspace,
-          settings: openedSettings,
+          settings: effectiveSettings,
           secrets: {
             get: (key) => ide.secretGet(key),
             store: async (key, value) => {
@@ -225,7 +258,7 @@ export function startSidecarSession(
         };
 
         runtime = createHarnessHostRuntime(platform);
-        const schedules = openedGlobal.get<{ rules?: { enabled?: boolean }[] }>(SCHEDULES_STORAGE_KEY);
+        const schedules = effectiveGlobal.get<{ rules?: { enabled?: boolean }[] }>(SCHEDULES_STORAGE_KEY);
         if (schedules?.rules?.some((rule) => rule.enabled !== false)) {
           spawnHeadlessScheduler(configRoot, init.projectPath);
         }

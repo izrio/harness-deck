@@ -7,8 +7,10 @@
  * - 严格支持 `incognito` 无痕模式：不读写、不累加 `accessCount`、拒绝写入。
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, resolve } from 'node:path';
+import { withFileLock } from '../storage/localSharedSync.ts';
 import {
   buildSearchIndex,
   clamp01,
@@ -112,6 +114,12 @@ export interface MemoryStoreOptions {
   readonly config?: Partial<MemoryConfig>;
   readonly now?: () => number;
   readonly log?: (line: string) => void;
+  /** 开启跨进程文件监听与 Read-Modify-Write 合并落盘（供 VS Code 与桌面端实时共享 `memory.json`）。 */
+  readonly watchExternal?: boolean;
+  /** 首次迁移源路径（例如旧版各自独立的 `<storageRoot>/memory.json`）。 */
+  readonly legacyFilePath?: string;
+  /** 记录已完成一次性迁移的标记文件路径，防止迁移后删除的记忆再次复活。 */
+  readonly migrationMarkerPath?: string;
 }
 
 interface PersistedMemoryFile {
@@ -197,6 +205,18 @@ function sanitizeEntry(raw: unknown, maxContentChars: number): MemoryEntry | und
   };
 }
 
+function isRetryableRenameError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveTimer) => {
+    const t = setTimeout(resolveTimer, ms);
+    t.unref?.();
+  });
+}
+
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   const resolved = resolve(filePath);
   await mkdir(dirname(resolved), { recursive: true });
@@ -209,11 +229,46 @@ async function writeFileAtomic(filePath: string, content: string): Promise<void>
     } finally {
       await handle.close();
     }
-    await rename(tmpPath, resolved);
+    let delayMs = 15;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await rename(tmpPath, resolved);
+        return;
+      } catch (err) {
+        if (!isRetryableRenameError(err) || attempt === 4) {
+          throw err;
+        }
+        await sleep(delayMs);
+        delayMs *= 2;
+      }
+    }
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => undefined);
     throw err;
   }
+}
+
+function evictExcessEntries(map: Map<string, MemoryEntry>, maxMemories: number): MemoryEntry[] {
+  const excess = map.size - maxMemories;
+  if (excess <= 0) return [];
+  const candidates = Array.from(map.values()).sort((a, b) => {
+    const durDiff = (a.durability === 'temporary' ? 0 : 1) - (b.durability === 'temporary' ? 0 : 1);
+    if (durDiff !== 0) return durDiff;
+    if (a.importance !== b.importance) return a.importance - b.importance;
+    const aTs = a.lastAccessedAt ?? a.updatedAt ?? a.createdAt;
+    const bTs = b.lastAccessedAt ?? b.updatedAt ?? b.createdAt;
+    if (aTs !== bTs) return aTs - bTs;
+    return a.accessCount - b.accessCount;
+  });
+  const evicted: MemoryEntry[] = [];
+  for (let i = 0; i < excess; i++) {
+    const victim = candidates[i];
+    if (victim) {
+      map.delete(victim.id);
+      evicted.push(victim);
+    }
+  }
+  return evicted;
 }
 
 export class MemoryStore {
@@ -223,6 +278,9 @@ export class MemoryStore {
   private readonly persistDebounceMs: number;
   private readonly nowFn: () => number;
   private readonly log?: (line: string) => void;
+  private readonly watchExternal: boolean;
+  private readonly legacyFilePath?: string;
+  private readonly migrationMarkerPath?: string;
 
   private config: MemoryConfig;
   private readonly entries = new Map<string, MemoryEntry>();
@@ -235,6 +293,20 @@ export class MemoryStore {
   private pendingClearAllBeforeLoad = false;
   private readonly pendingUpserts = new Map<string, MemoryEntry>();
   private readonly pendingDeletes = new Set<string>();
+  private flushConfigTouched = false;
+  private flushClearAll = false;
+  private readonly flushUpserts = new Map<string, MemoryEntry>();
+  private readonly flushDeletes = new Set<string>();
+  private readonly inFlightUpsertCounts = new Map<string, number>();
+  private readonly inFlightDeleteCounts = new Map<string, number>();
+  private inFlightClearAllCount = 0;
+  private inFlightConfigTouchedCount = 0;
+  private lastWrittenRaw = '';
+  private lastWatchedMtimeMs = 0;
+  private watcher?: FSWatcher;
+  private reloadTimer?: ReturnType<typeof setTimeout>;
+  private pollTimer?: ReturnType<typeof setInterval>;
+  private disposed = false;
   private persistTimer?: ReturnType<typeof setTimeout>;
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
@@ -247,6 +319,9 @@ export class MemoryStore {
     this.config = sanitizeConfig(options.config, DEFAULT_MEMORY_CONFIG);
     this.nowFn = options.now ?? Date.now;
     this.log = options.log;
+    this.watchExternal = options.watchExternal === true;
+    this.legacyFilePath = options.legacyFilePath ? resolve(options.legacyFilePath) : undefined;
+    this.migrationMarkerPath = options.migrationMarkerPath ? resolve(options.migrationMarkerPath) : undefined;
   }
 
   get isLoaded(): boolean {
@@ -272,21 +347,84 @@ export class MemoryStore {
     if (shouldSchedulePersist && this.dirty) {
       this.schedulePersist();
     }
+    if (this.watchExternal && !this.disposed && !this.watcher) {
+      this.startWatching();
+    }
+  }
+
+  private async readDiskPayload(targetPath: string): Promise<{
+    readonly raw: string;
+    readonly exists: boolean;
+    readonly memories: readonly unknown[];
+    readonly config: unknown;
+  }> {
+    try {
+      const rawText = await readFile(targetPath, 'utf8');
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const list = Array.isArray(parsed.memories) ? parsed.memories : [];
+      return { raw: rawText, exists: true, memories: list, config: parsed.config };
+    } catch (err) {
+      if (isErrnoCode(err, 'ENOENT')) {
+        return { raw: '', exists: false, memories: [], config: undefined };
+      }
+      this.log?.(`MemoryStore failed to load ${targetPath}: ${err instanceof Error ? err.message : String(err)}`);
+      return { raw: '', exists: false, memories: [], config: undefined };
+    }
   }
 
   private async performLoad(): Promise<boolean> {
-    try {
-      const rawText = await readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
-      const list = Array.isArray(parsed.memories) ? parsed.memories : [];
-      return this.applyLoadedState(list, parsed.config);
-    } catch (err) {
-      if (isErrnoCode(err, 'ENOENT')) {
-        return this.applyLoadedState([], undefined);
+    const primary = await this.readDiskPayload(this.filePath);
+    this.lastWrittenRaw = primary.raw;
+
+    let mergedDiskList: readonly unknown[] = primary.memories;
+    let mergedConfig: unknown = primary.config;
+    let migratedFromLegacy = false;
+
+    if (
+      this.legacyFilePath &&
+      this.legacyFilePath !== this.filePath &&
+      (!this.migrationMarkerPath || !existsSync(this.migrationMarkerPath))
+    ) {
+      const legacy = await this.readDiskPayload(this.legacyFilePath);
+      if (legacy.exists && (legacy.memories.length > 0 || legacy.config !== undefined)) {
+        const byId = new Map<string, MemoryEntry>();
+        for (const item of primary.memories) {
+          const e = sanitizeEntry(item, this.maxContentChars);
+          if (e) byId.set(e.id, e);
+        }
+        let addedAny = false;
+        for (const item of legacy.memories) {
+          const e = sanitizeEntry(item, this.maxContentChars);
+          if (!e) continue;
+          const prev = byId.get(e.id);
+          if (!prev || e.updatedAt > prev.updatedAt) {
+            byId.set(e.id, e);
+            addedAny = true;
+            this.flushUpserts.set(e.id, e);
+          }
+        }
+        if (mergedConfig === undefined && legacy.config !== undefined) {
+          mergedConfig = legacy.config;
+          this.flushConfigTouched = true;
+          addedAny = true;
+        }
+        if (addedAny) {
+          mergedDiskList = Array.from(byId.values());
+          migratedFromLegacy = true;
+        }
       }
-      this.log?.(`MemoryStore failed to load ${this.filePath}: ${err instanceof Error ? err.message : String(err)}`);
-      return this.applyLoadedState([], undefined);
+      if (this.migrationMarkerPath) {
+        await mkdir(dirname(this.migrationMarkerPath), { recursive: true }).catch(() => undefined);
+        await writeFile(this.migrationMarkerPath, `${Date.now()}\n`, 'utf8').catch(() => undefined);
+      }
     }
+
+    const hadPending = this.applyLoadedState(mergedDiskList, mergedConfig);
+    if (migratedFromLegacy) {
+      this.dirty = true;
+      return true;
+    }
+    return hadPending;
   }
 
   private applyLoadedState(diskMemories: readonly unknown[], diskConfig: unknown): boolean {
@@ -325,11 +463,11 @@ export class MemoryStore {
     this.pendingClearAllBeforeLoad = false;
     this.configTouchedBeforeLoad = false;
 
-    this.enforceCapacity();
+    const evictedOnLoad = this.enforceCapacity(hadPendingMutations || this.flushUpserts.size > 0);
     this.markIndexDirty();
     this.loaded = true;
-    this.dirty = hadPendingMutations;
-    return hadPendingMutations;
+    this.dirty = hadPendingMutations || evictedOnLoad;
+    return this.dirty;
   }
 
   private shouldTrackPending(): boolean {
@@ -337,12 +475,16 @@ export class MemoryStore {
   }
 
   private recordPendingUpsert(entry: MemoryEntry): void {
+    this.flushUpserts.set(entry.id, entry);
+    this.flushDeletes.delete(entry.id);
     if (!this.shouldTrackPending()) return;
     this.pendingUpserts.set(entry.id, entry);
     this.pendingDeletes.delete(entry.id);
   }
 
   private recordPendingDelete(id: string): void {
+    this.flushUpserts.delete(id);
+    this.flushDeletes.add(id);
     if (!this.shouldTrackPending()) return;
     this.pendingUpserts.delete(id);
     this.pendingDeletes.add(id);
@@ -354,6 +496,7 @@ export class MemoryStore {
 
   updateConfig(patch: Partial<MemoryConfig>): MemoryConfig {
     this.config = sanitizeConfig(patch, this.config);
+    this.flushConfigTouched = true;
     if (this.shouldTrackPending()) {
       this.configTouchedBeforeLoad = true;
     }
@@ -556,6 +699,9 @@ export class MemoryStore {
         return removed;
       }
       if (removed === 0) return 0;
+      this.flushClearAll = true;
+      this.flushUpserts.clear();
+      this.flushDeletes.clear();
       this.entries.clear();
       this.markIndexDirty();
       this.dirty = true;
@@ -776,28 +922,236 @@ export class MemoryStore {
       return;
     }
 
-    const snapshot: PersistedMemoryFile = {
-      version: MEMORY_FILE_VERSION,
-      config: { ...this.config },
-      memories: Array.from(this.entries.values()),
-    };
+    const batchUpserts = new Map(this.flushUpserts);
+    const batchDeletes = new Set(this.flushDeletes);
+    const batchClearAll = this.flushClearAll;
+    const batchConfigTouched = this.flushConfigTouched;
+    const configSnapshot: MemoryConfig = { ...this.config };
+    const entriesSnapshot = Array.from(this.entries.values());
+
+    this.flushUpserts.clear();
+    this.flushDeletes.clear();
+    this.flushClearAll = false;
+    this.flushConfigTouched = false;
     this.dirty = false;
-    const serialized = JSON.stringify(snapshot, null, 2);
+
+    for (const id of batchUpserts.keys()) this.bumpCount(this.inFlightUpsertCounts, id, 1);
+    for (const id of batchDeletes) this.bumpCount(this.inFlightDeleteCounts, id, 1);
+    if (batchClearAll) this.inFlightClearAllCount += 1;
+    if (batchConfigTouched) this.inFlightConfigTouchedCount += 1;
+
+    let batchReleased = false;
+    const releaseBatchTracking = (): void => {
+      if (batchReleased) return;
+      batchReleased = true;
+      for (const id of batchUpserts.keys()) this.bumpCount(this.inFlightUpsertCounts, id, -1);
+      for (const id of batchDeletes) this.bumpCount(this.inFlightDeleteCounts, id, -1);
+      if (batchClearAll) this.inFlightClearAllCount = Math.max(0, this.inFlightClearAllCount - 1);
+      if (batchConfigTouched) this.inFlightConfigTouchedCount = Math.max(0, this.inFlightConfigTouchedCount - 1);
+    };
 
     const task = this.writeQueue.then(async () => {
-      await writeFileAtomic(this.filePath, serialized);
+      try {
+        const doWrite = async (): Promise<void> => {
+          let finalConfig = configSnapshot;
+          let finalEntries = entriesSnapshot;
+          let mergedMap: Map<string, MemoryEntry> | undefined;
+
+          if (this.watchExternal) {
+            const disk = await this.readDiskPayload(this.filePath);
+            if (disk.exists) {
+              if (!batchConfigTouched && disk.config !== undefined) {
+                finalConfig = sanitizeConfig(disk.config, configSnapshot);
+              }
+              const merged = new Map<string, MemoryEntry>();
+              if (!batchClearAll) {
+                for (const item of disk.memories) {
+                  const e = sanitizeEntry(item, this.maxContentChars);
+                  if (e && !batchDeletes.has(e.id)) {
+                    merged.set(e.id, e);
+                  }
+                }
+              }
+              for (const [id, entry] of batchUpserts) {
+                if (batchDeletes.has(id)) continue;
+                const existingDisk = merged.get(id);
+                if (existingDisk && existingDisk.updatedAt > entry.updatedAt) {
+                  const maxAccess = Math.max(existingDisk.accessCount, entry.accessCount);
+                  const maxLastAccess =
+                    existingDisk.lastAccessedAt !== undefined && entry.lastAccessedAt !== undefined
+                      ? Math.max(existingDisk.lastAccessedAt, entry.lastAccessedAt)
+                      : (existingDisk.lastAccessedAt ?? entry.lastAccessedAt);
+                  merged.set(id, {
+                    ...existingDisk,
+                    accessCount: maxAccess,
+                    ...(maxLastAccess !== undefined ? { lastAccessedAt: maxLastAccess } : {}),
+                  });
+                } else {
+                  merged.set(id, entry);
+                }
+              }
+              evictExcessEntries(merged, this.maxMemories);
+              mergedMap = merged;
+              finalEntries = Array.from(merged.values());
+            }
+          }
+
+          const snapshot: PersistedMemoryFile = {
+            version: MEMORY_FILE_VERSION,
+            config: finalConfig,
+            memories: finalEntries,
+          };
+          const serialized = JSON.stringify(snapshot, null, 2);
+          await writeFileAtomic(this.filePath, serialized);
+          this.lastWrittenRaw = serialized;
+          try {
+            this.lastWatchedMtimeMs = statSync(this.filePath).mtimeMs;
+          } catch {
+            // ignore
+          }
+
+          // 先释放当前批次在途计数，再将磁盘合并结果（含他端删除、新增、更新及容量淘汰）同步回内存
+          releaseBatchTracking();
+          if (mergedMap && !this.disposed) {
+            let changedFromDisk = false;
+            for (const id of Array.from(this.entries.keys())) {
+              if (!mergedMap.has(id) && !this.hasPendingLocalUpsert(id)) {
+                this.entries.delete(id);
+                changedFromDisk = true;
+              }
+            }
+            if (!this.hasPendingLocalClearAll()) {
+              for (const [id, entry] of mergedMap) {
+                if (this.hasPendingLocalDelete(id) || this.hasPendingLocalUpsert(id)) continue;
+                const cur = this.entries.get(id);
+                if (!cur || JSON.stringify(cur) !== JSON.stringify(entry)) {
+                  this.entries.set(id, entry);
+                  changedFromDisk = true;
+                }
+              }
+            }
+            if (!this.hasPendingLocalConfig() && JSON.stringify(finalConfig) !== JSON.stringify(this.config)) {
+              this.config = finalConfig;
+              changedFromDisk = true;
+            }
+            if (changedFromDisk) {
+              const evictedExtra = this.enforceCapacity(true);
+              this.markIndexDirty();
+              if (evictedExtra) {
+                this.dirty = true;
+                this.schedulePersist();
+              }
+              this.emitChange();
+            }
+          }
+        };
+
+        if (this.watchExternal) {
+          await withFileLock(this.filePath, doWrite);
+        } else {
+          await doWrite();
+        }
+      } finally {
+        releaseBatchTracking();
+      }
     });
     // 保持队列不断链，即使某次写入失败也能继续后续写入
     this.writeQueue = task.catch(() => undefined);
     await task;
   }
 
-  /** 释放防抖定时器（调用方如需确保落盘应先 `await flush()`）。 */
+  /** 从磁盘重载外部进程写入的记忆变更并触发 `onChange` 实时刷新。 */
+  async reloadFromDisk(): Promise<boolean> {
+    if (this.disposed || !this.loaded) return false;
+    await this.writeQueue;
+    if (this.disposed || this.dirty) return false;
+
+    const disk = await this.readDiskPayload(this.filePath);
+    if (!disk.exists || !disk.raw || disk.raw === this.lastWrittenRaw) {
+      return false;
+    }
+    this.lastWrittenRaw = disk.raw;
+
+    const nextConfig = disk.config !== undefined ? sanitizeConfig(disk.config, this.config) : this.config;
+    const nextEntries = new Map<string, MemoryEntry>();
+    for (const item of disk.memories) {
+      const e = sanitizeEntry(item, this.maxContentChars);
+      if (e) nextEntries.set(e.id, e);
+    }
+
+    const prevSerialized = JSON.stringify({ config: this.config, memories: Array.from(this.entries.values()) });
+    const nextSerialized = JSON.stringify({ config: nextConfig, memories: Array.from(nextEntries.values()) });
+    if (prevSerialized === nextSerialized) return false;
+
+    this.config = nextConfig;
+    this.entries.clear();
+    for (const [id, entry] of nextEntries) {
+      this.entries.set(id, entry);
+    }
+    this.enforceCapacity(false);
+    this.markIndexDirty();
+    this.emitChange();
+    return true;
+  }
+
+  private startWatching(): void {
+    const dir = dirname(this.filePath);
+    const targetName = basename(this.filePath);
+    try {
+      this.lastWatchedMtimeMs = statSync(this.filePath).mtimeMs;
+    } catch {
+      this.lastWatchedMtimeMs = 0;
+    }
+    try {
+      mkdirSync(dir, { recursive: true });
+      this.watcher = watch(dir, (_eventType, filename) => {
+        if (filename && filename !== targetName) return;
+        if (this.reloadTimer) clearTimeout(this.reloadTimer);
+        this.reloadTimer = setTimeout(() => {
+          this.reloadTimer = undefined;
+          void this.reloadFromDisk();
+        }, 80);
+        this.reloadTimer.unref?.();
+      });
+      this.watcher.on('error', () => {
+        // 忽略目录被删或文件系统不支持 watch 的异步错误
+      });
+    } catch {
+      // ignore if fs.watch unsupported
+    }
+
+    if (process.platform === 'linux' && /^\/mnt\/[a-z](?:\/|$)/iu.test(this.filePath)) {
+      this.pollTimer = setInterval(() => {
+        void stat(this.filePath)
+          .then((st) => {
+            if (st.mtimeMs !== this.lastWatchedMtimeMs) {
+              this.lastWatchedMtimeMs = st.mtimeMs;
+              void this.reloadFromDisk();
+            }
+          })
+          .catch(() => undefined);
+      }, 1_500);
+      this.pollTimer.unref?.();
+    }
+  }
+
+  /** 释放防抖定时器与文件监听（调用方如需确保落盘应先 `await flush()`）。 */
   dispose(): void {
+    this.disposed = true;
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = undefined;
     }
+    if (this.reloadTimer) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = undefined;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    this.watcher?.close();
+    this.watcher = undefined;
   }
 
   private schedulePersist(): void {
@@ -841,29 +1195,39 @@ export class MemoryStore {
     }
   }
 
-  /** 超出 `maxMemories` 时优先淘汰 `temporary`、低重要度、陈旧且低频访问的条目。 */
-  private enforceCapacity(): void {
-    const excess = this.entries.size - this.maxMemories;
-    if (excess <= 0) return;
+  private bumpCount(map: Map<string, number>, id: string, delta: number): void {
+    const next = (map.get(id) ?? 0) + delta;
+    if (next <= 0) map.delete(id);
+    else map.set(id, next);
+  }
 
-    const candidates = Array.from(this.entries.values()).sort((a, b) => {
-      const durDiff = (a.durability === 'temporary' ? 0 : 1) - (b.durability === 'temporary' ? 0 : 1);
-      if (durDiff !== 0) return durDiff;
-      if (a.importance !== b.importance) return a.importance - b.importance;
-      const aTs = a.lastAccessedAt ?? a.updatedAt ?? a.createdAt;
-      const bTs = b.lastAccessedAt ?? b.updatedAt ?? b.createdAt;
-      if (aTs !== bTs) return aTs - bTs;
-      return a.accessCount - b.accessCount;
-    });
+  private hasPendingLocalUpsert(id: string): boolean {
+    return this.flushUpserts.has(id) || (this.inFlightUpsertCounts.get(id) ?? 0) > 0;
+  }
 
-    for (let i = 0; i < excess; i++) {
-      const victim = candidates[i];
-      if (victim) {
-        this.entries.delete(victim.id);
-        if (this.shouldTrackPending()) {
-          this.pendingUpserts.delete(victim.id);
-        }
+  private hasPendingLocalDelete(id: string): boolean {
+    return this.flushDeletes.has(id) || (this.inFlightDeleteCounts.get(id) ?? 0) > 0;
+  }
+
+  private hasPendingLocalClearAll(): boolean {
+    return this.flushClearAll || this.inFlightClearAllCount > 0;
+  }
+
+  private hasPendingLocalConfig(): boolean {
+    return this.flushConfigTouched || this.inFlightConfigTouchedCount > 0;
+  }
+
+  /** 超出 `maxMemories` 时优先淘汰 `temporary`、低重要度、陈旧且低频访问的条目，并按需记入待删集合。 */
+  private enforceCapacity(recordDeletes = true): boolean {
+    const evicted = evictExcessEntries(this.entries, this.maxMemories);
+    if (evicted.length === 0) return false;
+    for (const victim of evicted) {
+      if (recordDeletes) {
+        this.recordPendingDelete(victim.id);
+      } else if (this.shouldTrackPending()) {
+        this.pendingUpserts.delete(victim.id);
       }
     }
+    return true;
   }
 }

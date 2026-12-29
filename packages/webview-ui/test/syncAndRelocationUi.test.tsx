@@ -95,6 +95,29 @@ describe('ConfigSyncSection & AdvancedSettings mount', () => {
     expect(screen.getByTestId('config-sync-no-storage').textContent).toContain('WebDAV');
     expect((screen.getByTestId('config-sync-push') as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId('config-sync-pull') as HTMLButtonElement).disabled).toBe(true);
+
+    // 即使未配置任何云端存储，也可以直接选择「本机共享目录」免云盘实时加密同步
+    chooseSelectOption('config-sync-storage', /本机共享目录/u);
+    expect(screen.getByTestId('config-sync-local-hint')).toBeTruthy();
+    expect((screen.getByTestId('config-sync-push') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('config-sync-pull') as HTMLButtonElement).disabled).toBe(false);
+
+    vscodeMock.reset();
+    fireEvent.change(screen.getByTestId('config-sync-passphrase'), {
+      target: { value: 'local-pass-123' },
+    });
+    fireEvent.click(screen.getByTestId('config-sync-save'));
+    expect(vscodeMock.posted).toContainEqual({
+      type: 'setConfigSync',
+      payload: {
+        enabled: true,
+        storageId: '__local_shared__',
+        remoteFileName: 'halo-sync-bundle.enc.json',
+        includeSecrets: true,
+        autoSyncIntervalMin: 0,
+        passphrase: 'local-pass-123',
+      },
+    });
   });
 
   it('configures sync settings, saves, pushes, pulls, and displays sync status banner', () => {

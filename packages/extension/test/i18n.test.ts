@@ -43,4 +43,22 @@ describe('界面语言', () => {
     const uiEn = ui.slice(ui.indexOf('const en:'), ui.indexOf('const catalogs'));
     expect(uiEn.split('\n').filter((line) => CJK.test(line))).toEqual([]);
   });
+
+  it('package.nls*.json 语法合法且覆盖 package.json 中的全部 %...% 占位符', async () => {
+    const { readFileSync } = await import('node:fs');
+    const pkgRaw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    JSON.parse(pkgRaw);
+    const nlsEn = JSON.parse(readFileSync(new URL('../package.nls.json', import.meta.url), 'utf8')) as Record<
+      string,
+      string
+    >;
+    const nlsZh = JSON.parse(readFileSync(new URL('../package.nls.zh-cn.json', import.meta.url), 'utf8')) as Record<
+      string,
+      string
+    >;
+    const placeholders = [...new Set([...pkgRaw.matchAll(/%([a-zA-Z0-9._-]+)%/gu)].map((m) => m[1]!))];
+    expect(placeholders.length).toBeGreaterThan(0);
+    expect(placeholders.filter((key) => !(key in nlsEn))).toEqual([]);
+    expect(placeholders.filter((key) => !(key in nlsZh))).toEqual([]);
+  });
 });

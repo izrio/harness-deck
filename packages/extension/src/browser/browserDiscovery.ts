@@ -667,3 +667,79 @@ export function formatChromiumEarlyExitError(
     ? `Browser exited early (code=${String(code)}, signal=${String(signal)}): ${tail}`
     : `Browser exited early (code=${String(code)}, signal=${String(signal)})`;
 }
+
+export interface CdpTargetDescriptor {
+  readonly type?: string;
+  readonly url?: string;
+  readonly webSocketDebuggerUrl?: string;
+}
+
+const INTERNAL_PAGE_URL_RE = /^(?:chrome|chrome-untrusted|edge|devtools|chrome-extension):/iu;
+
+/**
+ * 构建内置无头 Chromium/Edge 的启动参数：
+ * - 全平台禁用后台标签/遮挡窗口节流，防止隐藏无头窗口挂起渲染进程导致 CDP 超时；
+ * - Windows（含 WSL2 启动宿主机 `.exe`）下追加 `--disable-gpu`，规避 `--headless=new` 在
+ *   D3D11/ANGLE 初始化阶段卡死并阻塞 `Page.enable` 的问题。
+ */
+export function buildChromiumLaunchArgs(options: {
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly deviceScaleFactor: number;
+  readonly userDataDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly isWslWinExe?: boolean;
+}): string[] {
+  const isWindowsTarget = (options.platform ?? process.platform) === 'win32' || options.isWslWinExe === true;
+  return [
+    '--headless=new',
+    '--remote-debugging-port=0',
+    '--remote-debugging-address=127.0.0.1',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-crash-reporter',
+    '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-component-update',
+    '--disable-sync',
+    '--disable-extensions',
+    '--disable-popup-blocking',
+    ...(isWindowsTarget ? ['--disable-gpu'] : []),
+    '--high-dpi-support=1',
+    `--force-device-scale-factor=${options.deviceScaleFactor}`,
+    `--window-size=${options.viewportWidth},${options.viewportHeight}`,
+    ...(options.userDataDir ? [`--user-data-dir=${options.userDataDir}`] : []),
+    'about:blank',
+  ];
+}
+
+/**
+ * 从 `/json/list` 结果中优先挑选普通网页/空白页 target，跳过 Edge/Chrome 内部 WebUI 页
+ * （如 `edge://`、`chrome-untrusted://`、`devtools://`、`chrome-extension://`），避免向
+ * 非普通页面 target 发送 `Page.enable` 导致超时或异常。
+ */
+export function selectDebuggablePageTarget(
+  targets: readonly CdpTargetDescriptor[],
+): { readonly preferred?: string; readonly fallback?: string } {
+  const pages = targets.filter(
+    (t): t is CdpTargetDescriptor & { readonly webSocketDebuggerUrl: string } =>
+      t.type === 'page' && typeof t.webSocketDebuggerUrl === 'string' && t.webSocketDebuggerUrl.length > 0,
+  );
+  if (pages.length === 0) return {};
+
+  const blank = pages.find((t) => (t.url ?? '').trim() === 'about:blank');
+  if (blank) return { preferred: blank.webSocketDebuggerUrl };
+
+  const web = pages.find((t) => /^https?:\/\//iu.test((t.url ?? '').trim()));
+  if (web) return { preferred: web.webSocketDebuggerUrl };
+
+  const nonInternal = pages.find((t) => {
+    const u = (t.url ?? '').trim();
+    return u.length > 0 && !INTERNAL_PAGE_URL_RE.test(u);
+  });
+  if (nonInternal) return { preferred: nonInternal.webSocketDebuggerUrl };
+
+  return { fallback: pages[0]!.webSocketDebuggerUrl };
+}

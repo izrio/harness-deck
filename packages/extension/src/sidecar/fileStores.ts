@@ -5,23 +5,13 @@
  */
 import { createHash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { KeyValueStore, SettingsStore } from '../host/HostPlatform.ts';
-
-let tempSeq = 0;
+import { atomicWriteFileWithRetry } from '../storage/localSharedSync.ts';
 
 async function atomicWriteSerialized(filePath: string, serialized: string): Promise<string> {
-  const dir = dirname(filePath);
-  await mkdir(dir, { recursive: true });
-  const tmpPath = join(dir, `.${basename(filePath)}.${process.pid}.${++tempSeq}.tmp`);
-  await writeFile(tmpPath, serialized, 'utf8');
-  try {
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await atomicWriteFileWithRetry(filePath, serialized);
   return serialized;
 }
 
@@ -335,6 +325,32 @@ export class FileSettingsStore implements SettingsStore {
   get<T>(key: string, defaultValue: T): T {
     const val = getByDotPath(this.data, key);
     return val === undefined ? defaultValue : (val as T);
+  }
+
+  /** 读取文件中显式配置过的值（未配置时返回 `undefined`），供本机跨端同步区分默认值与用户配置。 */
+  getExplicit(key: string): unknown {
+    return getByDotPath(this.data, key);
+  }
+
+  /** 静默写入外部同步过来的配置值并落盘（不触发 `onDidChange`，由外层同步器统一通知避免回环）。 */
+  async applyExternalUpdate(key: string, value: unknown): Promise<void> {
+    setByDotPath(this.data, key, value);
+    this.writeSeq += 1;
+    this.dirty = true;
+    if (!this.pendingFlush) {
+      this.pendingFlush = new Promise<void>((resolve, reject) => {
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
+      });
+    }
+    const shared = this.pendingFlush;
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.runFlush();
+      }, 15);
+      this.flushTimer.unref?.();
+    }
+    await shared;
   }
 
   private runFlush(): void {

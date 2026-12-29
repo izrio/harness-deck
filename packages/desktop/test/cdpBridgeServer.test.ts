@@ -231,18 +231,28 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
 
   it('NativeBrowserController 正确创建、定位、显隐、截静态图并销毁 Electron WebContentsView', async () => {
     const mockDebugger = new FakeDebugger();
+    const lifecycleOrder: string[] = [];
+    const origAttach = mockDebugger.attach.bind(mockDebugger);
+    mockDebugger.attach = () => {
+      lifecycleOrder.push('debugger.attach');
+      origAttach();
+    };
     const viewInstances: Array<{
       bounds: { x: number; y: number; width: number; height: number };
       visible: boolean;
       zoomFactor: number;
       destroyed: boolean;
+      loadedUrls: string[];
     }> = [];
 
     const childViews: unknown[] = [];
     const fakeWindow = {
       isDestroyed: () => false,
       contentView: {
-        addChildView: (v: unknown) => childViews.push(v),
+        addChildView: (v: unknown) => {
+          lifecycleOrder.push('addChildView');
+          childViews.push(v);
+        },
         removeChildView: (v: unknown) => {
           const idx = childViews.indexOf(v);
           if (idx >= 0) childViews.splice(idx, 1);
@@ -256,6 +266,7 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
         visible = false;
         zoomFactor = 1;
         destroyed = false;
+        loadedUrls: string[] = [];
         webContents = {
           debugger: mockDebugger,
           isDestroyed: () => this.destroyed,
@@ -272,7 +283,10 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
             toJPEG: () => Buffer.from('still'),
           }),
           setWindowOpenHandler: () => undefined,
-          loadURL: async () => undefined,
+          loadURL: async (url: string) => {
+            lifecycleOrder.push(`loadURL:${url}`);
+            this.loadedUrls.push(url);
+          },
           on: () => undefined,
         };
         constructor() {
@@ -310,6 +324,9 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
     expect(ensured.cdpUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/cdp\//u);
     expect(childViews).toHaveLength(1);
     expect(viewInstances[0]?.bounds).toEqual({ x: 300, y: 60, width: 700, height: 500 });
+    expect(viewInstances[0]?.loadedUrls).toEqual(['about:blank']);
+    // 必须先 addChildView 并完成 about:blank 导航，再 attach debugger，防止 Electron Page.enable 挂起超时
+    expect(lifecycleOrder).toEqual(['addChildView', 'loadURL:about:blank', 'debugger.attach']);
 
     ctrl.setBounds({ x: 320, y: 80, width: 640, height: 400, zoomFactor: 0.5 });
     expect(viewInstances[0]?.bounds).toEqual({ x: 320, y: 80, width: 640, height: 400 });
@@ -326,5 +343,41 @@ describe('Desktop CdpBridgeServer (Native WebContentsView CDP WebSocket Bridge)'
     expect(ctrl.getState()).toEqual({ active: false, visible: false });
     expect(childViews).toHaveLength(0);
     expect(viewInstances[0]?.destroyed).toBe(true);
+  });
+
+  it('debugger 意外 detach 时主动断开客户端并在新连接时自动重新 attach', async () => {
+    const dbg = new FakeDebugger();
+    const bridge = new CdpBridgeServer(dbg);
+    cleanups.push(() => bridge.close());
+
+    const wsUrl = await bridge.start();
+    const ws1 = new WebSocket(wsUrl);
+    cleanups.push(() => {
+      if (ws1.readyState === WebSocket.OPEN || ws1.readyState === WebSocket.CONNECTING) ws1.close();
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws1.addEventListener('open', () => resolve(), { once: true });
+      ws1.addEventListener('error', (err) => reject(err), { once: true });
+    });
+
+    const closedPromise = new Promise<void>((resolve) => {
+      ws1.addEventListener('close', () => resolve(), { once: true });
+    });
+    dbg.attached = false;
+    dbg.emit('detach', {}, 'target closed');
+    await closedPromise;
+
+    // 下次重新连接时自动重新 attach debugger
+    const ws2 = new WebSocket(wsUrl);
+    cleanups.push(() => {
+      if (ws2.readyState === WebSocket.OPEN || ws2.readyState === WebSocket.CONNECTING) ws2.close();
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws2.addEventListener('open', () => resolve(), { once: true });
+      ws2.addEventListener('error', (err) => reject(err), { once: true });
+    });
+    expect(dbg.isAttached()).toBe(true);
+    expect(dbg.attachCount).toBe(2);
   });
 });

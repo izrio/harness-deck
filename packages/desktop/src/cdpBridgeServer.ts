@@ -26,6 +26,7 @@ export interface CdpDebuggerLike {
   isAttached(): boolean;
   sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>;
   on(event: 'message', listener: (event: unknown, method: string, params: Record<string, unknown>) => void): unknown;
+  on(event: 'detach', listener: (event: unknown, reason: string) => void): unknown;
   removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
@@ -88,8 +89,14 @@ export class CdpBridgeServer {
   private wsUrlValue?: string;
   private closed = false;
   private readonly onDebuggerMessage: (event: unknown, method: string, params: Record<string, unknown>) => void;
+  private readonly onDebuggerDetach: (event: unknown, reason: string) => void;
 
   constructor(private readonly dbg: CdpDebuggerLike) {
+    this.onDebuggerDetach = () => {
+      for (const client of [...this.clients]) {
+        this.closeClient(client);
+      }
+    };
     this.onDebuggerMessage = (_event, method, params) => {
       if (this.clients.size === 0) return;
       const isScreencast = method === 'Page.screencastFrame';
@@ -128,6 +135,7 @@ export class CdpBridgeServer {
       this.dbg.attach('1.3');
     }
     this.dbg.on('message', this.onDebuggerMessage);
+    this.dbg.on('detach', this.onDebuggerDetach);
 
     const server = createServer((_req, res) => {
       res.writeHead(426, { 'Content-Type': 'text/plain', Connection: 'close' });
@@ -161,6 +169,7 @@ export class CdpBridgeServer {
     this.wsUrlValue = undefined;
     try {
       this.dbg.removeListener('message', this.onDebuggerMessage as (...args: unknown[]) => void);
+      this.dbg.removeListener('detach', this.onDebuggerDetach as (...args: unknown[]) => void);
     } catch {
       // ignore
     }
@@ -195,6 +204,16 @@ export class CdpBridgeServer {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
+    }
+
+    if (!this.dbg.isAttached()) {
+      try {
+        this.dbg.attach('1.3');
+      } catch {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
     }
 
     const accept = createHash('sha1').update(`${key}${WS_MAGIC_GUID}`).digest('base64');

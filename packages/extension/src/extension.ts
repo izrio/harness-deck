@@ -8,6 +8,11 @@ import { createHarnessHostRuntime, type HarnessHostRuntime } from './host/Harnes
 import type { HostCommandId, HostPlatform, QuickPickOption, SettingsStore, StatusBarSnapshot } from './host/HostPlatform.ts';
 import { getLocale, t } from './i18n.ts';
 import { command, migrateSettings, SECTION, settings } from './settings.ts';
+import {
+  resolveLocalSharedDir,
+  SyncedKeyValueStore,
+  SyncedSettingsStore,
+} from './storage/localSharedSync.ts';
 import { redactSecrets } from './util/redact.ts';
 import { ChatViewProvider } from './webview/ChatViewProvider.ts';
 import { VscodeWorkbench } from './workbench/VscodeWorkbench.ts';
@@ -78,6 +83,8 @@ const WATCHED_SETTING_KEYS = [
   'accounts',
   'backendChannels',
   'orchestration',
+  'power',
+  'power.keepAwakeWhileRunning',
   'browser.executablePath',
 ] as const;
 
@@ -109,6 +116,8 @@ const ALL_COMMANDS: readonly HostCommandId[] = [
 ];
 
 let runtimeInstance: HarnessHostRuntime | undefined;
+let syncedSettingsInstance: SyncedSettingsStore | undefined;
+let syncedGlobalStateInstance: SyncedKeyValueStore | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('Halo', { log: true });
@@ -124,7 +133,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const workbench = new VscodeWorkbench(safeLog);
   const viewHolder: { provider?: ChatViewProvider } = {};
 
-  const settingsStore: SettingsStore = {
+  const rawSettingsStore: SettingsStore = {
     get: <T>(key: string, defaultValue: T): T => settings().get<T>(key, defaultValue),
     update: async (key: string, value: unknown): Promise<void> => {
       const config = settings();
@@ -154,26 +163,54 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
 
+  const rawGlobalState = {
+    get: <T>(key: string) => context.globalState.get<T>(key),
+    update: async (key: string, value: unknown) => {
+      await context.globalState.update(key, value);
+    },
+  };
+
+  const sharedSyncRoot = resolveLocalSharedDir();
+  const syncedGlobalState = sharedSyncRoot
+    ? new SyncedKeyValueStore({
+        localStore: rawGlobalState,
+        sharedDir: sharedSyncRoot,
+        log: safeLog,
+      })
+    : undefined;
+  const syncedSettings = sharedSyncRoot
+    ? new SyncedSettingsStore({
+        sharedDir: sharedSyncRoot,
+        log: safeLog,
+        adapter: {
+          store: rawSettingsStore,
+          localState: rawGlobalState,
+          getExplicit: (key) => settings().inspect(key)?.globalValue,
+          applyExternal: async (key, value) => {
+            await settings().update(key, value, vscode.ConfigurationTarget.Global);
+          },
+        },
+      })
+    : undefined;
+  syncedGlobalStateInstance = syncedGlobalState;
+  syncedSettingsInstance = syncedSettings;
+
   const platform: HostPlatform = {
     hostKind: 'vscode',
     extensionVersion: String(context.extension.packageJSON.version ?? '0.4.0'),
     storageRoot: context.globalStorageUri.fsPath,
+    ...(sharedSyncRoot ? { sharedSyncRoot, schedulerLockDir: sharedSyncRoot } : {}),
     appRoot: vscode.env.appRoot,
     extensionDir: context.extensionPath,
     webviewDistRoot: join(context.extensionPath, 'dist', 'webview'),
-    globalState: {
-      get: <T>(key: string) => context.globalState.get<T>(key),
-      update: async (key: string, value: unknown) => {
-        await context.globalState.update(key, value);
-      },
-    },
+    globalState: syncedGlobalState ?? rawGlobalState,
     workspaceState: {
       get: <T>(key: string) => context.workspaceState.get<T>(key),
       update: async (key: string, value: unknown) => {
         await context.workspaceState.update(key, value);
       },
     },
-    settings: settingsStore,
+    settings: syncedSettings ?? rawSettingsStore,
     secrets: {
       get: async (key: string) => await context.secrets.get(key),
       store: async (key: string, value: string) => {
@@ -340,8 +377,15 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export async function deactivate(): Promise<void> {
   const rt = runtimeInstance;
+  const sSettings = syncedSettingsInstance;
+  const sGlobal = syncedGlobalStateInstance;
   runtimeInstance = undefined;
+  syncedSettingsInstance = undefined;
+  syncedGlobalStateInstance = undefined;
   await rt?.dispose();
+  await Promise.allSettled([sSettings?.flush(), sGlobal?.flush()]);
+  sSettings?.dispose();
+  sGlobal?.dispose();
 }
 
 function renderStatusBar(item: vscode.StatusBarItem, snap: StatusBarSnapshot): void {

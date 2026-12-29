@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.34.1
+
+### 中文
+
+- **本机跨客户端实时双向同步（`~/.halo/shared`）**：新增 `SyncedSettingsStore`、`SyncedKeyValueStore` 与共享 `MemoryStore` 实时同步引擎，在 VS Code、Electron 桌面端、JetBrains Sidecar 与无头调度进程间实时同步全局配置、会话注册表、定时规则、自定义智能体、长期记忆及防重入调度锁（支持 `HARNESS_DECK_SHARED_DIR` 覆盖与 `HARNESS_DECK_DISABLE_LOCAL_SYNC=1` 禁用）；首次接入按 id/path 无损合并历史数据与旧版记忆迁移，采用按键值回声抑制防回环、`rule.nextRunAt` 计划槽位锁防跨分钟边界重跑及非 `EEXIST` 降级放行，并在共享记忆模式下完整同步容量淘汰与他端删除操作。
+- **零知识加密同步新增「本机共享目录」与删除传播（Tombstone）**：跨设备加密配置同步新增内置「本机共享目录（`__local_shared__`）」目标，无需配置云盘即可在 VS Code 与桌面端之间以 `scrypt + AES-256-GCM` 实时双向加密同步服务商、账号、主密钥/密钥池与账号凭据；同步负载升级为带条目时间戳与逻辑删除记录（tombstone）的 LWW-Element-Set 合并语义，搭配单端仅存哈希的持久化基线，彻底解决服务商、账号及密钥删除后在双向同步中复活的问题。
+- **桌面端原生浏览器与无头 Chromium CDP 稳定性修复**：修复 Electron `WebContentsView` 在首次导航前直接附着 debugger 导致 `Page.enable` 永久挂起超时的问题，改为先加载 `about:blank` 再暴露本地 CDP 桥接并在 `detach` 或启动失败时自动重连/清理原生视图；Windows（含 WSL2 启动宿主机 `.exe`）无头浏览器启动补齐防后台节流与 `--disable-gpu` 参数，并优先筛选普通网页/空白页 target 跳过 `edge://`、`chrome-untrusted://` 等内部页面。
+- **VS Code 视图容器标题本地化修复**：修复 `package.nls.json` 与 `package.nls.zh-cn.json` 中重复逗号导致的 JSON 解析失败（侧边栏标题显示为 `%container.title%` 的问题），并新增自动化测试校验 NLS 文件语法与 `package.json` 全部占位符覆盖率。
+
+### English
+
+- **Local Cross-Client Real-Time Sync (`~/.halo/shared`)**: Added `SyncedSettingsStore`, `SyncedKeyValueStore`, and shared `MemoryStore` sync across VS Code, Electron Desktop, JetBrains Sidecar, and headless schedulers for global settings, session registry, schedules, custom agents, long-term memory, and cross-process schedule locks (configurable via `HARNESS_DECK_SHARED_DIR` and `HARNESS_DECK_DISABLE_LOCAL_SYNC=1`); includes lossless first-sync merging and one-time legacy memory migration, value-matched echo suppression without counter leaks, `rule.nextRunAt` schedule claim slots with non-`EEXIST` fallback, and shared-mode memory eviction and cross-process delete synchronization.
+- **Encrypted Config Sync Local Shared Folder & Tombstone Deletion Propagation**: Added a built-in Local Shared Folder (`__local_shared__`) target to zero-knowledge encrypted config sync (`scrypt + AES-256-GCM`) for real-time provider, account, key-pool, and credential sync between VS Code and Desktop without cloud storage; upgraded merge sync to LWW-Element-Set with item timestamps, tombstones, and a local hash-only persisted baseline so deleted providers, accounts, and secrets propagate cleanly and never resurrect.
+- **Desktop Native Browser & Headless Chromium CDP Stability Fixes**: Fixed Electron `WebContentsView` hanging on `Page.enable` by completing initial `about:blank` navigation before attaching the CDP bridge, re-attaching/closing cleanly on `detach` or launch errors, adding anti-throttling and `--disable-gpu` flags for Windows/WSL2 headless Chromium launches, and selecting normal/blank page targets while skipping internal `edge://` / `chrome-untrusted://` pages.
+- **VS Code View Container Title Localization Fix**: Removed a stray duplicate comma in `package.nls.json` and `package.nls.zh-cn.json` that prevented VS Code from parsing NLS files (causing `%container.title%` to render literally), and added an automated test validating NLS JSON syntax and 100% placeholder coverage.
+
 ## 0.34.0
 
 ### 中文

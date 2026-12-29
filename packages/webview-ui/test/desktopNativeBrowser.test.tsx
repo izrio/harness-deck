@@ -174,4 +174,46 @@ describe('Desktop 原生 WebContentsView 内置浏览器（BrowserView 协同）
     expect(bridge.setVisible).toHaveBeenLastCalledWith(false, 'browser');
     expect(bridge.destroy).not.toHaveBeenCalled();
   });
+
+  it('原生视图附着失败进入 error 状态时自动销毁残留视图，避免下次重试复用到坏会话', async () => {
+    const nativeCdpUrl = 'ws://127.0.0.1:51235/cdp/token456';
+    const bridge: DesktopNativeBrowserBridge = {
+      getState: vi.fn(async () => ({ active: false, visible: false })),
+      ensure: vi.fn(async () => ({ active: true, visible: true, cdpUrl: nativeCdpUrl })),
+      setBounds: vi.fn(),
+      setVisible: vi.fn(),
+      captureStill: vi.fn(async () => undefined),
+      destroy: vi.fn(async () => undefined),
+    };
+    (window as unknown as { harnessDeckDesktop?: { browser: DesktopNativeBrowserBridge } }).harnessDeckDesktop = {
+      browser: bridge,
+    };
+
+    act(() => {
+      applyHostMessage({ type: 'browserState', payload: makeBrowserState() });
+    });
+    render(<BrowserView />);
+
+    const homeInput = screen.getByTestId('browser-home-url-input');
+    fireEvent.change(homeInput, { target: { value: 'baidu.com' } });
+    fireEvent.submit(homeInput.closest('form')!);
+
+    await waitFor(() => {
+      expect(bridge.ensure).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      applyHostMessage({
+        type: 'browserState',
+        payload: makeBrowserState({
+          status: 'error',
+          error: 'CDP call timed out (Page.enable)',
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(bridge.destroy).toHaveBeenCalledWith('browser');
+    });
+  });
 });

@@ -112,25 +112,6 @@ export class NativeBrowserController {
       return { action: 'deny' };
     });
 
-    const bridge = new CdpBridgeServer(view.webContents.debugger);
-    try {
-      await bridge.start();
-    } catch (error) {
-      await bridge.close().catch(() => undefined);
-      if (!view.webContents.isDestroyed()) {
-        view.webContents.close();
-      }
-      throw error;
-    }
-
-    if (win.isDestroyed()) {
-      await bridge.close().catch(() => undefined);
-      if (!view.webContents.isDestroyed()) {
-        view.webContents.close();
-      }
-      throw new Error('Desktop main window was destroyed');
-    }
-
     // 隐藏其他已打开的浏览器标签视图，避免原生视图叠加遮挡
     for (const [otherId, other] of this.tabs) {
       if (otherId !== tabId && other.visible && !other.view.webContents.isDestroyed()) {
@@ -144,6 +125,40 @@ export class NativeBrowserController {
     const zoomFactor = bounds.zoomFactor ?? 1;
     const visible = rect.width > 0 && rect.height > 0;
 
+    win.contentView.addChildView(view);
+    view.setBounds(rect);
+    view.webContents.setZoomFactor(zoomFactor);
+    view.setVisible(visible);
+
+    // Electron 新建 WebContentsView 在首次导航前尚未拉起渲染进程，直接 attach 并调用
+    // debugger.sendCommand('Page.enable') 会永久挂起直至 20s CDP 超时；
+    // 必须先完成 about:blank 初始导航，再附着 debugger 并暴露本地 CDP 桥接。
+    const bridge = new CdpBridgeServer(view.webContents.debugger);
+    try {
+      await view.webContents.loadURL('about:blank');
+      if (win.isDestroyed() || view.webContents.isDestroyed()) {
+        throw new Error('Desktop main window was destroyed');
+      }
+      await bridge.start();
+    } catch (error) {
+      await bridge.close().catch(() => undefined);
+      if (!win.isDestroyed()) {
+        try {
+          win.contentView.removeChildView(view);
+        } catch {
+          // ignore
+        }
+      }
+      if (!view.webContents.isDestroyed()) {
+        try {
+          view.webContents.close();
+        } catch {
+          // ignore
+        }
+      }
+      throw error;
+    }
+
     const record: NativeBrowserTabRecord = {
       tabId,
       view,
@@ -154,11 +169,6 @@ export class NativeBrowserController {
       lastZoomFactor: zoomFactor,
     };
     this.tabs.set(tabId, record);
-
-    win.contentView.addChildView(view);
-    view.setBounds(rect);
-    view.webContents.setZoomFactor(zoomFactor);
-    view.setVisible(visible);
 
     view.webContents.on('destroyed', () => {
       if (this.tabs.get(tabId) === record) {

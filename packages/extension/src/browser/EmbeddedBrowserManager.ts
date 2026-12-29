@@ -21,12 +21,15 @@ import type {
 import { CdpClient } from './CdpClient.ts';
 import { resolveWslWindowsSpawnSpec } from '../runtime/wsl.ts';
 import {
+  buildChromiumLaunchArgs,
   discoverBrowserExecutable,
   discoverBrowserExecutableAsync,
   formatChromiumEarlyExitError,
   isChromiumProfileInUseExit,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
+  selectDebuggablePageTarget,
+  type CdpTargetDescriptor,
 } from './browserDiscovery.ts';
 import {
   Utf8LineChunkDecoder,
@@ -54,12 +57,14 @@ import {
 } from './browserAiActions.ts';
 
 export {
+  buildChromiumLaunchArgs,
   discoverBrowserExecutable,
   discoverBrowserExecutableAsync,
   formatChromiumEarlyExitError,
   isChromiumProfileInUseExit,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
+  selectDebuggablePageTarget,
   Utf8LineChunkDecoder,
   WslCdpBridgeSocket,
 };
@@ -975,24 +980,13 @@ export class EmbeddedBrowserManager {
       await mkdir(resolved.linuxDir, { recursive: true }).catch(() => undefined);
     }
 
-    const args = [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      '--remote-debugging-address=127.0.0.1',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-crash-reporter',
-      '--disable-background-networking',
-      '--disable-component-update',
-      '--disable-sync',
-      '--disable-extensions',
-      '--disable-popup-blocking',
-      '--high-dpi-support=1',
-      `--force-device-scale-factor=${this.deviceScaleFactor}`,
-      `--window-size=${this.viewportWidth},${this.viewportHeight}`,
-      ...(resolved.arg ? [`--user-data-dir=${resolved.arg}`] : []),
-      'about:blank',
-    ];
+    const args = buildChromiumLaunchArgs({
+      viewportWidth: this.viewportWidth,
+      viewportHeight: this.viewportHeight,
+      deviceScaleFactor: this.deviceScaleFactor,
+      ...(resolved.arg ? { userDataDir: resolved.arg } : {}),
+      isWslWinExe: resolved.isWslWinExe,
+    });
 
     const spec = resolveWslWindowsSpawnSpec(execPath, args);
     const cwd = resolved.isWslWinExe && existsSync('/mnt/c') ? '/mnt/c' : undefined;
@@ -1028,6 +1022,10 @@ export class EmbeddedBrowserManager {
         clearTimeout(timer);
         child.stderr?.off('data', handleChunk);
         child.stdout?.off('data', handleChunk);
+        // 必须持续排空 stdout/stderr：移除最后一个 data 监听后 Node 会暂停流读取，
+        // 在 Windows 4KB 匿名管道缓冲区写满后会同步阻塞 Chrome/Edge 日志锁与主线程，导致 Page.enable 超时。
+        child.stdout?.resume();
+        child.stderr?.resume();
         resolve({ ok: true, cdpOrigin: origin });
       };
 
@@ -1121,18 +1119,28 @@ export class EmbeddedBrowserManager {
     if (!res.ok) {
       throw new Error(`CDP /json/list failed (${res.status})`);
     }
-    const targets = (await res.json()) as { type?: string; webSocketDebuggerUrl?: string }[];
-    const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-    if (page?.webSocketDebuggerUrl) {
-      return page.webSocketDebuggerUrl;
+    const targets = (await res.json()) as CdpTargetDescriptor[];
+    const selected = selectDebuggablePageTarget(targets);
+    if (selected.preferred) {
+      return selected.preferred;
     }
-    const createRes = await fetch(`${cdpHttpOrigin}/json/new?about:blank`, {
+    const newUrl = `${cdpHttpOrigin}/json/new?about:blank`;
+    let createRes = await fetch(newUrl, {
       method: 'PUT',
       signal: AbortSignal.timeout(effectiveTimeout),
     });
+    if (createRes.status === 405) {
+      createRes = await fetch(newUrl, {
+        method: 'GET',
+        signal: AbortSignal.timeout(effectiveTimeout),
+      });
+    }
     if (createRes.ok) {
       const created = (await createRes.json()) as { webSocketDebuggerUrl?: string };
       if (created.webSocketDebuggerUrl) return created.webSocketDebuggerUrl;
+    }
+    if (selected.fallback) {
+      return selected.fallback;
     }
     throw new Error('No debuggable browser page target available');
   }

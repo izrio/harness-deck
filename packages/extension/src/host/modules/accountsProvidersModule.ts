@@ -201,6 +201,7 @@ export interface AccountsProvidersModule {
   readonly evaluateAutoSwitch: (onlyBackendId?: string) => Promise<void>;
   readonly clearAccountQuotaCache: () => void;
   readonly clearGatewayLogTimer: () => void;
+  readonly reloadSyncedState: () => void;
   readonly startOnBoot: () => void;
   readonly dispose: () => Promise<void>;
 }
@@ -1452,6 +1453,14 @@ export function createAccountsProvidersModule(deps: AccountsProvidersModuleDeps)
     evaluateAutoSwitch,
     clearAccountQuotaCache,
     clearGatewayLogTimer,
+    reloadSyncedState: () => {
+      sessionChannels.reload();
+      accountAutomation = parseAccountAutomationConfig(
+        platform.globalState.get<unknown>(ACCOUNT_AUTOMATION_STORAGE_KEY),
+      );
+      pushProviders();
+      pushAccounts();
+    },
     startOnBoot,
     dispose: async () => {
       unsubSecrets();

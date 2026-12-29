@@ -60,6 +60,7 @@ import type { SchedulePermissionPreset, UnattendedRunner } from './UnattendedRun
 import { buildOverview } from './overviewBuilder.ts';
 import { SessionRegistry } from './sessionRegistry.ts';
 import { SourceControlController } from './sourceControlController.ts';
+import { claimScheduleExecution, type ScheduleRunClaim } from '../storage/localSharedSync.ts';
 
 const SCHEDULES_STORAGE_KEY = 'harnessDeck.hub.schedules';
 const AUTOMATION_SEEN_IDS_KEY = 'harnessDeck.hub.automationSeenIds';
@@ -70,7 +71,7 @@ const PUSH_DEBOUNCE_MS = 150;
 export interface StateStore {
   get<T>(key: string): T | undefined;
   update(key: string, value: unknown): Thenable<void>;
-  onDidExternalChange?(listener: () => void): () => void;
+  onDidExternalChange?(listener: (changedKeys?: ReadonlySet<string>) => void): () => void;
 }
 
 export interface ActiveControllerContext {
@@ -133,6 +134,8 @@ export interface WorkbenchHubHost {
   readonly schedulePermission: () => SchedulePermissionPreset;
   /** 产物存储根目录（扩展 globalStorage 下的 artifacts 子目录）。 */
   readonly artifactsDir?: string;
+  /** 本机跨客户端共享同步根目录（用于多客户端并开时的定时任务单次执行抢占锁）。 */
+  readonly sharedSyncRoot?: string;
   /** 导入产物时打开宿主文件选择器。 */
   readonly pickOpenDialog?: (options: {
     readonly canSelectFiles: boolean;
@@ -224,8 +227,20 @@ export class WorkbenchHub {
       dispatchGitHook: (params) => this.dispatchGitHook(params),
     });
 
-    this.unsubscribeExternalState = host.globalState.onDidExternalChange?.(() => {
-      this.reloadSchedulesFromStore();
+    this.unsubscribeExternalState = host.globalState.onDidExternalChange?.((changedKeys) => {
+      if (!changedKeys || changedKeys.has(SCHEDULES_STORAGE_KEY)) {
+        this.reloadSchedulesFromStore();
+      }
+      if (!changedKeys || changedKeys.has(AGENTS_STORAGE_KEY)) {
+        this.reloadAgentsFromStore();
+      }
+      if (
+        !changedKeys ||
+        changedKeys.has('harnessDeck.hub.sessionRegistry') ||
+        changedKeys.has('harnessDeck.hub.deletedSessions')
+      ) {
+        this.sessions.reloadFromStore();
+      }
     });
 
     this.eventBus = new AutomationEventBus({
@@ -278,6 +293,14 @@ export class WorkbenchHub {
     const hiddenSessionIds = [...new Set([...(incoming.hiddenSessionIds ?? []), ...this.scheduleData.hiddenSessionIds])];
     this.scheduleData = { rules: mergedRules, hiddenSessionIds };
     this.hiddenSet = new Set(hiddenSessionIds);
+    this.schedulePush();
+  }
+
+  /** 外部进程更新了自定义智能体配置时热重载并推送视图。 */
+  reloadAgentsFromStore(): void {
+    const raw = this.host.globalState.get(AGENTS_STORAGE_KEY);
+    if (!raw || typeof raw !== 'object') return;
+    this.agentData = parseStoredAgentData(raw);
     this.schedulePush();
   }
 
@@ -880,6 +903,20 @@ export class WorkbenchHub {
     const profile = this.host.profiles().find((p) => p.id === rule.backendId) ?? this.host.profiles()[0];
     if (!profile) return;
 
+    let runClaim: ScheduleRunClaim | undefined;
+    if (trigger === 'schedule' && this.host.sharedSyncRoot) {
+      // 以规则本身的计划触发时间（nextRunAt）作为抢占槽位，避免跨分钟边界轮询导致重复执行
+      const slotKey =
+        rule.nextRunAt !== undefined ? `due-${rule.nextRunAt}` : `min-${Math.floor(this.now() / 60_000)}`;
+      runClaim = await claimScheduleExecution(this.host.sharedSyncRoot, ruleId, slotKey, {
+        log: (line) => this.host.log(line),
+      });
+      if (!runClaim) {
+        // 同一计划触发槽位已由另一客户端进程抢占或执行完毕，避免重复触发
+        return;
+      }
+    }
+
     this.runningRuleIds.add(ruleId);
     const runAbort = new AbortController();
     const onHostAbort = () => runAbort.abort();
@@ -901,6 +938,7 @@ export class WorkbenchHub {
       this.runningRuleIds.delete(ruleId);
       this.runningRuleAborts.delete(ruleId);
       this.abort.signal.removeEventListener('abort', onHostAbort);
+      await runClaim?.release();
       return;
     }
     await this.saveScheduleData({ ...this.scheduleData, rules: startedRules });
@@ -977,6 +1015,7 @@ export class WorkbenchHub {
       this.abort.signal.removeEventListener('abort', onHostAbort);
       this.runningRuleAborts.delete(ruleId);
       this.runningRuleIds.delete(ruleId);
+      await runClaim?.release();
       this.pushNow();
     }
   }

@@ -24,6 +24,8 @@ import {
 
 export interface MemoryModuleDeps {
   readonly storageRoot: string;
+  /** 本机跨端共享同步目录；设置后 `memory.json` 落在共享目录并开启跨进程实时监听与一次性旧数据迁移。 */
+  readonly sharedSyncRoot?: string;
   readonly version?: string;
   readonly post: (message: HostToWebview) => void;
   readonly log: (line: string) => void;
@@ -73,9 +75,17 @@ const MAX_INCOGNITO_SESSIONS = 256;
 const MAX_AUTO_MEMORY_CONTEXT_CHARS = 2_000;
 
 export function createMemoryModule(deps: MemoryModuleDeps): MemoryModule {
-  const { storageRoot, post, log } = deps;
+  const { storageRoot, sharedSyncRoot, post, log } = deps;
+  const legacyFilePath = join(storageRoot, 'memory.json');
   const store = new MemoryStore({
-    filePath: join(storageRoot, 'memory.json'),
+    filePath: sharedSyncRoot ? join(sharedSyncRoot, 'memory.json') : legacyFilePath,
+    ...(sharedSyncRoot
+      ? {
+          watchExternal: true,
+          legacyFilePath,
+          migrationMarkerPath: join(storageRoot, '.memory-migrated-v1'),
+        }
+      : {}),
     log,
   });
 

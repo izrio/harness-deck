@@ -8,8 +8,8 @@ import type { Workbench } from '../vm/workbench.ts';
 export interface KeyValueStore {
   get<T>(key: string): T | undefined;
   update(key: string, value: unknown): Promise<void>;
-  /** 磁盘状态被外部进程更新后触发（如无头后台调度写回结果）。 */
-  onDidExternalChange?(listener: () => void): () => void;
+  /** 磁盘状态被外部进程更新后触发（如无头后台调度或另一客户端写回结果）。 */
+  onDidExternalChange?(listener: (changedKeys?: ReadonlySet<string>) => void): () => void;
 }
 
 export interface SettingsStore {
@@ -93,6 +93,8 @@ export interface HostPlatform {
   readonly hostKind: HostIdeKind;
   readonly extensionVersion: string;
   readonly storageRoot: string;
+  /** 本机跨客户端实时共享同步根目录（如 `~/.halo/shared`）；缺省则禁用跨端同步（例如隔离单测）。 */
+  readonly sharedSyncRoot?: string;
   /** 宿主 IDE 应用根目录（如 VS Code `vscode.env.appRoot`，供内置终端复用宿主预编译 `node-pty`）。 */
   readonly appRoot?: string;
   /** 扩展安装根目录（供定位随扩展打包的原生二进制，如 `halo-daemon`）。 */

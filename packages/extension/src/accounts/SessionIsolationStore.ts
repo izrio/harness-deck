@@ -166,7 +166,13 @@ export class SessionChannelStore {
 
   constructor(private readonly options: SessionChannelStoreOptions) {
     this.now = options.now ?? Date.now;
-    const restored = parseSessionChannelsRecord(options.load());
+    this.reload();
+  }
+
+  /** 从底层持久化存储重载会话级渠道绑定（供跨进程实时同步刷新）。 */
+  reload(): void {
+    this.sessionBindings.clear();
+    const restored = parseSessionChannelsRecord(this.options.load());
     for (const [k, v] of Object.entries(restored)) {
       this.sessionBindings.set(k, v);
     }

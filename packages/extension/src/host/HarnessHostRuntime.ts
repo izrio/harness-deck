@@ -1874,6 +1874,7 @@ export function createHarnessHostRuntime(
   };
   const memoryModule = createMemoryModule({
     storageRoot,
+    ...(platform.sharedSyncRoot ? { sharedSyncRoot: platform.sharedSyncRoot } : {}),
     version: platform.extensionVersion,
     post,
     log,
@@ -2070,6 +2071,7 @@ export function createHarnessHostRuntime(
   const gatewayGovernanceModule = createGatewayGovernanceModule({
     platform,
     storageRoot,
+    ...(platform.sharedSyncRoot ? { sharedSyncRoot: platform.sharedSyncRoot } : {}),
     post,
     log,
     resetProviderCooldown: (providerId) => providerProxy.resetCooldown(providerId),
@@ -2093,13 +2095,15 @@ export function createHarnessHostRuntime(
         await writeSetting(undefined, 'providers', sanitizedProviders.length > 0 ? sanitizedProviders : undefined);
       }
       const validProviderIds = new Set((sanitizedProviders ?? readProviders()).map((p) => p.id));
-      if (strategy === 'overwrite' && sanitizedProviders !== undefined) {
+      const tombstonedProviderIds = merged.tombstones?.providers;
+      if (sanitizedProviders !== undefined) {
         let currentProfiles = readSceneProfiles();
         let profilesChanged = false;
         let currentGroups = readRoutingGroups();
         let groupsChanged = false;
         for (const oldProvider of prevProviders) {
           if (validProviderIds.has(oldProvider.id)) continue;
+          if (strategy !== 'overwrite' && !tombstonedProviderIds?.[oldProvider.id]) continue;
           const slotIds = new Set<string>();
           for (const slot of oldProvider.keyPool ?? []) slotIds.add(slot.id);
           for (const cachedSlotId of providerPoolHasKey.get(oldProvider.id) ?? []) slotIds.add(cachedSlotId);
@@ -2135,6 +2139,38 @@ export function createHarnessHostRuntime(
         if (groupsChanged) await saveRoutingGroups(currentGroups);
         if (profilesChanged) await saveSceneProfiles(currentProfiles);
       }
+      if (merged.includesSecrets && merged.tombstones?.providerSecrets) {
+        for (const providerId of Object.keys(merged.tombstones.providerSecrets)) {
+          if (merged.providerSecrets?.[providerId]) continue;
+          await platform.secrets.delete(providerSecretKey(providerId));
+          apiKeyCache.delete(providerId);
+          providerHasKey.delete(providerId);
+        }
+      }
+      if (merged.includesSecrets && merged.tombstones?.providerPoolSecrets) {
+        for (const [providerId, tombSlots] of Object.entries(merged.tombstones.providerPoolSecrets)) {
+          for (const slotId of Object.keys(tombSlots)) {
+            if (merged.providerPoolSecrets?.[providerId]?.[slotId]) continue;
+            await platform.secrets.delete(providerPoolSecretKey(providerId, slotId));
+            providerPoolKeyCache.get(providerId)?.delete(slotId);
+            providerPoolHasKey.get(providerId)?.delete(slotId);
+          }
+        }
+      }
+      if (tombstonedProviderIds) {
+        for (const providerId of Object.keys(tombstonedProviderIds)) {
+          if (validProviderIds.has(providerId)) continue;
+          const cachedSlots = [...(providerPoolHasKey.get(providerId) ?? [])];
+          await Promise.all([
+            platform.secrets.delete(providerSecretKey(providerId)),
+            ...cachedSlots.map((slotId) => platform.secrets.delete(providerPoolSecretKey(providerId, slotId))),
+          ]);
+          apiKeyCache.delete(providerId);
+          providerHasKey.delete(providerId);
+          providerPoolHasKey.delete(providerId);
+          providerPoolKeyCache.delete(providerId);
+        }
+      }
       if (merged.providerSecrets) {
         for (const [providerId, apiKey] of Object.entries(merged.providerSecrets)) {
           if (!validProviderIds.has(providerId)) continue;
@@ -2145,6 +2181,32 @@ export function createHarnessHostRuntime(
           providerHasKey.add(providerId);
         }
       }
+      if (merged.providerPoolSecrets) {
+        const providersById = new Map((sanitizedProviders ?? readProviders()).map((p) => [p.id, p]));
+        for (const [providerId, slots] of Object.entries(merged.providerPoolSecrets)) {
+          const provider = providersById.get(providerId);
+          if (!provider) continue;
+          const validSlotIds = new Set((provider.keyPool ?? []).map((s) => s.id));
+          for (const [slotId, slotKey] of Object.entries(slots)) {
+            if (!validSlotIds.has(slotId)) continue;
+            const clean = slotKey.trim();
+            if (!clean) continue;
+            await platform.secrets.store(providerPoolSecretKey(providerId, slotId), clean);
+            let poolKeys = providerPoolKeyCache.get(providerId);
+            if (!poolKeys) {
+              poolKeys = new Map();
+              providerPoolKeyCache.set(providerId, poolKeys);
+            }
+            poolKeys.set(slotId, clean);
+            let poolFlags = providerPoolHasKey.get(providerId);
+            if (!poolFlags) {
+              poolFlags = new Set();
+              providerPoolHasKey.set(providerId, poolFlags);
+            }
+            poolFlags.add(slotId);
+          }
+        }
+      }
 
       const prevAccounts = readAccounts();
       const sanitizedAccounts =
@@ -2153,12 +2215,14 @@ export function createHarnessHostRuntime(
       if (sanitizedAccounts !== undefined) {
         const preservedRunningAccounts: (typeof prevAccounts)[number][] = [];
         const deletedAccountIds = new Set<string>();
-        if (strategy === 'overwrite') {
+        const tombstonedAccountIds = merged.tombstones?.accounts;
+        if (strategy === 'overwrite' || tombstonedAccountIds) {
           const nextAccountIds = new Set(sanitizedAccounts.map((acc) => acc.id));
           let currentProfiles = readSceneProfiles();
           let profilesChanged = false;
           for (const oldAcc of prevAccounts) {
             if (nextAccountIds.has(oldAcc.id)) continue;
+            if (strategy !== 'overwrite' && !tombstonedAccountIds?.[oldAcc.id]) continue;
             const inUse = await isAccountReferencedByRunningBackend(
               {
                 platform,
@@ -2228,6 +2292,34 @@ export function createHarnessHostRuntime(
 
       const activeAccounts = effectiveAccounts ?? readAccounts();
       const validAccountsById = new Map(activeAccounts.map((acc) => [acc.id, acc]));
+      if (merged.includesSecrets && merged.tombstones?.accountSecrets) {
+        for (const [accountId, tombFields] of Object.entries(merged.tombstones.accountSecrets)) {
+          const live = merged.accountSecrets?.[accountId];
+          const knownAcc = validAccountsById.get(accountId);
+          if (tombFields.apiKey !== undefined && !live?.apiKey) {
+            await platform.secrets.delete(accountApiKeySecretKey(accountId));
+            if (knownAcc) affectedBackends.add(knownAcc.backendId);
+          }
+          if (tombFields.usageCookie !== undefined && !live?.usageCookie) {
+            await platform.secrets.delete(accountCookieSecretKey(accountId));
+            if (knownAcc) affectedBackends.add(knownAcc.backendId);
+          }
+          if (tombFields.slotRaw !== undefined && !live?.slotRaw) {
+            await platform.secrets.delete(accountSlotSecretKey(accountId));
+            if (knownAcc) affectedBackends.add(knownAcc.backendId);
+          }
+        }
+      }
+      if (merged.tombstones?.accounts) {
+        for (const accountId of Object.keys(merged.tombstones.accounts)) {
+          if (validAccountsById.has(accountId)) continue;
+          await Promise.all([
+            platform.secrets.delete(accountApiKeySecretKey(accountId)),
+            platform.secrets.delete(accountCookieSecretKey(accountId)),
+            platform.secrets.delete(accountSlotSecretKey(accountId)),
+          ]);
+        }
+      }
       if (merged.accountSecrets) {
         for (const [accountId, secret] of Object.entries(merged.accountSecrets)) {
           const knownAcc = validAccountsById.get(accountId);
@@ -4024,6 +4116,7 @@ export function createHarnessHostRuntime(
     profiles,
     schedulePermission: readSchedulePermission,
     artifactsDir: join(storageRoot, 'artifacts'),
+    ...(platform.sharedSyncRoot ? { sharedSyncRoot: platform.sharedSyncRoot } : {}),
     pickOpenDialog: (options) => platform.pickOpenDialog(options),
     sessionExpirationDays: readSessionExpirationDays,
     activeSessionKeys: activeSessionKeysForHub,
@@ -5587,6 +5680,36 @@ export function createHarnessHostRuntime(
     void controlPlaneServer.start().catch((error: unknown) => {
       log(`启动本地控制面失败：${error instanceof Error ? error.message : String(error)}`);
     });
+  }
+
+  const unsubExternalGlobalState = platform.globalState.onDidExternalChange?.((changedKeys) => {
+    if (runtimeDisposed) return;
+    if (!changedKeys || changedKeys.has(RECENT_PROJECTS_KEY)) {
+      pushProjects();
+    }
+    if (
+      !changedKeys ||
+      changedKeys.has('harnessDeck.sessionChannels') ||
+      changedKeys.has('harnessDeck.routingGroups') ||
+      changedKeys.has('harnessDeck.sceneProfiles') ||
+      changedKeys.has('harnessDeck.accountAutomation') ||
+      changedKeys.has('harnessDeck.systemAccountLabels') ||
+      changedKeys.has('harnessDeck.hiddenSystemAccounts')
+    ) {
+      accountsProviders.reloadSyncedState();
+      syncManagedBackendsForChannelChange();
+    }
+    if (
+      !changedKeys ||
+      changedKeys.has('harnessDeck.streamContinuationEnabled') ||
+      changedKeys.has('harnessDeck.privacyMasking') ||
+      changedKeys.has('harnessDeck.usageBudget')
+    ) {
+      gatewayGovernanceModule.reloadSyncedState();
+    }
+  });
+  if (unsubExternalGlobalState) {
+    disposers.push(unsubExternalGlobalState);
   }
 
   return {

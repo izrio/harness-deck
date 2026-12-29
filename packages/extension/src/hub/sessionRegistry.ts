@@ -81,6 +81,59 @@ export class SessionRegistry {
     return this.registry.entries();
   }
 
+  /** 外部进程（如另一客户端）更新了会话注册表或已删除集合时热重载并推送视图。 */
+  reloadFromStore(): void {
+    const nextDeleted = parseDeletedSessionKeys(this.deps.globalState.get(DELETED_SESSIONS_KEY));
+    for (const key of nextDeleted) {
+      this.deletedSessionKeys.add(key);
+    }
+    if (this.deletedSessionKeys.size > MAX_DELETED_SESSIONS) {
+      this.deletedSessionKeys = new Set([...this.deletedSessionKeys].slice(-MAX_DELETED_SESSIONS));
+    }
+    for (const key of this.deletedSessionKeys) {
+      this.registry.delete(key);
+      this.sessionPrevRunning.delete(key);
+    }
+
+    const raw = this.deps.globalState.get(SESSION_REGISTRY_KEY);
+    if (Array.isArray(raw)) {
+      const next = new Map<string, StoredRegistrySession>();
+      for (const entry of raw) {
+        if (!entry || typeof entry !== 'object') continue;
+        const r = entry as Partial<StoredRegistrySession>;
+        if (
+          typeof r.id !== 'string' ||
+          typeof r.title !== 'string' ||
+          typeof r.projectPath !== 'string' ||
+          typeof r.backendId !== 'string'
+        ) {
+          continue;
+        }
+        const key = `${r.backendId}:${r.id}`;
+        if (this.deps.isHiddenSession(r.id, r.backendId)) continue;
+        if (this.deletedSessionKeys.has(key)) continue;
+        const projectPath = normalizeProjectPath(r.projectPath) || r.projectPath;
+        const updatedAt = typeof r.updatedAt === 'number' ? r.updatedAt : 0;
+        const createdAt = typeof r.createdAt === 'number' ? r.createdAt : updatedAt;
+        next.set(key, {
+          id: r.id,
+          title: r.title,
+          projectPath,
+          backendId: r.backendId,
+          updatedAt,
+          createdAt,
+          ...(r.unread ? { unread: true } : {}),
+          ...(typeof r.unreadSummary === 'string' && r.unreadSummary ? { unreadSummary: r.unreadSummary } : {}),
+          ...(typeof r.agentName === 'string' && r.agentName ? { agentName: r.agentName } : {}),
+          ...(typeof r.model === 'string' && r.model ? { model: r.model } : {}),
+          ...(typeof r.branch === 'string' && r.branch ? { branch: r.branch } : {}),
+        });
+      }
+      this.registry = next;
+    }
+    this.deps.schedulePush();
+  }
+
   /** 判断会话是否已被用户从列表中删除。 */
   isDeletedSession(backendId: string, sessionId: string): boolean {
     return this.deletedSessionKeys.has(`${backendId}:${sessionId}`);

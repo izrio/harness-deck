@@ -88,7 +88,7 @@
   "config.orchestration.permissionPolicy.read": "Read Only (analysis only)",
   "config.orchestration.maxConcurrency": "Maximum concurrent sub-sessions allowed per host (1-8, defaults to 4).",
   "config.orchestration.recipes": "Saved multi-agent workflow orchestration recipes (triggered via `/recipe-name` or saved from the orchestration canvas).",
-  "config.power.keepAwakeWhileRunning": "Prevent the system from idle-sleeping while any session or sub-session is actively running (display can still turn off).",,
+  "config.power.keepAwakeWhileRunning": "Prevent the system from idle-sleeping while any session or sub-session is actively running (display can still turn off).",
   "config.projects": "Per-project worktree settings (files to copy, setup commands, and verification commands).",
   "config.chatCommands": "Saved prompt chat commands: type `/` in the input box to pick and insert into the composer, edit before sending; shared across all Agents.",
   "config.chatCommands.name": "Command name (without leading `/` and without whitespace), e.g. `review`.",

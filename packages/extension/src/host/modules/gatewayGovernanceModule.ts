@@ -9,6 +9,9 @@
  * 5. 跨设备零知识加密配置同步（推送/拉取/合并与定时自动同步）
  * 6. 项目会话目录安全搬迁（只读预演、带完整备份迁移、一键回滚与历史记录）
  */
+import { mkdirSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import type {
   AccountAutomationConfig,
   AccountConfig,
@@ -49,7 +52,7 @@ import {
   generatePrivacyHmacKey,
   parsePrivacyMaskingConfig,
 } from '../../providers/privacyMasking.ts';
-import { providerSecretKey } from '../../providers/ProviderStore.ts';
+import { providerPoolSecretKey, providerSecretKey } from '../../providers/ProviderStore.ts';
 import { describeFetchError } from '../../providers/proxyFetch.ts';
 import {
   USAGE_BUDGET_STORAGE_KEY,
@@ -60,14 +63,27 @@ import {
 import {
   CONFIG_SYNC_BUNDLE_VERSION,
   CONFIG_SYNC_PASSPHRASE_SECRET_KEY,
+  CONFIG_SYNC_STATE_STORAGE_KEY,
   CONFIG_SYNC_STORAGE_KEY,
+  DEFAULT_CONFIG_SYNC_FILE,
+  LOCAL_SHARED_SYNC_STORAGE_ID,
+  annotateLocalSyncPayload,
+  buildLocalSyncStateFromPayload,
+  createLocalSharedSyncAdapter,
+  hasNewSyncTombstones,
   mergeSyncPayloads,
   parseConfigSyncConfig,
+  parseLocalConfigSyncState,
   pullEncryptedConfigSync,
   pushEncryptedConfigSync,
+  stampSyncPayloadTimestamps,
+  syncPayloadContentDigest,
+  syncPayloadSemanticDigest,
   type HaloSyncAccountSecret,
   type HaloSyncPayload,
+  type LocalConfigSyncState,
 } from '../../storage/ConfigSyncService.ts';
+import { resolveLocalSharedDir } from '../../storage/localSharedSync.ts';
 import type { RemoteStorageAdapter } from '../../storage/RemoteStorageClient.ts';
 import type { HostPlatform } from '../HostPlatform.ts';
 
@@ -92,6 +108,8 @@ function stripTransientConfigSyncFields(config: ConfigSyncConfig): ConfigSyncCon
 export interface GatewayGovernanceModuleDeps {
   readonly platform: HostPlatform;
   readonly storageRoot: string;
+  /** 本机跨客户端共享同步根目录（启用 `__local_shared__` 零知识实时加密同步时使用）。 */
+  readonly sharedSyncRoot?: string;
   readonly post: (message: HostToWebview) => void;
   readonly log: (line: string) => void;
   readonly resetProviderCooldown: (providerId?: string) => void;
@@ -129,6 +147,9 @@ export interface GatewayGovernanceModule {
   readonly getConfigSyncConfig: () => ConfigSyncConfig;
   readonly getRelocationHistory: () => readonly SessionRelocationRecord[];
   readonly hydrateOnBoot: () => Promise<void>;
+  readonly reloadSyncedState: () => void;
+  /** 显式触发一次双向加密同步（供测试或本机共享文件变更重载使用）。 */
+  readonly syncEncryptedNow: () => Promise<void>;
   readonly handleMessage: (message: WebviewToHost) => boolean;
   /** 等待当前已派发的异步治理任务全部落盘（便于测试与关闭前排空）。 */
   readonly flush: () => Promise<void>;
@@ -164,9 +185,23 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
   let configSync: ConfigSyncConfig = parseConfigSyncConfig(
     platform.globalState.get<unknown>(CONFIG_SYNC_STORAGE_KEY),
   );
+  let localSyncState: LocalConfigSyncState | undefined = parseLocalConfigSyncState(
+    platform.globalState.get<unknown>(CONFIG_SYNC_STATE_STORAGE_KEY),
+  );
   let hasPassphrase = false;
   let autoSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let localSyncWatcher: FSWatcher | undefined;
+  let localSyncReloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let localSyncPollTimer: ReturnType<typeof setInterval> | undefined;
+  let localSyncOutboundTimer: ReturnType<typeof setTimeout> | undefined;
+  let localSyncWatchedMtimeMs = 0;
+  let localSyncWatchedFile = '';
+  let applyingSyncedInbound = false;
   let syncInFlight = false;
+  let syncInFlightPromise: Promise<void> | undefined;
+  let pendingFollowUpSync: 'bidirectional' | 'pull-only' | undefined;
+  let unsubLocalSyncSecrets: (() => void) | undefined;
+  let unsubLocalSyncSettings: (() => void) | undefined;
 
   let relocationHistory: SessionRelocationRecord[] = parseSessionRelocationHistory(
     platform.globalState.get<unknown>(SESSION_RELOCATION_HISTORY_KEY),
@@ -190,6 +225,31 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
 
   const persistConfigSync = async (): Promise<void> => {
     await platform.globalState.update(CONFIG_SYNC_STORAGE_KEY, stripTransientConfigSyncFields(configSync));
+  };
+
+  const currentSyncTargetKey = (storageId: string): string => {
+    const fileName = configSync.remoteFileName || DEFAULT_CONFIG_SYNC_FILE;
+    return `${storageId}:${fileName}`;
+  };
+
+  const getLastSyncedShaForTarget = (targetKey: string): string =>
+    localSyncState && localSyncState.targetKey === targetKey
+      ? (localSyncState.lastSyncedEnvelopeSha256 ?? '')
+      : '';
+
+  const saveLocalSyncState = async (
+    payload: HaloSyncPayload,
+    targetKey: string,
+    envelopeSha256: string | undefined,
+  ): Promise<void> => {
+    localSyncState = buildLocalSyncStateFromPayload(
+      payload,
+      targetKey,
+      envelopeSha256,
+      localSyncState,
+      Date.now(),
+    );
+    await platform.globalState.update(CONFIG_SYNC_STATE_STORAGE_KEY, localSyncState);
   };
 
   const ensurePrivacyHmacKey = async (): Promise<string> => {
@@ -285,6 +345,17 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     usageRefreshTimer.unref?.();
   };
 
+  const effectiveLocalSharedDir = (): string | undefined =>
+    deps.sharedSyncRoot ?? resolveLocalSharedDir();
+
+  const resolveSyncAdapter = async (storageId: string): Promise<RemoteStorageAdapter | undefined> => {
+    if (storageId === LOCAL_SHARED_SYNC_STORAGE_ID) {
+      const dir = effectiveLocalSharedDir();
+      return dir ? createLocalSharedSyncAdapter(dir) : undefined;
+    }
+    return deps.resolveRemoteStorageAdapter(storageId);
+  };
+
   const buildLocalSyncPayload = async (includeSecrets: boolean): Promise<HaloSyncPayload> => {
     const providers = deps.readProviders();
     const accounts = deps.readAccounts();
@@ -294,6 +365,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     const protocolGatewayEnabled = deps.readProtocolGatewayEnabled();
 
     const providerSecrets: Record<string, string> = {};
+    const providerPoolSecrets: Record<string, Record<string, string>> = {};
     const accountSecrets: Record<string, HaloSyncAccountSecret> = {};
     let resolvedHmacKey: string | undefined;
 
@@ -302,6 +374,18 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
         ...providers.map(async (provider) => {
           const val = (await platform.secrets.get(providerSecretKey(provider.id)))?.trim();
           if (val) providerSecrets[provider.id] = val;
+          if (provider.keyPool && provider.keyPool.length > 0) {
+            const slotMap: Record<string, string> = {};
+            await Promise.all(
+              provider.keyPool.map(async (slot) => {
+                const slotVal = (await platform.secrets.get(providerPoolSecretKey(provider.id, slot.id)))?.trim();
+                if (slotVal) slotMap[slot.id] = slotVal;
+              }),
+            );
+            if (Object.keys(slotMap).length > 0) {
+              providerPoolSecrets[provider.id] = slotMap;
+            }
+          }
         }),
         ...accounts.map(async (account) => {
           const [apiKey, usageCookie, slotRaw] = await Promise.all([
@@ -333,6 +417,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
       includesSecrets: includeSecrets,
       providers,
       ...(includeSecrets && Object.keys(providerSecrets).length > 0 ? { providerSecrets } : {}),
+      ...(includeSecrets && Object.keys(providerPoolSecrets).length > 0 ? { providerPoolSecrets } : {}),
       accounts,
       ...(includeSecrets && Object.keys(accountSecrets).length > 0 ? { accountSecrets } : {}),
       backendChannels,
@@ -370,26 +455,167 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     }
   };
 
-  const runAutoPush = async (): Promise<void> => {
-    if (disposed || syncInFlight) return;
-    if (!configSync.enabled || !configSync.storageId || !hasPassphrase) return;
+  const isRemoteBundleMissingError = (error: unknown): boolean => {
+    const msg = error instanceof Error ? error.message : String(error);
+    return /not found|ENOENT|404/iu.test(msg);
+  };
+
+  /**
+   * 双向自动加密同步：
+   * 1. 先尝试拉取远端/共享密文并按 `merge` 合并到本地（跳过未变化密文）；
+   * 2. 若合并结果与远端存在增量或远端尚未建档，再加密推送，避免多端互相覆盖。
+   */
+  const pruneOrphanedLocalSecretsForDeletedEntities = async (
+    payload: HaloSyncPayload,
+    prevState: LocalConfigSyncState | undefined,
+  ): Promise<void> => {
+    if (!prevState || !payload.includesSecrets) return;
+    const deletions: Promise<void>[] = [];
+    const liveProviderIds = new Set((payload.providers ?? []).map((p) => p.id));
+    for (const pid of Object.keys(prevState.providers)) {
+      if (liveProviderIds.has(pid)) continue;
+      deletions.push(platform.secrets.delete(providerSecretKey(pid)));
+      for (const sid of Object.keys(prevState.providerPoolSecrets[pid] ?? {})) {
+        deletions.push(platform.secrets.delete(providerPoolSecretKey(pid, sid)));
+      }
+    }
+    const liveAccountIds = new Set((payload.accounts ?? []).map((a) => a.id));
+    for (const aid of Object.keys(prevState.accounts)) {
+      if (liveAccountIds.has(aid)) continue;
+      deletions.push(platform.secrets.delete(accountApiKeySecretKey(aid)));
+      deletions.push(platform.secrets.delete(accountCookieSecretKey(aid)));
+      deletions.push(platform.secrets.delete(accountSlotSecretKey(aid)));
+    }
+    if (deletions.length === 0) return;
+    applyingSyncedInbound = true;
+    try {
+      await Promise.all(deletions);
+    } finally {
+      applyingSyncedInbound = false;
+    }
+  };
+
+  const runAutoSync = async (
+    mode: 'bidirectional' | 'pull-only' = 'bidirectional',
+    options?: { readonly queueIfBusy?: boolean },
+  ): Promise<void> => {
+    if (disposed) return;
+    if (syncInFlight) {
+      if (options?.queueIfBusy) {
+        if (pendingFollowUpSync !== 'bidirectional') {
+          pendingFollowUpSync = mode;
+        }
+      }
+      return;
+    }
+    const targetStorageId = configSync.storageId;
+    if (!configSync.enabled || !targetStorageId || !hasPassphrase) return;
     syncInFlight = true;
+    const task = (async () => {
     try {
       const passphrase = (await platform.secrets.get(CONFIG_SYNC_PASSPHRASE_SECRET_KEY))?.trim();
       if (disposed) return;
       if (!passphrase) {
         hasPassphrase = false;
         syncAutoSyncTimer();
+        syncLocalRealtimeSync();
         return;
       }
-      const adapter = await deps.resolveRemoteStorageAdapter(configSync.storageId);
+      const adapter = await resolveSyncAdapter(targetStorageId);
       if (disposed || !adapter) return;
 
-      const payload = await buildLocalSyncPayload(configSync.includeSecrets);
+      const targetKey = currentSyncTargetKey(targetStorageId);
+      const remoteOpts = configSync.remoteFileName ? { remoteFileName: configSync.remoteFileName } : undefined;
+      let pulled: { readonly payload: HaloSyncPayload; readonly syncedAt: number; readonly sha256: string } | undefined;
+      try {
+        pulled = await pullEncryptedConfigSync(adapter, passphrase, remoteOpts);
+      } catch (pullErr) {
+        if (!isRemoteBundleMissingError(pullErr)) {
+          throw pullErr;
+        }
+      }
       if (disposed) return;
-      const pushed = await pushEncryptedConfigSync(adapter, payload, passphrase, {
-        ...(configSync.remoteFileName ? { remoteFileName: configSync.remoteFileName } : {}),
-      });
+
+      const rawLocalPayload = await buildLocalSyncPayload(configSync.includeSecrets);
+      if (disposed) return;
+      const localPayload = annotateLocalSyncPayload(rawLocalPayload, localSyncState, targetKey);
+
+      let effectivePayload = localPayload;
+      let pulledChanges = false;
+      const remoteDigest = pulled ? syncPayloadSemanticDigest(pulled.payload) : undefined;
+      const lastKnownSha = getLastSyncedShaForTarget(targetKey);
+
+      if (pulled && pulled.sha256 !== lastKnownSha) {
+        const merged = mergeSyncPayloads(localPayload, pulled.payload, 'merge');
+        const contentChanged = syncPayloadContentDigest(merged) !== syncPayloadContentDigest(localPayload);
+        const prevTombs =
+          localSyncState && localSyncState.targetKey === targetKey ? localSyncState.tombstones : undefined;
+        const tombstonesAdded = hasNewSyncTombstones(prevTombs, merged.tombstones);
+
+        if (contentChanged || tombstonesAdded) {
+          applyingSyncedInbound = true;
+          try {
+            await applyLocalGovernanceFromSyncedPayload(merged);
+            await deps.applySyncedPayload(merged, 'merge');
+          } finally {
+            applyingSyncedInbound = false;
+          }
+          if (disposed) return;
+          pulledChanges = true;
+        }
+        effectivePayload = merged;
+        await saveLocalSyncState(effectivePayload, targetKey, pulled.sha256);
+        if (disposed) return;
+      }
+
+      const payloadToPush = stampSyncPayloadTimestamps(effectivePayload);
+      const effectiveDigest = syncPayloadSemanticDigest(payloadToPush);
+      if (mode === 'pull-only') {
+        if (pulledChanges && pulled) {
+          const okMsg = t('sync.pullOk');
+          configSync = parseConfigSyncConfig({
+            ...configSync,
+            lastSyncAt: pulled.syncedAt,
+            lastSyncAction: 'pull',
+            lastSyncOk: true,
+            lastSyncMessage: okMsg,
+          });
+          await persistConfigSync();
+          if (!disposed) {
+            deps.pushProviders();
+            deps.pushAccounts();
+          }
+        }
+        return;
+      }
+
+      if (pulled && remoteDigest === effectiveDigest) {
+        if (pulledChanges) {
+          const okMsg = t('sync.pullOk');
+          configSync = parseConfigSyncConfig({
+            ...configSync,
+            lastSyncAt: pulled.syncedAt,
+            lastSyncAction: 'pull',
+            lastSyncOk: true,
+            lastSyncMessage: okMsg,
+          });
+          await persistConfigSync();
+          if (!disposed) {
+            deps.pushProviders();
+            deps.pushAccounts();
+          }
+        }
+        return;
+      }
+
+      const pushed = await pushEncryptedConfigSync(adapter, payloadToPush, passphrase, remoteOpts);
+      if (disposed) return;
+      await pruneOrphanedLocalSecretsForDeletedEntities(
+        payloadToPush,
+        localSyncState && localSyncState.targetKey === targetKey ? localSyncState : undefined,
+      );
+      if (disposed) return;
+      await saveLocalSyncState(payloadToPush, targetKey, pushed.sha256);
       if (disposed) return;
       const okMsg = t('sync.pushOk', pushed.fileName);
       configSync = parseConfigSyncConfig({
@@ -400,15 +626,18 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
         lastSyncMessage: okMsg,
       });
       await persistConfigSync();
-      if (!disposed) deps.pushProviders();
+      if (!disposed) {
+        deps.pushProviders();
+        if (pulledChanges) deps.pushAccounts();
+      }
     } catch (error) {
       if (disposed) return;
       const detail = describeFetchError(error);
-      log(`定时加密配置同步推送失败：${detail}`);
+      log(`定时加密配置同步失败：${detail}`);
       configSync = parseConfigSyncConfig({
         ...configSync,
         lastSyncAt: Date.now(),
-        lastSyncAction: 'push',
+        lastSyncAction: mode === 'pull-only' ? 'pull' : 'push',
         lastSyncOk: false,
         lastSyncMessage: detail,
       });
@@ -416,7 +645,16 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
       if (!disposed) deps.pushProviders();
     } finally {
       syncInFlight = false;
+      syncInFlightPromise = undefined;
+      const followUp = pendingFollowUpSync;
+      pendingFollowUpSync = undefined;
+      if (followUp && !disposed) {
+        trackTask(() => runAutoSync(followUp));
+      }
     }
+    })();
+    syncInFlightPromise = task;
+    await task;
   };
 
   const clearAutoSyncTimer = (): void => {
@@ -426,13 +664,127 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     }
   };
 
+  const clearLocalRealtimeSync = (): void => {
+    if (localSyncReloadTimer) {
+      clearTimeout(localSyncReloadTimer);
+      localSyncReloadTimer = undefined;
+    }
+    if (localSyncPollTimer) {
+      clearInterval(localSyncPollTimer);
+      localSyncPollTimer = undefined;
+    }
+    if (localSyncOutboundTimer) {
+      clearTimeout(localSyncOutboundTimer);
+      localSyncOutboundTimer = undefined;
+    }
+    localSyncWatcher?.close();
+    localSyncWatcher = undefined;
+    localSyncWatchedFile = '';
+    unsubLocalSyncSecrets?.();
+    unsubLocalSyncSecrets = undefined;
+    unsubLocalSyncSettings?.();
+    unsubLocalSyncSettings = undefined;
+  };
+
+  const scheduleLocalOutboundPush = (): void => {
+    if (disposed || applyingSyncedInbound) return;
+    if (!configSync.enabled || configSync.storageId !== LOCAL_SHARED_SYNC_STORAGE_ID || !hasPassphrase) return;
+    if (localSyncOutboundTimer) clearTimeout(localSyncOutboundTimer);
+    localSyncOutboundTimer = setTimeout(() => {
+      localSyncOutboundTimer = undefined;
+      trackTask(() => runAutoSync('bidirectional', { queueIfBusy: true }));
+    }, 300);
+    localSyncOutboundTimer.unref?.();
+  };
+
+  const isSyncedSecretKey = (key: string): boolean =>
+    key.startsWith('harnessDeck.provider.') ||
+    key.startsWith('harnessDeck.account.') ||
+    key === PRIVACY_MASKING_SECRET_KEY;
+
+  const syncLocalRealtimeSync = (): void => {
+    clearLocalRealtimeSync();
+    if (disposed) return;
+    if (!configSync.enabled || configSync.storageId !== LOCAL_SHARED_SYNC_STORAGE_ID || !hasPassphrase) return;
+    const sharedDir = effectiveLocalSharedDir();
+    if (!sharedDir) return;
+
+    const targetName = basename((configSync.remoteFileName || DEFAULT_CONFIG_SYNC_FILE).replace(/\\/gu, '/')) || DEFAULT_CONFIG_SYNC_FILE;
+    const targetPath = join(sharedDir, targetName);
+    localSyncWatchedFile = targetPath;
+    try {
+      localSyncWatchedMtimeMs = statSync(targetPath).mtimeMs;
+    } catch {
+      localSyncWatchedMtimeMs = 0;
+    }
+
+    const triggerPull = (): void => {
+      if (localSyncReloadTimer) clearTimeout(localSyncReloadTimer);
+      localSyncReloadTimer = setTimeout(() => {
+        localSyncReloadTimer = undefined;
+        trackTask(() => runAutoSync('pull-only', { queueIfBusy: true }));
+      }, 80);
+      localSyncReloadTimer.unref?.();
+    };
+
+    try {
+      mkdirSync(sharedDir, { recursive: true });
+      localSyncWatcher = watch(sharedDir, (_eventType, filename) => {
+        if (filename && filename !== targetName) return;
+        triggerPull();
+      });
+      localSyncWatcher.on('error', () => {
+        // ignore FSWatcher errors
+      });
+    } catch {
+      // ignore if fs.watch unsupported
+    }
+
+    if (process.platform === 'linux' && /^\/mnt\/[a-z](?:\/|$)/iu.test(targetPath)) {
+      localSyncPollTimer = setInterval(() => {
+        if (!localSyncWatchedFile) return;
+        void stat(localSyncWatchedFile)
+          .then((st) => {
+            if (st.mtimeMs !== localSyncWatchedMtimeMs) {
+              localSyncWatchedMtimeMs = st.mtimeMs;
+              triggerPull();
+            }
+          })
+          .catch(() => undefined);
+      }, 1_500);
+      localSyncPollTimer.unref?.();
+    }
+
+    unsubLocalSyncSecrets = platform.secrets.onDidChange((key) => {
+      if (configSync.includeSecrets && isSyncedSecretKey(key)) {
+        scheduleLocalOutboundPush();
+      }
+    });
+
+    unsubLocalSyncSettings = platform.settings.onDidChange((changedKeys) => {
+      for (const k of changedKeys) {
+        if (
+          k === '*' ||
+          k === 'providers' ||
+          k === 'accounts' ||
+          k === 'backendChannels' ||
+          k === 'mcpServers' ||
+          k === 'protocolGateway'
+        ) {
+          scheduleLocalOutboundPush();
+          break;
+        }
+      }
+    });
+  };
+
   const syncAutoSyncTimer = (): void => {
     clearAutoSyncTimer();
     if (disposed) return;
     if (!configSync.enabled || !configSync.storageId || !hasPassphrase) return;
     if (configSync.autoSyncIntervalMin <= 0) return;
     autoSyncTimer = setInterval(() => {
-      trackTask(() => runAutoPush());
+      trackTask(() => runAutoSync('bidirectional'));
     }, configSync.autoSyncIntervalMin * 60_000);
     autoSyncTimer.unref?.();
   };
@@ -470,6 +822,10 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
 
     hasPassphrase = Boolean(storedPassphrase?.trim());
     syncAutoSyncTimer();
+    syncLocalRealtimeSync();
+    if (configSync.enabled && configSync.storageId === LOCAL_SHARED_SYNC_STORAGE_ID && hasPassphrase) {
+      trackTask(() => runAutoSync('bidirectional'));
+    }
 
     await refreshUsageSummary('7d');
     if (!disposed) {
@@ -482,6 +838,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
       trackTask(async () => {
         streamContinuationEnabled = message.payload.enabled === true;
         await platform.globalState.update(STREAM_CONTINUATION_STORAGE_KEY, streamContinuationEnabled);
+        scheduleLocalOutboundPush();
         deps.pushProviders();
       });
       return true;
@@ -492,6 +849,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
         privacyMasking = parsePrivacyMaskingConfig(message.payload);
         await rebuildPrivacyMasker();
         await platform.globalState.update(PRIVACY_MASKING_CONFIG_KEY, privacyMasking);
+        scheduleLocalOutboundPush();
         deps.pushProviders();
         post({ type: 'toast', payload: { level: 'info', text: t('gateway.privacySaved') } });
       });
@@ -556,6 +914,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
           ...(nextMonthly !== undefined ? { monthlyUsd: nextMonthly } : {}),
         });
         await platform.globalState.update(USAGE_BUDGET_STORAGE_KEY, usageBudget);
+        scheduleLocalOutboundPush();
         await refreshUsageSummary('7d');
         deps.pushProviders();
         post({ type: 'toast', payload: { level: 'info', text: t('gateway.budgetSaved') } });
@@ -598,8 +957,12 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
         });
         await persistConfigSync();
         syncAutoSyncTimer();
+        syncLocalRealtimeSync();
         deps.pushProviders();
         post({ type: 'toast', payload: { level: 'info', text: t('sync.saved') } });
+        if (configSync.enabled && configSync.storageId === LOCAL_SHARED_SYNC_STORAGE_ID && hasPassphrase) {
+          trackTask(() => runAutoSync('bidirectional'));
+        }
       });
       return true;
     }
@@ -628,7 +991,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
             post({ type: 'toast', payload: { level: 'error', text: errMsg } });
             return;
           }
-          const adapter = await deps.resolveRemoteStorageAdapter(storageId);
+          const adapter = await resolveSyncAdapter(storageId);
           if (!adapter) {
             const errMsg = t('sync.missingStorage');
             post({
@@ -650,11 +1013,15 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
             return;
           }
 
+          const targetKey = currentSyncTargetKey(storageId);
           if (direction === 'push') {
-            const payload = await buildLocalSyncPayload(configSync.includeSecrets);
+            const rawLocal = await buildLocalSyncPayload(configSync.includeSecrets);
+            const annotated = annotateLocalSyncPayload(rawLocal, localSyncState, targetKey);
+            const payload = stampSyncPayloadTimestamps(annotated);
             const pushed = await pushEncryptedConfigSync(adapter, payload, effectivePassphrase, {
               ...(configSync.remoteFileName ? { remoteFileName: configSync.remoteFileName } : {}),
             });
+            await saveLocalSyncState(payload, targetKey, pushed.sha256);
             const okMsg = t('sync.pushOk', pushed.fileName);
             configSync = parseConfigSyncConfig({
               ...configSync,
@@ -681,11 +1048,18 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
             const pulled = await pullEncryptedConfigSync(adapter, effectivePassphrase, {
               ...(configSync.remoteFileName ? { remoteFileName: configSync.remoteFileName } : {}),
             });
-            const localPayload = await buildLocalSyncPayload(pulled.payload.includesSecrets);
+            const rawLocal = await buildLocalSyncPayload(pulled.payload.includesSecrets);
+            const localPayload = annotateLocalSyncPayload(rawLocal, localSyncState, targetKey);
             const effectiveStrategy = strategy ?? 'merge';
             const merged = mergeSyncPayloads(localPayload, pulled.payload, effectiveStrategy);
-            await applyLocalGovernanceFromSyncedPayload(merged);
-            await deps.applySyncedPayload(merged, effectiveStrategy);
+            applyingSyncedInbound = true;
+            try {
+              await applyLocalGovernanceFromSyncedPayload(merged);
+              await deps.applySyncedPayload(merged, effectiveStrategy);
+            } finally {
+              applyingSyncedInbound = false;
+            }
+            await saveLocalSyncState(merged, targetKey, pulled.sha256);
             const okMsg = t('sync.pullOk');
             configSync = parseConfigSyncConfig({
               ...configSync,
@@ -842,6 +1216,7 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     disposed = true;
     clearUsageRefreshTimer();
     clearAutoSyncTimer();
+    clearLocalRealtimeSync();
   };
 
   return {
@@ -857,6 +1232,24 @@ export function createGatewayGovernanceModule(deps: GatewayGovernanceModuleDeps)
     getConfigSyncConfig,
     getRelocationHistory: () => relocationHistory,
     hydrateOnBoot,
+    reloadSyncedState: () => {
+      streamContinuationEnabled = platform.globalState.get<unknown>(STREAM_CONTINUATION_STORAGE_KEY) === true;
+      privacyMasking = parsePrivacyMaskingConfig(
+        platform.globalState.get<unknown>(PRIVACY_MASKING_CONFIG_KEY),
+      );
+      usageBudget = parseUsageBudgetConfig(
+        platform.globalState.get<unknown>(USAGE_BUDGET_STORAGE_KEY),
+      );
+      void rebuildPrivacyMasker().catch(() => undefined);
+      if (!disposed) deps.pushProviders();
+    },
+    syncEncryptedNow: async () => {
+      if (syncInFlightPromise) {
+        await syncInFlightPromise.catch(() => undefined);
+      }
+      await runAutoSync('bidirectional', { queueIfBusy: true });
+      await flush();
+    },
     handleMessage,
     flush,
     dispose,

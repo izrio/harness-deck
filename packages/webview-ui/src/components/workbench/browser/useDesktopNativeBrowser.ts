@@ -248,21 +248,21 @@ export function useDesktopNativeBrowser({
       hasOpenPage,
   );
 
-  // 宿主停止浏览器时同步销毁当前标签的主进程原生视图
+  // 宿主停止或启动失败时同步销毁当前标签的主进程原生视图，避免异常视图残留阻塞后续重试
   useEffect(() => {
     if (!bridge) return;
     if (isNativeActive) {
       wasNativeRunningRef.current = true;
       return;
     }
-    if (browser.status === 'stopped' && wasNativeRunningRef.current) {
+    if ((browser.status === 'stopped' && wasNativeRunningRef.current) || (browser.status === 'error' && nativeCdpUrl)) {
       wasNativeRunningRef.current = false;
       setNativeCdpUrl(undefined);
       setStillDataUrl(undefined);
       lastBoundsKeyRef.current = '';
       void bridge.destroy(panelTabId).catch(() => undefined);
     }
-  }, [bridge, panelTabId, isNativeActive, browser.status]);
+  }, [bridge, panelTabId, isNativeActive, browser.status, nativeCdpUrl]);
 
   const isCovered = isNativeActive && (coverRequired || overlayObscured);
 
@@ -431,10 +431,12 @@ export function useDesktopNativeBrowser({
         bounds,
       });
       if (cdpUrl) {
+        // 启动完成进入 isNativeActive 前先保持隐藏，避免空白原生视图压盖加载态或错误提示
+        bridge?.setVisible(false, panelTabId);
         setNativeCdpUrl(cdpUrl);
       }
     },
-    [panelTabId, viewportBoxRef, browser.viewportPreset],
+    [bridge, panelTabId, viewportBoxRef, browser.viewportPreset],
   );
 
   return {

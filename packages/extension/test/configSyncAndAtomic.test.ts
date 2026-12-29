@@ -671,4 +671,113 @@ describe('mergeSyncPayloads and remote adapter push/pull', () => {
     });
     expect(pulledCustom.payload).toEqual(localPayload);
   });
+
+  it('propagates deletions via tombstones in merge strategy while allowing newer recreations to win', () => {
+    const localWithTs: HaloSyncPayload = {
+      version: 1,
+      exportedAt: 2_000,
+      includesSecrets: true,
+      providers: [makeProvider('p1', 'Keep'), makeProvider('p2', 'Stale'), makeProvider('p3', 'Recreated')],
+      providerSecrets: { p1: 'sk-1', p2: 'sk-2', p3: 'sk-3-new' },
+      providerPoolSecrets: { p1: { s1: 'pool-1', s2: 'pool-2' } },
+      accounts: [makeAccount('a1', 'claude', 'Keep'), makeAccount('a2', 'codex', 'Deleted')],
+      accountSecrets: {
+        a1: { apiKey: 'ak-1', usageCookie: 'cookie-1' },
+        a2: { apiKey: 'ak-2' },
+      },
+      backendChannels: {
+        claude: { mode: 'provider', providerId: 'p1' },
+        codex: { mode: 'official', accountId: 'a2' },
+      },
+      mcpServers: [makeMcp('m1', 'keep'), makeMcp('m2', 'deleted')],
+      privacyMasking: {
+        enabled: true,
+        maskSecrets: true,
+        maskEmails: false,
+        maskIps: false,
+        customTerms: ['KeepTerm', 'DeletedTerm'],
+        neverMask: ['keep.dev', 'deleted.dev'],
+      },
+      usageBudget: { dailyUsd: 10, monthlyUsd: 50 },
+      itemTimestamps: {
+        providers: { p1: 1_000, p2: 1_000, p3: 3_000 },
+        providerSecrets: { p1: 1_000, p2: 1_000, p3: 3_000 },
+        providerPoolSecrets: { p1: { s1: 1_000, s2: 1_000 } },
+        accounts: { a1: 1_000, a2: 1_000 },
+        accountSecrets: { a1: { apiKey: 1_000, usageCookie: 1_000 }, a2: { apiKey: 1_000 } },
+        backendChannels: { claude: 1_000, codex: 1_000 },
+        mcpServers: { m1: 1_000, m2: 1_000 },
+        privacyCustomTerms: { KeepTerm: 1_000, DeletedTerm: 1_000 },
+        privacyNeverMask: { 'keep.dev': 1_000, 'deleted.dev': 1_000 },
+        scalars: { usageBudget: 1_000 },
+      },
+    };
+
+    const remoteWithTombstones: HaloSyncPayload = {
+      version: 1,
+      exportedAt: 2_500,
+      includesSecrets: true,
+      providers: [makeProvider('p1', 'Keep')],
+      providerSecrets: { p1: 'sk-1' },
+      providerPoolSecrets: { p1: { s1: 'pool-1' } },
+      accounts: [makeAccount('a1', 'claude', 'Keep')],
+      accountSecrets: { a1: { apiKey: 'ak-1' } },
+      backendChannels: { claude: { mode: 'provider', providerId: 'p1' } },
+      mcpServers: [makeMcp('m1', 'keep')],
+      privacyMasking: {
+        enabled: true,
+        maskSecrets: true,
+        maskEmails: false,
+        maskIps: false,
+        customTerms: ['KeepTerm'],
+        neverMask: ['keep.dev'],
+      },
+      usageBudget: { monthlyUsd: 50 },
+      itemTimestamps: {
+        providers: { p1: 1_000 },
+        providerSecrets: { p1: 1_000 },
+        providerPoolSecrets: { p1: { s1: 1_000 } },
+        accounts: { a1: 1_000 },
+        accountSecrets: { a1: { apiKey: 1_000 } },
+        backendChannels: { claude: 1_000 },
+        mcpServers: { m1: 1_000 },
+        privacyCustomTerms: { KeepTerm: 1_000 },
+        privacyNeverMask: { 'keep.dev': 1_000 },
+        scalars: { usageBudget: 2_000 },
+      },
+      tombstones: {
+        providers: { p2: 2_000, p3: 2_000 },
+        providerSecrets: { p2: 2_000, p3: 2_000 },
+        providerPoolSecrets: { p1: { s2: 2_000 } },
+        accounts: { a2: 2_000 },
+        accountSecrets: { a1: { usageCookie: 2_000 }, a2: { apiKey: 2_000 } },
+        backendChannels: { codex: 2_000 },
+        mcpServers: { m2: 2_000 },
+        privacyCustomTerms: { DeletedTerm: 2_000 },
+        privacyNeverMask: { 'deleted.dev': 2_000 },
+      },
+    };
+
+    const merged = mergeSyncPayloads(localWithTs, remoteWithTombstones, 'merge');
+    expect(merged.providers?.map((p) => p.id)).toEqual(['p1', 'p3']);
+    expect(merged.providerSecrets).toEqual({ p1: 'sk-1', p3: 'sk-3-new' });
+    expect(merged.providerPoolSecrets).toEqual({ p1: { s1: 'pool-1' } });
+    expect(merged.accounts?.map((a) => a.id)).toEqual(['a1']);
+    expect(merged.accountSecrets).toEqual({ a1: { apiKey: 'ak-1' } });
+    expect(merged.backendChannels).toEqual({ claude: { mode: 'provider', providerId: 'p1' } });
+    expect(merged.mcpServers?.map((m) => m.id)).toEqual(['m1']);
+    expect(merged.privacyMasking?.customTerms).toEqual(['KeepTerm']);
+    expect(merged.privacyMasking?.neverMask).toEqual(['keep.dev']);
+    expect(merged.usageBudget).toEqual({ monthlyUsd: 50 });
+    // Stale tombstone for recreated p3 is cleared; active tombstone for p2 stays
+    expect(merged.tombstones?.providers).toEqual({ p2: 2_000 });
+    expect(merged.tombstones?.providerSecrets).toEqual({ p2: 2_000 });
+
+    // Stripping secrets also strips secret tombstones and timestamps
+    const stripped = stripSecretsFromSyncPayload(merged);
+    expect(stripped.tombstones?.providerSecrets).toBeUndefined();
+    expect(stripped.tombstones?.providerPoolSecrets).toBeUndefined();
+    expect(stripped.tombstones?.accountSecrets).toBeUndefined();
+    expect(stripped.tombstones?.providers).toEqual({ p2: 2_000 });
+  });
 });

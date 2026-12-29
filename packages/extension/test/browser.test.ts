@@ -11,11 +11,13 @@ import {
   EmbeddedBrowserManager,
   type BrowserFramePayload,
   Utf8LineChunkDecoder,
+  buildChromiumLaunchArgs,
   discoverBrowserExecutable,
   formatChromiumEarlyExitError,
   isChromiumProfileInUseExit,
   normalizeBrowserUrl,
   resolveChromiumUserDataDir,
+  selectDebuggablePageTarget,
 } from '../src/browser/EmbeddedBrowserManager.ts';
 import {
   cdpPropertyDescriptorsToProperties,
@@ -1754,5 +1756,65 @@ describe('EmbeddedBrowser & BrowserMcpServer', () => {
       { x: 150, y: 30, width: 20, height: 108, axis: 'column' },
       { x: 50, y: 70, width: 320, height: 8, axis: 'row' },
     ]);
+  });
+
+  it('buildChromiumLaunchArgs 在 Windows 与 WSL Windows 模式下启用 --disable-gpu 与后台防节流参数', () => {
+    const winArgs = buildChromiumLaunchArgs({
+      viewportWidth: 1024,
+      viewportHeight: 720,
+      deviceScaleFactor: 2,
+      userDataDir: 'C:\\Users\\demo\\AppData\\Local\\Halo\\browser-profile',
+      platform: 'win32',
+    });
+    expect(winArgs).toContain('--disable-gpu');
+    expect(winArgs).toContain('--disable-background-timer-throttling');
+    expect(winArgs).toContain('--disable-backgrounding-occluded-windows');
+    expect(winArgs).toContain('--disable-renderer-backgrounding');
+    expect(winArgs).toContain('--user-data-dir=C:\\Users\\demo\\AppData\\Local\\Halo\\browser-profile');
+    expect(winArgs[winArgs.length - 1]).toBe('about:blank');
+
+    const wslWinArgs = buildChromiumLaunchArgs({
+      viewportWidth: 1024,
+      viewportHeight: 720,
+      deviceScaleFactor: 2,
+      platform: 'linux',
+      isWslWinExe: true,
+    });
+    expect(wslWinArgs).toContain('--disable-gpu');
+
+    const linuxArgs = buildChromiumLaunchArgs({
+      viewportWidth: 1024,
+      viewportHeight: 720,
+      deviceScaleFactor: 2,
+      platform: 'linux',
+      isWslWinExe: false,
+    });
+    expect(linuxArgs).not.toContain('--disable-gpu');
+    expect(linuxArgs).toContain('--disable-backgrounding-occluded-windows');
+  });
+
+  it('selectDebuggablePageTarget 跳过内部 edge/chrome/devtools 页面优先选择可调试空白页或网页', () => {
+    expect(
+      selectDebuggablePageTarget([
+        { type: 'page', url: 'edge://sidebar', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/internal' },
+        { type: 'page', url: 'chrome-untrusted://edge-hub/', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/hub' },
+        { type: 'page', url: 'about:blank', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/blank' },
+      ]),
+    ).toEqual({ preferred: 'ws://127.0.0.1:9222/devtools/page/blank' });
+
+    expect(
+      selectDebuggablePageTarget([
+        { type: 'page', url: 'devtools://devtools/bundled/inspector.html', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/dt' },
+        { type: 'page', url: 'https://example.com', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/web' },
+      ]),
+    ).toEqual({ preferred: 'ws://127.0.0.1:9222/devtools/page/web' });
+
+    expect(
+      selectDebuggablePageTarget([
+        { type: 'page', url: 'edge://newtab/', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/edge' },
+      ]),
+    ).toEqual({ fallback: 'ws://127.0.0.1:9222/devtools/page/edge' });
+
+    expect(selectDebuggablePageTarget([{ type: 'service_worker', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/sw' }])).toEqual({});
   });
 });
